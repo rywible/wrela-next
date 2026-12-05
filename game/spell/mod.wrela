@@ -1,0 +1,136 @@
+// Public entry points and `CompiledPage` builder for `game/spell/`.
+
+use cost::{BODY_COHERENCE_CAP_J, BODY_FLUX_CAP_W, FailureCue, StaticCost, cue_message, diagnose_cast, estimate_cost}
+use grammar::{ParseResult, Token, instantiate_template, parse_tokens, tok}
+use ir::{FieldBusIR, TelegraphSpec, lower_to_ir, project_prefix}
+use morph::{
+    AFFIX_AL, AFFIX_EN, AFFIX_NONE, AFFIX_OS, AFFIX_UN, Cat, ROOT_BEHIND, ROOT_BLANK_FUEL,
+    ROOT_BOLT, ROOT_BRAZIER, ROOT_FIRE, ROOT_FLOOR, ROOT_FROM, ROOT_HOLD, ROOT_INTO,
+    ROOT_LIGHTNING, ROOT_RING, ROOT_SAND, ROOT_SPLIT, ROOT_THROUGH, ROOT_WALL, ROOT_WATER,
+    ROOT_WIDE, TriggerKind, WordId, word_id,
+}
+use seed::{SeededLexicon, display_word}
+use std::cmp::Eq
+use std::collections::Vec
+
+/// Pre-compiled grimoire page header (`docs/plans/arena-prototype.md` §3).
+pub struct CompiledPage: Clone {
+    pub page_id: u8,
+    pub title: String,
+    pub cat: Cat,
+    pub tokens: Vec<Token>,
+    pub cost: StaticCost,
+    pub ir: FieldBusIR,
+    pub subtape_hash: u32,
+    pub blank_kind: u8, // 0 = none, 1 = Fuel (`Spell / Fuel`), 2 = Matter (`Spell / Matter`)
+    pub is_parry_slot: bool,
+}
+
+/// Compiles a token sequence into a `CompiledPage` header with static cost & Tape v3 `FieldBusIR`.
+pub fn compile_page(
+    page_id: u8,
+    title: str,
+    tokens: [Token],
+    lex: SeededLexicon,
+) -> CompiledPage {
+    let parsed: ParseResult = parse_tokens(tokens)
+    let ir = lower_to_ir(tokens, lex, true)
+    let cost = estimate_cost(ir, lex, true, 0)
+    var toks: Vec<Token> = Vec::with_capacity(tokens.len())
+    for i in 0..tokens.len() {
+        toks.push(tokens[i])
+    }
+    CompiledPage {
+        page_id,
+        title: String::from(title),
+        cat: parsed.cat,
+        tokens: toks,
+        cost,
+        ir,
+        subtape_hash: ir.subtape_hash,
+        blank_kind: parsed.blank_kind,
+        is_parry_slot: parsed.cat == Cat::SpellUnderSpell,
+    }
+}
+
+/// Fills a 1-blank Template Page with a live wheel `fill_word` and lowers it to an executable `FieldBusIR`.
+pub fn invoke_template_page(
+    page: CompiledPage,
+    fill_word: WordId,
+    lex: SeededLexicon,
+    fuel_present: bool,
+) -> (FieldBusIR, StaticCost) {
+    let filled = instantiate_template(page.tokens, fill_word)
+    let ir = lower_to_ir(filled, lex, fuel_present)
+    let cost = estimate_cost(ir, lex, fuel_present, 0)
+    (ir, cost)
+}
+
+/// Formats a token slice into a middot-separated sentence according to `lex.fluent`.
+pub fn format_sentence(tokens: [Token], lex: SeededLexicon) -> String {
+    var out = String::new()
+    for i in 0..tokens.len() {
+        if i > 0 {
+            out.push_str(" · ")
+        }
+        out.push_str(display_word(lex, tokens[i].word).as_str())
+    }
+    out
+}
+
+// =================================================================================================
+// Canonical token sequences for the four premade grimoire pages (`docs/plans/arena-prototype.md` §6)
+// =================================================================================================
+
+/// Page I — The Fulgurite Snare (`Spell / Fuel` Template Page):
+/// `[Blank: Fuel] · from · split · ring · hold · behind`
+pub fn page1_fulgurite_snare_tokens() -> [Token; 6] {
+    [
+        tok(word_id(ROOT_BLANK_FUEL), TriggerKind::Strike, 0),
+        tok(word_id(ROOT_FROM), TriggerKind::Strike, 120),
+        tok(word_id(ROOT_SPLIT), TriggerKind::Strike, 240),
+        tok(word_id(ROOT_RING), TriggerKind::Strike, 360),
+        tok(word_id(ROOT_HOLD), TriggerKind::Strike, 480),
+        tok(word_id(ROOT_BEHIND), TriggerKind::Strike, 600),
+    ]
+}
+
+/// Page II — The Quench Trap (`Spell \ Spell` Specialist Parry Page):
+/// `into · floor · split · through · water · un-fire`
+pub fn page2_quench_trap_tokens() -> [Token; 6] {
+    [
+        tok(word_id(ROOT_INTO), TriggerKind::Answer, 0),
+        tok(word_id(ROOT_FLOOR), TriggerKind::Answer, 100),
+        tok(word_id(ROOT_SPLIT), TriggerKind::Answer, 200),
+        tok(word_id(ROOT_THROUGH), TriggerKind::Answer, 300),
+        tok(word_id(ROOT_WATER), TriggerKind::Answer, 400),
+        tok(word_id(ROOT_FIRE, AFFIX_UN), TriggerKind::Answer, 500),
+    ]
+}
+
+/// Page III — The Slump Ambush (`Spell` Signature Page):
+/// `sand · wall · hold · lightning · through · wall · wall-al`
+pub fn page3_slump_ambush_tokens() -> [Token; 7] {
+    [
+        tok(word_id(ROOT_SAND), TriggerKind::Strike, 0),
+        tok(word_id(ROOT_WALL), TriggerKind::Strike, 110),
+        tok(word_id(ROOT_HOLD), TriggerKind::Strike, 220),
+        tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 330),
+        tok(word_id(ROOT_THROUGH), TriggerKind::Strike, 440),
+        tok(word_id(ROOT_WALL), TriggerKind::Strike, 550),
+        tok(word_id(ROOT_WALL, AFFIX_AL), TriggerKind::Strike, 660),
+    ]
+}
+
+/// Page IV — The Borrowed Sun (`Spell` Signature Page):
+/// `from · brazier · fire-en · narrow · hold · bolt-os`
+pub fn page4_borrowed_sun_tokens() -> [Token; 6] {
+    [
+        tok(word_id(ROOT_FROM), TriggerKind::Strike, 0),
+        tok(word_id(ROOT_BRAZIER), TriggerKind::Strike, 110),
+        tok(word_id(ROOT_FIRE, AFFIX_EN), TriggerKind::Strike, 220),
+        tok(word_id(ROOT_WIDE, AFFIX_UN), TriggerKind::Strike, 330),
+        tok(word_id(ROOT_HOLD), TriggerKind::Strike, 440),
+        tok(word_id(ROOT_BOLT, AFFIX_OS), TriggerKind::Strike, 550),
+    ]
+}

@@ -1,0 +1,199 @@
+// Procedural audio written as pure 1D time fields `s(t) -> f32` via `lib/std/audio.wrela`,
+// isolating the upgrade seam for Phase 10 SIMD Audio Tapes.
+// Covers cast buildup, Hold tension, lightning arc crack, molten glass ringing, brittle shatter,
+// flash-steam hiss, and Airy ward ripples.
+
+use std::audio::{RingReader, RingWriter, SAMPLE_RATE, play, ring}
+use std::cmp::Eq
+
+pub const SOUND_NONE: u32 = 0
+pub const SOUND_BUILDUP: u32 = 1
+pub const SOUND_HOLD: u32 = 2
+pub const SOUND_ARC_CRACK: u32 = 3
+pub const SOUND_GLASS_RING: u32 = 4
+pub const SOUND_SHATTER: u32 = 5
+pub const SOUND_STEAM: u32 = 6
+pub const SOUND_WARD_RIPPLE: u32 = 7
+
+/// Compact event pushed across the lock-free `std::audio::RingWriter` to the audio thread.
+pub struct ArenaSoundEvent: Copy + Eq {
+    pub kind: u32,
+    pub freq_hz: f32,
+    pub gain: f32,
+    pub duration_s: f32,
+    pub pan: f32, // -1 left .. +1 right
+}
+
+/// Deterministic fast noise in `[-1, 1]` from time `t` (pure 1D time field, zero mutable PRNG).
+@audio
+fn noise_1d(t: f32) -> f32 {
+    let x = sin(t * 12989.233 + 0.17) * 43758.5453
+    (x - floor(x)) * 2.0 - 1.0
+}
+
+/// Pure 1D time field `s(t) -> f32` for staged spell buildup harmonic hum.
+@audio
+pub fn wave_buildup(t: f32, freq_hz: f32, dur_s: f32) -> f32 {
+    if t < 0.0 || t > dur_s { return 0.0 }
+    let u = t / max(dur_s, 0.05)
+    let f = freq_hz * (1.0 + 0.35 * u)
+    let env = sin(3.1415927 * u) * exp(-0.6 * u)
+    let s = 0.65 * sin(6.2831853 * f * t) + 0.25 * sin(6.2831853 * (f * 1.5) * t) + 0.10 * sin(6.2831853 * (f * 2.0) * t)
+    s * env * 0.28
+}
+
+/// Pure 1D time field `s(t) -> f32` for `Hold` cadence tension (tightening pitch + beat shimmer).
+@audio
+pub fn wave_hold_tension(t: f32, freq_hz: f32, dur_s: f32) -> f32 {
+    if t < 0.0 || t > dur_s { return 0.0 }
+    let u = t / max(dur_s, 0.05)
+    let f = freq_hz * (1.0 + 0.65 * u * u)
+    let trem = 0.72 + 0.28 * sin(6.2831853 * (7.0 + 9.0 * u) * t)
+    let env = min(u * 8.0, 1.0) * (1.0 - max((u - 0.85) / 0.15, 0.0))
+    (0.6 * sin(6.2831853 * f * t) + 0.4 * sin(6.2831853 * (f * 2.01) * t)) * trem * env * 0.26
+}
+
+/// Pure 1D time field `s(t) -> f32` for lightning arc crack (sharp transient + crackling tail).
+@audio
+pub fn wave_arc_crack(t: f32, dur_s: f32) -> f32 {
+    if t < 0.0 || t > dur_s { return 0.0 }
+    let punch = sin(6.2831853 * (180.0 * exp(-t * 18.0) + 48.0) * t) * exp(-t * 14.0)
+    let crack = noise_1d(t * 2.1) * exp(-t * 28.0)
+    let sizzle = noise_1d(t * 5.7) * (0.4 + 0.6 * abs(sin(t * 67.0))) * exp(-t * 7.5) * 0.35
+    clamp((punch * 0.55 + crack * 0.65 + sizzle) * 0.45, -0.9, 0.9)
+}
+
+/// Pure 1D time field `s(t) -> f32` for glowing silica glass ringing (`resonance_hz` from season seed).
+@audio
+pub fn wave_glass_ring(t: f32, resonance_hz: f32, dur_s: f32) -> f32 {
+    if t < 0.0 || t > dur_s { return 0.0 }
+    let env = min(t * 80.0, 1.0) * exp(-t * 2.4)
+    // Inharmonic bell/glass partials (1.0, 2.756, 5.404)
+    let m0 = sin(6.2831853 * resonance_hz * t)
+    let m1 = 0.42 * sin(6.2831853 * (resonance_hz * 2.756) * t) * exp(-t * 1.8)
+    let m2 = 0.18 * sin(6.2831853 * (resonance_hz * 5.404) * t) * exp(-t * 3.6)
+    (m0 + m1 + m2) * env * 0.32
+}
+
+/// Pure 1D time field `s(t) -> f32` for brittle conchoidal shard shatter.
+@audio
+pub fn wave_brittle_shatter(t: f32, resonance_hz: f32, dur_s: f32) -> f32 {
+    if t < 0.0 || t > dur_s { return 0.0 }
+    let burst = noise_1d(t * 3.9) * exp(-t * 22.0) * 0.45
+    let t1 = max(t - 0.025, 0.0)
+    let t2 = max(t - 0.065, 0.0)
+    let chime0 = sin(6.2831853 * (resonance_hz * 1.62) * t) * exp(-t * 9.0) * 0.35
+    let chime1 = if t > 0.025 { sin(6.2831853 * (resonance_hz * 2.38) * t1) * exp(-t1 * 11.0) * 0.30 } else { 0.0 }
+    let chime2 = if t > 0.065 { sin(6.2831853 * (resonance_hz * 3.15) * t2) * exp(-t2 * 13.0) * 0.25 } else { 0.0 }
+    clamp((burst + chime0 + chime1 + chime2) * 0.55, -0.9, 0.9)
+}
+
+/// Pure 1D time field `s(t) -> f32` for flash-steam hiss + shockwave thump.
+@audio
+pub fn wave_steam_burst(t: f32, dur_s: f32) -> f32 {
+    if t < 0.0 || t > dur_s { return 0.0 }
+    let thump = sin(6.2831853 * 65.0 * t) * exp(-t * 12.0) * 0.40
+    let hiss = noise_1d(t * 4.3) * min(t * 20.0, 1.0) * exp(-t * 2.8) * 0.34
+    (thump + hiss) * 0.55
+}
+
+/// Pure 1D time field `s(t) -> f32` for iridescent Airy duel ward ripple chime.
+@audio
+pub fn wave_ward_ripple(t: f32, freq_hz: f32, dur_s: f32) -> f32 {
+    if t < 0.0 || t > dur_s { return 0.0 }
+    let env = min(t * 40.0, 1.0) * exp(-t * 3.2)
+    (0.65 * sin(6.2831853 * freq_hz * t) + 0.35 * sin(6.2831853 * (freq_hz * 1.498) * t)) * env * 0.28
+}
+
+/// Evaluates any `ArenaSoundEvent` as a pure 1D time field `s(t) -> f32`.
+@audio
+pub fn sample_sound_event(ev: ArenaSoundEvent, t: f32) -> f32 {
+    let raw = if ev.kind == SOUND_BUILDUP {
+        wave_buildup(t, ev.freq_hz, ev.duration_s)
+    } else if ev.kind == SOUND_HOLD {
+        wave_hold_tension(t, ev.freq_hz, ev.duration_s)
+    } else if ev.kind == SOUND_ARC_CRACK {
+        wave_arc_crack(t, ev.duration_s)
+    } else if ev.kind == SOUND_GLASS_RING {
+        wave_glass_ring(t, ev.freq_hz, ev.duration_s)
+    } else if ev.kind == SOUND_SHATTER {
+        wave_brittle_shatter(t, ev.freq_hz, ev.duration_s)
+    } else if ev.kind == SOUND_STEAM {
+        wave_steam_burst(t, ev.duration_s)
+    } else if ev.kind == SOUND_WARD_RIPPLE {
+        wave_ward_ripple(t, ev.freq_hz, ev.duration_s)
+    } else {
+        0.0
+    }
+    raw * ev.gain
+}
+
+struct ActiveVoice: Copy {
+    ev: ArenaSoundEvent,
+    age: f32,
+}
+
+struct AudioEngineState {
+    reader: RingReader<ArenaSoundEvent>,
+    voices: [ActiveVoice; 6],
+}
+
+@audio
+fn render_arena_audio(state: mut AudioEngineState, left: mut [f32], right: mut [f32]) {
+    // Drain incoming sound events into polyphonic voice slots.
+    for _ in 0..8 {
+        if let Some(ev) = state.reader.pop() {
+            var slot: u32 = 0
+            var oldest: f32 = -1.0
+            for i in 0..6 {
+                if state.voices[i].ev.kind == SOUND_NONE {
+                    slot = i
+                    break
+                }
+                if state.voices[i].age > oldest {
+                    oldest = state.voices[i].age
+                    slot = i
+                }
+            }
+            state.voices[slot] = ActiveVoice { ev, age: 0.0 }
+        } else {
+            break
+        }
+    }
+
+    let inv_sr = 1.0 / f32(SAMPLE_RATE)
+    let n = left.len()
+    for i in 0..n {
+        var l: f32 = 0.0
+        var r: f32 = 0.0
+        for v in 0..6 {
+            let ev = state.voices[v].ev
+            if ev.kind == SOUND_NONE {
+                continue
+            }
+            let s = sample_sound_event(ev, state.voices[v].age)
+            let p = clamp(ev.pan, -1.0, 1.0)
+            l += s * (0.5 - 0.35 * p)
+            r += s * (0.5 + 0.35 * p)
+            state.voices[v].age += inv_sr
+            if state.voices[v].age >= ev.duration_s {
+                state.voices[v].ev.kind = SOUND_NONE
+            }
+        }
+        left[i] = clamp(l, -0.95, 0.95)
+        right[i] = clamp(r, -0.95, 0.95)
+    }
+}
+
+/// Starts the procedural audio thread once on the client and returns the lock-free `RingWriter`.
+@client
+pub fn start_arena_audio() -> RingWriter<ArenaSoundEvent> {
+    let (writer, reader) = ring::<ArenaSoundEvent>(64)
+    let blank = ActiveVoice {
+        ev: ArenaSoundEvent { kind: SOUND_NONE, freq_hz: 220.0, gain: 0.0, duration_s: 0.0, pan: 0.0 },
+        age: 0.0,
+    }
+    let st = AudioEngineState { reader, voices: [blank; 6] }
+    play(take st, render_arena_audio)
+    writer
+}

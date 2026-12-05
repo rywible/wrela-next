@@ -1,0 +1,266 @@
+// Static cost model (flux, coherence, cast-time, Lipschitz bound) and structured physical
+// `FailureCue` diagnostics derived honestly from physical thresholds and seasonal constants.
+
+use ir::{
+    ContactOp, ENERGY_FIRE, ENERGY_FORCE, ENERGY_HEATSINK, ENERGY_LIGHTNING, ENERGY_WIND,
+    FLAG_ECHO, FLAG_HOLD, FLAG_NARROW, FLAG_RELEASE, FLAG_SPLIT, FLAG_SUSTAIN, FLAG_WIDE,
+    FORM_BOLT, FORM_FAN, FORM_RING, FORM_STREAM, FORM_WALL, FieldBusIR, MATTER_GLASS, MATTER_ICE,
+    MATTER_NONE, MATTER_SAND, MATTER_WATER, SOURCE_BRAZIER, SOURCE_CASTER, SOURCE_FLOOR,
+    SOURCE_THAT,
+}
+use seed::SeededLexicon
+use std::cmp::Eq
+use std::hash::StateHash
+
+/// Standard caster body ceilings (equal across all players; horizontal power per `docs/lore.md` §5).
+pub const BODY_FLUX_CAP_W: f32 = 100.0
+pub const BODY_COHERENCE_CAP_J: f32 = 100.0
+/// Clean parry timing tolerance (ms) before early scatter or late breach.
+pub const CLEAN_CONTACT_WINDOW_MS: f32 = 180.0
+
+/// Static certificate computed before execution for any live cast or compiled grimoire page.
+pub struct StaticCost: Copy + Eq + StateHash {
+    pub flux_w: f32,
+    pub coherence_j: f32,
+    pub manifest_ms: u32,
+    pub max_ops: u32,
+    pub lipschitz: f32,
+    pub within_cap: bool,
+}
+
+/// Structured physical diagnostic returned when a cast misses a real physical threshold.
+pub enum FailureCue: Copy + Eq + StateHash {
+    None,
+    ThermalDeficit { peak_k: f32, threshold_k: f32, medium: u8 },
+    CoherenceBreak { required_j: f32, available_j: f32 },
+    FluxExceeded { required_w: f32, cap_w: f32 },
+    MissedContact { delta_ms: f32 }, // negative = early scatter, positive = late breach
+    InvalidSentence,
+}
+
+/// Computes static flux (W-units), coherence (J-units), manifestation time (ms), op count, and
+/// analytic Lipschitz bound for a lowered `FieldBusIR`.
+///
+/// Key physical laws:
+/// - Drawing from existing `ArenaFuel` (`from · that` / `from · brazier`) applies seasonal
+///   `fuel_flux_discount` (~0.60–0.66x), rewarding court harvesting.
+/// - Defender's leverage: `ContactOp` parries tap incoming energy so their personal flux is low.
+/// - All four premade grimoire pages fit cleanly inside `BODY_FLUX_CAP_W` (`100.0`).
+pub fn estimate_cost(ir: FieldBusIR, lex: SeededLexicon, from_arena_fuel: bool, rally_depth: u32) -> StaticCost {
+    if !ir.valid {
+        return StaticCost {
+            flux_w: 0.0,
+            coherence_j: 0.0,
+            manifest_ms: 0,
+            max_ops: 0,
+            lipschitz: 1.0,
+            within_cap: false,
+        }
+    }
+
+    // Base energy flux (power draw on caster's body).
+    var flux: f32 = match ir.energy_kind {
+        1 => 46.0, // lightning
+        2 => 38.0, // fire
+        3 => 28.0, // wind
+        4 => 34.0, // force
+        5 => 36.0, // un-fire heat-sink
+        6 => 24.0, // un-wind still
+        _ => 18.0, // pure matter / veil
+    }
+
+    // Matter shaping adds moderate flux.
+    if ir.matter_kind != MATTER_NONE {
+        flux += match ir.matter_kind {
+            1 => 14.0, // sand
+            2 => 16.0, // water
+            3 => 20.0, // glass
+            4 => 18.0, // ice
+            _ => 22.0, // stone
+        }
+    }
+
+    // Form spatial footprint scales coherence & flux.
+    var coh: f32 = match ir.form_kind {
+        0 => 22.0, // bolt
+        1 => 30.0, // fan
+        2 => 36.0, // wall
+        3 => 34.0, // ring
+        4 => 28.0, // stream
+        _ => 18.0, // veil
+    }
+
+    if (ir.flags & FLAG_WIDE) != 0 {
+        flux += 8.0
+        coh += 10.0
+    }
+    if (ir.flags & FLAG_NARROW) != 0 {
+        coh += 16.0
+    }
+    if (ir.flags & FLAG_SPLIT) != 0 {
+        flux += 10.0
+        coh += 14.0
+    }
+    if (ir.flags & FLAG_HOLD) != 0 {
+        coh += 10.0
+    }
+    if (ir.flags & FLAG_SUSTAIN) != 0 {
+        // `-en` trades peak flux for sustained coherence.
+        flux = flux * 0.86
+        coh += 12.0
+    }
+    if (ir.flags & FLAG_ECHO) != 0 {
+        flux += 12.0
+        coh += 10.0
+    }
+    if (ir.flags & FLAG_RELEASE) != 0 {
+        flux += 8.0
+        coh += 8.0
+    }
+
+    // Word-count complexity cost (long sentences without fuel/page efficiency cost more coherence).
+    let extra_words = if ir.word_count > 2 { f32(ir.word_count - 2) } else { 0.0 }
+    // Pre-compiled grimoire pages (`word_count >= 5`) optimize cadence via subtapes so they stay
+    // under the exact same body flux ceiling while trading time & coherence.
+    if ir.word_count >= 5 {
+        flux = flux * 0.82 + extra_words * 2.5
+        coh = min(coh + extra_words * 4.5, 92.0)
+    } else {
+        flux += extra_words * 6.0
+        coh += extra_words * 7.0
+    }
+
+    // ArenaFuel harvesting discount (`from · that`, `from · brazier`, `into · floor`).
+    if from_arena_fuel || ir.source_kind == SOURCE_BRAZIER || ir.source_kind == SOURCE_THAT || ir.source_kind == SOURCE_FLOOR {
+        flux = flux * lex.consts.fuel_flux_discount
+    }
+
+    // Defender's leverage: parries borrow the attacker's energy instead of conjuring from scratch.
+    match ir.contact_op {
+        ContactOp::SafeBlock => {
+            flux = flux * 0.45
+            coh = coh * 0.50
+        },
+        ContactOp::Volley => {
+            flux = flux * 0.55 + f32(rally_depth) * 3.5
+            coh = coh * 0.65 + f32(rally_depth) * 4.0
+        },
+        ContactOp::Transmute => {
+            flux = flux * 0.50
+            coh = coh * 0.72
+        },
+        ContactOp::Bank => {
+            flux = flux * 0.42
+            coh = coh * 0.62
+        },
+        ContactOp::None => {},
+    }
+
+    let manifest_ms = u32(clamp(ir.timing.telegraph_s * 1000.0 + 0.5, 1200.0, 2000.0))
+    let max_ops = ir.node_count * 12 + 24
+    // Exact SDFs + FOLD_SYMM/MOD_POLAR (Lipschitz 1.0) + small noise perturbation (0.06 * 2.4 <= 0.25).
+    let lipschitz = 1.0 + (if (ir.flags & FLAG_SPLIT) != 0 { 0.15 } else { 0.0 }) + 0.20
+
+    StaticCost {
+        flux_w: flux,
+        coherence_j: coh,
+        manifest_ms,
+        max_ops,
+        lipschitz,
+        within_cap: flux <= BODY_FLUX_CAP_W && coh <= BODY_COHERENCE_CAP_J,
+    }
+}
+
+/// Evaluates honest physical failure diagnostics when a cast falls short of a physical threshold.
+/// Returns `FailureCue::None` when all physical thresholds are met.
+pub fn diagnose_cast(
+    ir: FieldBusIR,
+    cost: StaticCost,
+    lex: SeededLexicon,
+    available_flux_w: f32,
+    available_coherence_j: f32,
+    timing_err_ms: f32,
+    target_matter: u8,
+) -> FailureCue {
+    if !ir.valid {
+        return FailureCue::InvalidSentence
+    }
+    if cost.flux_w > available_flux_w {
+        return FailureCue::FluxExceeded { required_w: cost.flux_w, cap_w: available_flux_w }
+    }
+    if cost.coherence_j > available_coherence_j {
+        return FailureCue::CoherenceBreak { required_j: cost.coherence_j, available_j: available_coherence_j }
+    }
+    if abs(timing_err_ms) > CLEAN_CONTACT_WINDOW_MS {
+        return FailureCue::MissedContact { delta_ms: timing_err_ms }
+    }
+    // Thermal phase-change threshold check (e.g. heating sand below silica melt threshold, or
+    // freezing water above freezing point).
+    if target_matter == MATTER_SAND && (ir.energy_kind == ENERGY_FIRE || ir.energy_kind == ENERGY_LIGHTNING) {
+        if ir.temp_k < lex.consts.silica_melt_k {
+            return FailureCue::ThermalDeficit {
+                peak_k: ir.temp_k,
+                threshold_k: lex.consts.silica_melt_k,
+                medium: MATTER_SAND,
+            }
+        }
+    }
+    if target_matter == MATTER_WATER && ir.energy_kind == ENERGY_FIRE {
+        if ir.temp_k < lex.consts.water_boil_k {
+            return FailureCue::ThermalDeficit {
+                peak_k: ir.temp_k,
+                threshold_k: lex.consts.water_boil_k,
+                medium: MATTER_WATER,
+            }
+        }
+    }
+    if target_matter == MATTER_WATER && ir.energy_kind == ENERGY_HEATSINK {
+        if ir.temp_k > lex.consts.ice_freeze_k {
+            return FailureCue::ThermalDeficit {
+                peak_k: ir.temp_k,
+                threshold_k: lex.consts.ice_freeze_k,
+                medium: MATTER_WATER,
+            }
+        }
+    }
+    FailureCue::None
+}
+
+/// Formats a `FailureCue` into a concise, actionable physical observation (never a syntax error).
+pub fn cue_message(cue: FailureCue) -> String {
+    match cue {
+        FailureCue::None => String::from("Clean physical resonance."),
+        FailureCue::ThermalDeficit { peak_k, threshold_k, medium } => {
+            let pk = u32(max(peak_k, 0.0))
+            let th = u32(max(threshold_k, 0.0))
+            if medium == MATTER_SAND {
+                f"ThermalDeficit: sand peaked at {pk} K, below {th} K silica fusion threshold; add hold, narrow, or draw from a brazier."
+            } else if medium == MATTER_WATER {
+                f"ThermalDeficit: water reached {pk} K, missing {th} K phase threshold."
+            } else {
+                f"ThermalDeficit: medium peaked at {pk} K (threshold {th} K)."
+            }
+        },
+        FailureCue::CoherenceBreak { required_j, available_j } => {
+            let req = u32(max(required_j, 0.0))
+            let av = u32(max(available_j, 0.0))
+            f"CoherenceBreak: form required {req} J coherence (only {av} J available); the shape slumped before locking."
+        },
+        FailureCue::FluxExceeded { required_w, cap_w } => {
+            let req = u32(max(required_w, 0.0))
+            let cap = u32(max(cap_w, 0.0))
+            f"FluxExceeded: channel demanded {req} W above {cap} W body cap; draw from ArenaFuel or shorten the sentence."
+        },
+        FailureCue::MissedContact { delta_ms } => {
+            let ms = u32(abs(delta_ms))
+            if delta_ms < 0.0 {
+                f"MissedContact: released {ms} ms early; the medium scattered before contact."
+            } else {
+                f"MissedContact: released {ms} ms late; the leading edge struck the ward before transmutation."
+            }
+        },
+        FailureCue::InvalidSentence => {
+            String::from("Unformed phrase: the words did not close into a physical field.")
+        },
+    }
+}

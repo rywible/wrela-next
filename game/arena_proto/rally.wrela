@@ -1,0 +1,419 @@
+// Escalating 1v1 rally loop and 4-tier parry ladder (`game/arena_proto/rally.wrela`):
+//   - Tracks `RallyPacket` (energy, charge, temperature, momentum, rally_depth, staged 1.2..2.0 s
+//     prefix telegraphs, -os echo pulse, 0.10 s impact hang beat, earned 1.4 s counter-window).
+//   - Implements all 4 `RMB` parry tiers at contact:
+//       Tier 1: Safe Block (1 flick) -> >=70% Novice survival on clean timing, neutral reset.
+//       Tier 2: Escalating Volley (2 flicks) -> returns packet hotter & faster, increments rally_depth.
+//       Tier 3: Transmute / Plant (2 flicks) -> 0 damage, spawns persistent ArenaFuel sculpture
+//               (hanging 2,001 K glass / flash-steam + crater), 0.10 s impact hang beat + 1.4 s counter-window.
+//       Tier 4: Bank / Absorb (2 flicks) -> kills pace, grounds energy into glowing crater + banked flux.
+
+use contact::resolve_packet_contact
+use reactions::{
+    ArenaFuelRegistry, FuelKind, ReactionResult, evaluate_reaction, mask_outside_ward,
+    spawn_arena_fuel,
+}
+use spell::cost::{CLEAN_CONTACT_WINDOW_MS, FailureCue}
+use spell::ir::{
+    ContactOp, ENERGY_FIRE, ENERGY_HEATSINK, ENERGY_LIGHTNING, ENERGY_NONE, ENERGY_WIND,
+    FLAG_ECHO, FLAG_HOLD, FLAG_QUENCH_TRAP, FLAG_SPLIT, FieldBusIR, MATTER_GLASS, MATTER_ICE,
+    MATTER_NONE, MATTER_SAND, MATTER_STEAM, MATTER_WATER,
+}
+use spell::seed::SeededLexicon
+use std::cmp::Eq
+use terrain::{ArenaTerrain, TerrainForm, commit_terrain_edit}
+
+/// Outcome tier resolved at spell contact.
+pub enum ParryTier: Copy + Eq {
+    None,
+    SafeBlock,   // Tier 1: 1-flick timing survival
+    Volley,      // Tier 2: 2-flick return + escalation
+    Transmute,   // Tier 3: 2-flick sculpture + counter-window + hang beat
+    Bank,        // Tier 4: 2-flick ground & store flux
+    Conducted,   // Wrong element (water into lightning): physical conduction damage
+    Breached,    // Missed timing or unparried hit
+}
+
+/// Live energy packet crossing between the two casters during a rally.
+pub struct RallyPacket: Copy + Eq {
+    pub active: bool,
+    pub owner: u8,              // 0 = player attacking rival, 1 = rival/emitter attacking player
+    pub ir: FieldBusIR,
+    pub energy: f32,            // conserved packet energy (J-units, starts ~50..85, escalates cleanly)
+    pub temp_k: f32,
+    pub charge: f32,
+    pub momentum: f32,
+    pub rally_depth: u32,
+    pub origin: vec3,
+    pub target: vec3,
+    pub pos: vec3,
+    pub telegraph_s: f32,       // 1.2..2.0 s staged buildup
+    pub flight_s: f32,          // travel duration after telegraph
+    pub age: f32,
+    pub hang_beat_s: f32,       // 0.10 s impact hang beat on Tier 3 clean transmutation
+    pub echo_pending: bool,     // `-os` second pulse 0.45 s after first contact
+    pub echo_timer: f32,
+    pub parry_primed: bool,
+    pub primed_ir: FieldBusIR,
+    pub primed_at_s: f32,
+    pub ward_ripple_pos: vec3,
+    pub ward_ripple_age: f32,
+    pub last_contact_time: f32,
+    pub last_contact_pos: vec3,
+    pub last_tier: ParryTier,
+}
+
+pub fn rally_packet_idle(blank_ir: FieldBusIR) -> RallyPacket {
+    RallyPacket {
+        active: false,
+        owner: 0,
+        ir: blank_ir,
+        energy: 0.0,
+        temp_k: 295.0,
+        charge: 0.0,
+        momentum: 0.0,
+        rally_depth: 0,
+        origin: vec3(0.0),
+        target: vec3(0.0),
+        pos: vec3(0.0),
+        telegraph_s: 1.4,
+        flight_s: 0.65,
+        age: 0.0,
+        hang_beat_s: 0.0,
+        echo_pending: false,
+        echo_timer: 0.0,
+        parry_primed: false,
+        primed_ir: blank_ir,
+        primed_at_s: 0.0,
+        ward_ripple_pos: vec3(0.0, 1.3, 0.0),
+        ward_ripple_age: 10.0,
+        last_contact_time: -1.0,
+        last_contact_pos: vec3(0.0, 1.35, 0.0),
+        last_tier: ParryTier::None,
+    }
+}
+
+/// Launches a new serve (or counter-serve) into `pkt` with staged `1.2..2.0 s` telegraph.
+pub fn rally_launch(
+    pkt: mut RallyPacket,
+    owner: u8,
+    ir: FieldBusIR,
+    origin: vec3,
+    target: vec3,
+    base_energy: f32,
+    rally_depth: u32,
+) {
+    let tele = clamp(ir.timing.telegraph_s, 1.20, 2.00)
+    // Higher rally depth tightens flight speed smoothly (anti-stall physics!).
+    let flight = clamp(0.68 - 0.06 * f32(min(rally_depth, 5)), 0.36, 0.72)
+    pkt.active = true
+    pkt.owner = owner
+    pkt.ir = ir
+    pkt.energy = max(base_energy, 30.0)
+    pkt.temp_k = ir.temp_k
+    pkt.charge = ir.charge
+    pkt.momentum = ir.momentum * (1.0 + 0.14 * f32(rally_depth))
+    pkt.rally_depth = rally_depth
+    pkt.origin = origin
+    pkt.target = target
+    pkt.pos = origin
+    pkt.telegraph_s = tele
+    pkt.flight_s = flight
+    pkt.age = 0.0
+    pkt.echo_pending = (ir.flags & FLAG_ECHO) != 0
+    pkt.echo_timer = 0.45
+    pkt.parry_primed = false
+}
+
+/// Result summary emitted when a rally packet resolves at contact.
+pub struct ContactResolution: Copy + Eq {
+    pub resolved: bool,
+    pub tier: ParryTier,
+    pub defender_damage: f32,
+    pub banked_flux: f32,
+    pub counter_window_s: f32,
+    pub timing_err_ms: f32,
+    pub cue: FailureCue,
+    pub contact_pos: vec3,
+    pub reaction: ReactionResult,
+    pub sound_kind: u32,
+    pub spawn_steam: bool,
+    pub spawn_glass: bool,
+    pub spawn_ice: bool,
+    pub spawn_crater: bool,
+}
+
+pub fn no_contact_resolution(lex: SeededLexicon) -> ContactResolution {
+    ContactResolution {
+        resolved: false,
+        tier: ParryTier::None,
+        defender_damage: 0.0,
+        banked_flux: 0.0,
+        counter_window_s: 0.0,
+        timing_err_ms: 0.0,
+        cue: FailureCue::None,
+        contact_pos: vec3(0.0, 1.35, 0.0),
+        reaction: evaluate_reaction(ENERGY_NONE, MATTER_NONE, 0.0, 295.0, 0.0, lex),
+        sound_kind: 0,
+        spawn_steam: false,
+        spawn_glass: false,
+        spawn_ice: false,
+        spawn_crater: false,
+    }
+}
+
+/// Defender primes an `RMB` Answer against an active incoming `RallyPacket`.
+pub fn rally_prime_answer(pkt: mut RallyPacket, answer_ir: FieldBusIR, sim_time: f32) {
+    if !pkt.active {
+        return
+    }
+    pkt.parry_primed = true
+    pkt.primed_ir = answer_ir
+    pkt.primed_at_s = pkt.age
+    let _ = sim_time
+}
+
+/// Resolves exact contact between an arriving `RallyPacket` and a defender's answer (`ContactOp`),
+/// strictly conserving energy across `rally_depth = 1..5`, updating `ArenaFuel` + `ArenaTerrain`,
+/// and returning honest `FailureCue` diagnostics on mistimed parries.
+pub fn resolve_rally_contact(
+    pkt: mut RallyPacket,
+    fuels: mut ArenaFuelRegistry,
+    terrain: mut ArenaTerrain,
+    caster_a: vec3,
+    caster_b: vec3,
+    lex: SeededLexicon,
+    sim_time: f32,
+) -> ContactResolution {
+    let impact_eta = pkt.telegraph_s + pkt.flight_s
+    let defender_pos = if pkt.owner == 0 { caster_b } else { caster_a }
+    let attacker_pos = if pkt.owner == 0 { caster_a } else { caster_b }
+
+    var out = no_contact_resolution(lex)
+    out.resolved = true
+    out.contact_pos = mix(pkt.origin, defender_pos + vec3(0.0, 1.35, 0.0), vec3(0.76))
+    pkt.last_contact_time = sim_time
+    pkt.last_contact_pos = out.contact_pos
+    pkt.ward_ripple_pos = out.contact_pos
+    pkt.ward_ripple_age = 0.0
+
+    // No answer primed => direct ward breach!
+    if !pkt.parry_primed {
+        out.tier = ParryTier::Breached
+        out.defender_damage = clamp(pkt.energy * 0.42, 12.0, 48.0)
+        out.timing_err_ms = 320.0
+        out.cue = FailureCue::MissedContact { delta_ms: 320.0 }
+        out.sound_kind = 3 // arc crack
+        pkt.last_tier = ParryTier::Breached
+        pkt.active = false
+        return out
+    }
+
+    // Timing error relative to exact arrival (Hold feints shift `impact_eta` cleanly!).
+    let timing_err_ms = (pkt.primed_at_s - impact_eta) * 1000.0
+    // Tighter clean window at higher rally depth (anti-stall coherence pressure).
+    let depth_shrink = 14.0 * f32(min(pkt.rally_depth, 4))
+    let window_ms = max(CLEAN_CONTACT_WINDOW_MS + 70.0 - depth_shrink, 125.0)
+    let clash = resolve_packet_contact(pkt.pos, pkt.target - pkt.origin, pkt.ir.radius, defender_pos, pkt.primed_ir.radius, timing_err_ms)
+    out.timing_err_ms = timing_err_ms
+    out.contact_pos = clash.point
+
+    // Mistimed answer (too early -> medium scatters; too late -> leading edge breaches ward).
+    if abs(timing_err_ms) > window_ms {
+        out.tier = ParryTier::Breached
+        out.defender_damage = clamp(pkt.energy * 0.34, 10.0, 38.0)
+        out.cue = FailureCue::MissedContact { delta_ms: timing_err_ms }
+        out.sound_kind = 3
+        pkt.last_tier = ParryTier::Breached
+        pkt.active = false
+        return out
+    }
+
+    // Evaluate pure conserving physical reaction between incoming energy and defender's answer matter.
+    let ans = pkt.primed_ir
+    let eff_energy = if pkt.ir.energy_kind != ENERGY_NONE { pkt.ir.energy_kind } else { ENERGY_LIGHTNING }
+    let eff_matter = if ans.matter_kind != MATTER_NONE { ans.matter_kind } else { MATTER_SAND }
+    let rx = evaluate_reaction(eff_energy, eff_matter, pkt.energy, pkt.temp_k, pkt.charge, lex)
+    out.reaction = rx
+
+    // Wrong physical element (`water` into `lightning`, unless using Page II Quench Trap which splits & grounds!).
+    if rx.conducted && (ans.flags & FLAG_QUENCH_TRAP) == 0 {
+        out.tier = ParryTier::Conducted
+        out.defender_damage = clamp(pkt.energy * 0.50 * lex.consts.water_conductivity * 0.72, 18.0, 56.0)
+        out.sound_kind = 3
+        if mask_outside_ward(out.contact_pos, caster_a, caster_b) {
+            let _ = spawn_arena_fuel(mut fuels, FuelKind::SteamCloud, out.contact_pos, 1.35, rx.energy_stored, 420.0, 0.2, 8.0)
+            out.spawn_steam = true
+        }
+        pkt.last_tier = ParryTier::Conducted
+        pkt.active = false
+        return out
+    }
+
+    // Resolve the 4-tier parry ladder cleanly!
+    match ans.contact_op {
+        ContactOp::SafeBlock => {
+            // Tier 1 (1 flick): survives cleanly on timing alone, minor guard knockback, neutral reset.
+            out.tier = ParryTier::SafeBlock
+            let heavy_rally = f32(pkt.rally_depth) * 3.2
+            out.defender_damage = clamp(3.5 + heavy_rally, 3.0, 18.0)
+            out.sound_kind = 7 // ward ripple
+            if mask_outside_ward(out.contact_pos, caster_a, caster_b) {
+                let _ = spawn_arena_fuel(mut fuels, FuelKind::SandMound, vec3(out.contact_pos.x, 0.05, out.contact_pos.z), 0.55, rx.energy_stored, 520.0, 0.0, 16.0)
+            }
+            pkt.last_tier = ParryTier::SafeBlock
+            pkt.active = false
+        },
+        ContactOp::Volley => {
+            // Tier 2 (2 flicks): strictly conserving escalation (`eta * E_in + E_return`, eta <= 1.0)!
+            out.tier = ParryTier::Volley
+            out.defender_damage = 0.0
+            out.sound_kind = 3
+            let eta = clamp(0.78 + 0.18 * clash.overlap, 0.75, 0.96)
+            let return_boost = 14.0
+            let next_energy = min(eta * pkt.energy + return_boost, 165.0)
+            let next_depth = pkt.rally_depth + 1
+            var ret_ir = pkt.ir
+            // Volley escalates blackbody temperature (amber -> white -> blue-white) and carries return flags (`wide`/`split`).
+            ret_ir.temp_k = min(pkt.temp_k * 1.22 + 450.0, 30000.0)
+            ret_ir.flags = ret_ir.flags | (ans.flags & (FLAG_SPLIT | FLAG_HOLD))
+            ret_ir.timing.telegraph_s = clamp(1.22 - 0.04 * f32(min(next_depth, 3)), 1.20, 1.45)
+            let next_owner: u8 = if pkt.owner == 0 { 1 } else { 0 }
+            rally_launch(
+                mut pkt,
+                next_owner,
+                ret_ir,
+                defender_pos + vec3(0.0, 1.38, 0.0),
+                attacker_pos + vec3(0.0, 1.35, 0.0),
+                next_energy,
+                next_depth,
+            )
+            pkt.last_tier = ParryTier::Volley
+        },
+        ContactOp::Transmute => {
+            // Tier 3 (2 flicks or Page II Quench Trap): 0 damage, 0.10 s impact hang beat,
+            // persistent sculpture ArenaFuel, and 1.4 s earned counter-window!
+            out.tier = ParryTier::Transmute
+            out.defender_damage = 0.0
+            out.counter_window_s = 1.40
+            pkt.hang_beat_s = 0.10
+
+            let safe_pt = out.contact_pos
+            if (ans.flags & FLAG_QUENCH_TRAP) != 0 {
+                // Page II — The Quench Trap: half grounds into glowing crater at feet, half expands into flash-steam dome + prism ice!
+                out.banked_flux = min(pkt.energy * 0.45, 45.0)
+                let foot_pt = vec3(defender_pos.x, 0.02, defender_pos.z) + normalize(safe_pt - defender_pos) * 1.25
+                let _ = commit_terrain_edit(mut terrain, TerrainForm::ScorchedCrater, foot_pt, vec3(0.0, 1.0, 0.0), 0.52, 0.35, 1650.0, caster_a, caster_b)
+                let _ = spawn_arena_fuel(mut fuels, FuelKind::ScorchedCrater, foot_pt, 0.55, pkt.energy * 0.50, 1650.0, 0.2, 22.0)
+                let _ = spawn_arena_fuel(mut fuels, FuelKind::SteamCloud, safe_pt, 1.75, pkt.energy * 0.50, 440.0, 0.0, 14.0)
+                if ans.energy_kind == ENERGY_HEATSINK {
+                    let _ = commit_terrain_edit(mut terrain, TerrainForm::PrismIceWall, safe_pt, vec3(0.0, 1.0, 0.0), 0.38, 1.45, 262.0, caster_a, caster_b)
+                    let _ = spawn_arena_fuel(mut fuels, FuelKind::PrismIce, safe_pt, 0.72, pkt.energy * 0.40, 262.0, 0.0, 26.0)
+                    out.spawn_ice = true
+                }
+                out.spawn_steam = true
+                out.spawn_crater = true
+                out.sound_kind = 6 // steam burst
+            } else if rx.glass_formed {
+                // Signature Lightning + Sand => hanging 2,001 K glowing glass branch!
+                let _ = spawn_arena_fuel(mut fuels, FuelKind::HangingGlass, safe_pt, 0.65, rx.energy_stored + 25.0, lex.consts.silica_melt_k, 0.35, 18.0)
+                out.spawn_glass = true
+                out.sound_kind = 4 // molten glass ring
+            } else if rx.steam_formed {
+                let _ = spawn_arena_fuel(mut fuels, FuelKind::SteamCloud, safe_pt, 1.65, rx.energy_stored + 15.0, 430.0, 0.0, 14.0)
+                out.spawn_steam = true
+                out.sound_kind = 6
+            } else if rx.ice_formed {
+                let _ = commit_terrain_edit(mut terrain, TerrainForm::PrismIceWall, safe_pt, vec3(0.0, 1.0, 0.0), 0.38, 1.45, 262.0, caster_a, caster_b)
+                let _ = spawn_arena_fuel(mut fuels, FuelKind::PrismIce, safe_pt, 0.70, rx.energy_stored + 20.0, 262.0, 0.0, 26.0)
+                out.spawn_ice = true
+                out.sound_kind = 4
+            } else {
+                let _ = spawn_arena_fuel(mut fuels, FuelKind::HangingGlass, safe_pt, 0.58, rx.energy_stored + 20.0, 1980.0, 0.25, 16.0)
+                out.spawn_glass = true
+                out.sound_kind = 4
+            }
+            pkt.last_tier = ParryTier::Transmute
+            pkt.active = false
+        },
+        ContactOp::Bank => {
+            // Tier 4 (2 flicks: `into · floor` / `from · that`): kills pace & stores banked flux in crater + hand!
+            out.tier = ParryTier::Bank
+            out.defender_damage = 0.0
+            out.banked_flux = clamp(pkt.energy * 0.55, 20.0, 60.0)
+            out.counter_window_s = 0.85
+            out.sound_kind = 7
+            let crater_pt = vec3(out.contact_pos.x, 0.02, out.contact_pos.z)
+            let _ = commit_terrain_edit(mut terrain, TerrainForm::ScorchedCrater, crater_pt, vec3(0.0, 1.0, 0.0), 0.48, 0.32, 1550.0, caster_a, caster_b)
+            let _ = spawn_arena_fuel(mut fuels, FuelKind::ScorchedCrater, crater_pt, 0.52, pkt.energy * 0.60, 1550.0, 0.2, 20.0)
+            out.spawn_crater = true
+            pkt.last_tier = ParryTier::Bank
+            pkt.active = false
+        },
+        ContactOp::None => {
+            out.tier = ParryTier::SafeBlock
+            out.defender_damage = 6.0
+            out.sound_kind = 7
+            pkt.last_tier = ParryTier::SafeBlock
+            pkt.active = false
+        },
+    }
+    out
+}
+
+/// Steps the active `RallyPacket` forward by `dt`, respecting the `0.10 s` impact hang beat and
+/// firing `-os` echo second pulses `0.45 s` after initial contact.
+pub fn step_rally_packet(
+    pkt: mut RallyPacket,
+    fuels: mut ArenaFuelRegistry,
+    terrain: mut ArenaTerrain,
+    caster_a: vec3,
+    caster_b: vec3,
+    lex: SeededLexicon,
+    dt: f32,
+    sim_time: f32,
+) -> ContactResolution {
+    pkt.ward_ripple_age += dt
+    if pkt.hang_beat_s > 0.0 {
+        pkt.hang_beat_s = max(pkt.hang_beat_s - dt, 0.0)
+        return no_contact_resolution(lex)
+    }
+
+    // Check pending `-os` echo pulse (e.g. Page IV — The Borrowed Sun silent second pulse 0.45 s later!).
+    if !pkt.active && pkt.echo_pending {
+        pkt.echo_timer -= dt
+        if pkt.echo_timer <= 0.0 {
+            pkt.echo_pending = false
+            var echo_ir = pkt.ir
+            echo_ir.flags = echo_ir.flags & !FLAG_ECHO
+            // Silent second pulse rides the same ionized channel rapidly (`0.45 s` travel)!
+            pkt.active = true
+            pkt.ir = echo_ir
+            pkt.energy = max(pkt.energy * 0.65, 28.0)
+            pkt.telegraph_s = 0.0
+            pkt.flight_s = 0.45
+            pkt.age = 0.0
+            pkt.pos = pkt.origin
+            pkt.parry_primed = false
+        }
+        return no_contact_resolution(lex)
+    }
+
+    if !pkt.active {
+        return no_contact_resolution(lex)
+    }
+
+    pkt.age += dt
+    let total = pkt.telegraph_s + pkt.flight_s
+    if pkt.age > pkt.telegraph_s {
+        let u = clamp((pkt.age - pkt.telegraph_s) / max(pkt.flight_s, 0.05), 0.0, 1.0)
+        pkt.pos = mix(pkt.origin, pkt.target, vec3(u))
+    } else {
+        pkt.pos = pkt.origin
+    }
+
+    if pkt.age >= total {
+        return resolve_rally_contact(mut pkt, mut fuels, mut terrain, caster_a, caster_b, lex, sim_time)
+    }
+    no_contact_resolution(lex)
+}

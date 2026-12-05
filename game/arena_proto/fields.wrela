@@ -1,0 +1,806 @@
+// Four-layer emergent spell renderer (`game/arena_proto/fields.wrela`):
+// Renders ANY lowered `FieldBusIR` through the engine's single O(1) draw path across all four
+// physical layers with zero per-spell art hacks:
+//   Layer 1: Pure `Surface` + `Field<Substance>` (`SpellBody`, `ArenaWardRing`)
+//   Layer 2: Participating `Medium` (`ArenaMistPlume` = sea mist + thermal plumes + sand + steam)
+//   Layer 3: Low-IOR GRIN distortion (`SpellAirLens` = heat shimmer & compression shockwaves)
+//   Layer 4: 16,384-grain GPU `Swarm` (`ArenaClashCloud`) + auto-extracted blackbody light.
+
+use engine::matter::medium::{Medium, MediumSample}
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::swarm::{GrainSeed, Swarm}
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use kit::materials::{GLASS, SAND}
+use kit::substances::pbr::{emissive, glass, sand}
+use reactions::{ArenaFuelRegistry, FuelKind, MAX_ARENA_FUEL}
+use spell::ir::{
+    ENERGY_FIRE, ENERGY_FORCE, ENERGY_HEATSINK, ENERGY_LIGHTNING, ENERGY_NONE, ENERGY_STILL,
+    ENERGY_WIND, FLAG_BEHIND, FLAG_HOLD, FLAG_NARROW, FLAG_RELEASE, FLAG_SPLIT, FLAG_VITRIFY_AMBUSH,
+    FORM_BOLT, FORM_FAN, FORM_RING, FORM_STREAM, FORM_VEIL, FORM_WALL, FieldBusIR, MATTER_GLASS,
+    MATTER_ICE, MATTER_NONE, MATTER_SAND, MATTER_STEAM, MATTER_WATER,
+}
+use std::cmp::Eq
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, hash_u32, material_into}
+use std::hash::StateHash
+
+pub const MAX_ACTIVE_SPELLS: u32 = 6
+
+/// Deterministic float in `[0, 1)` from integer hash `x`.
+fn rand01(x: u32) -> f32 {
+    f32(hash_u32(x) & 16777215) / 16777216.0
+}
+
+fn sd_capsule_seg(p: vec3, a: vec3, b: vec3, r: f32) -> f32 {
+    let pa = p - a
+    let ba = b - a
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-6), 0.0, 1.0)
+    length(pa - ba * h) - r
+}
+
+fn sd_torus_xz(p: vec3, major_r: f32, tube_r: f32) -> f32 {
+    let q = vec2(length(p.xz) - major_r, p.y)
+    length(q) - tube_r
+}
+
+// =================================================================================================
+// ActiveSpellPool (up to 6 concurrent FieldBusIR casts)
+// =================================================================================================
+
+pub struct ActiveSpellEntry: Copy + Eq {
+    pub active: bool,
+    pub owner: u8,         // 0 = player, 1 = rival, 2 = practice emitter
+    pub ir: FieldBusIR,
+    pub origin: vec3,
+    pub target: vec3,
+    pub pos: vec3,
+    pub dir: vec3,
+    pub age: f32,
+    pub total_life: f32,
+    pub telegraph_s: f32,
+    pub released: bool,
+    pub impact_resolved: bool,
+    pub vitrified: bool,
+    pub shattered: bool,
+    pub echo_fired: bool,
+    pub rally_depth: u32,
+}
+
+pub fn empty_spell_entry(blank_ir: FieldBusIR) -> ActiveSpellEntry {
+    ActiveSpellEntry {
+        active: false,
+        owner: 0,
+        ir: blank_ir,
+        origin: vec3(0.0, -100.0, 0.0),
+        target: vec3(0.0, -100.0, 0.0),
+        pos: vec3(0.0, -100.0, 0.0),
+        dir: vec3(1.0, 0.0, 0.0),
+        age: 0.0,
+        total_life: 0.0,
+        telegraph_s: 1.3,
+        released: false,
+        impact_resolved: false,
+        vitrified: false,
+        shattered: false,
+        echo_fired: false,
+        rally_depth: 0,
+    }
+}
+
+pub struct ActiveSpellPool: Copy + Eq {
+    pub entries: [ActiveSpellEntry; 6],
+}
+
+pub fn active_spell_pool_init(blank_ir: FieldBusIR) -> ActiveSpellPool {
+    ActiveSpellPool { entries: [empty_spell_entry(blank_ir); 6] }
+}
+
+/// Allocates a spell slot (evicting oldest inactive or oldest active entry smoothly).
+pub fn spawn_active_spell(
+    pool: mut ActiveSpellPool,
+    owner: u8,
+    ir: FieldBusIR,
+    origin: vec3,
+    target: vec3,
+    rally_depth: u32,
+) -> u32 {
+    var pick: u32 = 0
+    var oldest: f32 = -1.0
+    for i in 0..MAX_ACTIVE_SPELLS {
+        if !pool.entries[i].active {
+            pick = i
+            break
+        }
+        if pool.entries[i].age > oldest {
+            oldest = pool.entries[i].age
+            pick = i
+        }
+    }
+    let delta = target - origin
+    let dir = normalize(if length(delta) > 1.0e-4 { delta } else { vec3(1.0, 0.0, 0.0) })
+    let tele = clamp(ir.timing.telegraph_s, 1.2, 2.0)
+    let life = tele + ir.timing.active_s + 0.95
+    pool.entries[pick] = ActiveSpellEntry {
+        active: true,
+        owner,
+        ir,
+        origin,
+        target,
+        pos: origin,
+        dir,
+        age: 0.0,
+        total_life: life,
+        telegraph_s: tele,
+        released: false,
+        impact_resolved: false,
+        vitrified: false,
+        shattered: false,
+        echo_fired: false,
+        rally_depth,
+    }
+    pick
+}
+
+// =================================================================================================
+// Layer 1: Generalized Parametric `SpellBody` (`Surface` + `Field<Substance>`)
+// Renders ANY FieldBusIR form (bolt, fan, wall, ring, stream, veil, split lobes, glass shards).
+// =================================================================================================
+
+pub struct SpellBody: Copy + GpuData + Eq + StateHash {
+    pub p0: vec4,     // xyz = tail/center, w = radius (0 = inactive)
+    pub p1: vec4,     // xyz = head/tip, w = spread
+    pub phys: vec4,   // x = form_kind, y = energy_kind, z = matter_kind, w = temp_k
+    pub extra: vec4,  // x = flags, y = phase [0..1], z = time_s, w = shattered [0..1]
+}
+
+pub fn spell_body_inactive() -> SpellBody {
+    SpellBody {
+        p0: vec4(0.0, -100.0, 0.0, 0.0),
+        p1: vec4(0.0, -100.0, 0.0, 0.0),
+        phys: vec4(0.0, 0.0, 0.0, 295.0),
+        extra: vec4(0.0),
+    }
+}
+
+/// Converts a live `ActiveSpellEntry` into its pure GPU `SpellBody` representation.
+pub fn spell_body_from_entry(e: ActiveSpellEntry, time_s: f32) -> SpellBody {
+    if !e.active {
+        return spell_body_inactive()
+    }
+    let buildup = clamp(e.age / max(e.telegraph_s, 0.1), 0.0, 1.0)
+    let flight = if e.age > e.telegraph_s {
+        clamp((e.age - e.telegraph_s) / max(e.ir.timing.active_s, 0.25), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let scale = if !e.released {
+        0.35 + 0.65 * buildup
+    } else {
+        1.0 - max((e.age - (e.telegraph_s + e.ir.timing.active_s)) / 0.9, 0.0)
+    }
+    let r = max(e.ir.radius * scale, 0.0)
+    if r <= 0.008 {
+        return spell_body_inactive()
+    }
+
+    var a = e.pos - e.dir * 0.75
+    var b = e.pos + e.dir * 0.75
+    if e.ir.form_kind == FORM_BOLT || e.ir.form_kind == FORM_STREAM {
+        let tail = mix(e.origin, e.pos, vec3(max(flight - 0.35, 0.0)))
+        a = tail
+        b = e.pos + e.dir * (0.35 + 0.55 * buildup)
+    } else if e.ir.form_kind == FORM_WALL {
+        a = vec3(e.pos.x, 0.0, e.pos.z)
+        b = e.pos + e.dir
+    } else if e.ir.form_kind == FORM_RING {
+        // Page I (`behind`): converges behind the target after 0.6 s hold!
+        let ring_c = if (e.ir.flags & FLAG_BEHIND) != 0 {
+            mix(e.target + e.dir * 1.15, e.target, vec3(flight))
+        } else {
+            e.pos
+        }
+        a = ring_c
+        b = ring_c + e.dir
+    }
+
+    let mat = if e.vitrified { MATTER_GLASS } else { e.ir.matter_kind }
+    let temp = if e.vitrified { max(e.ir.temp_k, 2001.0) } else { e.ir.temp_k }
+    SpellBody {
+        p0: vec4(a, r),
+        p1: vec4(b, max(e.ir.spread * scale, 0.08)),
+        phys: vec4(f32(e.ir.form_kind), f32(e.ir.energy_kind), f32(mat), temp),
+        extra: vec4(f32(e.ir.flags), flight, time_s, if e.shattered { 1.0 } else { 0.0 }),
+    }
+}
+
+/// Converts a persistent `ArenaFuelEntry` (hanging molten glass, prism ice, mound) into a `SpellBody`.
+pub fn spell_body_from_fuel(f: reactions::ArenaFuelEntry, time_s: f32) -> SpellBody {
+    if f.kind == FuelKind::Empty || f.kind == FuelKind::Brazier || f.kind == FuelKind::Puddle || f.kind == FuelKind::SteamCloud {
+        return spell_body_inactive()
+    }
+    if f.kind == FuelKind::HangingGlass {
+        return SpellBody {
+            p0: vec4(f.pos - vec3(0.45, 0.15, 0.12), max(f.radius * 0.28, 0.055)),
+            p1: vec4(f.pos + vec3(0.45, 0.22, -0.10), f.radius),
+            phys: vec4(f32(FORM_BOLT), f32(ENERGY_NONE), f32(MATTER_GLASS), f.temp_k),
+            extra: vec4(f32(FLAG_SPLIT), 0.5, time_s, if f.age > 2.4 { 1.0 } else { 0.0 }),
+        }
+    }
+    if f.kind == FuelKind::PrismIce {
+        return SpellBody {
+            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.32, 0.16)),
+            p1: vec4(f.pos + vec3(0.0, 1.35, 0.0), f.radius * 1.1),
+            phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_ICE), 262.0),
+            extra: vec4(0.0, 0.5, time_s, 0.0),
+        }
+    }
+    if f.kind == FuelKind::VitrifiedWall {
+        return SpellBody {
+            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.34, 0.18)),
+            p1: vec4(f.pos + vec3(0.0, 1.45, 0.0), f.radius * 1.15),
+            phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_GLASS), f.temp_k),
+            extra: vec4(0.0, 0.5, time_s, 0.0),
+        }
+    }
+    if f.kind == FuelKind::SandMound || f.kind == FuelKind::TrainingPillar {
+        let h = if f.kind == FuelKind::TrainingPillar { 1.55 } else { 0.42 }
+        return SpellBody {
+            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.45, 0.24)),
+            p1: vec4(vec3(f.pos.x, h, f.pos.z), f.radius),
+            phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_SAND), f.temp_k),
+            extra: vec4(0.0, 0.5, time_s, 0.0),
+        }
+    }
+    if f.kind == FuelKind::ScorchedCrater {
+        return SpellBody {
+            p0: vec4(vec3(f.pos.x, 0.05, f.pos.z), 0.12),
+            p1: vec4(vec3(f.pos.x + 1.0, 0.05, f.pos.z), max(f.radius, 0.45)),
+            phys: vec4(f32(FORM_RING), f32(ENERGY_FIRE), f32(MATTER_NONE), f.temp_k),
+            extra: vec4(0.0, 0.5, time_s, 0.0),
+        }
+    }
+    spell_body_inactive()
+}
+
+impl Surface for SpellBody {
+    @budget(work: 512)
+    fn distance(self, p: vec3) -> f32 {
+        let rad = self.p0.w
+        if rad <= 0.005 {
+            return length(p - self.p0.xyz) + 2.0
+        }
+        let form = u32(self.phys.x + 0.5)
+        let flags = u32(self.extra.x + 0.5)
+        let split = (flags & FLAG_SPLIT) != 0
+        let shattered = self.extra.w > 0.5
+        let spread = max(self.p1.w, 0.08)
+
+        // Shattered curved conchoidal shards flying outward along the trajectory.
+        if shattered {
+            let mid = 0.5 * (self.p0.xyz + self.p1.xyz)
+            let fly = 0.25 + 0.85 * self.extra.y
+            let s0 = sd_capsule_seg(p, mid + vec3(0.28 * fly, 0.16 * fly, 0.22 * fly), mid + vec3(0.55 * fly, 0.24 * fly, 0.34 * fly), 0.036)
+            let s1 = sd_capsule_seg(p, mid + vec3(-0.24 * fly, 0.22 * fly, -0.26 * fly), mid + vec3(-0.52 * fly, 0.12 * fly, -0.42 * fly), 0.034)
+            let s2 = sd_capsule_seg(p, mid + vec3(0.18 * fly, -0.18 * fly, -0.30 * fly), mid + vec3(0.42 * fly, -0.28 * fly, -0.48 * fly), 0.032)
+            let s3 = sd_capsule_seg(p, mid + vec3(-0.22 * fly, -0.10 * fly, 0.32 * fly), mid + vec3(-0.46 * fly, -0.22 * fly, 0.50 * fly), 0.032)
+            return min(min(s0, s1), min(s2, s3))
+        }
+
+        if form == 2 {
+            let center = vec3(self.p0.x, 0.5 * max(self.p1.y, 0.65), self.p0.z)
+            let half = vec3(clamp(rad, 0.16, 0.45), clamp(0.5 * max(self.p1.y, 0.65), 0.22, 1.05), clamp(spread * 0.55, 0.35, 1.15))
+            return box_distance(p, centre: center, half: half) - 0.04
+        }
+        if form == 3 {
+            let c = self.p0.xyz
+            let tube = clamp(rad * 0.28, 0.035, 0.16)
+            if split {
+                let d1 = sd_torus_xz(p - (c + vec3(0.0, 0.28, 0.0)), max(spread * 0.72, 0.28), tube)
+                let d2 = sd_torus_xz(p - (c - vec3(0.0, 0.22, 0.0)), max(spread * 0.85, 0.32), tube)
+                return min(d1, d2)
+            }
+            return sd_torus_xz(p - c, max(spread * 0.78, 0.28), tube)
+        }
+        if form == 1 {
+            let a = self.p0.xyz
+            let b = self.p1.xyz
+            let d_main = sd_capsule_seg(p, a, b, clamp(rad * 0.22, 0.04, 0.22))
+            let fwd = normalize(if length(b - a) > 1.0e-4 { b - a } else { vec3(1.0, 0.0, 0.0) })
+            let side = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
+            let d_l = sd_capsule_seg(p, a, b + side * (spread * 0.45), clamp(rad * 0.18, 0.035, 0.18))
+            let d_r = sd_capsule_seg(p, a, b - side * (spread * 0.45), clamp(rad * 0.18, 0.035, 0.18))
+            return min(d_main, min(d_l, d_r))
+        }
+        if form == 5 {
+            let c = 0.5 * (self.p0.xyz + self.p1.xyz)
+            return length(p - c) - clamp(rad * 0.55, 0.12, 0.58)
+        }
+
+        // Bolt or Stream (with jagged midpoint deflection for lightning and twin orbiting lobes for `split`).
+        let a = self.p0.xyz
+        let b = self.p1.xyz
+        let mid = 0.5 * (a + b)
+        let energy = u32(self.phys.y + 0.5)
+        let r_ch = clamp(rad * (if energy == 1 { 0.32 } else { 0.65 }), 0.024, 0.24)
+        if split {
+            let t = self.extra.z * 5.0
+            let off = vec3(0.0, 0.24 * sin(t), 0.24 * cos(t))
+            let d1 = sd_capsule_seg(p, a + off, b + off, r_ch * 0.85)
+            let d2 = sd_capsule_seg(p, a - off, b - off, r_ch * 0.85)
+            return min(d1, d2)
+        }
+        let kink = vec3(0.0, 0.12 * sin(self.extra.z * 19.0), 0.12 * cos(self.extra.z * 17.0))
+        min(sd_capsule_seg(p, a, mid + kink, r_ch), sd_capsule_seg(p, mid + kink, b, r_ch))
+    }
+
+    fn bound(self) -> Bound {
+        if self.p0.w <= 0.005 {
+            return Bound::round(self.p0.xyz, 0.0, 1.0)
+        }
+        let form = u32(self.phys.x + 0.5)
+        if form == 2 {
+            let c = vec3(self.p0.x, 0.5 * max(self.p1.y, 0.65), self.p0.z)
+            return Bound::round(c, max(self.p1.w, 1.2) + 0.75, 1.0)
+        }
+        let mid = 0.5 * (self.p0.xyz + self.p1.xyz)
+        let span = 0.5 * length(self.p1.xyz - self.p0.xyz) + max(self.p0.w, self.p1.w) + 1.15
+        Bound::round(mid, span, 1.0)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl Physical for SpellBody {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        let mat = u32(self.phys.z + 0.5)
+        if mat == 3 || mat == 4 {
+            material_into(mut out, GLASS)
+        } else if mat == 1 {
+            material_into(mut out, SAND)
+        }
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        let mat = u32(self.phys.z + 0.5)
+        if mat == 3 { return GLASS.density }
+        if mat == 1 { return SAND.density }
+        0.0
+    }
+}
+
+impl Field<Substance> for SpellBody {
+    fn channels(self, _p: vec3) -> Substance {
+        let energy = u32(self.phys.y + 0.5)
+        let mat = u32(self.phys.z + 0.5)
+        let temp_k = self.phys.w
+
+        if mat == 3 {
+            // 2,001 K molten silica core inside clear IOR 1.52 glass!
+            let glow = temp_k > 700.0
+            return Substance {
+                kelvin: if glow { clamp(temp_k, 800.0, 2200.0) } else { 0.0 },
+                emissivity: if glow { 0.65 } else { 0.0 },
+                core_kelvin: if glow { clamp(temp_k, 1200.0, 2200.0) } else { 0.0 },
+                ..glass(vec3(0.95, 0.94, 0.92), roughness: 0.035, ior: 1.52)
+            }
+        }
+        if mat == 4 {
+            return glass(vec3(0.72, 0.92, 1.0), roughness: 0.03, ior: 1.31)
+        }
+        if mat == 2 {
+            return glass(vec3(0.62, 0.86, 0.96), roughness: 0.02, ior: 1.333)
+        }
+        if mat == 1 {
+            return sand(vec3(0.78, 0.63, 0.40))
+        }
+        if energy == 1 {
+            return Substance {
+                kelvin: 30000.0,
+                emissivity: 5.5e-5,
+                ..emissive(vec3(0.80, 0.90, 1.0), vec3(0.0), roughness: 0.18)
+            }
+        }
+        if energy == 2 {
+            // True blackbody Planckian color: novice amber ~2,200 K -> Borrowed Sun 6,000 K blue-white!
+            let k = clamp(temp_k, 1600.0, 7000.0)
+            let em = if k > 4500.0 { 0.008 } else { 0.65 }
+            return Substance {
+                kelvin: k,
+                emissivity: em,
+                ..emissive(vec3(1.0, 0.72, 0.36), vec3(0.0), roughness: 0.25)
+            }
+        }
+        if energy == 5 {
+            return emissive(vec3(0.45, 0.85, 1.0), vec3(1.6, 5.4, 9.8), roughness: 0.08)
+        }
+        // Wind / Force / Still: translucent Airy compression ribbon.
+        Substance {
+            film_nm: 410.0,
+            ..glass(vec3(0.86, 0.94, 1.0), roughness: 0.03, ior: 1.06)
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        SPELL_BODY_FACTS
+    }
+}
+
+const SPELL_BODY_FACTS: FieldFacts = prove_field_facts(
+    SpellBody {
+        p0: vec4(-1.0, 1.4, 0.0, 0.18),
+        p1: vec4(1.0, 1.4, 0.0, 0.45),
+        phys: vec4(0.0, 1.0, 3.0, 2001.0),
+        extra: vec4(0.0, 0.5, 0.5, 0.0),
+    },
+)
+
+// =================================================================================================
+// Layer 3: Low-IOR GRIN Optical Distortion Shell (heat shimmer & compression shockwave)
+// =================================================================================================
+
+pub struct SpellAirLens: Copy + GpuData + Eq + StateHash {
+    pub center: vec4, // xyz = world center, w = radius (0 = inactive)
+    pub params: vec4, // x = shell thickness, y = ior (1.03..1.08), z = intensity, w = spare
+}
+
+pub fn spell_air_lens_inactive() -> SpellAirLens {
+    SpellAirLens {
+        center: vec4(0.0, -100.0, 0.0, 0.0),
+        params: vec4(0.04, 1.045, 0.0, 0.0),
+    }
+}
+
+pub fn spell_air_lens_at(pos: vec3, radius: f32, thickness: f32, ior: f32) -> SpellAirLens {
+    SpellAirLens {
+        center: vec4(pos, clamp(radius, 0.0, 3.5)),
+        params: vec4(clamp(thickness, 0.02, 0.25), clamp(ior, 1.02, 1.12), 1.0, 0.0),
+    }
+}
+
+impl Surface for SpellAirLens {
+    @budget(work: 64)
+    fn distance(self, p: vec3) -> f32 {
+        let r = self.center.w
+        if r <= 0.01 {
+            return length(p - self.center.xyz) + 2.0
+        }
+        abs(length(p - self.center.xyz) - r) - self.params.x
+    }
+
+    fn bound(self) -> Bound {
+        if self.center.w <= 0.01 {
+            return Bound::round(self.center.xyz, 0.0, 1.0)
+        }
+        Bound::round(self.center.xyz, self.center.w + self.params.x + 0.08, 1.0)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl Physical for SpellAirLens {
+    fn materials(self, _out: mut std::collections::Vec<Material>) {}
+    fn density_near(self, _p: vec3) -> f32 { 0.0 }
+}
+
+impl Field<Substance> for SpellAirLens {
+    fn channels(self, _p: vec3) -> Substance {
+        glass(vec3(1.0, 1.0, 1.0), roughness: 0.008, ior: clamp(self.params.y, 1.008, 1.035))
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        SPELL_AIR_LENS_FACTS
+    }
+}
+
+const SPELL_AIR_LENS_FACTS: FieldFacts = prove_field_facts(
+    SpellAirLens {
+        center: vec4(0.0, 1.4, 0.0, 0.85),
+        params: vec4(0.045, 1.05, 1.0, 0.0),
+    },
+)
+
+// =================================================================================================
+// Reactive Airy Thin-Film Courtyard Duel Ward Ring (with impact ripples & X release wave)
+// =================================================================================================
+
+pub struct ArenaWardRing: Copy + GpuData + Eq + StateHash {
+    pub impact: vec4, // xyz = impact point on ward, w = ripple age (s)
+    pub state: vec4,  // x = time_s, y = visibility [0..1] (dims in Non-Combat), z = reset_wave_age, w = spare
+}
+
+pub fn arena_ward_ring(impact_pt: vec3, ripple_age: f32, time_s: f32, visibility: f32, reset_age: f32) -> ArenaWardRing {
+    ArenaWardRing {
+        impact: vec4(impact_pt, ripple_age),
+        state: vec4(time_s, clamp(visibility, 0.0, 1.0), reset_age, 0.0),
+    }
+}
+
+impl Surface for ArenaWardRing {
+    @budget(work: 96)
+    fn distance(self, p: vec3) -> f32 {
+        if self.state.y <= 0.02 {
+            return length(p) + 2.0
+        }
+        // Subtle translucent Airy thin-film perimeter shimmer above the basalt curb (`R = 5.95 m`).
+        let r = length(p.xz)
+        let d_ring = abs(r - 5.95) - 0.018
+        let d_y = max(p.y - 1.25, 0.12 - p.y)
+        let band = length(vec2(max(d_ring, 0.0), max(d_y, 0.0))) + min(max(d_ring, d_y), 0.0)
+        // Traveling ward release wave (`X` or bout end) sweeping inward across the courtyard.
+        if self.state.z < 1.35 {
+            let wave_r = max(5.95 * (1.0 - self.state.z / 1.35), 0.15)
+            let dr_w = abs(r - wave_r) - 0.06
+            let dy_w = max(p.y - 1.85, 0.05 - p.y)
+            let d_wave = length(vec2(max(dr_w, 0.0), max(dy_w, 0.0))) + min(max(dr_w, dy_w), 0.0)
+            return min(band, d_wave)
+        }
+        band
+    }
+
+    fn bound(self) -> Bound {
+        if self.state.y <= 0.02 {
+            return Bound::round(vec3(0.0, -100.0, 0.0), 0.0, 1.0)
+        }
+        Bound::round(vec3(0.0, 0.95, 0.0), 6.20, 1.0)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl Physical for ArenaWardRing {
+    fn materials(self, _out: mut std::collections::Vec<Material>) {}
+    fn density_near(self, _p: vec3) -> f32 { 0.0 }
+}
+
+impl Field<Substance> for ArenaWardRing {
+    fn channels(self, p: vec3) -> Substance {
+        let d_imp = length(p - self.impact.xyz)
+        let rip_t = self.impact.w
+        let wave = if rip_t < 2.5 {
+            exp(-rip_t * 1.4) * exp(-abs(d_imp - rip_t * 5.2) * 1.8)
+        } else {
+            0.0
+        }
+        let reset_glow = if self.state.z < 1.35 { 1.8 } else { 0.0 }
+        let film = 380.0 + 180.0 * sin(d_imp * 3.5 - self.state.x * 4.0) + 120.0 * wave
+        let vis = self.state.y
+        let glow = (0.18 + 2.4 * wave + reset_glow) * vis
+        Substance {
+            film_nm: clamp(film, 220.0, 760.0),
+            emits: vec3(0.32, 0.72, 1.25) * glow,
+            ..glass(vec3(0.92, 0.97, 1.0), roughness: 0.03, ior: 1.02)
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        ARENA_WARD_RING_FACTS
+    }
+}
+
+const ARENA_WARD_RING_FACTS: FieldFacts = prove_field_facts(
+    ArenaWardRing {
+        impact: vec4(3.0, 1.2, 0.0, 0.4),
+        state: vec4(0.5, 1.0, 5.0, 0.0),
+    },
+)
+
+// =================================================================================================
+// Layer 2: Participating `Medium` (coastal sea mist + blackbody fire/steam/sand plumes)
+// =================================================================================================
+
+pub struct ArenaMistPlume: Copy + GpuData {
+    pub time: f32,
+    pub plume_pos: vec4,   // xyz = active plume center, w = radius (0 = none)
+    pub plume_meta: vec4,  // x = density, y = temp_k, z = kind (0=sand, 1=steam, 2=fire), w = spare
+    pub steam_pos: vec4,   // xyz = persistent steam cloud center, w = radius (0 = none)
+}
+
+pub fn arena_mist_plume(
+    time: f32,
+    plume_pos: vec3,
+    plume_r: f32,
+    plume_kind: f32,
+    plume_temp: f32,
+    steam_pos: vec3,
+    steam_r: f32,
+) -> ArenaMistPlume {
+    ArenaMistPlume {
+        time,
+        plume_pos: vec4(plume_pos, max(plume_r, 0.0)),
+        plume_meta: vec4(if plume_r > 0.05 { 0.85 } else { 0.0 }, plume_temp, plume_kind, 0.0),
+        steam_pos: vec4(steam_pos, max(steam_r, 0.0)),
+    }
+}
+
+impl Medium for ArenaMistPlume {
+    fn bound(self) -> vec4 {
+        vec4(0.0, 2.0, 0.0, 22.0)
+    }
+
+    fn sample_at(self, p: vec3) -> MediumSample {
+        // 1. Coastal drifting sea mist (matches `world::arena::ArenaMist`).
+        let h_fade = clamp(1.0 - (p.y + 0.6) / 5.2, 0.0, 1.0)
+        var density: f32 = 0.0
+        var albedo = vec3(0.88, 0.80, 0.72)
+        var emits = vec3(0.0)
+        var g: f32 = 0.68
+
+        if h_fade > 0.0 {
+            let t = self.time
+            let w = 0.55 + 0.45 * sin(p.x * 0.24 + t * 0.42) * cos(p.z * 0.20 - t * 0.31)
+            let r = length(p.xz)
+            let ring_boost = 1.0 + 0.65 * smoothstep(5.5, 14.0, r)
+            density = 0.015 * h_fade * h_fade * w * ring_boost
+        }
+
+        // 2. Active spell plume (lifted sand veil, hot plasma/fire plume, or flash-steam burst).
+        if self.plume_pos.w > 0.05 {
+            let d = length(p - self.plume_pos.xyz)
+            if d < self.plume_pos.w {
+                let f = 1.0 - d / self.plume_pos.w
+                let w = 0.65 + 0.35 * sin(p.x * 3.1 + self.time * 4.0) * cos(p.z * 2.9 - self.time * 3.2)
+                let add_d = self.plume_meta.x * f * f * w
+                density += add_d
+                let pk = u32(self.plume_meta.z + 0.5)
+                if pk == 0 {
+                    albedo = vec3(0.82, 0.68, 0.46) // golden quartz sand veil
+                } else if pk == 1 {
+                    albedo = vec3(0.92, 0.95, 0.98) // bright flash-steam dome
+                    g = 0.76
+                } else {
+                    albedo = vec3(0.35, 0.22, 0.14)
+                    let hot = clamp((self.plume_meta.y - 900.0) / 3000.0, 0.0, 1.5)
+                    emits += vec3(3.2, 1.25, 0.28) * hot * f * f
+                }
+            }
+        }
+
+        // 3. Persistent courtyard flash-steam cloud (`ArenaFuel`).
+        if self.steam_pos.w > 0.05 {
+            let d = length(p - self.steam_pos.xyz)
+            if d < self.steam_pos.w {
+                let f = 1.0 - d / self.steam_pos.w
+                density += 0.92 * f * f
+                albedo = vec3(0.94, 0.96, 0.99)
+                g = 0.78
+            }
+        }
+
+        MediumSample { density, g, albedo, emits }
+    }
+}
+
+// =================================================================================================
+// Layer 4: 16,384-Grain GPU `Swarm` driven by active clash focal point & temperature
+// =================================================================================================
+
+pub struct ArenaClashCloud: Copy + GpuData {
+    pub origin: vec4,  // xyz = burst origin, w = active intensity [0..1]
+    pub dir: vec4,     // xyz = push direction, w = temp_k
+    pub meta: vec4,    // x = epoch_f, y = kind (0=sand/glass, 1=steam/ice, 2=fire embers), z = time, w = spare
+}
+
+pub fn arena_clash_cloud(origin: vec3, dir: vec3, intensity: f32, temp_k: f32, epoch_id: u32, kind: f32, time: f32) -> ArenaClashCloud {
+    ArenaClashCloud {
+        origin: vec4(origin, clamp(intensity, 0.0, 1.0)),
+        dir: vec4(normalize(if length(dir) > 1.0e-4 { dir } else { vec3(1.0, 0.2, 0.0) }), temp_k),
+        meta: vec4(f32(max(epoch_id, 1)), kind, time, 0.0),
+    }
+}
+
+impl Swarm for ArenaClashCloud {
+    fn count(self) -> u32 {
+        16384
+    }
+
+    fn epoch(self) -> u32 {
+        max(u32(self.meta.x + 0.5), 1)
+    }
+
+    fn prewarm_steps(self) -> u32 {
+        24
+    }
+
+    fn looping(self) -> bool {
+        true
+    }
+
+    fn seed_delay(self, i: u32) -> f32 {
+        rand01(i.wrapping_mul(1597334677).wrapping_add(19)) * 1.8
+    }
+
+    fn seed_at(self, i: u32) -> GrainSeed {
+        let h0 = rand01(i.wrapping_mul(747796405).wrapping_add(1))
+        let h1 = rand01(i.wrapping_mul(2891336453).wrapping_add(2))
+        let h2 = rand01(i.wrapping_mul(277803737).wrapping_add(3))
+        let h3 = rand01(i.wrapping_mul(362437).wrapping_add(4))
+
+        let active = self.origin.w > 0.05
+        let base = if active { self.origin.xyz } else { vec3(0.0, -50.0, 0.0) }
+        let ang = h0 * 6.2831853
+        let elev = (h1 - 0.5) * 1.6
+        let spread = vec3(cos(ang) * cos(elev), sin(elev), sin(ang) * cos(elev))
+        let pos = base + spread * (0.12 + 0.28 * h2)
+        let vel = self.dir.xyz * (1.2 + 2.4 * h3) + spread * (0.9 + 1.6 * h2) + vec3(0.0, 0.85, 0.0)
+        let radius = if active { 0.008 + h2 * h2 * 0.010 } else { 0.001 }
+        let life = 1.4 + h3 * 1.1
+        GrainSeed { pos, radius, vel, life }
+    }
+
+    fn force_at(self, _pos: vec3, _vel: vec3, age: f32, h: f32) -> vec3 {
+        let grav = vec3(0.0, -7.2, 0.0)
+        let swirl = vec3(0.4 * sin(h * 12.0 + age * 4.0), 0.65 * exp(-age * 2.5), 0.4 * cos(h * 10.0 + age * 3.5))
+        grav + swirl
+    }
+
+    fn drag(self) -> f32 {
+        0.55
+    }
+
+    fn restitution(self) -> f32 {
+        0.24
+    }
+
+    fn substance_at(self, _pos: vec3, _vel: vec3, age: f32, h: f32) -> Substance {
+        let k = u32(self.meta.y + 0.5)
+        if k == 1 {
+            // Frost / prism-ice / steam glints
+            return emissive(vec3(0.75, 0.94, 1.0), vec3(1.8, 3.4, 5.2) * exp(-age * 2.2), roughness: 0.08)
+        }
+        if age < 0.16 {
+            let flash = mix(vec3(2.8, 6.5, 10.0), vec3(11.0, 5.8, 1.4), vec3(age / 0.16))
+            return emissive(vec3(0.85, 0.92, 1.0), flash, roughness: 0.06)
+        }
+        if age < 0.48 {
+            let cool_k = 300.0 + (min(self.dir.w, 2200.0) - 300.0) * exp(-age * 2.6)
+            return Substance {
+                kelvin: cool_k,
+                emissivity: 0.78,
+                roughness: 0.35,
+                ..lambert(vec3(0.95, 0.74, 0.38))
+            }
+        }
+        sand(mix(vec3(0.72, 0.56, 0.32), vec3(0.88, 0.72, 0.44), vec3(h)))
+    }
+}
+
+@test
+fn spell_renderer_field_contracts_are_sound() {
+    let b_bolt = SpellBody {
+        p0: vec4(-1.5, 1.4, 0.0, 0.18),
+        p1: vec4(1.5, 1.4, 0.0, 0.45),
+        phys: vec4(f32(FORM_BOLT), f32(ENERGY_LIGHTNING), f32(MATTER_NONE), 30000.0),
+        extra: vec4(f32(FLAG_SPLIT), 0.5, 0.4, 0.0),
+    }
+    let b_wall = SpellBody {
+        p0: vec4(0.5, 0.0, 0.0, 0.32),
+        p1: vec4(0.5, 1.5, 0.0, 1.25),
+        phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_GLASS), 2001.0),
+        extra: vec4(0.0, 0.5, 0.4, 0.0),
+    }
+    let b_ring = SpellBody {
+        p0: vec4(0.0, 1.35, 0.0, 0.24),
+        p1: vec4(1.0, 1.35, 0.0, 0.95),
+        phys: vec4(f32(FORM_RING), f32(ENERGY_FIRE), f32(MATTER_NONE), 6000.0),
+        extra: vec4(f32(FLAG_SPLIT), 0.5, 0.4, 0.0),
+    }
+    let b_shatter = SpellBody {
+        p0: vec4(-0.4, 1.35, 0.0, 0.18),
+        p1: vec4(0.4, 1.45, 0.0, 0.65),
+        phys: vec4(f32(FORM_BOLT), f32(ENERGY_NONE), f32(MATTER_GLASS), 1950.0),
+        extra: vec4(0.0, 0.6, 0.8, 1.0),
+    }
+    let grin = spell_air_lens_at(vec3(0.2, 1.35, 0.0), 0.95, 0.05, 1.05)
+    let ward = arena_ward_ring(vec3(3.0, 1.2, 0.0), 0.4, 0.5, 1.0, 5.0)
+    verify_field_soundness(b_bolt, "spell_body_bolt")
+    verify_field_soundness(b_wall, "spell_body_wall")
+    verify_field_soundness(b_ring, "spell_body_ring")
+    verify_field_soundness(b_shatter, "spell_body_shatter")
+    verify_field_soundness(grin, "spell_air_lens")
+    verify_field_soundness(ward, "arena_ward_ring")
+}

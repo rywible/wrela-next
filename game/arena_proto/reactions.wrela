@@ -1,0 +1,447 @@
+// Pure conserving physical reaction matrix and persistent `ArenaFuel` registry matching
+// `docs/plans/compiler-frontier.md` §13 and `docs/spells-and-combat.md` §4–5.
+// Every reaction guards living casters via `mask_outside_ward`.
+
+use spell::ir::{
+    ENERGY_FIRE, ENERGY_FORCE, ENERGY_HEATSINK, ENERGY_LIGHTNING, ENERGY_NONE, ENERGY_STILL,
+    ENERGY_WIND, MATTER_GLASS, MATTER_ICE, MATTER_NONE, MATTER_SAND, MATTER_STEAM, MATTER_STONE,
+    MATTER_WATER, SOURCE_BRAZIER, SOURCE_FLOOR, SOURCE_THAT,
+}
+use spell::seed::SeededLexicon
+use state::PERSONAL_WARD_RADIUS
+use std::cmp::Eq
+
+/// Guard (`mask_outside_ward`): true iff world point `p` lies outside both living casters' body wards.
+pub fn mask_outside_ward(p: vec3, caster_a: vec3, caster_b: vec3) -> bool {
+    length(p.xz - caster_a.xz) >= PERSONAL_WARD_RADIUS &&
+        length(p.xz - caster_b.xz) >= PERSONAL_WARD_RADIUS
+}
+
+/// Pure deterministic conserving Reaction transition (`compiler-frontier.md` §13).
+/// Invariant: `energy_thermal + energy_kinetic + energy_stored == energy_in` (within float tol).
+pub struct ReactionResult: Copy + Eq {
+    pub d_temp_k: f32,
+    pub d_phase: i32,         // -1 = freeze/solidify, 0 = none, +1 = melt/vaporize, +2 = shatter
+    pub new_matter: u8,
+    pub impulse: f32,
+    pub energy_thermal: f32,
+    pub energy_kinetic: f32,
+    pub energy_stored: f32,
+    pub glass_formed: bool,
+    pub steam_formed: bool,
+    pub ice_formed: bool,
+    pub conducted: bool,      // true when lightning hits water -> amplifies damage physically
+    pub shattered: bool,
+}
+
+/// Evaluates the universal material interaction matrix (`docs/spells-and-combat.md` §4).
+/// Strict energy conservation: input energy partitions cleanly into thermal, kinetic, and stored.
+pub fn evaluate_reaction(
+    energy_kind: u8,
+    matter_kind: u8,
+    energy_in: f32,
+    temp_in: f32,
+    charge_in: f32,
+    lex: SeededLexicon,
+) -> ReactionResult {
+    let e = max(energy_in, 0.0)
+    // 1. Lightning + Sand => 2,001 K Sintered Silica Glass branch (`SILICA_GLASS`)!
+    if energy_kind == ENERGY_LIGHTNING && matter_kind == MATTER_SAND {
+        let fused = temp_in >= lex.consts.silica_melt_k || charge_in >= 0.45
+        if fused {
+            return ReactionResult {
+                d_temp_k: lex.consts.silica_melt_k - 295.0,
+                d_phase: 1,
+                new_matter: MATTER_GLASS,
+                impulse: 4.5,
+                energy_thermal: e * 0.45,
+                energy_kinetic: e * 0.15,
+                energy_stored: e * 0.40,
+                glass_formed: true,
+                steam_formed: false,
+                ice_formed: false,
+                conducted: false,
+                shattered: false,
+            }
+        }
+    }
+
+    // 2. Lightning + Water / Steam => High-conductivity breakdown (punishes mistimed water parry!).
+    if energy_kind == ENERGY_LIGHTNING && (matter_kind == MATTER_WATER || matter_kind == MATTER_STEAM) {
+        return ReactionResult {
+            d_temp_k: 450.0,
+            d_phase: 1,
+            new_matter: MATTER_STEAM,
+            impulse: 18.0 * lex.consts.water_conductivity,
+            energy_thermal: e * 0.30,
+            energy_kinetic: e * 0.65,
+            energy_stored: e * 0.05,
+            glass_formed: false,
+            steam_formed: true,
+            ice_formed: false,
+            conducted: true,
+            shattered: false,
+        }
+    }
+
+    // 3. Fire + Water => Violent flash-steam dome + GRIN compression shockwave!
+    if energy_kind == ENERGY_FIRE && matter_kind == MATTER_WATER {
+        return ReactionResult {
+            d_temp_k: lex.consts.water_boil_k - 295.0 + 180.0,
+            d_phase: 1,
+            new_matter: MATTER_STEAM,
+            impulse: 14.5,
+            energy_thermal: e * 0.35,
+            energy_kinetic: e * 0.40,
+            energy_stored: e * 0.25,
+            glass_formed: false,
+            steam_formed: true,
+            ice_formed: false,
+            conducted: false,
+            shattered: false,
+        }
+    }
+
+    // 4. Fire + Sand => Glazed molten crust / scorched crater.
+    if energy_kind == ENERGY_FIRE && matter_kind == MATTER_SAND {
+        let glazed = temp_in >= lex.consts.silica_melt_k
+        return ReactionResult {
+            d_temp_k: if glazed { lex.consts.silica_melt_k - 295.0 } else { max(temp_in - 295.0, 400.0) },
+            d_phase: if glazed { 1 } else { 0 },
+            new_matter: if glazed { MATTER_GLASS } else { MATTER_SAND },
+            impulse: 6.0,
+            energy_thermal: e * 0.55,
+            energy_kinetic: e * 0.15,
+            energy_stored: e * 0.30,
+            glass_formed: glazed,
+            steam_formed: false,
+            ice_formed: false,
+            conducted: false,
+            shattered: false,
+        }
+    }
+
+    // 5. Fire + Ice => Rapid melt + steam veil leaving wet conductive puddle.
+    if energy_kind == ENERGY_FIRE && matter_kind == MATTER_ICE {
+        return ReactionResult {
+            d_temp_k: 140.0,
+            d_phase: 1,
+            new_matter: MATTER_WATER,
+            impulse: 7.0,
+            energy_thermal: e * 0.50,
+            energy_kinetic: e * 0.25,
+            energy_stored: e * 0.25,
+            glass_formed: false,
+            steam_formed: true,
+            ice_formed: false,
+            conducted: false,
+            shattered: false,
+        }
+    }
+
+    // 6. Heat-sink (`un-fire`) + Water or Steam => Snap-freeze into prism-ice lattice (`MATTER_ICE`)!
+    if energy_kind == ENERGY_HEATSINK && (matter_kind == MATTER_WATER || matter_kind == MATTER_STEAM) {
+        return ReactionResult {
+            d_temp_k: lex.consts.ice_freeze_k - temp_in,
+            d_phase: -1,
+            new_matter: MATTER_ICE,
+            impulse: 5.5,
+            energy_thermal: e * 0.20,
+            energy_kinetic: e * 0.15,
+            energy_stored: e * 0.65,
+            glass_formed: false,
+            steam_formed: false,
+            ice_formed: true,
+            conducted: false,
+            shattered: false,
+        }
+    }
+
+    // 7. Heat-sink (`un-fire`) + Molten Glass => Thermal-shock Biot shatter!
+    if energy_kind == ENERGY_HEATSINK && matter_kind == MATTER_GLASS {
+        return ReactionResult {
+            d_temp_k: -1200.0,
+            d_phase: 2,
+            new_matter: MATTER_GLASS,
+            impulse: 24.0,
+            energy_thermal: e * 0.20,
+            energy_kinetic: e * 0.70,
+            energy_stored: e * 0.10,
+            glass_formed: false,
+            steam_formed: false,
+            ice_formed: false,
+            conducted: false,
+            shattered: true,
+        }
+    }
+
+    // 8. Wind / Force + Rigid Glass or Ice => Acoustic resonant shatter into flying shards!
+    if (energy_kind == ENERGY_WIND || energy_kind == ENERGY_FORCE) && (matter_kind == MATTER_GLASS || matter_kind == MATTER_ICE) {
+        return ReactionResult {
+            d_temp_k: 0.0,
+            d_phase: 2,
+            new_matter: matter_kind,
+            impulse: 26.0,
+            energy_thermal: e * 0.05,
+            energy_kinetic: e * 0.85,
+            energy_stored: e * 0.10,
+            glass_formed: false,
+            steam_formed: false,
+            ice_formed: false,
+            conducted: false,
+            shattered: true,
+        }
+    }
+
+    // 9. Wind / Force + Loose Sand or Steam => Redirected cloud gust.
+    if (energy_kind == ENERGY_WIND || energy_kind == ENERGY_FORCE) && (matter_kind == MATTER_SAND || matter_kind == MATTER_STEAM) {
+        return ReactionResult {
+            d_temp_k: 0.0,
+            d_phase: 0,
+            new_matter: matter_kind,
+            impulse: 16.0,
+            energy_thermal: e * 0.05,
+            energy_kinetic: e * 0.75,
+            energy_stored: e * 0.20,
+            glass_formed: false,
+            steam_formed: matter_kind == MATTER_STEAM,
+            ice_formed: false,
+            conducted: false,
+            shattered: false,
+        }
+    }
+
+    // Default conserving dissipation.
+    let kept = if energy_kind == ENERGY_STILL { e * 0.70 } else { e * 0.20 }
+    let kin = if energy_kind == ENERGY_STILL { e * 0.10 } else { e * 0.55 }
+    ReactionResult {
+        d_temp_k: 0.0,
+        d_phase: 0,
+        new_matter: matter_kind,
+        impulse: 8.0,
+        energy_thermal: e - kept - kin,
+        energy_kinetic: kin,
+        energy_stored: kept,
+        glass_formed: false,
+        steam_formed: false,
+        ice_formed: false,
+        conducted: false,
+        shattered: false,
+    }
+}
+
+// =================================================================================================
+// Persistent `ArenaFuel` registry (braziers, puddles, hanging glass, mounds, craters, steam, ice)
+// =================================================================================================
+
+pub const MAX_ARENA_FUEL: u32 = 16
+
+pub enum FuelKind: Copy + Eq {
+    Empty,
+    Brazier,
+    Puddle,
+    HangingGlass,
+    SandMound,
+    VitrifiedWall,
+    SteamCloud,
+    ScorchedCrater,
+    PrismIce,
+    TrainingPillar,
+}
+
+pub struct ArenaFuelEntry: Copy + Eq {
+    pub kind: FuelKind,
+    pub pos: vec3,
+    pub radius: f32,
+    pub energy: f32,
+    pub temp_k: f32,
+    pub charge: f32,
+    pub age: f32,
+    pub max_life: f32,
+    pub permanent: bool,
+}
+
+pub fn empty_fuel() -> ArenaFuelEntry {
+    ArenaFuelEntry {
+        kind: FuelKind::Empty,
+        pos: vec3(0.0),
+        radius: 0.0,
+        energy: 0.0,
+        temp_k: 295.0,
+        charge: 0.0,
+        age: 0.0,
+        max_life: 0.0,
+        permanent: false,
+    }
+}
+
+pub struct ArenaFuelRegistry: Copy + Eq {
+    pub items: [ArenaFuelEntry; 16],
+}
+
+/// Initializes the courtyard with its 4 permanent temple braziers and 2 glossy rain puddles.
+pub fn arena_fuel_init() -> ArenaFuelRegistry {
+    var items = [empty_fuel(); 16]
+    // 4 coastal basalt temple braziers (matches `game/world/arena.wrela` brazier ring).
+    items[0] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(-4.2, 1.15, -3.2), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
+    items[1] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(4.2, 1.15, -3.2), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
+    items[2] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(-4.2, 1.15, 3.2), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
+    items[3] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(4.2, 1.15, 3.2), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
+    // 2 rain-slick basalt puddles in the courtyard for fire+water steam & un-fire prism ice tests.
+    items[4] = ArenaFuelEntry { kind: FuelKind::Puddle, pos: vec3(-1.15, 0.04, 1.95), radius: 1.05, energy: 50.0, temp_k: 288.0, charge: 0.0, age: 0.0, max_life: 9999.0, permanent: true }
+    items[5] = ArenaFuelEntry { kind: FuelKind::Puddle, pos: vec3(1.55, 0.04, -1.65), radius: 1.05, energy: 50.0, temp_k: 288.0, charge: 0.0, age: 0.0, max_life: 9999.0, permanent: true }
+    ArenaFuelRegistry { items }
+}
+
+/// Spawns persistent transmuted `ArenaFuel` in the courtyard (slots 6..15, evicting oldest transient).
+pub fn spawn_arena_fuel(
+    reg: mut ArenaFuelRegistry,
+    kind: FuelKind,
+    pos: vec3,
+    radius: f32,
+    energy: f32,
+    temp_k: f32,
+    charge: f32,
+    max_life: f32,
+) -> u32 {
+    var slot: u32 = 6
+    var oldest_age: f32 = -1.0
+    for i in 6..MAX_ARENA_FUEL {
+        if reg.items[i].kind == FuelKind::Empty {
+            slot = i
+            break
+        }
+        if !reg.items[i].permanent && reg.items[i].age > oldest_age {
+            oldest_age = reg.items[i].age
+            slot = i
+        }
+    }
+    reg.items[slot] = ArenaFuelEntry {
+        kind,
+        pos,
+        radius,
+        energy,
+        temp_k,
+        charge,
+        age: 0.0,
+        max_life,
+        permanent: false,
+    }
+    slot
+}
+
+/// Result of harvesting an `ArenaFuel` object (`from · that` or `from · brazier`).
+pub struct FuelHarvest: Copy + Eq {
+    pub found: bool,
+    pub kind: FuelKind,
+    pub pos: vec3,
+    pub energy: f32,
+    pub temp_k: f32,
+    pub charge: f32,
+    pub matter_kind: u8,
+}
+
+pub fn fuel_matter_kind(kind: FuelKind) -> u8 {
+    match kind {
+        FuelKind::HangingGlass | FuelKind::VitrifiedWall => MATTER_GLASS,
+        FuelKind::SandMound | FuelKind::TrainingPillar => MATTER_SAND,
+        FuelKind::Puddle => MATTER_WATER,
+        FuelKind::SteamCloud => MATTER_STEAM,
+        FuelKind::PrismIce => MATTER_ICE,
+        FuelKind::ScorchedCrater => MATTER_STONE,
+        _ => MATTER_NONE,
+    }
+}
+
+/// Harvests the best matching court `ArenaFuel` (`SOURCE_BRAZIER` => nearest brazier,
+/// `SOURCE_THAT` => nearest transient clash fuel or puddle/brazier).
+pub fn harvest_arena_fuel(
+    reg: mut ArenaFuelRegistry,
+    from_pos: vec3,
+    source_kind: u8,
+    consume_transient: bool,
+) -> FuelHarvest {
+    var best_i: u32 = MAX_ARENA_FUEL
+    var best_score: f32 = 1.0e9
+    for i in 0..MAX_ARENA_FUEL {
+        let f = reg.items[i]
+        if f.kind == FuelKind::Empty {
+            continue
+        }
+        if source_kind == SOURCE_BRAZIER && f.kind != FuelKind::Brazier {
+            continue
+        }
+        if source_kind == SOURCE_FLOOR && f.kind != FuelKind::ScorchedCrater && f.kind != FuelKind::Puddle {
+            continue
+        }
+        let d = length(f.pos - from_pos)
+        // Prefer transient clash fuel (hanging glass, mounds, steam, craters) when speaking `from · that`.
+        let priority_bias = if source_kind == SOURCE_THAT && !f.permanent { -4.5 } else { 0.0 }
+        let score = d + priority_bias
+        if score < best_score {
+            best_score = score
+            best_i = i
+        }
+    }
+    if best_i >= MAX_ARENA_FUEL {
+        return FuelHarvest {
+            found: false,
+            kind: FuelKind::Empty,
+            pos: from_pos,
+            energy: 0.0,
+            temp_k: 295.0,
+            charge: 0.0,
+            matter_kind: MATTER_NONE,
+        }
+    }
+    let chosen = reg.items[best_i]
+    if consume_transient && !chosen.permanent {
+        reg.items[best_i].energy = max(0.0, reg.items[best_i].energy - 35.0)
+        if reg.items[best_i].energy <= 5.0 {
+            reg.items[best_i] = empty_fuel()
+        }
+    }
+    FuelHarvest {
+        found: true,
+        kind: chosen.kind,
+        pos: chosen.pos,
+        energy: chosen.energy,
+        temp_k: chosen.temp_k,
+        charge: chosen.charge,
+        matter_kind: fuel_matter_kind(chosen.kind),
+    }
+}
+
+/// Counts transient harvestable `ArenaFuel` objects currently in play (excluding permanent braziers/puddles).
+pub fn transient_fuel_count(reg: ArenaFuelRegistry) -> u32 {
+    var n: u32 = 0
+    for i in 6..MAX_ARENA_FUEL {
+        if reg.items[i].kind != FuelKind::Empty {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Advances cooling and lifetime decay of transient `ArenaFuel` objects.
+pub fn step_arena_fuel(reg: mut ArenaFuelRegistry, dt: f32) {
+    for i in 6..MAX_ARENA_FUEL {
+        if reg.items[i].kind == FuelKind::Empty {
+            continue
+        }
+        reg.items[i].age += dt
+        if reg.items[i].temp_k > 295.0 {
+            reg.items[i].temp_k = max(295.0, reg.items[i].temp_k - (reg.items[i].temp_k - 295.0) * min(dt * 0.25, 0.5))
+        }
+        if reg.items[i].age >= reg.items[i].max_life {
+            reg.items[i] = empty_fuel()
+        }
+    }
+}
+
+/// Clears all transient fuel on ward release wave (`X` or bout end), preserving braziers and puddles.
+pub fn reset_arena_fuel(reg: mut ArenaFuelRegistry) {
+    for i in 6..MAX_ARENA_FUEL {
+        reg.items[i] = empty_fuel()
+    }
+}

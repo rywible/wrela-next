@@ -1,0 +1,444 @@
+// Core simulation state for `SCENE 22` playable 3D arena and spellcraft prototype.
+// Holds player/rival kinematics, fixed 8-way CCG-filtered wheel state, lexicon, active spells,
+// persistent ArenaFuel, rally packet, replay buffer, and host UI bridge handles.
+
+use spell::cost::{BODY_COHERENCE_CAP_J, BODY_FLUX_CAP_W, FailureCue, StaticCost, estimate_cost}
+use spell::grammar::{LIVE_WHEEL_MAX_DEPTH, Token, can_follow, state_init, state_top, step_parser, tok}
+use spell::ir::{FieldBusIR, lower_to_ir}
+use spell::mod::{CompiledPage, format_sentence}
+use spell::morph::{
+    AFFIX_AL, AFFIX_IR, AFFIX_NONE, AFFIX_UN, Cat, ROOT_BACK, ROOT_BELOW, ROOT_BOLT, ROOT_BRAZIER,
+    ROOT_FAN, ROOT_FIRE, ROOT_FLOOR, ROOT_FROM, ROOT_GLASS, ROOT_HOLD, ROOT_ICE, ROOT_INTO,
+    ROOT_LIGHTNING, ROOT_RING, ROOT_SAND, ROOT_SPLIT, ROOT_STREAM, ROOT_THAT, ROOT_THROUGH,
+    ROOT_WALL, ROOT_WATER, ROOT_WIDE, ROOT_WIND, TriggerKind, WordId, cat_code, word_cat, word_id,
+}
+use spell::seed::{SeededLexicon, default_lexicon, display_word}
+use std::cmp::Eq
+use std::collections::Vec
+use std::input::Input
+use std::io::Pending
+
+/// Courtyard duel ring physical bounds (`game/world/arena.wrela` upper dais radius is 6.2 m).
+pub const DUEL_RING_RADIUS: f32 = 5.20
+/// Minimum center-to-center distance between living casters (`mask_outside_ward` body clearance).
+pub const PERSONAL_WARD_RADIUS: f32 = 1.05
+pub const MIN_CASTER_SEPARATION: f32 = 2.10
+pub const MOVE_SPEED_MPS: f32 = 4.60
+
+/// Play style inside the shared coastal courtyard (`Tab` toggles).
+pub enum PlayStyle: Copy + Eq {
+    Duel,
+    NonCombat,
+}
+
+/// Active wheel state.
+pub enum WheelKind: Copy + Eq {
+    Closed,
+    Attack,
+    Answer,
+    TemplateBlank,
+}
+
+/// One fixed spoke on the 8-way wheel (directions never move; illegal spokes dim via `legal`).
+pub struct WheelSpoke: Copy + Eq {
+    pub word: WordId,
+    pub is_page: bool,
+    pub page_index: u8,
+    pub legal: bool,
+}
+
+/// Live 8-way wheel automaton backed directly by `spell::grammar::can_follow` (`< 1 us`).
+pub struct WheelState: Copy + Eq {
+    pub kind: WheelKind,
+    pub parser_state: u32,
+    pub selected: u32,
+    pub token_count: u32,
+    pub tokens: [Token; 8],
+    pub spokes: [WheelSpoke; 8],
+    pub legal_mask: u8,
+    pub anchor: vec2,
+    pub flick_armed: bool,
+    pub pending_template_page: u8, // 255 = none
+    pub open_time: f32,
+}
+
+pub fn empty_token() -> Token {
+    tok(word_id(ROOT_LIGHTNING, AFFIX_NONE), TriggerKind::Strike, 0)
+}
+
+pub fn empty_spoke() -> WheelSpoke {
+    WheelSpoke {
+        word: word_id(ROOT_LIGHTNING, AFFIX_NONE),
+        is_page: false,
+        page_index: 255,
+        legal: false,
+    }
+}
+
+/// Fixed 8-slot Attack Root ring (muscle memory slots never shift).
+pub fn attack_root_words() -> [WordId; 8] {
+    [
+        word_id(ROOT_LIGHTNING),            // 0 (N)
+        word_id(ROOT_FIRE),                 // 1 (NE)
+        word_id(ROOT_SAND),                 // 2 (E)
+        word_id(ROOT_WATER),                // 3 (SE)
+        word_id(ROOT_WIND),                 // 4 (S)
+        word_id(ROOT_FIRE, AFFIX_UN),       // 5 (SW) un-fire (heat-sink)
+        word_id(ROOT_FROM),                 // 6 (W) harvest ArenaFuel
+        word_id(ROOT_GLASS, AFFIX_AL),      // 7 (NW) glass-al (shatter)
+    ]
+}
+
+/// Attack Follow-on ring (Forms + Cadences + Fuel; keeping material/fuel directions consistent).
+pub fn attack_follow_words(after_source: bool) -> [WordId; 8] {
+    if after_source {
+        return [
+            word_id(ROOT_THAT),             // 0 (N) nearest ArenaFuel
+            word_id(ROOT_BRAZIER),          // 1 (NE) nearest temple brazier
+            word_id(ROOT_SAND),             // 2 (E) same direction as root!
+            word_id(ROOT_WATER),            // 3 (SE) same direction as root!
+            word_id(ROOT_FLOOR),            // 4 (S) scorched floor / crater
+            word_id(ROOT_BELOW),            // 5 (SW) beneath target
+            word_id(ROOT_GLASS),            // 6 (W) hanging glass branch
+            word_id(ROOT_HOLD),             // 7 (NW) hold tension
+        ]
+    }
+    [
+        word_id(ROOT_BOLT),                 // 0 (N)
+        word_id(ROOT_FAN),                  // 1 (NE)
+        word_id(ROOT_WALL),                 // 2 (E)
+        word_id(ROOT_RING),                 // 3 (SE)
+        word_id(ROOT_STREAM),               // 4 (S)
+        word_id(ROOT_HOLD),                 // 5 (SW)
+        word_id(ROOT_SPLIT),                // 6 (W)
+        word_id(ROOT_WIDE),                 // 7 (NW)
+    ]
+}
+
+/// Fixed 8-spoke Answer root ring (`RMB`, never changes based on opponent cast).
+pub fn answer_root_spokes() -> [WheelSpoke; 8] {
+    [
+        WheelSpoke { word: word_id(ROOT_THROUGH), is_page: false, page_index: 255, legal: true },           // 0 (N): Tier 3 Transmute
+        WheelSpoke { word: word_id(ROOT_BACK), is_page: false, page_index: 255, legal: true },              // 1 (NE): Tier 2 Volley
+        WheelSpoke { word: word_id(ROOT_SAND), is_page: false, page_index: 255, legal: true },              // 2 (E): Tier 1 Safe Block (Sand)
+        WheelSpoke { word: word_id(ROOT_WATER), is_page: false, page_index: 255, legal: true },             // 3 (SE): Tier 1 Safe Block (Water)
+        WheelSpoke { word: word_id(ROOT_INTO), is_page: false, page_index: 255, legal: true },              // 4 (S): Tier 4 Bank
+        WheelSpoke { word: word_id(ROOT_SAND, AFFIX_IR), is_page: false, page_index: 255, legal: true },    // 5 (SW): 1-flick sand-ir
+        WheelSpoke { word: word_id(ROOT_FIRE, AFFIX_UN), is_page: false, page_index: 255, legal: true },    // 6 (W): un-fire quench/freeze
+        WheelSpoke { word: word_id(ROOT_INTO), is_page: true, page_index: 1, legal: true },                 // 7 (NW): Page II Quench Trap!
+    ]
+}
+
+/// Answer follow-on ring (preserves Sand=2, Water=3, Floor=4 muscle memory).
+pub fn answer_follow_words() -> [WordId; 8] {
+    [
+        word_id(ROOT_WALL),                 // 0 (N) into · wall
+        word_id(ROOT_WIDE),                 // 1 (NE) back · wide
+        word_id(ROOT_SAND),                 // 2 (E) through · sand
+        word_id(ROOT_WATER),                // 3 (SE) through · water
+        word_id(ROOT_FLOOR),                // 4 (S) into · floor
+        word_id(ROOT_SPLIT),                // 5 (SW) back · split
+        word_id(ROOT_HOLD),                 // 6 (W) back · hold
+        word_id(ROOT_THAT),                 // 7 (NW) into · that
+    ]
+}
+
+/// Live 1-flick blank filler ring for `Spell / Fuel` or `Spell / Matter` Template Pages.
+pub fn template_blank_words(blank_kind: u8) -> [WordId; 8] {
+    if blank_kind == 2 {
+        return [
+            word_id(ROOT_SAND),
+            word_id(ROOT_WATER),
+            word_id(ROOT_GLASS),
+            word_id(ROOT_ICE),
+            word_id(ROOT_SAND),
+            word_id(ROOT_WATER),
+            word_id(ROOT_GLASS),
+            word_id(ROOT_ICE),
+        ]
+    }
+    [
+        word_id(ROOT_THAT),                 // 0 (N) nearest ArenaFuel
+        word_id(ROOT_BRAZIER),              // 1 (NE) temple brazier
+        word_id(ROOT_SAND),                 // 2 (E) courtyard sand
+        word_id(ROOT_WATER),                // 3 (SE) rain puddle
+        word_id(ROOT_FLOOR),                // 4 (S) scorched crater / floor
+        word_id(ROOT_BELOW),                // 5 (SW) beneath rival
+        word_id(ROOT_GLASS),                // 6 (W) hanging glass
+        word_id(ROOT_ICE),                  // 7 (NW) prism ice
+    ]
+}
+
+/// Recomputes `spokes` and `legal_mask` in O(1) using `spell::grammar::can_follow`.
+pub fn refresh_wheel_slots(w: mut WheelState, template_blank_kind: u8) {
+    var mask: u8 = 0
+    match w.kind {
+        WheelKind::Closed => {
+            let roots = attack_root_words()
+            for i in 0..8 {
+                w.spokes[i] = WheelSpoke { word: roots[i], is_page: false, page_index: 255, legal: true }
+            }
+            w.legal_mask = 255
+        },
+        WheelKind::Attack => {
+            let trig = TriggerKind::Strike
+            if w.token_count == 0 {
+                let roots = attack_root_words()
+                for i in 0..8 {
+                    let ok = can_follow(w.parser_state, word_cat(roots[i], trig))
+                    w.spokes[i] = WheelSpoke { word: roots[i], is_page: false, page_index: 255, legal: ok }
+                    if ok { mask = mask | u8(1 << i) }
+                }
+            } else {
+                let top = state_top(w.parser_state)
+                let after_src = top == cat_code(Cat::SourcePrefix) || top == cat_code(Cat::SpellOverFuel)
+                let words = attack_follow_words(after_src)
+                for i in 0..8 {
+                    let ok = can_follow(w.parser_state, word_cat(words[i], trig))
+                    w.spokes[i] = WheelSpoke { word: words[i], is_page: false, page_index: 255, legal: ok }
+                    if ok { mask = mask | u8(1 << i) }
+                }
+            }
+            w.legal_mask = mask
+        },
+        WheelKind::Answer => {
+            let trig = TriggerKind::Answer
+            if w.token_count == 0 {
+                let base = answer_root_spokes()
+                for i in 0..8 {
+                    var spoke = base[i]
+                    let ok = if spoke.is_page {
+                        can_follow(w.parser_state, Cat::SpellUnderSpell)
+                    } else {
+                        can_follow(w.parser_state, word_cat(spoke.word, trig))
+                    }
+                    spoke.legal = ok
+                    w.spokes[i] = spoke
+                    if ok { mask = mask | u8(1 << i) }
+                }
+            } else {
+                let words = answer_follow_words()
+                for i in 0..8 {
+                    let ok = can_follow(w.parser_state, word_cat(words[i], trig))
+                    w.spokes[i] = WheelSpoke { word: words[i], is_page: false, page_index: 255, legal: ok }
+                    if ok { mask = mask | u8(1 << i) }
+                }
+            }
+            w.legal_mask = mask
+        },
+        WheelKind::TemplateBlank => {
+            let words = template_blank_words(template_blank_kind)
+            for i in 0..8 {
+                w.spokes[i] = WheelSpoke { word: words[i], is_page: false, page_index: 255, legal: true }
+                mask = mask | u8(1 << i)
+            }
+            w.legal_mask = mask
+        },
+    }
+}
+
+pub fn wheel_init() -> WheelState {
+    var w = WheelState {
+        kind: WheelKind::Closed,
+        parser_state: state_init(TriggerKind::Strike),
+        selected: 0,
+        token_count: 0,
+        tokens: [empty_token(); 8],
+        spokes: [empty_spoke(); 8],
+        legal_mask: 255,
+        anchor: vec2(0.0),
+        flick_armed: true,
+        pending_template_page: 255,
+        open_time: 0.0,
+    }
+    refresh_wheel_slots(mut w, 1)
+    w
+}
+
+/// Opens the Attack (`LMB`), Answer (`RMB`), or Template Blank wheel cleanly.
+pub fn wheel_open(w: mut WheelState, kind: WheelKind, anchor: vec2, time: f32, template_page: u8, blank_kind: u8) {
+    w.kind = kind
+    w.token_count = 0
+    w.selected = 0
+    w.anchor = anchor
+    w.flick_armed = true
+    w.open_time = time
+    w.pending_template_page = template_page
+    let trig = match kind {
+        WheelKind::Answer => TriggerKind::Answer,
+        _ => TriggerKind::Strike,
+    }
+    w.parser_state = state_init(trig)
+    refresh_wheel_slots(mut w, blank_kind)
+}
+
+/// Pushes a legal wheel slot `slot_idx` (`0..8`) into the live CCG automaton.
+/// Returns `true` if accepted; also outputs `selected_page_slot` if a specialist parry page was picked.
+pub fn wheel_pick_slot(w: mut WheelState, slot_idx: u32, now_ms: u16, blank_kind: u8) -> (bool, u8) {
+    if slot_idx >= 8 || w.kind == WheelKind::Closed {
+        return (false, 255)
+    }
+    let spoke = w.spokes[slot_idx]
+    if !spoke.legal {
+        return (false, 255)
+    }
+    if spoke.is_page {
+        w.selected = slot_idx
+        return (true, spoke.page_index)
+    }
+    if w.kind == WheelKind::TemplateBlank {
+        w.tokens[0] = tok(spoke.word, TriggerKind::Strike, now_ms)
+        w.token_count = 1
+        w.selected = slot_idx
+        return (true, w.pending_template_page)
+    }
+    if w.token_count >= LIVE_WHEEL_MAX_DEPTH {
+        return (false, 255)
+    }
+    let trig = match w.kind {
+        WheelKind::Answer => TriggerKind::Answer,
+        _ => TriggerKind::Strike,
+    }
+    let cat = word_cat(spoke.word, trig)
+    let Some((next_state, _steps, _amb)) = step_parser(w.parser_state, cat, LIVE_WHEEL_MAX_DEPTH) else {
+        return (false, 255)
+    }
+    w.tokens[w.token_count] = tok(spoke.word, trig, now_ms)
+    w.token_count += 1
+    w.parser_state = next_state
+    w.selected = slot_idx
+    refresh_wheel_slots(mut w, blank_kind)
+    (true, 255)
+}
+
+/// Committed command emitted by input handling for the arena simulation to execute.
+pub enum ArenaAction: Copy + Eq {
+    None,
+    CommitSpell { trigger: TriggerKind, count: u32, tokens: [Token; 8] },
+    InvokePage { page_idx: u8, has_fill: bool, fill_word: WordId },
+    ToggleMode,
+    ToggleWorkbench,
+    FirePracticeEmitter,
+    ResetArena,
+    ToggleReplay,
+    ToggleLanguageMode,
+    CycleAiProfile,
+}
+
+/// Top-level persistent state for `SCENE 22` (`game/scenes/main.wrela` owns one instance).
+pub struct ArenaState {
+    pub style: PlayStyle,
+    pub time: f32,
+    pub frames: u32,
+    pub player_pos: vec3,
+    pub player_vel: vec3,
+    pub player_yaw: f32,
+    pub player_pitch: f32,
+    pub player_flux: f32,
+    pub player_coherence: f32,
+    pub player_guard: f32,
+    pub player_banked_flux: f32,
+    pub player_counter_window: f32,
+    pub rival_pos: vec3,
+    pub rival_vel: vec3,
+    pub rival_yaw: f32,
+    pub rival_guard: f32,
+    pub ai_profile: u8, // 0=Calm Partner, 1=Rhythm Sparrer, 2=Trickster Duelist
+    pub aim_world: vec3,
+    pub lexicon: SeededLexicon,
+    pub wheel: WheelState,
+    pub last_sentence_len: u32,
+    pub last_sentence: [Token; 8],
+    pub last_ir: FieldBusIR,
+    pub last_cost: StaticCost,
+    pub last_cue: FailureCue,
+    pub status_banner: String,
+    pub incoming_banner: String,
+    pub answer_hint: String,
+    pub urgent_telegraph: bool,
+    pub workbench_open: bool,
+    pub replay_active: bool,
+    pub replay_freeze: bool,
+    pub ward_wave_age: f32,
+    pub input_state: Input,
+    pub prev_lmb: bool,
+    pub prev_rmb: bool,
+    pub prev_pointer: vec2,
+    pub ui_sync: Vec<Pending<u8>>,
+    pub ui_last_sync_frame: u32,
+}
+
+pub fn arena_state_init() -> ArenaState {
+    let lex = default_lexicon()
+    let init_tok = [tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0)]
+    let ir = lower_to_ir(init_tok, lex, false)
+    let cost = estimate_cost(ir, lex, false, 0)
+    ArenaState {
+        style: PlayStyle::Duel,
+        time: 0.0,
+        frames: 0,
+        player_pos: vec3(-2.75, 0.0, 0.20),
+        player_vel: vec3(0.0),
+        player_yaw: 1.5707963,
+        player_pitch: -0.06,
+        player_flux: BODY_FLUX_CAP_W,
+        player_coherence: BODY_COHERENCE_CAP_J,
+        player_guard: 100.0,
+        player_banked_flux: 0.0,
+        player_counter_window: 0.0,
+        rival_pos: vec3(3.35, 0.0, 0.05),
+        rival_vel: vec3(0.0),
+        rival_yaw: -1.5707963,
+        rival_guard: 100.0,
+        ai_profile: 0,
+        aim_world: vec3(3.35, 1.35, 0.05),
+        lexicon: lex,
+        wheel: wheel_init(),
+        last_sentence_len: 0,
+        last_sentence: [empty_token(); 8],
+        last_ir: ir,
+        last_cost: cost,
+        last_cue: FailureCue::None,
+        status_banner: String::from("DUEL MODE · Hold LMB to Cast, RMB to Answer, Tab for Spellcraft"),
+        incoming_banner: String::from("COURTYARD READY"),
+        answer_hint: String::from("HOLD RMB TO ANSWER · Q/E/R GRIMOIRE PAGES"),
+        urgent_telegraph: false,
+        workbench_open: false,
+        replay_active: false,
+        replay_freeze: false,
+        ward_wave_age: 10.0,
+        input_state: Input::new(),
+        prev_lmb: false,
+        prev_rmb: false,
+        prev_pointer: vec2(-1.0),
+        ui_sync: Vec::new(),
+        ui_last_sync_frame: 0,
+    }
+}
+
+/// Formats the current active wheel prefix (or last committed sentence) for the HUD pill.
+pub fn active_sentence_text(s: ArenaState) -> String {
+    if s.wheel.kind != WheelKind::Closed && s.wheel.token_count > 0 {
+        var toks: Vec<Token> = Vec::with_capacity(s.wheel.token_count)
+        for i in 0..s.wheel.token_count {
+            toks.push(s.wheel.tokens[i])
+        }
+        return format_sentence(toks, s.lexicon)
+    }
+    if s.last_sentence_len > 0 {
+        var toks: Vec<Token> = Vec::with_capacity(s.last_sentence_len)
+        for i in 0..s.last_sentence_len {
+            toks.push(s.last_sentence[i])
+        }
+        return format_sentence(toks, s.lexicon)
+    }
+    String::from("…")
+}
+
+/// Display label for one wheel spoke using current Fluent/Mystery mode.
+pub fn wheel_slot_label(spoke: WheelSpoke, lex: SeededLexicon) -> String {
+    if spoke.is_page && spoke.page_index == 1 {
+        return String::from("Quench Trap")
+    }
+    display_word(lex, spoke.word)
+}

@@ -1,0 +1,1107 @@
+// Top-level `SCENE 22` playable 3D arena & spellcraft prototype coordinator (`game/arena_proto/mod.wrela`).
+// Wires all 6 phases together:
+//   - Phase 1: `game/spell/` constrained CCG grammar, morphology, FieldBusIR, FailureCue, SeededLexicon
+//   - Phase 2: walkable courtyard, lock-on/free cameras, live WASM<->WebUI bridge (`app/arena/sync`)
+//   - Phase 3: 4-layer emergent spell renderer (`fields.wrela`), conserving `reactions.wrela`,
+//              bounded `ArenaTerrain` (`WorldEdits`), 3D `glyphs.wrela`, pure 1D `audio.wrela`
+//   - Phase 4: `rally.wrela` (4-tier parry + impact hang beat), 3 `ai.wrela` profiles, `replay.wrela`
+//   - Phase 5: 4 premade twist `pages.wrela` with chordal glyphs & 1-blank live flick binding
+//   - Phase 6: `sandbox.wrela` Non-Combat Mode, Practice Emitter (`F`), Sentence Composer & Forge.
+
+use ai::{AI_CALM_PARTNER, AI_RHYTHM_SPARRER, AI_TRICKSTER_DUELIST, RivalBrain, rival_brain_init, step_rival_ai}
+use audio::{
+    ArenaSoundEvent, SOUND_ARC_CRACK, SOUND_BUILDUP, SOUND_GLASS_RING, SOUND_HOLD, SOUND_SHATTER,
+    SOUND_STEAM, SOUND_WARD_RIPPLE, start_arena_audio,
+}
+use engine::march::sight::Sight
+use engine::matter::edits::edited
+use engine::matter::height::height_field
+use engine::matter::swarm::NoSwarm
+use engine::matter::world::{all, one}
+use fields::{
+    ActiveSpellPool, ArenaClashCloud, ArenaMistPlume, ArenaWardRing, MAX_ACTIVE_SPELLS,
+    SpellAirLens, SpellBody, active_spell_pool_init, arena_clash_cloud, arena_mist_plume,
+    arena_ward_ring, spawn_active_spell, spell_air_lens_at, spell_air_lens_inactive,
+    spell_body_from_entry, spell_body_from_fuel, spell_body_inactive,
+}
+use glyphs::{SpellGlyph, spell_glyph_from_spec, spell_glyph_inactive}
+use input::{arena_camera, step_arena_input}
+use kit::materials::WATER
+use kit::motion::humanoid::{Rig, palette}
+use kit::motion::playback::Move
+use kit::sky::atmosphere::atmosphere
+use look::look::cinema
+use pages::{GrimoireBook, bind_page_hotkey, grimoire_book_init, resolve_page_cast, save_custom_page}
+use rally::{
+    ContactResolution, ParryTier, RallyPacket, rally_launch, rally_packet_idle, rally_prime_answer,
+    step_rally_packet,
+}
+use reactions::{
+    ArenaFuelRegistry, FuelKind, MAX_ARENA_FUEL, arena_fuel_init, evaluate_reaction,
+    harvest_arena_fuel, mask_outside_ward, reset_arena_fuel, spawn_arena_fuel, step_arena_fuel,
+}
+use replay::{ReplayBuffer, replay_buffer_init, replay_record_frame, replay_step, replay_toggle}
+use sandbox::{
+    PracticeEmitter, UiBridgeCmd, conjure_training_pillar, decode_ui_command,
+    evaluate_root_affix_forge, evaluate_workbench_sentence, fire_practice_emitter,
+    practice_emitter_init,
+}
+use spell::cost::{
+    BODY_COHERENCE_CAP_J, BODY_FLUX_CAP_W, FailureCue, cue_message, diagnose_cast, estimate_cost,
+}
+use spell::grammar::{Token, parse_tokens, tok}
+use spell::ir::{
+    ENERGY_FIRE, ENERGY_HEATSINK, ENERGY_LIGHTNING, ENERGY_WIND, FLAG_BEHIND, FLAG_HOLD,
+    FLAG_QUENCH_TRAP, FLAG_RELEASE, FLAG_SPLIT, FLAG_VITRIFY_AMBUSH, FORM_BOLT, FORM_RING,
+    FORM_WALL, FieldBusIR, MATTER_GLASS, MATTER_ICE, MATTER_NONE, MATTER_SAND, MATTER_STEAM,
+    MATTER_WATER, SOURCE_BRAZIER, SOURCE_FLOOR, SOURCE_THAT, lower_to_ir,
+}
+use spell::mod::format_sentence
+use spell::morph::{
+    AFFIX_AL, AFFIX_NONE, AFFIX_UN, Cat, ROOT_BOLT, ROOT_FIRE, ROOT_HOLD, ROOT_LIGHTNING,
+    ROOT_SAND, ROOT_STREAM, ROOT_THAT, ROOT_THROUGH, ROOT_WALL, ROOT_WATER, TriggerKind, WordId,
+    cat_label, word_id,
+}
+use spell::seed::{glyph_spec, seeded_lexicon}
+use state::{
+    ArenaAction, ArenaState, PlayStyle, WheelKind, active_sentence_text, arena_state_init,
+    wheel_open, wheel_pick_slot, wheel_slot_label,
+}
+use std::audio::RingWriter
+use std::collections::Vec
+use std::host::custom
+use std::input::{Event, events}
+use std::quat::Quat
+use std::transform::translate
+use terrain::{
+    ArenaTerrain, TerrainForm, active_terrain_count, arena_terrain_init, commit_terrain_edit,
+    reset_arena_terrain, shatter_nearest_rigid_wall, step_arena_terrain, vitrify_nearest_wall,
+}
+use world::arena::{
+    arena_brazier_stands, arena_courtyard, arena_flames, arena_pillars, arena_sea, ward_halo,
+}
+use world::creature::creature_body
+use world::skeleton::on_rig
+
+const SEA_SLOPE: f32 = 0.15
+const EXPOSURE: f32 = 1.2
+/// Compile-time switch for progressive path-traced thin-lens DoF contact refinement (`paced.wrela`).
+/// Kept false under `--webgpu-core-only` (32-byte color attachment limit); slow-motion contact
+/// scrubbing (`V`) works in all modes.
+pub const REPLAY_REFINE: bool = false
+
+/// Complete owned runtime for `SCENE 22` (allocated ONLY when `SCENE == 22`).
+pub struct ArenaProto {
+    pub state: ArenaState,
+    pub terrain: ArenaTerrain,
+    pub fuels: ArenaFuelRegistry,
+    pub spells: ActiveSpellPool,
+    pub rally: RallyPacket,
+    pub brain: RivalBrain,
+    pub replay_buf: ReplayBuffer,
+    pub grimoire: GrimoireBook,
+    pub emitter: PracticeEmitter,
+    pub swarm_origin: vec3,
+    pub swarm_dir: vec3,
+    pub swarm_intensity: f32,
+    pub swarm_temp_k: f32,
+    pub swarm_kind: f32,
+    pub swarm_epoch: u32,
+    pub grin_pos: vec3,
+    pub grin_radius: f32,
+    pub grin_age: f32,
+    pub showcase_seeded: bool,
+    pub audio_out: Vec<RingWriter<ArenaSoundEvent>>,
+    pub audio_booted: bool,
+    pub queued_sound: ArenaSoundEvent,
+    pub host_ui_absent: bool,
+}
+
+pub fn arena_proto_init() -> ArenaProto {
+    let st = arena_state_init()
+    let blank_ir = st.last_ir
+    let grimoire = grimoire_book_init(st.lexicon)
+    ArenaProto {
+        state: st,
+        terrain: arena_terrain_init(),
+        fuels: arena_fuel_init(),
+        spells: active_spell_pool_init(blank_ir),
+        rally: rally_packet_idle(blank_ir),
+        brain: rival_brain_init(AI_CALM_PARTNER),
+        replay_buf: replay_buffer_init(),
+        grimoire,
+        emitter: practice_emitter_init(),
+        swarm_origin: vec3(0.2, 1.35, 0.0),
+        swarm_dir: vec3(-1.0, 0.25, 0.35),
+        swarm_intensity: 0.0,
+        swarm_temp_k: 2001.0,
+        swarm_kind: 0.0,
+        swarm_epoch: 1,
+        grin_pos: vec3(0.0, -50.0, 0.0),
+        grin_radius: 0.0,
+        grin_age: 10.0,
+        showcase_seeded: false,
+        audio_out: Vec::new(),
+        audio_booted: false,
+        queued_sound: ArenaSoundEvent { kind: 0, freq_hz: 220.0, gain: 0.0, duration_s: 0.0, pan: 0.0 },
+        host_ui_absent: false,
+    }
+}
+
+fn trigger_sound(p: mut ArenaProto, kind: u32, freq_hz: f32, gain: f32, duration_s: f32, pan: f32) {
+    p.queued_sound = ArenaSoundEvent { kind, freq_hz, gain, duration_s, pan }
+}
+
+fn push_bytes(out: mut Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+fn push_json_str(out: mut Vec<u8>, s: str) {
+    out.push(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push(92)
+            out.push(34)
+        } else if b == 92 {
+            out.push(92)
+            out.push(92)
+        } else if b == 10 {
+            out.push(92)
+            out.push(110)
+        } else if b >= 32 {
+            out.push(b)
+        }
+    }
+    out.push(34)
+}
+
+/// Serializes full live WASM simulation snapshot (wheel, CCG legality, gauges, rally, grimoire
+/// pages, FailureCue, terrain edits count) for `web/ui/{overlay,wheel,grimoire}.js`.
+pub fn build_ui_snapshot_bytes(p: ArenaProto) -> Vec<u8> {
+    borrow s = p.state
+    let mode_str = if s.style == PlayStyle::Duel { "duel" } else { "noncombat" }
+    let wmode_str = match s.wheel.kind {
+        WheelKind::Closed => "closed",
+        WheelKind::Attack => "attack",
+        WheelKind::Answer => "answer",
+        WheelKind::TemplateBlank => "template",
+    }
+    let ai_str = if p.brain.profile == AI_CALM_PARTNER {
+        "Calm Partner"
+    } else if p.brain.profile == AI_RHYTHM_SPARRER {
+        "Rhythm Sparrer"
+    } else {
+        "Trickster Duelist"
+    }
+    var out: Vec<u8> = Vec::with_capacity(1024)
+    push_bytes(mut out, "{\"mode\":")
+    push_json_str(mut out, mode_str)
+    push_bytes(mut out, ",\"wheelMode\":")
+    push_json_str(mut out, wmode_str)
+    push_bytes(mut out, f",\"selected\":{s.wheel.selected},\"depth\":{s.wheel.token_count}".as_str())
+    push_bytes(mut out, f",\"rallyDepth\":{p.rally.rally_depth},\"edits\":{active_terrain_count(p.terrain)}".as_str())
+    push_bytes(mut out, if s.lexicon.fluent { ",\"fluent\":true" } else { ",\"fluent\":false" })
+    push_bytes(mut out, if s.workbench_open { ",\"workbench\":true" } else { ",\"workbench\":false" })
+    push_bytes(mut out, if p.replay_buf.active { ",\"replay\":true" } else { ",\"replay\":false" })
+    push_bytes(mut out, ",\"ai\":")
+    push_json_str(mut out, ai_str)
+    push_bytes(mut out, f",\"aiProfile\":{p.brain.profile}".as_str())
+    push_bytes(mut out, ",\"sentence\":")
+    push_json_str(mut out, active_sentence_text(s).as_str())
+    push_bytes(mut out, ",\"cat\":")
+    push_json_str(mut out, cat_label(s.last_ir.cat))
+    let fl = u32(clamp(s.player_flux, 0.0, BODY_FLUX_CAP_W))
+    let co = u32(clamp(s.player_coherence, 0.0, BODY_COHERENCE_CAP_J))
+    let gd = u32(clamp(s.player_guard, 0.0, 100.0))
+    let rg = u32(clamp(s.rival_guard, 0.0, 100.0))
+    let bk = u32(clamp(s.player_banked_flux, 0.0, 100.0))
+    push_bytes(mut out, f",\"flux\":{fl},\"coherence\":{co},\"guard\":{gd},\"rivalGuard\":{rg},\"banked\":{bk}".as_str())
+    push_bytes(mut out, ",\"incoming\":")
+    push_json_str(mut out, s.incoming_banner.as_str())
+    push_bytes(mut out, ",\"answer\":")
+    push_json_str(mut out, s.answer_hint.as_str())
+    push_bytes(mut out, if s.urgent_telegraph { ",\"urgent\":true" } else { ",\"urgent\":false" })
+    push_bytes(mut out, ",\"cue\":")
+    push_json_str(mut out, cue_message(s.last_cue).as_str())
+    push_bytes(mut out, ",\"slots\":[")
+    for i in 0..8 {
+        if i > 0 { out.push(44) }
+        let slot = s.wheel.spokes[i]
+        push_bytes(mut out, "{\"label\":")
+        push_json_str(mut out, wheel_slot_label(slot, s.lexicon).as_str())
+        push_bytes(mut out, if slot.legal { ",\"legal\":true" } else { ",\"legal\":false" })
+        push_bytes(mut out, if slot.is_page { ",\"page\":true}" } else { ",\"page\":false}" })
+    }
+    push_bytes(mut out, "],\"pages\":[")
+    for i in 0..8 {
+        if i > 0 { out.push(44) }
+        borrow pg = p.grimoire.pages[i]
+        push_bytes(mut out, "{\"title\":")
+        push_json_str(mut out, pg.title.as_str())
+        push_bytes(mut out, ",\"cat\":")
+        push_json_str(mut out, cat_label(pg.cat))
+        push_bytes(mut out, ",\"sentence\":")
+        push_json_str(mut out, format_sentence(pg.tokens, s.lexicon).as_str())
+        let fl_c = u32(pg.cost.flux_w)
+        let co_c = u32(pg.cost.coherence_j)
+        push_bytes(mut out, f",\"flux\":{fl_c},\"coh\":{co_c},\"ms\":{pg.cost.manifest_ms},\"blank\":{pg.blank_kind}}}".as_str())
+    }
+    push_bytes(mut out, "]}")
+    out
+}
+
+/// Executes a lowered offensive spell (`owner`: 0 = player, 1 = rival, 2 = practice emitter),
+/// harvesting `ArenaFuel` if referenced, committing terrain forms (`wall`), and launching into
+/// both `ActiveSpellPool` (visual) and `RallyPacket` (duel contact).
+pub fn launch_spell_ir(p: mut ArenaProto, owner: u8, ir: FieldBusIR, label: str) {
+    let caster_pos = if owner == 0 { p.state.player_pos } else if owner == 1 { p.state.rival_pos } else { p.emitter.pos }
+    let target_pos = if owner == 0 {
+        if p.state.style == PlayStyle::Duel { p.state.rival_pos + vec3(0.0, 1.35, 0.0) } else { p.state.aim_world }
+    } else {
+        p.state.player_pos + vec3(0.0, 1.35, 0.0)
+    }
+
+    var origin = caster_pos + vec3(0.0, 1.42, 0.0)
+    var effective_ir = ir
+    var from_fuel = false
+
+    // Harvest ArenaFuel when sentence draws `from · that`, `from · brazier`, or `from · floor`.
+    if ir.source_kind == SOURCE_THAT || ir.source_kind == SOURCE_BRAZIER || ir.source_kind == SOURCE_FLOOR {
+        let h = harvest_arena_fuel(mut p.fuels, caster_pos, ir.source_kind, owner != 2)
+        if h.found {
+            origin = h.pos
+            from_fuel = true
+            effective_ir.temp_k = max(effective_ir.temp_k, h.temp_k)
+            effective_ir.charge = max(effective_ir.charge, h.charge)
+        }
+    }
+
+    let cost = estimate_cost(effective_ir, p.state.lexicon, from_fuel, p.rally.rally_depth)
+    if owner == 0 {
+        // Banked flux from Tier 4 parries pays cast flux first!
+        let avail_flux = p.state.player_flux + p.state.player_banked_flux
+        // Detect target matter near aim point (for honest Non-Combat Mode puddle/sand diagnostics).
+        var target_mat: u8 = MATTER_NONE
+        if p.state.style == PlayStyle::NonCombat {
+            for i in 0..MAX_ARENA_FUEL {
+                let f = p.fuels.items[i]
+                if f.kind != FuelKind::Empty && length(f.pos.xz - target_pos.xz) < f.radius + 1.1 {
+                    target_mat = reactions::fuel_matter_kind(f.kind)
+                    break
+                }
+            }
+        }
+        let cue = diagnose_cast(effective_ir, cost, p.state.lexicon, avail_flux, p.state.player_coherence, 0.0, target_mat)
+        p.state.last_cue = cue
+        p.state.last_ir = effective_ir
+        p.state.last_cost = cost
+        let spend_bank = min(p.state.player_banked_flux, cost.flux_w * 0.45)
+        p.state.player_banked_flux -= spend_bank
+        p.state.player_flux = max(p.state.player_flux - max(cost.flux_w * 0.45 - spend_bank, 0.0), 0.0)
+        p.state.player_coherence = max(p.state.player_coherence - cost.coherence_j * 0.30, 0.0)
+
+        // Non-Combat Mode direct environmental reaction (puddles, sand pillar, braziers)!
+        if p.state.style == PlayStyle::NonCombat && target_mat != MATTER_NONE {
+            let rx = evaluate_reaction(effective_ir.energy_kind, target_mat, cost.flux_w, effective_ir.temp_k, effective_ir.charge, p.state.lexicon)
+            if rx.ice_formed {
+                let _ = commit_terrain_edit(mut p.terrain, TerrainForm::PrismIceWall, target_pos, vec3(0.0, 1.0, 0.0), 0.38, 1.45, 262.0, p.state.player_pos, p.state.rival_pos)
+                let _ = spawn_arena_fuel(mut p.fuels, FuelKind::PrismIce, target_pos, 0.68, 55.0, 262.0, 0.0, 26.0)
+                p.swarm_origin = target_pos
+                p.swarm_intensity = 0.9
+                p.swarm_kind = 1.0
+                p.swarm_epoch += 1
+                trigger_sound(mut p, SOUND_GLASS_RING, p.state.lexicon.consts.glass_resonance_hz * 1.35, 0.7, 1.1, 0.0)
+            } else if rx.steam_formed {
+                let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, target_pos, 1.65, 55.0, 430.0, 0.0, 14.0)
+                p.grin_pos = target_pos
+                p.grin_radius = 0.25
+                p.grin_age = 0.0
+                trigger_sound(mut p, SOUND_STEAM, 180.0, 0.75, 1.0, 0.0)
+            } else if rx.glass_formed {
+                let _ = vitrify_nearest_wall(mut p.terrain, target_pos)
+                let _ = spawn_arena_fuel(mut p.fuels, FuelKind::HangingGlass, target_pos + vec3(0.0, 1.2, 0.0), 0.62, 65.0, 2001.0, 0.3, 18.0)
+                trigger_sound(mut p, SOUND_GLASS_RING, p.state.lexicon.consts.glass_resonance_hz, 0.75, 1.3, 0.0)
+            } else if rx.shattered {
+                if let Some(sh_pos) = shatter_nearest_rigid_wall(mut p.terrain, target_pos) {
+                    p.swarm_origin = sh_pos + vec3(0.0, 1.0, 0.0)
+                    p.swarm_intensity = 1.0
+                    p.swarm_temp_k = 1950.0
+                    p.swarm_kind = 0.0
+                    p.swarm_epoch += 1
+                    trigger_sound(mut p, SOUND_SHATTER, p.state.lexicon.consts.glass_resonance_hz, 0.85, 0.9, 0.0)
+                }
+            }
+        }
+    }
+
+    // Defensive Sand Wall (`sand · wall` or Page III Slump Ambush) commits real bounded `WorldEdits`!
+    if effective_ir.form_kind == FORM_WALL && effective_ir.matter_kind == MATTER_SAND {
+        let dir = normalize(vec3(target_pos.x - caster_pos.x, 0.0, target_pos.z - caster_pos.z))
+        let wall_pos = caster_pos + dir * 1.65
+        let _ = commit_terrain_edit(
+            mut p.terrain,
+            TerrainForm::SandWall,
+            wall_pos,
+            dir,
+            0.38,
+            1.65,
+            295.0,
+            p.state.player_pos,
+            p.state.rival_pos,
+        )
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SandMound, wall_pos, 0.65, 50.0, 295.0, 0.0, 24.0)
+    }
+
+    // Release shatter (`glass-al` / `-al`): shatters nearest hanging glass or vitrified wall toward target!
+    if (effective_ir.flags & FLAG_RELEASE) != 0 && (effective_ir.flags & FLAG_VITRIFY_AMBUSH) == 0 {
+        if let Some(sh_pos) = shatter_nearest_rigid_wall(mut p.terrain, origin) {
+            origin = sh_pos + vec3(0.0, 1.15, 0.0)
+            p.swarm_origin = origin
+            p.swarm_dir = normalize(target_pos - origin)
+            p.swarm_intensity = 1.0
+            p.swarm_temp_k = 1950.0
+            p.swarm_kind = 0.0
+            p.swarm_epoch += 1
+            trigger_sound(mut p, SOUND_SHATTER, p.state.lexicon.consts.glass_resonance_hz, 0.85, 0.85, 0.0)
+        }
+    }
+
+    let _ = spawn_active_spell(mut p.spells, owner, effective_ir, origin, target_pos, p.rally.rally_depth)
+    if (effective_ir.flags & FLAG_HOLD) != 0 {
+        trigger_sound(mut p, SOUND_HOLD, 290.0, 0.65, 1.35, if owner == 0 { -0.25 } else { 0.25 })
+    } else {
+        trigger_sound(mut p, SOUND_BUILDUP, 220.0, 0.55, 1.10, if owner == 0 { -0.25 } else { 0.25 })
+    }
+
+    // Launch into the live Duel RallyPacket when attacking the opponent (or Practice Emitter testing RMB!).
+    if p.state.style == PlayStyle::Duel || owner == 2 {
+        let pkt_owner: u8 = if owner == 0 { 0 } else { 1 }
+        let base_e = clamp(cost.flux_w + (if from_fuel { 18.0 } else { 0.0 }), 38.0, 88.0)
+        rally_launch(mut p.rally, pkt_owner, effective_ir, origin, target_pos, base_e, 0)
+        if pkt_owner == 1 {
+            p.state.incoming_banner = String::from(label)
+            p.state.answer_hint = String::from("HOLD RMB: 1-FLICK SAFE BLOCK · 2-FLICK VOLLEY / TRANSMUTE / BANK")
+            p.state.urgent_telegraph = true
+        } else {
+            p.state.incoming_banner = f"CAST: {label}"
+            p.state.urgent_telegraph = false
+        }
+    } else {
+        p.state.incoming_banner = f"SPELLCRAFT CAST: {label}"
+        p.state.urgent_telegraph = false
+    }
+}
+
+/// Applies an `ArenaAction` from keyboard/mouse input.
+pub fn apply_action(p: mut ArenaProto, action: ArenaAction) {
+    match action {
+        ArenaAction::None => {},
+        ArenaAction::ToggleMode => {
+            if p.state.style == PlayStyle::Duel {
+                p.state.style = PlayStyle::NonCombat
+                p.state.rival_pos = vec3(4.55, 0.0, -2.15)
+                p.rally.active = false
+                conjure_training_pillar(mut p.terrain, mut p.fuels, p.state.player_pos, p.state.rival_pos)
+                p.state.incoming_banner = String::from("NON-COMBAT SPELLCRAFT MODE")
+                p.state.answer_hint = String::from("F PRACTICE EMITTER · G WORKBENCH · TAB RETURN TO DUEL")
+                p.state.urgent_telegraph = false
+            } else {
+                p.state.style = PlayStyle::Duel
+                p.state.rival_pos = vec3(3.35, 0.0, 0.05)
+                p.state.incoming_banner = String::from("DUEL MODE ACTIVE")
+                p.state.answer_hint = String::from("HOLD LMB CAST · HOLD RMB ANSWER · Q/E/R PAGES")
+                p.state.urgent_telegraph = false
+            }
+        },
+        ArenaAction::ToggleWorkbench => {
+            p.state.workbench_open = !p.state.workbench_open
+        },
+        ArenaAction::ToggleLanguageMode => {
+            p.state.lexicon.fluent = !p.state.lexicon.fluent
+        },
+        ArenaAction::ResetArena => {
+            p.state.ward_wave_age = 0.0
+            p.state.player_guard = 100.0
+            p.state.rival_guard = 100.0
+            p.state.player_flux = BODY_FLUX_CAP_W
+            p.state.player_coherence = BODY_COHERENCE_CAP_J
+            p.state.player_banked_flux = 0.0
+            p.rally.active = false
+            p.rally.echo_pending = false
+            reset_arena_terrain(mut p.terrain)
+            reset_arena_fuel(mut p.fuels)
+            p.spells = active_spell_pool_init(p.state.last_ir)
+            p.swarm_intensity = 0.0
+            p.state.incoming_banner = String::from("WARD RELEASE WAVE · COURTYARD RESTORED")
+            p.state.urgent_telegraph = false
+            trigger_sound(mut p, SOUND_WARD_RIPPLE, 440.0, 0.65, 1.2, 0.0)
+        },
+        ArenaAction::ToggleReplay => {
+            let on = replay_toggle(mut p.replay_buf)
+            p.state.replay_active = on
+            p.state.replay_freeze = false
+            p.state.incoming_banner = if on {
+                String::from("SLOW-MO CONTACT REPLAY (0.25x · PACED REFINEMENT AT CONTACT)")
+            } else {
+                String::from("LIVE COURTYARD")
+            }
+        },
+        ArenaAction::FirePracticeEmitter => {
+            let (ir, label) = fire_practice_emitter(mut p.emitter, p.state.lexicon)
+            launch_spell_ir(mut p, 2, ir, label.as_str())
+        },
+        ArenaAction::CycleAiProfile => {
+            p.brain.profile = (p.brain.profile + 1) % 3
+            p.state.ai_profile = p.brain.profile
+        },
+        ArenaAction::CommitSpell { trigger, count, tokens } => {
+            var vec: Vec<Token> = Vec::with_capacity(count)
+            for i in 0..count {
+                vec.push(tokens[i])
+                p.state.last_sentence[i] = tokens[i]
+            }
+            p.state.last_sentence_len = count
+            let parsed = parse_tokens(vec)
+            if parsed.ok {
+                let ir = lower_to_ir(vec, p.state.lexicon, false)
+                let sent = format_sentence(vec, p.state.lexicon)
+                if trigger == TriggerKind::Answer {
+                    if p.rally.active && p.rally.owner == 1 {
+                        rally_prime_answer(mut p.rally, ir, p.state.time)
+                        p.state.incoming_banner = f"PRIMED ANSWER: {sent}"
+                    } else {
+                        p.state.last_cue = FailureCue::MissedContact { delta_ms: -250.0 }
+                        p.state.incoming_banner = f"ANSWER AT REST: {sent}"
+                    }
+                } else {
+                    launch_spell_ir(mut p, 0, ir, sent.as_str())
+                }
+            }
+        },
+        ArenaAction::InvokePage { page_idx, has_fill, fill_word } => {
+            // Map hotkey defaults through GrimoireBook bindings for Q/E/R/RMB.
+            let mapped = if page_idx == 0 { p.grimoire.bind_q } else if page_idx == 1 { p.grimoire.bind_rmb } else if page_idx == 2 { p.grimoire.bind_e } else if page_idx == 3 { p.grimoire.bind_r } else { min(page_idx, 7) }
+            let pg_blank = p.grimoire.pages[u32(mapped)].blank_kind
+            let pg_cat = p.grimoire.pages[u32(mapped)].cat
+            let pg_title = p.grimoire.pages[u32(mapped)].title.clone()
+            if pg_blank != 0 && !has_fill {
+                wheel_open(mut p.state.wheel, WheelKind::TemplateBlank, p.state.input_state.pointer, p.state.time, mapped, pg_blank)
+                return
+            }
+            let (ir, _cost, _used_blank) = resolve_page_cast(p.grimoire, mapped, has_fill, fill_word, p.state.lexicon, true)
+            if pg_cat == Cat::SpellUnderSpell {
+                if p.rally.active && p.rally.owner == 1 {
+                    rally_prime_answer(mut p.rally, ir, p.state.time)
+                    p.state.incoming_banner = f"SPECIALIST PARRY PRIMED: {pg_title}"
+                } else {
+                    p.state.incoming_banner = f"READY ON RMB: {pg_title}"
+                }
+            } else {
+                launch_spell_ir(mut p, 0, ir, pg_title.as_str())
+            }
+        },
+    }
+}
+
+/// Executes a command returned by the browser WebUI overlay / Grimoire Workbench.
+pub fn apply_ui_command(p: mut ArenaProto, cmd: UiBridgeCmd) {
+    match cmd {
+        UiBridgeCmd::None => {},
+        UiBridgeCmd::WheelPick { slot } => {
+            if p.state.wheel.kind == WheelKind::Closed {
+                wheel_open(mut p.state.wheel, WheelKind::Attack, vec2(400.0, 400.0), p.state.time, 255, 1)
+            }
+            let (ok, pg) = wheel_pick_slot(mut p.state.wheel, slot, u16(u32(p.state.time * 1000.0) & 65535), 1)
+            if ok {
+                if pg != 255 {
+                    let is_tpl = p.state.wheel.kind == WheelKind::TemplateBlank
+                    let fill = p.state.wheel.tokens[0].word
+                    p.state.wheel.kind = WheelKind::Closed
+                    apply_action(mut p, ArenaAction::InvokePage { page_idx: pg, has_fill: is_tpl, fill_word: fill })
+                } else if p.state.wheel.token_count >= 2 {
+                    let trig = if p.state.wheel.kind == WheelKind::Answer { TriggerKind::Answer } else { TriggerKind::Strike }
+                    let act = ArenaAction::CommitSpell { trigger: trig, count: p.state.wheel.token_count, tokens: p.state.wheel.tokens }
+                    p.state.wheel.kind = WheelKind::Closed
+                    apply_action(mut p, act)
+                }
+            }
+        },
+        UiBridgeCmd::SetAi { profile } => {
+            p.brain.profile = profile % 3
+            p.state.ai_profile = p.brain.profile
+        },
+        UiBridgeCmd::SetPlayStyle { noncombat } => {
+            let want = if noncombat { PlayStyle::NonCombat } else { PlayStyle::Duel }
+            if p.state.style != want {
+                apply_action(mut p, ArenaAction::ToggleMode)
+            }
+            p.state.workbench_open = false
+        },
+        UiBridgeCmd::ToggleFluent => {
+            p.state.lexicon.fluent = !p.state.lexicon.fluent
+        },
+        UiBridgeCmd::FireEmitter => {
+            apply_action(mut p, ArenaAction::FirePracticeEmitter)
+        },
+        UiBridgeCmd::ConjurePillar => {
+            conjure_training_pillar(mut p.terrain, mut p.fuels, p.state.player_pos, p.state.rival_pos)
+        },
+        UiBridgeCmd::ResetArena => {
+            apply_action(mut p, ArenaAction::ResetArena)
+        },
+        UiBridgeCmd::BindPage { key_slot, page_idx } => {
+            let _ = bind_page_hotkey(mut p.grimoire, key_slot, page_idx)
+        },
+        UiBridgeCmd::ForgeCast { root, affixes, form_root, has_form, target_matter } => {
+            let eval = evaluate_root_affix_forge(
+                root,
+                affixes,
+                form_root,
+                has_form,
+                TriggerKind::Strike,
+                p.state.lexicon,
+                p.state.player_flux + p.state.player_banked_flux,
+                p.state.player_coherence,
+                target_matter,
+            )
+            p.state.last_cue = eval.cue
+            p.state.last_ir = eval.ir
+            p.state.last_cost = eval.cost
+            if eval.valid {
+                launch_spell_ir(mut p, 0, eval.ir, eval.sentence.as_str())
+            } else {
+                p.state.incoming_banner = take eval.diagnostic
+            }
+        },
+        UiBridgeCmd::ComposerCast { trigger, count, tokens } => {
+            apply_action(mut p, ArenaAction::CommitSpell { trigger, count, tokens })
+        },
+        UiBridgeCmd::SaveComposerPage { slot_idx, trigger: _, count, tokens } => {
+            var vec: Vec<Token> = Vec::with_capacity(count)
+            for i in 0..count {
+                vec.push(tokens[i])
+            }
+            let title = f"Page {slot_idx + 1} — {format_sentence(vec, p.state.lexicon)}"
+            let ok = save_custom_page(mut p.grimoire, slot_idx, title.as_str(), vec, p.state.lexicon)
+            p.state.incoming_banner = if ok { f"SAVED {title}" } else { String::from("SAVE FAILED: INVALID SPELL") }
+        },
+    }
+}
+
+/// Applies resolved rally contact outcomes (damage, counter-window, banked flux, grains, GRIN, audio).
+fn handle_contact_outcome(p: mut ArenaProto, res: ContactResolution, defender_is_player: bool) {
+    if !res.resolved {
+        return
+    }
+    if res.defender_damage > 0.0 {
+        if defender_is_player {
+            p.state.player_guard = max(p.state.player_guard - res.defender_damage, 0.0)
+        } else {
+            p.state.rival_guard = max(p.state.rival_guard - res.defender_damage, 0.0)
+        }
+    }
+    if defender_is_player {
+        p.state.player_banked_flux = min(p.state.player_banked_flux + res.banked_flux, 100.0)
+        p.state.player_counter_window = max(p.state.player_counter_window, res.counter_window_s)
+        p.state.last_cue = res.cue
+    }
+
+    // Trigger 4-layer visual burst (16,384 grains + GRIN shockwave + procedural sound).
+    p.swarm_origin = res.contact_pos
+    p.swarm_dir = if defender_is_player { vec3(-1.0, 0.35, 0.45) } else { vec3(1.0, 0.35, -0.45) }
+    p.swarm_intensity = 1.0
+    p.swarm_temp_k = if res.spawn_glass { 2001.0 } else { 1800.0 }
+    p.swarm_kind = if res.spawn_ice || res.spawn_steam { 1.0 } else { 0.0 }
+    p.swarm_epoch += 1
+
+    if res.spawn_steam || res.tier == ParryTier::Transmute || res.tier == ParryTier::Volley {
+        p.grin_pos = res.contact_pos
+        p.grin_radius = 0.25
+        p.grin_age = 0.0
+    }
+    if res.sound_kind != 0 {
+        let freq = if res.sound_kind == SOUND_GLASS_RING || res.sound_kind == SOUND_SHATTER {
+            p.state.lexicon.consts.glass_resonance_hz
+        } else {
+            320.0
+        }
+        trigger_sound(mut p, res.sound_kind, freq, 0.80, 1.15, 0.0)
+    }
+
+    p.state.urgent_telegraph = p.rally.active && p.rally.owner == 1
+    p.state.incoming_banner = match res.tier {
+        ParryTier::SafeBlock => String::from("TIER 1 SAFE BLOCK · SURVIVED ON TIMING"),
+        ParryTier::Volley => f"TIER 2 VOLLEY x{p.rally.rally_depth} · ENERGY ESCALATING!",
+        ParryTier::Transmute => String::from("TIER 3 TRANSMUTE · ARENAFUEL PLANTED + 1.4s COUNTER WINDOW!"),
+        ParryTier::Bank => String::from("TIER 4 BANK · ENERGY STORED IN CRATER & HAND"),
+        ParryTier::Conducted => String::from("CONDUCTION! WATER AMPLIFIED LIGHTNING"),
+        ParryTier::Breached => String::from("WARD BREACHED · RECOVER STANCE"),
+        ParryTier::None => p.state.incoming_banner.clone(),
+    }
+
+    // Clean bout reset on guard break (triggers ward release wave automatically!).
+    if p.state.player_guard <= 0.0 || p.state.rival_guard <= 0.0 {
+        let won = p.state.rival_guard <= 0.0
+        apply_action(mut p, ArenaAction::ResetArena)
+        p.state.incoming_banner = if won {
+            String::from("BOUT WON · WARD RELEASE WAVE · READY FOR NEXT RALLY")
+        } else {
+            String::from("BOUT LOST · PRESS V FOR CONTACT REPLAY · READY FOR REMATCH")
+        }
+    }
+}
+
+/// Deterministic simulation step (pure, zero IO/nondet — directly callable by unit tests & replay!).
+pub fn step_arena(p: mut ArenaProto, frame_events: take Vec<Event>, dt: f32) {
+    p.state.time += dt
+    p.state.frames += 1
+    p.state.ward_wave_age += dt
+    p.grin_age += dt
+    if p.grin_age < 0.75 {
+        p.grin_radius = 0.22 + p.grin_age * 1.45
+    } else {
+        p.grin_radius = 0.0
+    }
+    p.swarm_intensity = max(p.swarm_intensity - dt * 0.28, 0.0)
+
+    // Recharge caster flux & coherence cleanly (faster during earned counter-window!).
+    let cw_boost = if p.state.player_counter_window > 0.0 { 1.8 } else { 1.0 }
+    p.state.player_flux = min(p.state.player_flux + 20.0 * cw_boost * dt, BODY_FLUX_CAP_W)
+    p.state.player_coherence = min(p.state.player_coherence + 24.0 * cw_boost * dt, BODY_COHERENCE_CAP_J)
+    if p.state.player_counter_window > 0.0 {
+        p.state.player_counter_window = max(p.state.player_counter_window - dt, 0.0)
+    }
+
+    let cur_pg = min(u32(p.grimoire.bind_q), 7)
+    let q_blank = max(p.grimoire.pages[cur_pg].blank_kind, 1)
+    let action = step_arena_input(mut p.state, take frame_events, dt, q_blank)
+    apply_action(mut p, action)
+
+    if p.state.workbench_open {
+        return
+    }
+
+    // Slow-motion contact replay playback (`V`).
+    if p.replay_buf.active {
+        let (snap, at_contact) = replay_step(mut p.replay_buf)
+        p.state.player_pos = snap.player_pos
+        p.state.rival_pos = snap.rival_pos
+        p.rally.pos = snap.packet_pos
+        p.state.replay_freeze = at_contact
+        return
+    }
+
+    // Step active 6-slot `ActiveSpellPool` (handles Page III mid-hold vitrify -> shatter!).
+    for i in 0..MAX_ACTIVE_SPELLS {
+        if !p.spells.entries[i].active {
+            continue
+        }
+        p.spells.entries[i].age += dt
+        let e = p.spells.entries[i]
+        if e.age >= e.telegraph_s && !e.released {
+            p.spells.entries[i].released = true
+            // Page III — The Slump Ambush: mid-hold internal lightning vitrifies wall -> shatters forward!
+            if (e.ir.flags & FLAG_VITRIFY_AMBUSH) != 0 && !e.shattered {
+                p.spells.entries[i].shattered = true
+                let _ = shatter_nearest_rigid_wall(mut p.terrain, e.pos)
+                p.swarm_origin = e.pos + vec3(0.0, 1.1, 0.0)
+                p.swarm_dir = e.dir
+                p.swarm_intensity = 1.0
+                p.swarm_temp_k = 2001.0
+                p.swarm_kind = 0.0
+                p.swarm_epoch += 1
+                trigger_sound(mut p, SOUND_SHATTER, p.state.lexicon.consts.glass_resonance_hz, 0.85, 0.9, 0.0)
+            }
+        }
+        // Page III mid-hold vitrification at 55% of telegraph!
+        if (e.ir.flags & FLAG_VITRIFY_AMBUSH) != 0 && !e.vitrified && e.age >= e.telegraph_s * 0.55 {
+            p.spells.entries[i].vitrified = true
+            let _ = vitrify_nearest_wall(mut p.terrain, e.origin + e.dir * 1.65)
+            trigger_sound(mut p, SOUND_GLASS_RING, p.state.lexicon.consts.glass_resonance_hz, 0.72, 1.0, 0.0)
+        }
+        if e.age > e.telegraph_s {
+            let u = clamp((e.age - e.telegraph_s) / max(e.ir.timing.active_s, 0.25), 0.0, 1.0)
+            p.spells.entries[i].pos = mix(e.origin, e.target, vec3(u))
+        }
+        if e.age >= e.total_life {
+            p.spells.entries[i].active = false
+        }
+    }
+
+    // Step rival AI (`Calm Partner`, `Rhythm Sparrer`, `Trickster Duelist`).
+    // During initial 3.0 s idle courtyard framing (before player casts or moves), rival holds ready stance
+    // cleanly so the courtyard settles deterministically; immediately engages once player acts or t >= 3.0 s.
+    let idle_grace = p.state.time < 3.0 && p.state.last_sentence_len == 0 && length(p.state.player_vel) < 0.01 && !p.showcase_seeded
+    let ai_dec = if idle_grace || p.showcase_seeded {
+        // Keep showcase views (`VIEW 1..8`) steady while letting spell animations & grains run.
+        step_rival_ai(
+            mut p.brain,
+            PlayStyle::NonCombat,
+            mut p.state.rival_pos,
+            p.state.player_pos,
+            p.rally,
+            p.fuels,
+            p.state.lexicon,
+            p.state.last_ir,
+            0.0,
+        )
+    } else {
+        step_rival_ai(
+            mut p.brain,
+            p.state.style,
+            mut p.state.rival_pos,
+            p.state.player_pos,
+            p.rally,
+            p.fuels,
+            p.state.lexicon,
+            p.state.last_ir,
+            dt,
+        )
+    }
+    if ai_dec.prime_parry {
+        rally_prime_answer(mut p.rally, ai_dec.parry_ir, p.state.time)
+    } else if ai_dec.cast_attack {
+        if ai_dec.cast_page_idx < 8 {
+            let (ir, _c, _) = resolve_page_cast(p.grimoire, ai_dec.cast_page_idx, true, word_id(ROOT_THAT), p.state.lexicon, true)
+            let title = p.grimoire.pages[u32(ai_dec.cast_page_idx)].title.clone()
+            launch_spell_ir(mut p, 1, ir, title.as_str())
+        } else if ai_dec.token_count > 0 {
+            var tv: Vec<Token> = Vec::with_capacity(ai_dec.token_count)
+            for k in 0..ai_dec.token_count {
+                tv.push(ai_dec.tokens[k])
+            }
+            let ir = lower_to_ir(tv, p.state.lexicon, false)
+            let sent = format_sentence(tv, p.state.lexicon)
+            launch_spell_ir(mut p, 1, ir, sent.as_str())
+        }
+    }
+
+    // Step live rally packet & contact resolution.
+    let def_is_player = p.rally.owner == 1
+    let contact_res = step_rally_packet(
+        mut p.rally,
+        mut p.fuels,
+        mut p.terrain,
+        p.state.player_pos,
+        p.state.rival_pos,
+        p.state.lexicon,
+        dt,
+        p.state.time,
+    )
+    handle_contact_outcome(mut p, contact_res, def_is_player)
+
+    // Step natural terrain slump decay & ArenaFuel cooling.
+    step_arena_terrain(mut p.terrain, dt, p.state.lexicon.consts.coherence_decay_rate)
+    step_arena_fuel(mut p.fuels, dt)
+
+    let r_to_p = p.state.player_pos - p.state.rival_pos
+    p.state.rival_yaw = atan2(r_to_p.x, r_to_p.z)
+
+    // Record deterministic replay frame (bookmarking exact contact frame for `V`!).
+    replay_record_frame(
+        mut p.replay_buf,
+        p.state.frames,
+        p.state.time,
+        p.state.player_pos,
+        p.state.rival_pos,
+        p.rally.pos,
+        p.rally.energy,
+        p.rally.rally_depth,
+        contact_res.resolved,
+    )
+}
+
+/// Seeds deterministic headless showcase states for `SCENE 22` `VIEW 1..8` (for `tools/w sheet`
+/// and `tools/w clip` verification of the 4 emergent clashes and 4 premade grimoire pages!).
+fn seed_showcase_view(p: mut ArenaProto, view_idx: u32) {
+    if p.showcase_seeded || view_idx == 0 {
+        return
+    }
+    p.showcase_seeded = true
+    let lex = p.state.lexicon
+    if view_idx == 1 {
+        // Clash 1: Lightning + Sand => 2,001 K molten silica glass branch + shatter + 16,384 grains!
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::HangingGlass, vec3(0.35, 1.42, 0.12), 0.72, 75.0, 2001.0, 0.4, 20.0)
+        let bolt_ir = lower_to_ir([tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100)], lex, false)
+        let idx = spawn_active_spell(mut p.spells, 1, bolt_ir, vec3(3.15, 1.48, 0.08), vec3(0.35, 1.42, 0.12), 1)
+        p.spells.entries[idx].age = p.spells.entries[idx].telegraph_s + 0.18
+        p.spells.entries[idx].released = true
+        p.swarm_origin = vec3(0.35, 1.42, 0.12)
+        p.swarm_intensity = 1.0
+        p.swarm_temp_k = 2001.0
+        p.swarm_kind = 0.0
+        p.swarm_epoch += 1
+        p.grin_pos = vec3(0.35, 1.42, 0.12)
+        p.grin_radius = 0.95
+        p.grin_age = 0.32
+    } else if view_idx == 2 {
+        // Clash 2: Fire + Water => flash-steam Medium dome + GRIN shockwave + glowing crater!
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(0.25, 1.25, 0.15), 1.85, 65.0, 440.0, 0.0, 20.0)
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(0.25, 0.02, 0.15), vec3(0.0, 1.0, 0.0), 0.55, 0.35, 1650.0, p.state.player_pos, p.state.rival_pos)
+        p.grin_pos = vec3(0.25, 1.25, 0.15)
+        p.grin_radius = 1.35
+        p.grin_age = 0.45
+        p.swarm_origin = vec3(0.25, 1.25, 0.15)
+        p.swarm_intensity = 0.85
+        p.swarm_kind = 1.0
+        p.swarm_epoch += 1
+    } else if view_idx == 3 {
+        // Clash 3: `un-fire` + Steam => prism-ice crystalline wall + frost glints!
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::PrismIceWall, vec3(0.35, 0.0, 0.10), vec3(1.0, 0.0, 0.0), 0.42, 1.55, 262.0, p.state.player_pos, p.state.rival_pos)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::PrismIce, vec3(0.35, 0.75, 0.10), 0.78, 60.0, 262.0, 0.0, 25.0)
+        let cold_ir = lower_to_ir([tok(word_id(ROOT_FIRE, AFFIX_UN), TriggerKind::Strike, 0), tok(word_id(ROOT_STREAM), TriggerKind::Strike, 100)], lex, false)
+        let idx = spawn_active_spell(mut p.spells, 0, cold_ir, vec3(-2.35, 1.38, 0.20), vec3(0.35, 1.15, 0.10), 0)
+        p.spells.entries[idx].age = p.spells.entries[idx].telegraph_s + 0.22
+        p.spells.entries[idx].released = true
+        p.swarm_origin = vec3(0.35, 1.15, 0.10)
+        p.swarm_intensity = 0.85
+        p.swarm_kind = 1.0
+        p.swarm_epoch += 1
+    } else if view_idx == 4 {
+        // Clash 4: Sand Wall -> Slumped Mound -> Vitrified Crater (`WorldEdits` lifecycle)!
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::VitrifiedWall, vec3(-0.65, 0.0, 0.35), vec3(1.0, 0.0, 0.0), 0.40, 1.55, 1980.0, p.state.player_pos, p.state.rival_pos)
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::SlumpedMound, vec3(0.75, 0.0, -0.55), vec3(1.0, 0.0, 0.0), 0.62, 0.45, 340.0, p.state.player_pos, p.state.rival_pos)
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(1.15, 0.0, 0.75), vec3(0.0, 1.0, 0.0), 0.55, 0.35, 1650.0, p.state.player_pos, p.state.rival_pos)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::VitrifiedWall, vec3(-0.65, 0.80, 0.35), 0.65, 65.0, 1980.0, 0.2, 25.0)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SandMound, vec3(0.75, 0.25, -0.55), 0.68, 45.0, 320.0, 0.0, 25.0)
+    } else if view_idx == 5 {
+        // Page I — The Fulgurite Snare (`[Blank: Fuel] · from · split · ring · hold · behind`)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::HangingGlass, vec3(0.2, 1.35, 0.0), 0.55, 70.0, 1980.0, 0.5, 20.0)
+        apply_action(mut p, ArenaAction::InvokePage { page_idx: 0, has_fill: true, fill_word: word_id(ROOT_THAT) })
+    } else if view_idx == 6 {
+        // Page II — The Quench Trap (`into · floor · split · through · water · un-fire`)
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(-1.35, 0.0, 0.25), vec3(0.0, 1.0, 0.0), 0.52, 0.35, 1750.0, p.state.player_pos, p.state.rival_pos)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(-0.65, 1.20, 0.20), 1.65, 65.0, 430.0, 0.0, 20.0)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::PrismIce, vec3(-0.65, 0.75, 0.20), 0.72, 60.0, 262.0, 0.0, 25.0)
+        p.grin_pos = vec3(-0.65, 1.20, 0.20)
+        p.grin_radius = 1.25
+        p.grin_age = 0.40
+    } else if view_idx == 7 {
+        // Page III — The Slump Ambush (`sand · wall · hold · lightning · through · wall · wall-al`)
+        apply_action(mut p, ArenaAction::InvokePage { page_idx: 2, has_fill: false, fill_word: word_id(0) })
+        if p.spells.entries[0].active {
+            p.spells.entries[0].age = p.spells.entries[0].telegraph_s * 0.65
+        }
+    } else if view_idx == 8 {
+        // Page IV — The Borrowed Sun (`from · brazier · fire-en · narrow · hold · bolt-os`)
+        apply_action(mut p, ArenaAction::InvokePage { page_idx: 3, has_fill: false, fill_word: word_id(0) })
+        if p.spells.entries[0].active {
+            p.spells.entries[0].age = p.spells.entries[0].telegraph_s + 0.15
+            p.spells.entries[0].released = true
+        }
+    }
+}
+
+/// Pumps the non-deterministic host UI bridge (`app/arena/sync`) and procedural audio ring.
+fn pump_host_io(p: mut ArenaProto) {
+    if !p.audio_booted {
+        p.audio_booted = true
+        p.audio_out.push(start_arena_audio())
+    }
+    if p.queued_sound.kind != 0 && p.audio_out.len() > 0 {
+        let _ = p.audio_out[0].push(p.queued_sound)
+        p.queued_sound.kind = 0
+    }
+
+    if p.host_ui_absent {
+        return
+    }
+    var can_send = true
+    if p.state.ui_sync.len() > 0 {
+        if let Some(res) = p.state.ui_sync[0].poll() {
+            let _ = p.state.ui_sync.pop()
+            if let Ok(bytes) = res {
+                if bytes.len() > 0 {
+                    let cmd = decode_ui_command(bytes)
+                    apply_ui_command(mut p, cmd)
+                }
+            } else {
+                // Headless native host has no browser overlay: stop allocating JSON snapshots.
+                p.host_ui_absent = true
+                return
+            }
+        } else {
+            can_send = false
+        }
+    }
+    if can_send && (p.state.frames == 1 || p.state.frames >= p.state.ui_last_sync_frame + 3) {
+        let bytes = build_ui_snapshot_bytes(p)
+        p.state.ui_sync.push(custom("arena/sync", bytes))
+        p.state.ui_last_sync_frame = p.state.frames
+    }
+}
+
+/// Renders one frame of `SCENE 22` across all 4 physical layers through the engine's single draw path.
+pub fn draw_scene_22(
+    p: mut ArenaProto,
+    sight: mut Sight,
+    rig: Rig,
+    walk: Move,
+    view_idx: u32,
+    dt: f32,
+    width: u32,
+    height: u32,
+) -> bool {
+    seed_showcase_view(mut p, view_idx)
+    let evs = events()
+    step_arena(mut p, take evs, dt)
+    pump_host_io(mut p)
+
+    let t = p.state.time
+    let p_speed = length(p.state.player_vel)
+    let hero_pose = on_rig(palette(rig, walk.pose(if p_speed > 0.1 { t * 1.4 } else { 0.0 }), translate(vec3(0.0))))
+    let rival_pose = on_rig(palette(rig, walk.pose(0.45), translate(vec3(0.0))))
+
+    let hero = creature_body(
+        hero_pose,
+        Quat::axis_angle(vec3(0.0, 1.0, 0.0), p.state.player_yaw),
+        p.state.player_pos,
+    )
+    let rival = creature_body(
+        rival_pose,
+        Quat::axis_angle(vec3(0.0, 1.0, 0.0), p.state.rival_yaw),
+        p.state.rival_pos,
+    )
+
+    // Still courtyard with live compact CSG `WorldEdits` (`ArenaTerrain`).
+    let court = edited(arena_courtyard(), p.terrain.edits)
+    let still = one(court)
+        .and(one(arena_pillars()))
+        .and(one(arena_brazier_stands()))
+        .and(take hero)
+        .and(take rival)
+
+    // Gather up to 6 concurrent `SpellBody` slots (active FieldBusIR casts + persistent ArenaFuel sculptures).
+    var bodies: [SpellBody; 6] = [spell_body_inactive(); 6]
+    var b_idx: u32 = 0
+    for i in 0..MAX_ACTIVE_SPELLS {
+        if b_idx < 6 && p.spells.entries[i].active {
+            bodies[b_idx] = spell_body_from_entry(p.spells.entries[i], t)
+            b_idx += 1
+        }
+    }
+    var steam_pos = vec3(0.0, -50.0, 0.0)
+    var steam_r: f32 = 0.0
+    for i in 6..MAX_ARENA_FUEL {
+        let f = p.fuels.items[i]
+        if f.kind == FuelKind::SteamCloud && steam_r < f.radius {
+            steam_pos = f.pos
+            steam_r = f.radius
+        } else if b_idx < 6 && f.kind != FuelKind::Empty {
+            bodies[b_idx] = spell_body_from_fuel(f, t)
+            b_idx += 1
+        }
+    }
+
+    // Active 3D medium-born glyph above the speaking caster's hand (chordal unfolding for grimoire pages!).
+    var active_glyph = spell_glyph_inactive()
+    if p.state.wheel.kind != WheelKind::Closed && p.state.wheel.token_count > 0 {
+        let w_last = p.state.wheel.tokens[p.state.wheel.token_count - 1].word
+        let gs = glyph_spec(p.state.lexicon.season_seed, w_last)
+        let fwd = normalize(p.state.aim_world - p.state.player_pos)
+        active_glyph = spell_glyph_from_spec(
+            p.state.player_pos + vec3(0.0, 1.92, 0.0) + fwd * 0.45,
+            fwd,
+            0.85,
+            clamp(f32(p.state.wheel.token_count) * 0.35, 0.3, 1.0),
+            gs,
+            p.state.last_ir.temp_k,
+            1.0,
+            if p.state.lexicon.fluent { 1.0 } else { 0.35 },
+            t,
+        )
+    } else if p.rally.active && p.rally.owner == 1 && p.rally.age < p.rally.telegraph_s {
+        let gs = glyph_spec(p.state.lexicon.season_seed, word_id(u16(p.rally.ir.energy_kind), AFFIX_NONE))
+        let unfold = clamp(p.rally.age / max(p.rally.telegraph_s, 0.1), 0.0, 1.0)
+        active_glyph = spell_glyph_from_spec(
+            p.state.rival_pos + vec3(0.0, 1.98, 0.0),
+            normalize(p.state.player_pos - p.state.rival_pos),
+            1.0,
+            unfold,
+            gs,
+            p.rally.temp_k,
+            if p.rally.ir.word_count >= 5 { 3.0 } else { 1.0 },
+            if p.state.lexicon.fluent { 1.0 } else { 0.35 },
+            t,
+        )
+    } else if p.spells.entries[0].active && !p.spells.entries[0].released {
+        let e0 = p.spells.entries[0]
+        let gs = glyph_spec(p.state.lexicon.season_seed, word_id(u16(e0.ir.energy_kind), AFFIX_NONE))
+        let unfold = clamp(e0.age / max(e0.telegraph_s, 0.1), 0.0, 1.0)
+        active_glyph = spell_glyph_from_spec(
+            e0.origin + vec3(0.0, 0.52, 0.0),
+            e0.dir,
+            0.95,
+            unfold,
+            gs,
+            e0.ir.temp_k,
+            if e0.ir.word_count >= 5 { 3.0 } else { 1.0 },
+            if p.state.lexicon.fluent { 1.0 } else { 0.35 },
+            t,
+        )
+    }
+
+    // Layer 3: Low-IOR GRIN optical distortion shell & reactive Airy duel ward perimeter.
+    let grin = if p.grin_radius > 0.05 {
+        spell_air_lens_at(p.grin_pos, p.grin_radius, 0.05, 1.055)
+    } else {
+        spell_air_lens_inactive()
+    }
+    let ward_vis = if p.state.style == PlayStyle::Duel { 1.0 } else { 0.25 }
+    let ward_ring = arena_ward_ring(p.rally.ward_ripple_pos, p.rally.ward_ripple_age, t, ward_vis, p.state.ward_wave_age)
+
+    let moving = all(arena_flames(t))
+        .and(one(ward_ring))
+        .and(one(grin))
+        .and(one(active_glyph))
+        .and(all(bodies))
+        .and(
+            one(
+                height_field(
+                    arena_sea(t),
+                    lo: vec3(-60.0, -4.0, -60.0),
+                    hi: vec3(60.0, -0.4, 60.0),
+                    slope: SEA_SLOPE,
+                    material: WATER,
+                ),
+            ),
+        )
+
+    // Layer 2: Participating Medium (sea mist + active spell plume + persistent steam cloud).
+    var plume_pos = vec3(0.0, -50.0, 0.0)
+    var plume_r: f32 = 0.0
+    var plume_kind: f32 = 0.0
+    var plume_temp: f32 = 295.0
+    if p.rally.active {
+        plume_pos = p.rally.pos
+        plume_r = max(p.rally.ir.radius * 3.2, 0.65)
+        plume_kind = if p.rally.ir.energy_kind == ENERGY_FIRE { 2.0 } else if p.rally.ir.matter_kind == MATTER_WATER { 1.0 } else { 0.0 }
+        plume_temp = p.rally.temp_k
+    }
+    let medium = arena_mist_plume(t, plume_pos, plume_r, plume_kind, plume_temp, steam_pos, steam_r)
+
+    // Layer 4: 16,384-grain GPU Swarm (only active during clashes/shatters; NoSwarm when idle!).
+    let arena_sky = atmosphere(
+        vec3(0.62, 0.14, -0.77),
+        turbidity: 2.8,
+        ground: vec3(0.04, 0.06, 0.09),
+        intensity: 0.85,
+    )
+    let arena_look = cinema(EXPOSURE * 0.90, bloom_strength: 0.09, bloom_threshold: 1.35)
+    let eye = arena_camera(p.state)
+
+    // Progressive path-traced slow-mo contact refinement (`paced.wrela`) when enabled at build time.
+    if REPLAY_REFINE {
+        if p.state.replay_active && p.state.replay_freeze {
+            let focus_dist = length(eye.toward - eye.at)
+            return sight.replay_refine_beside(still, moving, arena_sky, arena_look, eye, width, height, 6, 3, 2, 0.016, focus_dist)
+        }
+    }
+
+    // Single unified O(1) `draw_beside` call (never duplicate monomorphized `NoSwarm` vs `Swarm` paths!).
+    let swarm = arena_clash_cloud(p.swarm_origin, p.swarm_dir, p.swarm_intensity, p.swarm_temp_k, p.swarm_epoch, p.swarm_kind, t)
+    sight.draw_beside(still, moving, medium, swarm, arena_sky, arena_look, eye, width, height)
+}

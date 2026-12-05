@@ -1,0 +1,218 @@
+// Zero-knowledge seasonal seeding: maps opaque `WordId` to deterministic season-seeded surface
+// syllables, 3D medium-born glyph geometry parameters, and seasonal material constants, while
+// supporting instant Fluent Mode <-> Seeded Mystery Mode switching (`M`).
+
+use morph::{
+    AFFIX_AL, AFFIX_EN, AFFIX_IR, AFFIX_OS, AFFIX_UN, ROOT_BLANK_FUEL, ROOT_BLANK_MATTER,
+    TOTAL_ROOT_COUNT, WordId, root_family, word_fluent_gloss,
+}
+use std::cmp::Eq
+use std::hash::StateHash
+
+/// Deterministic splitmix-style hash step over `u32` (exact across CPU and WASM).
+pub fn mix_u32(x: u32) -> u32 {
+    var v = x.wrapping_add(0x9E3779B9)
+    v = (v ^ (v >> 16)).wrapping_mul(0x85EBCA6B)
+    v = (v ^ (v >> 13)).wrapping_mul(0xC2B2AE35)
+    v ^ (v >> 16)
+}
+
+/// Deterministic float in `[0, 1)` from seed and key.
+pub fn seed_unit(seed: u32, key: u32) -> f32 {
+    f32(mix_u32(seed ^ key.wrapping_mul(2654435761)) & 16777215) / 16777216.0
+}
+
+/// Seasonal material constants derived purely from the season seed (`docs/lore.md` §3).
+/// Values stay within physically sound ranges so heroic physics and reactions remain learnable.
+pub struct MaterialConsts: Copy + Eq + StateHash {
+    pub silica_melt_k: f32,        // ~1,960..2,040 K (canonical 2,001 K)
+    pub water_boil_k: f32,         // ~373..395 K
+    pub ice_freeze_k: f32,         // ~265..273 K
+    pub glass_resonance_hz: f32,   // ~520..680 Hz
+    pub water_conductivity: f32,   // ~1.45..1.85
+    pub coherence_decay_rate: f32, // ~0.07..0.11 / s
+    pub fuel_flux_discount: f32,   // ~0.58..0.68 multiplier when harvesting court ArenaFuel
+}
+
+/// Procedural 3D glyph geometry parameters derived from `(season_seed, word)`.
+/// Encodes syntactic family in base geometry and universal affixes in consistent tail strokes.
+pub struct GlyphSeedSpec: Copy + Eq + StateHash {
+    pub family: u32,       // 0=Energy plasma, 1=Matter Chladni, 2=Form Airy, 3=Relation, 4=Cadence, 5=Fuel
+    pub symmetry: u32,     // 2..6 radial/mirror fold symmetry
+    pub stroke_count: u32, // 2..5 primary field arcs
+    pub freq_a: f32,       // standing-wave harmonic A
+    pub freq_b: f32,       // standing-wave harmonic B
+    pub twist: f32,        // helical curl angle (rad)
+    pub affix_mask: u8,    // universal tail strokes (mirror arc, coil, conduit, fracture, echo)
+}
+
+/// Season lexicon handle. Holds `season_seed` (server-side in online play; local in offline
+/// prototype) and display mode (`fluent`: true = English glosses, false = Seeded Mystery syllables).
+pub struct SeededLexicon: Copy + Eq + StateHash {
+    pub season_seed: u32,
+    pub fluent: bool,
+    pub consts: MaterialConsts,
+}
+
+/// Creates a deterministic lexicon for `season_seed`.
+pub fn seeded_lexicon(season_seed: u32, fluent: bool = true) -> SeededLexicon {
+    let consts = MaterialConsts {
+        silica_melt_k: 1965.0 + 75.0 * seed_unit(season_seed, 101),
+        water_boil_k: 373.0 + 18.0 * seed_unit(season_seed, 102),
+        ice_freeze_k: 266.0 + 7.0 * seed_unit(season_seed, 103),
+        glass_resonance_hz: 540.0 + 140.0 * seed_unit(season_seed, 104),
+        water_conductivity: 1.50 + 0.35 * seed_unit(season_seed, 105),
+        coherence_decay_rate: 0.075 + 0.03 * seed_unit(season_seed, 106),
+        fuel_flux_discount: 0.60 + 0.06 * seed_unit(season_seed, 107),
+    }
+    SeededLexicon { season_seed, fluent, consts }
+}
+
+/// Default prototype lexicon (canonical 2,001 K glass fusion range, Fluent Mode on by default).
+pub fn default_lexicon() -> SeededLexicon {
+    seeded_lexicon(0x5752454C, fluent: true)
+}
+
+fn onset_syllable(idx: u32) -> Text {
+    match idx % 16 {
+        0 => "ka",
+        1 => "ve",
+        2 => "so",
+        3 => "th",
+        4 => "ri",
+        5 => "na",
+        6 => "lo",
+        7 => "zu",
+        8 => "ma",
+        9 => "fe",
+        10 => "dr",
+        11 => "sa",
+        12 => "el",
+        13 => "or",
+        14 => "va",
+        _ => "ki",
+    }
+}
+
+fn coda_syllable(idx: u32) -> Text {
+    match idx % 16 {
+        0 => "l",
+        1 => "n",
+        2 => "r",
+        3 => "s",
+        4 => "th",
+        5 => "m",
+        6 => "v",
+        7 => "k",
+        8 => "sh",
+        9 => "rn",
+        10 => "ld",
+        11 => "st",
+        12 => "nd",
+        13 => "rk",
+        14 => "lm",
+        _ => "z",
+    }
+}
+
+fn mid_vowel(idx: u32) -> Text {
+    match idx % 8 {
+        0 => "a",
+        1 => "e",
+        2 => "i",
+        3 => "o",
+        4 => "u",
+        5 => "ae",
+        6 => "ei",
+        _ => "ou",
+    }
+}
+
+/// Deterministic season-seeded mystery surface form for a root (injective over all 27 roots for
+/// a given seed by mixing a bijective Feistel-like root permutation).
+pub fn mystery_root_form(season_seed: u32, root: u16) -> String {
+    if root == ROOT_BLANK_FUEL {
+        return String::from("[·: Fuel]")
+    }
+    if root == ROOT_BLANK_MATTER {
+        return String::from("[·: Matter]")
+    }
+    // Bijective affine permutation mod 27 (coprime multiplier 11) + seed offset guarantees
+    // zero surface-form collisions among the 27 roots within a season.
+    let perm = (u32(root) * 11 + (mix_u32(season_seed) % TOTAL_ROOT_COUNT)) % TOTAL_ROOT_COUNT
+    let h1 = mix_u32(season_seed ^ (perm + 1).wrapping_mul(747796405))
+    let h2 = mix_u32(season_seed ^ (perm + 1).wrapping_mul(2891336453))
+    var out = String::new()
+    out.push_str(onset_syllable(perm))
+    out.push_str(mid_vowel(h1))
+    out.push_str(coda_syllable((perm / 2) + (h2 & 7)))
+    out
+}
+
+/// Deterministic season-seeded affix marker strings (consistent across every root in the season so
+/// players can deduce morphology organically).
+fn mystery_affix_prefix(season_seed: u32) -> Text {
+    match mix_u32(season_seed ^ 0xA11F) % 4 {
+        0 => "no-",
+        1 => "ur-",
+        2 => "va-",
+        _ => "ke-",
+    }
+}
+
+fn mystery_affix_suffix(season_seed: u32, bit: u8) -> Text {
+    let base = mix_u32(season_seed ^ 0xB22E) % 4
+    if bit == AFFIX_EN {
+        return match base { 0 => "-en", 1 => "-or", 2 => "-am", _ => "-ul" }
+    }
+    if bit == AFFIX_IR {
+        return match base { 0 => "-ir", 1 => "-es", 2 => "-in", _ => "-ar" }
+    }
+    if bit == AFFIX_AL {
+        return match base { 0 => "-al", 1 => "-ak", 2 => "-et", _ => "-ox" }
+    }
+    match base { 0 => "-os", 1 => "-un", 2 => "-ik", _ => "-av" }
+}
+
+/// Renders a `WordId` as text according to `lex.fluent` (Fluent glosses vs. Seeded Mystery Mode).
+pub fn display_word(lex: SeededLexicon, w: WordId) -> String {
+    if lex.fluent {
+        return word_fluent_gloss(w)
+    }
+    if w.root == ROOT_BLANK_FUEL || w.root == ROOT_BLANK_MATTER {
+        return mystery_root_form(lex.season_seed, w.root)
+    }
+    var out = String::new()
+    if (w.affixes & AFFIX_UN) != 0 {
+        out.push_str(mystery_affix_prefix(lex.season_seed))
+    }
+    out.push_str(mystery_root_form(lex.season_seed, w.root).as_str())
+    if (w.affixes & AFFIX_EN) != 0 {
+        out.push_str(mystery_affix_suffix(lex.season_seed, AFFIX_EN))
+    }
+    if (w.affixes & AFFIX_IR) != 0 {
+        out.push_str(mystery_affix_suffix(lex.season_seed, AFFIX_IR))
+    }
+    if (w.affixes & AFFIX_AL) != 0 {
+        out.push_str(mystery_affix_suffix(lex.season_seed, AFFIX_AL))
+    }
+    if (w.affixes & AFFIX_OS) != 0 {
+        out.push_str(mystery_affix_suffix(lex.season_seed, AFFIX_OS))
+    }
+    out
+}
+
+/// Deterministic 3D glyph geometry specification for `(season_seed, word)`.
+pub fn glyph_spec(season_seed: u32, w: WordId) -> GlyphSeedSpec {
+    let fam = root_family(w.root)
+    let h = mix_u32(season_seed ^ (u32(w.root) + 17).wrapping_mul(374761393))
+    GlyphSeedSpec {
+        family: fam,
+        symmetry: 2 + (h % 5),
+        stroke_count: 2 + ((h >> 4) % 4),
+        freq_a: 2.0 + f32((h >> 8) % 5),
+        freq_b: 3.0 + f32((h >> 12) % 5),
+        twist: (seed_unit(season_seed, u32(w.root) + 500) - 0.5) * 2.4,
+        affix_mask: w.affixes,
+    }
+}

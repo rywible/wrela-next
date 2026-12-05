@@ -1,0 +1,318 @@
+// Deterministic keyboard + mouse input router, courtyard movement clamping, lock-on/free cameras,
+// and 8-way mouse-flick + 1..8 direct wheel selection for `SCENE 22`.
+
+use engine::picture::eye::Eye
+use spell::morph::{TriggerKind, word_id}
+use state::{
+    ArenaAction, ArenaState, DUEL_RING_RADIUS, MIN_CASTER_SEPARATION, MOVE_SPEED_MPS, PlayStyle,
+    WheelKind, wheel_open, wheel_pick_slot,
+}
+use std::collections::Vec
+use std::input::{Button, Event, Key}
+
+/// Mouse flick tuning constants (tuned for crisp KB+Mouse feel while keeping 8-way stick parity).
+const FLICK_DEADZONE_PX: f32 = 22.0
+const FLICK_COMMIT_PX: f32 = 54.0
+const MOUSE_LOOK_SENS: f32 = 0.0042
+
+/// Maps a 2D mouse delta `(dx, dy)` (screen pixels, +x right, +y down) to an 8-way octant `0..7`
+/// where 0 is North (up), clockwise to 7 (NW).
+pub fn octant_from_delta(dx: f32, dy: f32) -> u32 {
+    let ang = atan2(dy, dx) + 1.5707963
+    let norm = if ang < 0.0 { ang + 6.2831853 } else { ang }
+    u32(floor(norm / 0.78539816 + 0.5)) % 8
+}
+
+/// Clamps caster position inside the basalt duel ring and outside the other caster's personal ward.
+pub fn clamp_to_courtyard(pos: vec3, other: vec3) -> vec3 {
+    var xz = vec2(pos.x, pos.z)
+    let r = length(xz)
+    if r > DUEL_RING_RADIUS {
+        xz = xz * (DUEL_RING_RADIUS / r)
+    }
+    let d = xz - vec2(other.x, other.z)
+    let sep = length(d)
+    if sep < MIN_CASTER_SEPARATION {
+        let dir = if sep > 1.0e-4 { d / sep } else { vec2(-1.0, 0.0) }
+        xz = vec2(other.x, other.z) + dir * MIN_CASTER_SEPARATION
+        let r2 = length(xz)
+        if r2 > DUEL_RING_RADIUS {
+            xz = xz * (DUEL_RING_RADIUS / r2)
+        }
+    }
+    vec3(xz.x, 0.0, xz.y)
+}
+
+/// Computes the camera `Eye` for the active mode:
+/// - **Duel Mode:** Over-the-shoulder lock-on framing both casters and the court midpoint cleanly.
+/// - **Non-Combat Mode:** Free mouse-aim over-the-shoulder camera looking across the courtyard.
+pub fn arena_camera(s: ArenaState) -> Eye {
+    if s.style == PlayStyle::Duel {
+        let to_rival = s.rival_pos - s.player_pos
+        let flat = vec3(to_rival.x, 0.0, to_rival.z)
+        let dist = max(length(flat), 0.1)
+        let fwd = flat / dist
+        let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
+        // Over the player's right shoulder, elevated cleanly above chest-high sand walls & foreground braziers.
+        let cam_at = s.player_pos - fwd * 3.45 + right * 0.78 + vec3(0.0, 2.28, 0.0)
+        let mid = mix(s.player_pos, s.rival_pos, vec3(0.54)) + vec3(0.0, 1.32, 0.0)
+        return Eye { at: cam_at, toward: mid, wide: 0.62 }
+    }
+
+    // Non-Combat Mode: free yaw/pitch mouse look around the walkable courtyard.
+    let fwd = vec3(sin(s.player_yaw) * cos(s.player_pitch), sin(s.player_pitch), cos(s.player_yaw) * cos(s.player_pitch))
+    let right = normalize(cross(vec3(sin(s.player_yaw), 0.0, cos(s.player_yaw)), vec3(0.0, 1.0, 0.0)))
+    let cam_at = s.player_pos - vec3(fwd.x, 0.0, fwd.z) * 3.15 + right * 0.72 + vec3(0.0, 2.05, 0.0)
+    let toward = cam_at + fwd * 8.0
+    Eye { at: cam_at, toward, wide: 0.64 }
+}
+
+/// Computes the aimed world point in Non-Combat Mode (ray-plane intersection with floor/objects).
+fn compute_noncombat_aim(s: ArenaState) -> vec3 {
+    let eye = arena_camera(s)
+    let dir = normalize(eye.toward - eye.at)
+    if dir.y < -0.04 {
+        let t = clamp((0.85 - eye.at.y) / dir.y, 1.5, 11.0)
+        return eye.at + dir * t
+    }
+    eye.at + dir * 6.5
+}
+
+/// Checks if digit keys `1`..`8` were pressed this frame; returns `Some(0..7)`.
+fn pressed_digit_slot(s: ArenaState) -> Option<u32> {
+    if s.input_state.pressed(Key::Digit1) { return Some(0) }
+    if s.input_state.pressed(Key::Digit2) { return Some(1) }
+    if s.input_state.pressed(Key::Digit3) { return Some(2) }
+    if s.input_state.pressed(Key::Digit4) { return Some(3) }
+    if s.input_state.pressed(Key::Digit5) { return Some(4) }
+    if s.input_state.pressed(Key::Digit6) { return Some(5) }
+    if s.input_state.pressed(Key::Digit7) { return Some(6) }
+    if s.input_state.pressed(Key::Digit8) { return Some(7) }
+    None
+}
+
+/// Processes a deterministic batch of input events for one simulation frame (`dt` seconds).
+/// Returns an `ArenaAction` when a spell cast, parry release, page invocation, or mode toggle fires.
+pub fn step_arena_input(
+    s: mut ArenaState,
+    events: take Vec<Event>,
+    dt: f32,
+    blank_kind_for_page: u8,
+) -> ArenaAction {
+    s.input_state.update(take events)
+    let now_ms = u16(u32(s.time * 1000.0) & 65535)
+
+    // Global mode & utility hotkeys.
+    if s.input_state.pressed(Key::Tab) {
+        return ArenaAction::ToggleMode
+    }
+    if s.input_state.pressed(Key::G) {
+        return ArenaAction::ToggleWorkbench
+    }
+    if s.input_state.pressed(Key::M) {
+        return ArenaAction::ToggleLanguageMode
+    }
+    if s.input_state.pressed(Key::X) {
+        return ArenaAction::ResetArena
+    }
+    if s.input_state.pressed(Key::V) {
+        return ArenaAction::ToggleReplay
+    }
+    if s.input_state.pressed(Key::F) && s.style == PlayStyle::NonCombat {
+        return ArenaAction::FirePracticeEmitter
+    }
+    if s.input_state.pressed(Key::P) {
+        return ArenaAction::CycleAiProfile
+    }
+
+    // While Grimoire Workbench modal is open, pause live arena motion & wheel input.
+    if s.workbench_open {
+        s.player_vel = vec3(0.0)
+        return ArenaAction::None
+    }
+
+    // 1. WASD movement inside the courtyard ring (orbit/strafe in Duel, free walk in Non-Combat).
+    var move_in = vec2(0.0)
+    if s.input_state.held(Key::W) || s.input_state.held(Key::Up) { move_in.y += 1.0 }
+    if s.input_state.held(Key::S) || s.input_state.held(Key::Down) { move_in.y -= 1.0 }
+    if s.input_state.held(Key::D) || s.input_state.held(Key::Right) { move_in.x += 1.0 }
+    if s.input_state.held(Key::A) || s.input_state.held(Key::Left) { move_in.x -= 1.0 }
+
+    let fwd = if s.style == PlayStyle::Duel {
+        let d = vec3(s.rival_pos.x - s.player_pos.x, 0.0, s.rival_pos.z - s.player_pos.z)
+        let l = max(length(d), 1.0e-4)
+        d / l
+    } else {
+        vec3(sin(s.player_yaw), 0.0, cos(s.player_yaw))
+    }
+    let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
+
+    let mlen = length(move_in)
+    if mlen > 0.01 {
+        let dir = (fwd * move_in.y + right * move_in.x) / mlen
+        s.player_vel = dir * MOVE_SPEED_MPS
+        s.player_pos = clamp_to_courtyard(s.player_pos + s.player_vel * dt, s.rival_pos)
+    } else {
+        s.player_vel = vec3(0.0)
+    }
+
+    // Face opponent automatically in Duel Mode; free mouse look in Non-Combat Mode.
+    if s.style == PlayStyle::Duel {
+        let to_r = s.rival_pos - s.player_pos
+        s.player_yaw = atan2(to_r.x, to_r.z)
+        s.aim_world = s.rival_pos + vec3(0.0, 1.35, 0.0)
+    } else {
+        if s.wheel.kind == WheelKind::Closed && s.prev_pointer.x >= 0.0 && s.input_state.pointer.x >= 0.0 {
+            let dp = s.input_state.pointer - s.prev_pointer
+            s.player_yaw -= dp.x * MOUSE_LOOK_SENS
+            s.player_pitch = clamp(s.player_pitch - dp.y * MOUSE_LOOK_SENS, -0.75, 0.55)
+        }
+        s.aim_world = compute_noncombat_aim(s)
+    }
+
+    // 2. Grimoire page hotkeys (`Q`, `E`, `R`, `Shift+1..4`).
+    let shift = s.input_state.mods.shift
+    if s.input_state.pressed(Key::Q) {
+        // Page I (Fulgurite Snare — Template Page `Spell / Fuel`): opens 1-blank fuel wheel!
+        wheel_open(mut s.wheel, WheelKind::TemplateBlank, s.input_state.pointer, s.time, 0, blank_kind_for_page)
+        return ArenaAction::None
+    }
+    if s.input_state.pressed(Key::E) {
+        return ArenaAction::InvokePage { page_idx: 2, has_fill: false, fill_word: word_id(0) }
+    }
+    if s.input_state.pressed(Key::R) {
+        return ArenaAction::InvokePage { page_idx: 3, has_fill: false, fill_word: word_id(0) }
+    }
+    if shift {
+        if s.input_state.pressed(Key::Digit1) {
+            return ArenaAction::InvokePage { page_idx: 4, has_fill: false, fill_word: word_id(0) }
+        }
+        if s.input_state.pressed(Key::Digit2) {
+            return ArenaAction::InvokePage { page_idx: 5, has_fill: false, fill_word: word_id(0) }
+        }
+        if s.input_state.pressed(Key::Digit3) {
+            return ArenaAction::InvokePage { page_idx: 6, has_fill: false, fill_word: word_id(0) }
+        }
+        if s.input_state.pressed(Key::Digit4) {
+            return ArenaAction::InvokePage { page_idx: 7, has_fill: false, fill_word: word_id(0) }
+        }
+    }
+
+    // 3. Template Blank single-flick resolution (after `Q` or custom Template Page).
+    let lmb = s.input_state.down(Button::Primary)
+    let rmb = s.input_state.down(Button::Secondary)
+    var action = ArenaAction::None
+
+    if s.wheel.kind == WheelKind::TemplateBlank {
+        if let Some(slot) = pressed_digit_slot(s) {
+            let (ok, pg) = wheel_pick_slot(mut s.wheel, slot, now_ms, blank_kind_for_page)
+            if ok {
+                let fill = s.wheel.tokens[0].word
+                s.wheel.kind = WheelKind::Closed
+                action = ArenaAction::InvokePage { page_idx: pg, has_fill: true, fill_word: fill }
+            }
+        } else if s.input_state.pointer.x >= 0.0 && s.wheel.anchor.x >= 0.0 {
+            let d = s.input_state.pointer - s.wheel.anchor
+            let mag = length(d)
+            if mag >= FLICK_DEADZONE_PX {
+                s.wheel.selected = octant_from_delta(d.x, d.y)
+            }
+            if mag >= FLICK_COMMIT_PX || (s.prev_lmb && !lmb) {
+                let (ok, pg) = wheel_pick_slot(mut s.wheel, s.wheel.selected, now_ms, blank_kind_for_page)
+                if ok {
+                    let fill = s.wheel.tokens[0].word
+                    s.wheel.kind = WheelKind::Closed
+                    action = ArenaAction::InvokePage { page_idx: pg, has_fill: true, fill_word: fill }
+                }
+            }
+        }
+        s.prev_lmb = lmb
+        s.prev_rmb = rmb
+        s.prev_pointer = s.input_state.pointer
+        return action
+    }
+
+    // 4. LMB (Attack Wheel) & RMB (Fixed Answer Wheel): hold + mouse flick OR direct 1..8 keys.
+    if lmb && !s.prev_lmb {
+        wheel_open(mut s.wheel, WheelKind::Attack, s.input_state.pointer, s.time, 255, 1)
+    } else if rmb && !s.prev_rmb {
+        wheel_open(mut s.wheel, WheelKind::Answer, s.input_state.pointer, s.time, 255, 1)
+    }
+
+    if s.wheel.kind == WheelKind::Attack || s.wheel.kind == WheelKind::Answer {
+        // Direct 1..8 numeric key selection on the same fixed 8-slot wheel.
+        if !shift {
+            if let Some(slot) = pressed_digit_slot(s) {
+                let (ok, pg) = wheel_pick_slot(mut s.wheel, slot, now_ms, 1)
+                if ok && pg != 255 {
+                    s.wheel.kind = WheelKind::Closed
+                    action = ArenaAction::InvokePage { page_idx: pg, has_fill: false, fill_word: word_id(0) }
+                }
+            }
+        }
+        // Mouse radial flick gesture from anchor with clean deadzone re-arming.
+        if action == ArenaAction::None && s.input_state.pointer.x >= 0.0 && s.wheel.anchor.x >= 0.0 {
+            let d = s.input_state.pointer - s.wheel.anchor
+            let mag = length(d)
+            if mag >= FLICK_DEADZONE_PX {
+                s.wheel.selected = octant_from_delta(d.x, d.y)
+                if s.wheel.flick_armed && mag >= FLICK_COMMIT_PX {
+                    let (ok, pg) = wheel_pick_slot(mut s.wheel, s.wheel.selected, now_ms, 1)
+                    if ok {
+                        s.wheel.flick_armed = false
+                        // Re-anchor smoothly at pointer so a chained second flick feels effortless.
+                        s.wheel.anchor = s.input_state.pointer
+                        if pg != 255 {
+                            s.wheel.kind = WheelKind::Closed
+                            action = ArenaAction::InvokePage { page_idx: pg, has_fill: false, fill_word: word_id(0) }
+                        }
+                    }
+                }
+            } else {
+                s.wheel.flick_armed = true
+            }
+        }
+
+        // Release trigger to commit the accumulated CCG token sequence (auto-picking hovered slot
+        // if player held + aimed cleanly without hitting commit radius).
+        let released = (s.wheel.kind == WheelKind::Attack && s.prev_lmb && !lmb) ||
+            (s.wheel.kind == WheelKind::Answer && s.prev_rmb && !rmb)
+        if released && action == ArenaAction::None {
+            if s.wheel.token_count == 0 {
+                let (ok, pg) = wheel_pick_slot(mut s.wheel, s.wheel.selected, now_ms, 1)
+                if ok && pg != 255 {
+                    s.wheel.kind = WheelKind::Closed
+                    action = ArenaAction::InvokePage { page_idx: pg, has_fill: false, fill_word: word_id(0) }
+                }
+            }
+            if action == ArenaAction::None && s.wheel.token_count > 0 {
+                let trig = if s.wheel.kind == WheelKind::Answer { TriggerKind::Answer } else { TriggerKind::Strike }
+                action = ArenaAction::CommitSpell {
+                    trigger: trig,
+                    count: s.wheel.token_count,
+                    tokens: s.wheel.tokens,
+                }
+            }
+            s.wheel.kind = WheelKind::Closed
+        }
+    } else if !shift {
+        // Quick 1-key Attack opener even without holding LMB (commits single-word default cast or opens Attack).
+        if let Some(slot) = pressed_digit_slot(s) {
+            wheel_open(mut s.wheel, WheelKind::Attack, s.input_state.pointer, s.time, 255, 1)
+            let (ok, _pg) = wheel_pick_slot(mut s.wheel, slot, now_ms, 1)
+            if ok {
+                action = ArenaAction::CommitSpell {
+                    trigger: TriggerKind::Strike,
+                    count: s.wheel.token_count,
+                    tokens: s.wheel.tokens,
+                }
+            }
+            s.wheel.kind = WheelKind::Closed
+        }
+    }
+
+    s.prev_lmb = lmb
+    s.prev_rmb = rmb
+    s.prev_pointer = s.input_state.pointer
+    action
+}

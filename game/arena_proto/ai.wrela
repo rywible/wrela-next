@@ -1,0 +1,251 @@
+// Rival AI profiles (`game/arena_proto/ai.wrela`):
+//   0 = Calm Partner: steady telegraphed serves so players can drill timing.
+//   1 = Rhythm Sparrer: volleys back 1..3 times and leaves persistent ArenaFuel in play.
+//   2 = Trickster Duelist: uses Hold cadence feints, harvests ArenaFuel, and casts signature pages.
+
+use rally::{RallyPacket, rally_prime_answer}
+use reactions::{ArenaFuelRegistry, transient_fuel_count}
+use spell::grammar::{Token, tok}
+use spell::ir::{FieldBusIR, lower_to_ir}
+use spell::mod::{
+    page1_fulgurite_snare_tokens, page3_slump_ambush_tokens, page4_borrowed_sun_tokens,
+}
+use spell::morph::{
+    AFFIX_NONE, ROOT_BACK, ROOT_BOLT, ROOT_FAN, ROOT_FIRE, ROOT_FROM, ROOT_HOLD, ROOT_INTO,
+    ROOT_LIGHTNING, ROOT_SAND, ROOT_SPLIT, ROOT_THAT, ROOT_THROUGH, ROOT_WALL, ROOT_WIDE,
+    ROOT_WIND, TriggerKind, word_id,
+}
+use spell::seed::{SeededLexicon, mix_u32}
+use state::{DUEL_RING_RADIUS, PlayStyle}
+use std::cmp::Eq
+use std::collections::Vec
+
+pub const AI_CALM_PARTNER: u8 = 0
+pub const AI_RHYTHM_SPARRER: u8 = 1
+pub const AI_TRICKSTER_DUELIST: u8 = 2
+
+pub struct RivalBrain: Copy + Eq {
+    pub profile: u8,
+    pub cooldown_s: f32,
+    pub rng_step: u32,
+    pub strafe_dir: f32,
+    pub shots_fired: u32,
+}
+
+pub fn rival_brain_init(profile: u8) -> RivalBrain {
+    RivalBrain {
+        profile,
+        cooldown_s: 1.6,
+        rng_step: 1,
+        strafe_dir: 1.0,
+        shots_fired: 0,
+    }
+}
+
+/// Action chosen by the Rival AI on a simulation step.
+pub struct RivalDecision: Copy + Eq {
+    pub cast_attack: bool,
+    pub cast_page_idx: u8, // 255 = spoken tokens, 0/2/3 = premade signature page
+    pub token_count: u32,
+    pub tokens: [Token; 8],
+    pub prime_parry: bool,
+    pub parry_ir: FieldBusIR,
+}
+
+fn empty_rival_decision(blank_ir: FieldBusIR) -> RivalDecision {
+    let e = tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0)
+    RivalDecision {
+        cast_attack: false,
+        cast_page_idx: 255,
+        token_count: 0,
+        tokens: [e; 8],
+        prime_parry: false,
+        parry_ir: blank_ir,
+    }
+}
+
+fn next_rand(brain: mut RivalBrain) -> u32 {
+    brain.rng_step = brain.rng_step.wrapping_add(1)
+    mix_u32(brain.rng_step.wrapping_mul(747796405) ^ u32(brain.profile) * 97 + 13)
+}
+
+/// Deterministic rival AI tick: orbits cleanly inside the duel ring, answers incoming player
+/// rallies according to its profile, and launches telegraphed serves, fuel harvests, or pages.
+pub fn step_rival_ai(
+    brain: mut RivalBrain,
+    style: PlayStyle,
+    rival_pos: mut vec3,
+    player_pos: vec3,
+    pkt: RallyPacket,
+    fuels: ArenaFuelRegistry,
+    lex: SeededLexicon,
+    blank_ir: FieldBusIR,
+    dt: f32,
+) -> RivalDecision {
+    var dec = empty_rival_decision(blank_ir)
+
+    // In Non-Combat Mode, rival walks calmly to perimeter observer stance and never attacks.
+    if style == PlayStyle::NonCombat {
+        let obs = vec3(4.55, 0.0, -2.15)
+        let d = obs - rival_pos
+        let l = length(d)
+        if l > 0.08 {
+            rival_pos = rival_pos + (d / l) * min(l, 2.8 * dt)
+        }
+        brain.cooldown_s = 1.4
+        return dec
+    }
+
+    // Subtle duel footwork: maintains ~5.5 m spacing and gently orbits opposite the player.
+    let to_p = player_pos - rival_pos
+    let flat = vec3(to_p.x, 0.0, to_p.z)
+    let dist = max(length(flat), 0.1)
+    let fwd = flat / dist
+    let side = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
+    let ideal_dist: f32 = 5.6
+    let radial = clamp(dist - ideal_dist, -1.0, 1.0) * 1.4
+    let orbit_speed = if brain.profile == AI_CALM_PARTNER { 0.45 } else if brain.profile == AI_RHYTHM_SPARRER { 1.15 } else { 1.65 }
+    let next_p = rival_pos + (fwd * radial + side * (brain.strafe_dir * orbit_speed)) * dt
+    let nr = length(next_p.xz)
+    if nr > DUEL_RING_RADIUS - 0.3 {
+        rival_pos = vec3(next_p.x * ((DUEL_RING_RADIUS - 0.3) / nr), 0.0, next_p.z * ((DUEL_RING_RADIUS - 0.3) / nr))
+        brain.strafe_dir = -brain.strafe_dir
+    } else {
+        rival_pos = vec3(next_p.x, 0.0, next_p.z)
+    }
+
+    // 1. Incoming player spell (`pkt.active && pkt.owner == 0`): decide whether to parry/volley/transmute!
+    if pkt.active && pkt.owner == 0 && !pkt.parry_primed {
+        let eta = pkt.telegraph_s + pkt.flight_s
+        let rem = eta - pkt.age
+        // Answer right near contact (`0.06..0.18 s` remaining) so player can see the clash cleanly.
+        if rem <= 0.14 && rem >= 0.02 {
+            let r = next_rand(mut brain) % 100
+            if brain.profile == AI_CALM_PARTNER {
+                // Calm Partner mostly lets player's hits land, occasionally safe-blocks (35%).
+                if r < 35 {
+                    let ans = [tok(word_id(ROOT_SAND), TriggerKind::Answer, 0)]
+                    dec.prime_parry = true
+                    dec.parry_ir = lower_to_ir(ans, lex, false)
+                }
+            } else if brain.profile == AI_RHYTHM_SPARRER {
+                // Rhythm Sparrer volleys back 1..3 times and plants persistent glass fuel!
+                if pkt.rally_depth < 3 && r < 68 {
+                    let ans = [
+                        tok(word_id(ROOT_BACK), TriggerKind::Answer, 0),
+                        tok(word_id(ROOT_WIDE), TriggerKind::Answer, 80),
+                    ]
+                    dec.prime_parry = true
+                    dec.parry_ir = lower_to_ir(ans, lex, false)
+                } else if r < 86 {
+                    let ans = [
+                        tok(word_id(ROOT_THROUGH), TriggerKind::Answer, 0),
+                        tok(word_id(ROOT_SAND), TriggerKind::Answer, 80),
+                    ]
+                    dec.prime_parry = true
+                    dec.parry_ir = lower_to_ir(ans, lex, false)
+                }
+            } else {
+                // Trickster Duelist: mixes volleys, transmutations, and banks cleanly (misses occasionally at high rally depth).
+                let miss_chance = 12 + pkt.rally_depth * 14
+                if r >= miss_chance {
+                    if pkt.rally_depth < 3 && (r % 3) == 0 {
+                        let ans = [
+                            tok(word_id(ROOT_BACK), TriggerKind::Answer, 0),
+                            tok(word_id(ROOT_SPLIT), TriggerKind::Answer, 80),
+                        ]
+                        dec.prime_parry = true
+                        dec.parry_ir = lower_to_ir(ans, lex, false)
+                    } else if (r % 3) == 1 {
+                        let ans = [
+                            tok(word_id(ROOT_THROUGH), TriggerKind::Answer, 0),
+                            tok(word_id(ROOT_SAND), TriggerKind::Answer, 80),
+                        ]
+                        dec.prime_parry = true
+                        dec.parry_ir = lower_to_ir(ans, lex, false)
+                    } else {
+                        let ans = [
+                            tok(word_id(ROOT_INTO), TriggerKind::Answer, 0),
+                            tok(word_id(ROOT_THAT), TriggerKind::Answer, 80),
+                        ]
+                        dec.prime_parry = true
+                        dec.parry_ir = lower_to_ir(ans, lex, false)
+                    }
+                }
+            }
+        }
+        return dec
+    }
+
+    // 2. No active packet in flight: count down and launch a profile-appropriate serve!
+    if pkt.active {
+        return dec
+    }
+    brain.cooldown_s -= dt
+    if brain.cooldown_s > 0.0 {
+        return dec
+    }
+
+    let r = next_rand(mut brain)
+    brain.shots_fired += 1
+
+    if brain.profile == AI_CALM_PARTNER {
+        brain.cooldown_s = 2.55
+        let cycle = brain.shots_fired % 3
+        let root_e = if cycle == 0 { ROOT_LIGHTNING } else if cycle == 1 { ROOT_FIRE } else { ROOT_WIND }
+        dec.cast_attack = true
+        dec.token_count = 2
+        dec.tokens[0] = tok(word_id(root_e), TriggerKind::Strike, 0)
+        dec.tokens[1] = tok(word_id(ROOT_BOLT), TriggerKind::Strike, 120)
+    } else if brain.profile == AI_RHYTHM_SPARRER {
+        brain.cooldown_s = 1.95
+        let pick = r % 4
+        dec.cast_attack = true
+        if pick == 0 {
+            dec.token_count = 2
+            dec.tokens[0] = tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0)
+            dec.tokens[1] = tok(word_id(ROOT_BOLT), TriggerKind::Strike, 110)
+        } else if pick == 1 {
+            dec.token_count = 2
+            dec.tokens[0] = tok(word_id(ROOT_FIRE), TriggerKind::Strike, 0)
+            dec.tokens[1] = tok(word_id(ROOT_FAN), TriggerKind::Strike, 110)
+        } else if pick == 2 {
+            // Leaves a standing sand wall as court fuel!
+            dec.token_count = 2
+            dec.tokens[0] = tok(word_id(ROOT_SAND), TriggerKind::Strike, 0)
+            dec.tokens[1] = tok(word_id(ROOT_WALL), TriggerKind::Strike, 110)
+        } else {
+            dec.token_count = 3
+            dec.tokens[0] = tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0)
+            dec.tokens[1] = tok(word_id(ROOT_BOLT), TriggerKind::Strike, 110)
+            dec.tokens[2] = tok(word_id(ROOT_SPLIT), TriggerKind::Strike, 220)
+        }
+    } else {
+        // Trickster Duelist: Hold cadence feints, ArenaFuel harvests, and signature grimoire pages!
+        brain.cooldown_s = 1.65
+        let pick = r % 5
+        dec.cast_attack = true
+        if transient_fuel_count(fuels) > 0 && pick == 0 {
+            // Harvest court ArenaFuel via Page I or `from · that · bolt`!
+            dec.cast_page_idx = 0
+        } else if pick == 1 {
+            // Hold cadence feint: `lightning · hold · bolt`
+            dec.token_count = 3
+            dec.tokens[0] = tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0)
+            dec.tokens[1] = tok(word_id(ROOT_HOLD), TriggerKind::Strike, 120)
+            dec.tokens[2] = tok(word_id(ROOT_BOLT), TriggerKind::Strike, 260)
+        } else if pick == 2 {
+            // Page III — The Slump Ambush
+            dec.cast_page_idx = 2
+        } else if pick == 3 {
+            // Page IV — The Borrowed Sun (6,000 K echo lance from nearest brazier!)
+            dec.cast_page_idx = 3
+        } else {
+            dec.token_count = 3
+            dec.tokens[0] = tok(word_id(ROOT_FIRE), TriggerKind::Strike, 0)
+            dec.tokens[1] = tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100)
+            dec.tokens[2] = tok(word_id(ROOT_HOLD), TriggerKind::Strike, 220)
+        }
+    }
+    dec
+}

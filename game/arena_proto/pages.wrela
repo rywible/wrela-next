@@ -1,0 +1,119 @@
+// Eight-page Grimoire manager (`game/arena_proto/pages.wrela`):
+//   Pages I–IV (premade signature twist pages from `docs/plans/arena-prototype.md` §6):
+//     0: Page I   — The Fulgurite Snare (`Spell / Fuel` Template Page, `Q` + 1 live flick)
+//     1: Page II  — The Quench Trap (`Spell \ Spell` Specialist Parry, bound to `RMB` slot 7)
+//     2: Page III — The Slump Ambush (`Spell`, `E`: sand wall -> 2,001 K vitrify -> shard shatter)
+//     3: Page IV  — The Borrowed Sun (`Spell`, `R`: brazier -> 6,000 K lance + 0.45 s `-os` echo)
+//   Pages V–VIII (4..7): player-authored custom spells saved from Non-Combat Mode workbench
+//   (`Shift+1..4` or rebound to `Q`/`E`/`R`/`RMB`).
+
+use spell::cost::StaticCost
+use spell::grammar::{Token, tok}
+use spell::ir::FieldBusIR
+use spell::mod::{
+    CompiledPage, compile_page, invoke_template_page, page1_fulgurite_snare_tokens,
+    page2_quench_trap_tokens, page3_slump_ambush_tokens, page4_borrowed_sun_tokens,
+}
+use spell::morph::{AFFIX_NONE, Cat, ROOT_BOLT, ROOT_FIRE, TriggerKind, WordId, word_id}
+use spell::seed::SeededLexicon
+use std::collections::Vec
+
+pub struct GrimoireBook: Clone {
+    pub pages: Vec<CompiledPage>,
+    /// Keybind mapping: `bind_q`, `bind_e`, `bind_r`, `bind_rmb` store page indices `0..7`.
+    pub bind_q: u8,
+    pub bind_e: u8,
+    pub bind_r: u8,
+    pub bind_rmb: u8,
+}
+
+/// Initializes the 8-page Grimoire with the 4 canonical premade pages in slots 0..3 and 4 blank
+/// customizable pages in slots 4..7 (`Pages V–VIII`).
+pub fn grimoire_book_init(lex: SeededLexicon) -> GrimoireBook {
+    var pages: Vec<CompiledPage> = Vec::with_capacity(8)
+    pages.push(compile_page(0, "Page I — The Fulgurite Snare", page1_fulgurite_snare_tokens(), lex))
+    pages.push(compile_page(1, "Page II — The Quench Trap", page2_quench_trap_tokens(), lex))
+    pages.push(compile_page(2, "Page III — The Slump Ambush", page3_slump_ambush_tokens(), lex))
+    pages.push(compile_page(3, "Page IV — The Borrowed Sun", page4_borrowed_sun_tokens(), lex))
+
+    let default_blank = [
+        tok(word_id(ROOT_FIRE), TriggerKind::Strike, 0),
+        tok(word_id(ROOT_BOLT), TriggerKind::Strike, 120),
+    ]
+    pages.push(compile_page(4, "Page V — Custom Slot", default_blank, lex))
+    pages.push(compile_page(5, "Page VI — Custom Slot", default_blank, lex))
+    pages.push(compile_page(6, "Page VII — Custom Slot", default_blank, lex))
+    pages.push(compile_page(7, "Page VIII — Custom Slot", default_blank, lex))
+
+    GrimoireBook {
+        pages,
+        bind_q: 0,
+        bind_e: 2,
+        bind_r: 3,
+        bind_rmb: 1,
+    }
+}
+
+/// Saves a player-crafted custom spell or template page into slot `slot_idx` (`4..7`, Pages V–VIII).
+pub fn save_custom_page(
+    book: mut GrimoireBook,
+    slot_idx: u8,
+    title: str,
+    tokens: [Token],
+    lex: SeededLexicon,
+) -> bool {
+    if slot_idx < 4 || slot_idx >= 8 {
+        return false
+    }
+    let compiled = compile_page(slot_idx, title, tokens, lex)
+    if !compiled.ir.valid {
+        return false
+    }
+    book.pages[u32(slot_idx)] = take compiled
+    true
+}
+
+/// Rebinds a saved page to `Q` (0), `E` (1), `R` (2), or `RMB` Answer slot (3).
+pub fn bind_page_hotkey(book: mut GrimoireBook, key_slot: u8, page_idx: u8) -> bool {
+    if page_idx >= 8 {
+        return false
+    }
+    if key_slot == 0 {
+        book.bind_q = page_idx
+        return true
+    }
+    if key_slot == 1 {
+        book.bind_e = page_idx
+        return true
+    }
+    if key_slot == 2 {
+        book.bind_r = page_idx
+        return true
+    }
+    if key_slot == 3 {
+        if book.pages[u32(page_idx)].cat == Cat::SpellUnderSpell {
+            book.bind_rmb = page_idx
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Resolves a page invocation (filling its 1-blank template slot if `has_fill` is true).
+pub fn resolve_page_cast(
+    book: GrimoireBook,
+    page_idx: u8,
+    has_fill: bool,
+    fill_word: WordId,
+    lex: SeededLexicon,
+    fuel_present: bool,
+) -> (FieldBusIR, StaticCost, bool) {
+    let idx = min(u32(page_idx), 7)
+    borrow page = book.pages[idx]
+    if page.blank_kind != 0 && has_fill {
+        let (ir, cost) = invoke_template_page(page, fill_word, lex, fuel_present)
+        return (ir, cost, true)
+    }
+    (page.ir, page.cost, page.blank_kind != 0)
+}

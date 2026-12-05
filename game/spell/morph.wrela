@@ -1,0 +1,368 @@
+// Morphology: 24 starter roots + 3 arena court roots + 2 template blanks + 5 universal affixes.
+// Every spoken token carries `WordId { root: u16, affixes: u8 }` with at most 2 active affixes.
+
+use std::cmp::Eq
+use std::hash::StateHash
+
+/// Trigger channel on which a token is spoken.
+pub enum TriggerKind: Copy + Eq + StateHash {
+    Strike,
+    Answer,
+}
+
+/// Static syntactic-semantic category `Cat` in constrained CCG (6 atomic types, slash depth <= 2).
+pub enum Cat: Copy + Eq + StateHash {
+    // 6 atomic categories
+    Spell,
+    Energy,
+    Matter,
+    Form,
+    Fuel,
+    Cadence,
+    // Derived categories (max slash depth 2)
+    SpellOverForm,        // Spell / Form
+    SpellOverMatter,      // Spell / Matter
+    SpellOverFuel,        // Spell / Fuel
+    SpellUnderSpell,      // Spell \ Spell
+    ModOverMatter,        // (Spell \ Spell) / Matter
+    ModOverFuel,          // (Spell \ Spell) / Fuel
+    ModOverCadence,       // (Spell \ Spell) / Cadence
+    FormOverForm,         // Form / Form
+    SourcePrefix,         // (Spell / Form) / Fuel  (e.g. `from` before court fuel)
+}
+
+/// Compact `u8` tag for a `Cat` (fits in 4..6 bits for `u32`-packed parser states).
+pub fn cat_code(c: Cat) -> u32 {
+    match c {
+        Cat::Spell => 1,
+        Cat::Energy => 2,
+        Cat::Matter => 3,
+        Cat::Form => 4,
+        Cat::Fuel => 5,
+        Cat::Cadence => 6,
+        Cat::SpellOverForm => 7,
+        Cat::SpellOverMatter => 8,
+        Cat::SpellOverFuel => 9,
+        Cat::SpellUnderSpell => 10,
+        Cat::ModOverMatter => 11,
+        Cat::ModOverFuel => 12,
+        Cat::ModOverCadence => 13,
+        Cat::FormOverForm => 14,
+        Cat::SourcePrefix => 15,
+    }
+}
+
+/// Decodes a `u32` tag back to `Cat` (0 => invalid/empty).
+pub fn cat_from_code(code: u32) -> Option<Cat> {
+    match code {
+        1 => Some(Cat::Spell),
+        2 => Some(Cat::Energy),
+        3 => Some(Cat::Matter),
+        4 => Some(Cat::Form),
+        5 => Some(Cat::Fuel),
+        6 => Some(Cat::Cadence),
+        7 => Some(Cat::SpellOverForm),
+        8 => Some(Cat::SpellOverMatter),
+        9 => Some(Cat::SpellOverFuel),
+        10 => Some(Cat::SpellUnderSpell),
+        11 => Some(Cat::ModOverMatter),
+        12 => Some(Cat::ModOverFuel),
+        13 => Some(Cat::ModOverCadence),
+        14 => Some(Cat::FormOverForm),
+        15 => Some(Cat::SourcePrefix),
+        _ => None,
+    }
+}
+
+/// Human-readable CCG notation for UI gauges and diagnostics.
+pub fn cat_label(c: Cat) -> Text {
+    match c {
+        Cat::Spell => "Spell",
+        Cat::Energy => "Energy",
+        Cat::Matter => "Matter",
+        Cat::Form => "Form",
+        Cat::Fuel => "Fuel",
+        Cat::Cadence => "Cadence",
+        Cat::SpellOverForm => "Spell / Form",
+        Cat::SpellOverMatter => "Spell / Matter",
+        Cat::SpellOverFuel => "Spell / Fuel",
+        Cat::SpellUnderSpell => "Spell \\ Spell",
+        Cat::ModOverMatter => "(Spell \\ Spell) / Matter",
+        Cat::ModOverFuel => "(Spell \\ Spell) / Fuel",
+        Cat::ModOverCadence => "(Spell \\ Spell) / Cadence",
+        Cat::FormOverForm => "Form / Form",
+        Cat::SourcePrefix => "Source / Fuel",
+    }
+}
+
+/// Slash depth of a category (`<= 2` guaranteed across all categories).
+pub fn cat_slash_depth(c: Cat) -> u32 {
+    match c {
+        Cat::Spell | Cat::Energy | Cat::Matter | Cat::Form | Cat::Fuel | Cat::Cadence => 0,
+        Cat::SpellOverForm | Cat::SpellOverMatter | Cat::SpellOverFuel | Cat::SpellUnderSpell | Cat::FormOverForm => 1,
+        Cat::ModOverMatter | Cat::ModOverFuel | Cat::ModOverCadence | Cat::SourcePrefix => 2,
+    }
+}
+
+// =================================================================================================
+// Starter Vocabulary: 24 starter roots + 3 arena court roots + 2 template blanks
+// =================================================================================================
+
+/// Number of core starter roots in the Prototype 1 lexicon.
+pub const STARTER_ROOT_COUNT: u32 = 24
+/// Total named roots including arena court loci (`brazier`, `floor`, `behind`).
+pub const TOTAL_ROOT_COUNT: u32 = 27
+
+// Energy (4)
+pub const ROOT_LIGHTNING: u16 = 0
+pub const ROOT_FIRE: u16 = 1
+pub const ROOT_WIND: u16 = 2
+pub const ROOT_FORCE: u16 = 3
+
+// Matter (5)
+pub const ROOT_SAND: u16 = 4
+pub const ROOT_WATER: u16 = 5
+pub const ROOT_GLASS: u16 = 6
+pub const ROOT_ICE: u16 = 7
+pub const ROOT_STONE: u16 = 8
+
+// Form (5)
+pub const ROOT_BOLT: u16 = 9
+pub const ROOT_FAN: u16 = 10
+pub const ROOT_WALL: u16 = 11
+pub const ROOT_RING: u16 = 12
+pub const ROOT_STREAM: u16 = 13
+
+// Relation / Return (5)
+pub const ROOT_THROUGH: u16 = 14
+pub const ROOT_INTO: u16 = 15
+pub const ROOT_AGAINST: u16 = 16
+pub const ROOT_BACK: u16 = 17
+pub const ROOT_FROM: u16 = 18
+
+// Cadence / Spin (3)
+pub const ROOT_HOLD: u16 = 19
+pub const ROOT_WIDE: u16 = 20
+pub const ROOT_SPLIT: u16 = 21
+
+// Court Reference (2)
+pub const ROOT_THAT: u16 = 22
+pub const ROOT_BELOW: u16 = 23
+
+// Extended arena court loci & spatial modifiers (used in Pages I, II, IV)
+pub const ROOT_BRAZIER: u16 = 24
+pub const ROOT_FLOOR: u16 = 25
+pub const ROOT_BEHIND: u16 = 26
+
+// Parameterized template blank sentinels (1-blank grimoire pages)
+pub const ROOT_BLANK_FUEL: u16 = 250
+pub const ROOT_BLANK_MATTER: u16 = 251
+
+// =================================================================================================
+// Five universal orthogonal affixes (max 2 active per word)
+// =================================================================================================
+
+pub const AFFIX_NONE: u8 = 0
+/// `un-` (Invert): reverses thermal, pressure, or width polarity (`un-fire` = heat-sink, `un-wide` = narrow).
+pub const AFFIX_UN: u8 = 1
+/// `-en` (Sustain): trades burst amplitude for duration/hold (`fire-en` = sustained stream).
+pub const AFFIX_EN: u8 = 2
+/// `-ir` (Channel): turns a Matter or Fuel into a 1-flick `Spell \ Spell` conduit (`sand-ir` = `through · sand`).
+pub const AFFIX_IR: u8 = 4
+/// `-al` (Release): converts bound matter/form into brittle fracture or radial burst (`wall-al`, `glass-al`).
+pub const AFFIX_AL: u8 = 8
+/// `-os` (Echo): repeats or delays envelope on a second beat (`bolt-os`, `fire-os`).
+pub const AFFIX_OS: u8 = 16
+
+pub const AFFIX_COUNT: u32 = 5
+
+/// Compact word token: opaque season-seeded root + bitmask of up to 2 universal affixes.
+pub struct WordId: Copy + Eq + StateHash {
+    pub root: u16,
+    pub affixes: u8,
+}
+
+pub fn word_id(root: u16, affixes: u8 = AFFIX_NONE) -> WordId {
+    WordId { root, affixes }
+}
+
+/// Counts active affix bits in `mask`.
+pub fn affix_count(mask: u8) -> u32 {
+    let m = u32(mask)
+    ((m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1) + ((m >> 4) & 1))
+}
+
+/// True when `w` refers to a known root/blank and carries at most 2 valid universal affixes.
+pub fn word_is_valid(w: WordId) -> bool {
+    let valid_root = u32(w.root) < TOTAL_ROOT_COUNT || w.root == ROOT_BLANK_FUEL || w.root == ROOT_BLANK_MATTER
+    let valid_mask = (w.affixes & 224) == 0 && affix_count(w.affixes) <= 2
+    valid_root && valid_mask
+}
+
+pub fn is_energy_root(root: u16) -> bool {
+    root <= ROOT_FORCE
+}
+
+pub fn is_matter_root(root: u16) -> bool {
+    root >= ROOT_SAND && root <= ROOT_STONE
+}
+
+pub fn is_form_root(root: u16) -> bool {
+    root >= ROOT_BOLT && root <= ROOT_STREAM
+}
+
+pub fn is_fuel_root(root: u16) -> bool {
+    root == ROOT_THAT || root == ROOT_BELOW || root == ROOT_BRAZIER || root == ROOT_FLOOR || root == ROOT_BLANK_FUEL
+}
+
+/// Family code (0 = Energy, 1 = Matter, 2 = Form, 3 = Relation, 4 = Cadence, 5 = Fuel) for glyph styling.
+pub fn root_family(root: u16) -> u32 {
+    if is_energy_root(root) { return 0 }
+    if is_matter_root(root) || root == ROOT_BLANK_MATTER { return 1 }
+    if is_form_root(root) { return 2 }
+    if root >= ROOT_THROUGH && root <= ROOT_FROM { return 3 }
+    if (root >= ROOT_HOLD && root <= ROOT_SPLIT) || root == ROOT_BEHIND { return 4 }
+    5
+}
+
+/// Static syntactic-semantic category `Cat` of a `WordId` on a given trigger channel.
+/// Independent of the secret season seed (enables 0 ms local wheel filtering on clients).
+pub fn word_cat(w: WordId, trigger: TriggerKind) -> Cat {
+    let r = w.root
+    let a = w.affixes
+    // Template blank sentinels act as their atomic argument categories during body parsing.
+    if r == ROOT_BLANK_FUEL { return Cat::Fuel }
+    if r == ROOT_BLANK_MATTER { return Cat::Matter }
+
+    // `-ir` (Channel) turns any Matter or Fuel into a single-token `Spell \ Spell` conduit.
+    if (a & AFFIX_IR) != 0 && (is_matter_root(r) || is_fuel_root(r)) {
+        return Cat::SpellUnderSpell
+    }
+
+    // `-al` (Release) on a Matter or Form turns it into a shatter/release modifier or cast opener.
+    if (a & AFFIX_AL) != 0 && is_matter_root(r) {
+        return match trigger {
+            TriggerKind::Answer => Cat::SpellUnderSpell,
+            TriggerKind::Strike => Cat::SpellOverFuel,
+        }
+    }
+
+    // Energy roots: `Spell / Form` on Strike; thermal/kinetic modifier on Answer.
+    if is_energy_root(r) {
+        return match trigger {
+            TriggerKind::Strike => Cat::SpellOverForm,
+            TriggerKind::Answer => Cat::SpellUnderSpell,
+        }
+    }
+
+    // Matter roots: `Matter` (can open Strike as `Matter + Form` or Answer as Tier 1 Safe Block).
+    if is_matter_root(r) {
+        return Cat::Matter
+    }
+
+    // Form roots (`bolt`, `fan`, `wall`, `ring`, `stream`).
+    if is_form_root(r) {
+        return Cat::Form
+    }
+
+    // Relation / Return roots.
+    if r == ROOT_THROUGH || r == ROOT_AGAINST {
+        return Cat::ModOverMatter
+    }
+    if r == ROOT_INTO {
+        return Cat::ModOverFuel
+    }
+    if r == ROOT_BACK {
+        return Cat::ModOverCadence
+    }
+    if r == ROOT_FROM {
+        return match trigger {
+            TriggerKind::Strike => Cat::SourcePrefix,
+            TriggerKind::Answer => Cat::ModOverFuel,
+        }
+    }
+
+    // Cadence / spatial modifiers.
+    if r == ROOT_WIDE {
+        return match trigger {
+            TriggerKind::Strike => Cat::FormOverForm,
+            TriggerKind::Answer => Cat::Cadence,
+        }
+    }
+    if r == ROOT_HOLD || r == ROOT_SPLIT || r == ROOT_BEHIND {
+        return match trigger {
+            TriggerKind::Strike => Cat::SpellUnderSpell,
+            TriggerKind::Answer => Cat::Cadence,
+        }
+    }
+
+    // Court Fuel references (`that`, `below`, `brazier`, `floor`).
+    Cat::Fuel
+}
+
+/// Fluent English gloss of a starter root (only shown in Fluent Mode; hidden in Seeded Mystery Mode).
+pub fn root_gloss(root: u16) -> Text {
+    match root {
+        0 => "lightning",
+        1 => "fire",
+        2 => "wind",
+        3 => "force",
+        4 => "sand",
+        5 => "water",
+        6 => "glass",
+        7 => "ice",
+        8 => "stone",
+        9 => "bolt",
+        10 => "fan",
+        11 => "wall",
+        12 => "ring",
+        13 => "stream",
+        14 => "through",
+        15 => "into",
+        16 => "against",
+        17 => "back",
+        18 => "from",
+        19 => "hold",
+        20 => "wide",
+        21 => "split",
+        22 => "that",
+        23 => "below",
+        24 => "brazier",
+        25 => "floor",
+        26 => "behind",
+        250 => "[Blank: Fuel]",
+        251 => "[Blank: Matter]",
+        _ => "?",
+    }
+}
+
+/// Fluent display string for any `WordId` (handles `un-wide` => `"narrow"`, `un-fire` => `"un-fire"`, etc.).
+pub fn word_fluent_gloss(w: WordId) -> String {
+    if w.root == ROOT_WIDE && w.affixes == AFFIX_UN {
+        return String::from("narrow")
+    }
+    if w.root == ROOT_BLANK_FUEL {
+        return String::from("[Blank: Fuel]")
+    }
+    if w.root == ROOT_BLANK_MATTER {
+        return String::from("[Blank: Matter]")
+    }
+    var out = String::new()
+    if (w.affixes & AFFIX_UN) != 0 {
+        out.push_str("un-")
+    }
+    out.push_str(root_gloss(w.root))
+    if (w.affixes & AFFIX_EN) != 0 {
+        out.push_str("-en")
+    }
+    if (w.affixes & AFFIX_IR) != 0 {
+        out.push_str("-ir")
+    }
+    if (w.affixes & AFFIX_AL) != 0 {
+        out.push_str("-al")
+    }
+    if (w.affixes & AFFIX_OS) != 0 {
+        out.push_str("-os")
+    }
+    out
+}

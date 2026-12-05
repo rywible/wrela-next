@@ -1,0 +1,314 @@
+// Phase 1 verification suite (`tools/w test game/spell`):
+// 1. Exhaustive enumeration of every reachable wheel path up to depth 4 over all 24 starter roots
+//    and 5 universal affixes: asserts 0 ambiguous parses and 0 dead-end prefixes.
+// 2. Parse, exact resolved Cat, normalization (< 20 steps), flux cap, and telegraph window checks
+//    for all four premade grimoire pages.
+// 3. Deterministic FailureCue tests for ThermalDeficit, CoherenceBreak, FluxExceeded, MissedContact.
+// 4. Tape ISA v3 opcode whitelist and SeededLexicon Fluent/Mystery determinism checks.
+
+use cost::{
+    BODY_COHERENCE_CAP_J, BODY_FLUX_CAP_W, FailureCue, cue_message, diagnose_cast, estimate_cost,
+}
+use grammar::{
+    LIVE_WHEEL_MAX_DEPTH, Token, can_complete_state, can_follow, parse_tokens, state_init,
+    step_parser, tok, try_reduce_pair,
+}
+use ir::{
+    FLAG_ECHO, FLAG_HOLD, FLAG_QUENCH_TRAP, FLAG_RELEASE, FLAG_SPLIT, FLAG_VITRIFY_AMBUSH,
+    MATTER_SAND, is_valid_tape_v3_op, lower_to_ir, project_prefix,
+}
+use mod::{
+    compile_page, format_sentence, invoke_template_page, page1_fulgurite_snare_tokens,
+    page2_quench_trap_tokens, page3_slump_ambush_tokens, page4_borrowed_sun_tokens,
+}
+use morph::{
+    AFFIX_AL, AFFIX_EN, AFFIX_IR, AFFIX_NONE, AFFIX_OS, AFFIX_UN, Cat, ROOT_BACK, ROOT_BOLT,
+    ROOT_FIRE, ROOT_HOLD, ROOT_LIGHTNING, ROOT_SAND, ROOT_THAT, ROOT_THROUGH, ROOT_WIDE, STARTER_ROOT_COUNT,
+    TOTAL_ROOT_COUNT, TriggerKind, WordId, cat_from_code, cat_slash_depth, word_cat, word_id,
+    word_is_valid,
+}
+use seed::{default_lexicon, display_word, glyph_spec, mystery_root_form, seeded_lexicon}
+use std::collections::Vec
+use std::io::print
+
+/// Exhaustively checks whether any pair of categories in the grammar triggers > 1 combinator rule,
+/// and verifies max slash depth <= 2 across all 15 categories.
+@test
+fn ccg_combinator_table_is_unambiguous_and_depth_bounded() {
+    var pairs_checked: u32 = 0
+    for a_code in 1..16 {
+        let Some(ca) = cat_from_code(a_code) else { panic("cat_from_code a") }
+        assert(cat_slash_depth(ca) <= 2, "slash depth exceeded 2")
+        for b_code in 1..16 {
+            let Some(cb) = cat_from_code(b_code) else { panic("cat_from_code b") }
+            let (_res, _comb, mcnt) = try_reduce_pair(ca, cb)
+            assert(mcnt <= 1, f"ambiguous combinator pair ({a_code}, {b_code}): {mcnt} rules fired")
+            pairs_checked += 1
+        }
+    }
+    print(f"spell: verified {pairs_checked} category pairs: 0 ambiguities, max slash depth 2")
+}
+
+/// Checks whether a state can reach a completable state within `rem` more tokens using the
+/// available category set `cats`.
+fn can_reach_complete(state: u32, cats: [Cat], rem: u32) -> bool {
+    if can_complete_state(state) {
+        return true
+    }
+    if rem == 0 {
+        return false
+    }
+    for i in 0..cats.len() {
+        if let Some((next, _st, _amb)) = step_parser(state, cats[i], LIVE_WHEEL_MAX_DEPTH) {
+            if can_reach_complete(next, cats, rem - 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Exhaustively enumerates every reachable wheel path up to depth 4 over the 24 starter roots
+/// and 5 universal affixes (both Strike and Answer trigger channels).
+/// Asserts 0 ambiguous parses and 0 dead-end prefixes.
+@test
+fn exhaustive_depth4_wheel_paths_have_zero_ambiguity_and_zero_dead_ends() {
+    // Collect distinct syntactic categories reachable from the 24 starter roots x 5 affixes
+    // (0, 1, or 2 active affixes). Because `can_follow` and `step_parser` depend strictly on `Cat`,
+    // checking every reachable `Cat` sequence up to depth 4 proves the property for all
+    // `(24 * 16)^4` lexicalizations simultaneously!
+    let affix_masks: [u8; 16] = [
+        AFFIX_NONE,
+        AFFIX_UN, AFFIX_EN, AFFIX_IR, AFFIX_AL, AFFIX_OS,
+        AFFIX_UN | AFFIX_EN, AFFIX_UN | AFFIX_IR, AFFIX_UN | AFFIX_AL, AFFIX_UN | AFFIX_OS,
+        AFFIX_EN | AFFIX_IR, AFFIX_EN | AFFIX_AL, AFFIX_EN | AFFIX_OS,
+        AFFIX_IR | AFFIX_AL, AFFIX_IR | AFFIX_OS, AFFIX_AL | AFFIX_OS,
+    ]
+
+    var total_words_checked: u32 = 0
+    var total_paths_checked: u32 = 0
+    var total_ambiguous: u32 = 0
+    var total_dead_ends: u32 = 0
+
+    for t_idx in 0..2 {
+        let trigger = if t_idx == 0 { TriggerKind::Strike } else { TriggerKind::Answer }
+        // Build deduplicated list of (Cat, representative WordId) over all 24 starter roots x 5 affixes.
+        var cat_seen: [bool; 16] = [false; 16]
+        var cats: Vec<Cat> = Vec::new()
+        var reps: Vec<WordId> = Vec::new()
+        for r in 0..STARTER_ROOT_COUNT {
+            for m_idx in 0..16 {
+                let w = word_id(u16(r), affix_masks[m_idx])
+                assert(word_is_valid(w), "starter root + <=2 affixes must be valid")
+                total_words_checked += 1
+                let c = word_cat(w, trigger)
+                let code = morph::cat_code(c)
+                if !cat_seen[code] {
+                    cat_seen[code] = true
+                    cats.push(c)
+                    reps.push(w)
+                }
+            }
+        }
+
+        // BFS/DFS up to depth 4 over all legal `can_follow` wheel paths.
+        let s0 = state_init(trigger)
+        let nc = cats.len()
+        for i0 in 0..nc {
+            if !can_follow(s0, cats[i0]) { continue }
+            let Some((s1, _st1, a1)) = step_parser(s0, cats[i0], LIVE_WHEEL_MAX_DEPTH) else { panic("step1") }
+            total_paths_checked += 1
+            if a1 { total_ambiguous += 1 }
+            if !can_reach_complete(s1, cats, 3) { total_dead_ends += 1 }
+            if can_complete_state(s1) {
+                let pr = parse_tokens([tok(reps[i0], trigger, 0)])
+                assert(pr.ok && !pr.ambiguous && pr.steps < 20, "depth-1 parse failed")
+            }
+
+            for i1 in 0..nc {
+                if !can_follow(s1, cats[i1]) { continue }
+                let Some((s2, _st2, a2)) = step_parser(s1, cats[i1], LIVE_WHEEL_MAX_DEPTH) else { panic("step2") }
+                total_paths_checked += 1
+                if a2 { total_ambiguous += 1 }
+                if !can_reach_complete(s2, cats, 2) { total_dead_ends += 1 }
+                if can_complete_state(s2) {
+                    let pr = parse_tokens([tok(reps[i0], trigger, 0), tok(reps[i1], trigger, 100)])
+                    assert(pr.ok && !pr.ambiguous && pr.steps < 20, "depth-2 parse failed")
+                }
+
+                for i2 in 0..nc {
+                    if !can_follow(s2, cats[i2]) { continue }
+                    let Some((s3, _st3, a3)) = step_parser(s2, cats[i2], LIVE_WHEEL_MAX_DEPTH) else { panic("step3") }
+                    total_paths_checked += 1
+                    if a3 { total_ambiguous += 1 }
+                    if !can_reach_complete(s3, cats, 1) { total_dead_ends += 1 }
+                    if can_complete_state(s3) {
+                        let pr = parse_tokens([
+                            tok(reps[i0], trigger, 0),
+                            tok(reps[i1], trigger, 100),
+                            tok(reps[i2], trigger, 200),
+                        ])
+                        assert(pr.ok && !pr.ambiguous && pr.steps < 20, "depth-3 parse failed")
+                    }
+
+                    for i3 in 0..nc {
+                        if !can_follow(s3, cats[i3]) { continue }
+                        let Some((s4, _st4, a4)) = step_parser(s3, cats[i3], LIVE_WHEEL_MAX_DEPTH) else { panic("step4") }
+                        total_paths_checked += 1
+                        if a4 { total_ambiguous += 1 }
+                        if !can_complete_state(s4) { total_dead_ends += 1 }
+                        let pr = parse_tokens([
+                            tok(reps[i0], trigger, 0),
+                            tok(reps[i1], trigger, 100),
+                            tok(reps[i2], trigger, 200),
+                            tok(reps[i3], trigger, 300),
+                        ])
+                        assert(pr.ok && !pr.ambiguous && pr.steps < 20, "depth-4 parse failed")
+                    }
+                }
+            }
+        }
+    }
+
+    print(f"spell: checked {total_words_checked} word forms and {total_paths_checked} depth<=4 wheel paths: {total_ambiguous} ambiguous, {total_dead_ends} dead-ends")
+    assert(total_ambiguous == 0, "ambiguous parse detected")
+    assert(total_dead_ends == 0, "dead-end prefix detected")
+    assert(total_paths_checked > 500, "expected rich reachable wheel space")
+}
+
+/// Verifies parse, exact resolved Cat, normalization (< 20 steps), flux ceiling, telegraph
+/// duration (1.5..2.0 s), and Tape ISA v3 op purity for all four premade grimoire pages.
+@test
+fn four_premade_grimoire_pages_parse_and_lower_cleanly() {
+    let lex = default_lexicon()
+
+    let t1 = page1_fulgurite_snare_tokens()
+    let r1 = parse_tokens(t1)
+    assert(r1.ok && !r1.ambiguous && r1.cat == Cat::SpellOverFuel && r1.steps < 20, "Page I Cat != Spell / Fuel")
+    let p1 = compile_page(0, "The Fulgurite Snare", t1, lex)
+    assert(p1.blank_kind == 1 && p1.cost.within_cap, "Page I cost/blank check")
+    assert(p1.cost.manifest_ms >= 1500 && p1.cost.manifest_ms <= 2000, "Page I telegraph window")
+    assert((p1.ir.flags & FLAG_SPLIT) != 0 && (p1.ir.flags & FLAG_HOLD) != 0, "Page I split+hold flags")
+    // Fill [Blank: Fuel] with live `that` flick and verify lowered Spell.
+    let (p1_live, p1_live_cost) = invoke_template_page(p1, word_id(ROOT_THAT), lex, true)
+    assert(p1_live.valid && p1_live.cat == Cat::Spell && p1_live_cost.within_cap, "Page I live template bind")
+
+    let t2 = page2_quench_trap_tokens()
+    let r2 = parse_tokens(t2)
+    assert(r2.ok && !r2.ambiguous && r2.cat == Cat::SpellUnderSpell && r2.steps < 20, "Page II Cat != Spell \\ Spell")
+    let p2 = compile_page(1, "The Quench Trap", t2, lex)
+    assert(p2.is_parry_slot && p2.cost.within_cap, "Page II parry slot & cap")
+    assert(p2.cost.manifest_ms >= 1500 && p2.cost.manifest_ms <= 2000, "Page II telegraph window")
+    assert((p2.ir.flags & FLAG_QUENCH_TRAP) != 0, "Page II quench trap flag")
+
+    let t3 = page3_slump_ambush_tokens()
+    let r3 = parse_tokens(t3)
+    assert(r3.ok && !r3.ambiguous && r3.cat == Cat::Spell && r3.steps < 20, "Page III Cat != Spell")
+    let p3 = compile_page(2, "The Slump Ambush", t3, lex)
+    assert(p3.cost.within_cap && p3.cost.manifest_ms >= 1500 && p3.cost.manifest_ms <= 2000, "Page III cost/telegraph")
+    assert((p3.ir.flags & FLAG_VITRIFY_AMBUSH) != 0 && (p3.ir.flags & FLAG_RELEASE) != 0, "Page III ambush flags")
+
+    let t4 = page4_borrowed_sun_tokens()
+    let r4 = parse_tokens(t4)
+    assert(r4.ok && !r4.ambiguous && r4.cat == Cat::Spell && r4.steps < 20, "Page IV Cat != Spell")
+    let p4 = compile_page(3, "The Borrowed Sun", t4, lex)
+    assert(p4.cost.within_cap && p4.cost.manifest_ms >= 1500 && p4.cost.manifest_ms <= 2000, "Page IV cost/telegraph")
+    assert((p4.ir.flags & FLAG_ECHO) != 0 && p4.ir.temp_k >= 5500.0, "Page IV 6000K echo lance")
+
+    // Verify every emitted IR node across all 4 pages uses strictly Tape ISA v3 ops.
+    for ir_item in [p1.ir, p2.ir, p3.ir, p4.ir] {
+        assert(ir_item.node_count > 0, "empty IR DAG")
+        for k in 0..ir_item.node_count {
+            assert(is_valid_tape_v3_op(ir_item.nodes[k].op), f"invalid Tape v3 op {ir_item.nodes[k].op}")
+        }
+    }
+
+    print(f"spell: 4 premade pages verified: P1={format_sentence(t1, lex)}, P4={format_sentence(t4, lex)}")
+}
+
+/// Deterministic FailureCue tests for ThermalDeficit, CoherenceBreak, FluxExceeded, MissedContact.
+@test
+fn failure_cues_report_honest_physical_diagnostics() {
+    let lex = default_lexicon()
+
+    // 1. ThermalDeficit: low-temp fire cast against sand below silica melt threshold.
+    let fire_bolt = [tok(word_id(ROOT_FIRE), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 120)]
+    var cool_ir = lower_to_ir(fire_bolt, lex, false)
+    cool_ir.temp_k = 1420.0
+    let cost_fire = estimate_cost(cool_ir, lex, false, 0)
+    let cue_th = diagnose_cast(cool_ir, cost_fire, lex, BODY_FLUX_CAP_W, BODY_COHERENCE_CAP_J, 0.0, MATTER_SAND)
+    let is_thermal = match cue_th {
+        FailureCue::ThermalDeficit { peak_k, threshold_k, medium } => peak_k < threshold_k && medium == MATTER_SAND,
+        _ => false,
+    }
+    assert(is_thermal, "expected ThermalDeficit cue")
+    assert(cue_message(cue_th).len() > 20, "ThermalDeficit message")
+
+    // 2. CoherenceBreak: available coherence below spell requirement.
+    let cue_coh = diagnose_cast(cool_ir, cost_fire, lex, BODY_FLUX_CAP_W, 5.0, 0.0, 0)
+    let is_coh = match cue_coh {
+        FailureCue::CoherenceBreak { required_j, available_j } => required_j > available_j,
+        _ => false,
+    }
+    assert(is_coh, "expected CoherenceBreak cue")
+
+    // 3. FluxExceeded: available flux below spell demand.
+    let cue_flux = diagnose_cast(cool_ir, cost_fire, lex, 10.0, BODY_COHERENCE_CAP_J, 0.0, 0)
+    let is_flux = match cue_flux {
+        FailureCue::FluxExceeded { required_w, cap_w } => required_w > cap_w,
+        _ => false,
+    }
+    assert(is_flux, "expected FluxExceeded cue")
+
+    // 4. MissedContact: early scatter (-260 ms) and late breach (+250 ms).
+    let sand_parry = [tok(word_id(ROOT_THROUGH), TriggerKind::Answer, 0), tok(word_id(ROOT_SAND), TriggerKind::Answer, 90)]
+    let parry_ir = lower_to_ir(sand_parry, lex, false)
+    let parry_cost = estimate_cost(parry_ir, lex, false, 0)
+    let cue_early = diagnose_cast(parry_ir, parry_cost, lex, BODY_FLUX_CAP_W, BODY_COHERENCE_CAP_J, -260.0, 0)
+    let cue_late = diagnose_cast(parry_ir, parry_cost, lex, BODY_FLUX_CAP_W, BODY_COHERENCE_CAP_J, 250.0, 0)
+    let cue_clean = diagnose_cast(parry_ir, parry_cost, lex, BODY_FLUX_CAP_W, BODY_COHERENCE_CAP_J, 40.0, 0)
+    let ok_early = match cue_early { FailureCue::MissedContact { delta_ms } => delta_ms < 0.0, _ => false }
+    let ok_late = match cue_late { FailureCue::MissedContact { delta_ms } => delta_ms > 0.0, _ => false }
+    assert(ok_early && ok_late && cue_clean == FailureCue::None, "MissedContact timing diagnostic failed")
+    print("spell: FailureCue diagnostics verified (ThermalDeficit, CoherenceBreak, FluxExceeded, MissedContact)")
+}
+
+/// Verifies SeededLexicon determinism, Fluent vs. Mystery switching, bijective root names,
+/// and prefix telegraph projection.
+@test
+fn seeded_lexicon_and_prefix_projection_are_deterministic() {
+    let lex_f = seeded_lexicon(12345, fluent: true)
+    let lex_m = seeded_lexicon(12345, fluent: false)
+    let lex_m2 = seeded_lexicon(99999, fluent: false)
+
+    // Fluent gloss check (`un-wide` => "narrow").
+    assert(display_word(lex_f, word_id(ROOT_WIDE, AFFIX_UN)) == String::from("narrow"), "un-wide fluent gloss")
+    assert(display_word(lex_f, word_id(ROOT_FIRE, AFFIX_UN)) == String::from("un-fire"), "un-fire fluent gloss")
+
+    // Different seeds produce distinct Mystery forms, same seed is deterministic.
+    let f1 = mystery_root_form(12345, ROOT_LIGHTNING)
+    let f2 = mystery_root_form(12345, ROOT_LIGHTNING)
+    let f3 = mystery_root_form(99999, ROOT_LIGHTNING)
+    assert(f1 == f2, "mystery form determinism")
+    assert(f1 != f3, "season seed must re-seed vocabulary")
+
+    // All 27 roots have non-empty glyph specs with consistent affix masks.
+    for r in 0..TOTAL_ROOT_COUNT {
+        let g = glyph_spec(12345, word_id(u16(r), AFFIX_OS))
+        assert(g.symmetry >= 2 && g.stroke_count >= 2 && g.affix_mask == AFFIX_OS, "glyph spec bounds")
+    }
+
+    // Prefix projection stage check: 1 word -> stage 1, 2 words -> stage 2, 3 words -> stage 3.
+    let p1 = project_prefix([tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0)], lex_f)
+    let p2 = project_prefix([
+        tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0),
+        tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100),
+    ], lex_f)
+    let p3 = project_prefix([
+        tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0),
+        tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100),
+        tok(word_id(ROOT_HOLD), TriggerKind::Strike, 200),
+    ], lex_f)
+    assert(p1.stage == 1 && p2.stage == 2 && p3.stage == 3 && p3.has_hold, "prefix telegraph stages")
+    assert(lex_m.consts.silica_melt_k != lex_m2.consts.silica_melt_k, "seasonal material constants shift per seed")
+}

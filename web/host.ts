@@ -1650,6 +1650,9 @@ export class WrelaBrowserHost {
     const mods = (e: KeyboardEvent | MouseEvent): number =>
       (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
 
+    this.canvas.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+    });
     this.canvas.addEventListener("pointermove", (e) => {
       const rect = this.canvas.getBoundingClientRect();
       const x = (e.clientX - rect.left) * (this.canvas.width / Math.max(1, rect.width));
@@ -1675,6 +1678,11 @@ export class WrelaBrowserHost {
       this.pushInputEvent(4, mods(e), f32Bits(x), f32Bits(y), f32Bits(e.deltaX), f32Bits(e.deltaY));
     }, { passive: true });
     window.addEventListener("keydown", (e) => {
+      const target = e.target as HTMLElement | null;
+      const inInput = Boolean(target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"));
+      if (e.code === "Tab" && !inInput) {
+        e.preventDefault();
+      }
       const code = KEY_MAP.get(e.code) || 0;
       this.pushInputEvent(5, mods(e), code, e.repeat ? 1 : 0, 0, 0);
       if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -2747,7 +2755,7 @@ export class WrelaBrowserHost {
       this.setRequest(req, ok ? 0 : REQUEST_FAILED, ok ? new Uint8Array(0) : null);
       return;
     }
-    if (service.startsWith("ui/") || service.startsWith("auth/") || service.startsWith("trade/") || service.startsWith("guild/") || service.startsWith("verify/") || service.startsWith("replay/")) {
+    if (service.startsWith("app/") || service.startsWith("ui/") || service.startsWith("auth/") || service.startsWith("trade/") || service.startsWith("guild/") || service.startsWith("verify/") || service.startsWith("replay/")) {
       this.setRequest(req, REQUEST_PENDING);
       Promise.resolve(this.overlay?.handleHostService?.(service, body)).then(
         (res: Uint8Array | string | null | undefined) => {

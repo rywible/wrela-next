@@ -1,0 +1,312 @@
+// Bounded arena terrain adapter (`ArenaTerrain`): routes live courtyard deformations to
+// `lib/engine/matter/edits.wrela` (`WorldEdits`, <= 32 ops, 1,536 B max) today and isolates the
+// upgrade seam for Phase 5 GPU Tape splicing later.
+//
+// Enforces all five anti-grief physical invariants (`docs/spells-and-combat.md` §6):
+//   1. Fixed grammar Forms only (wall, mound, crater, ridge, pillar).
+//   2. Finite 32-op budget with smooth eviction of oldest lowest-coherence edit.
+//   3. Natural coherence decay (unbound sand walls slump into harvestable mounds; glass/ice rigid).
+//   4. Bedrock ceiling (0.5 m max depth), wall ceiling (2.2 m max height), personal ward parting.
+//   5. Clean bout reset restores bit-identical pristine courtyard.
+
+use engine::matter::edits::{
+    MAX_WORLD_EDITS, WorldEdits, edit_capsule_add, edit_sphere_add, edit_sphere_sub, world_edits,
+}
+use engine::matter::substance::Substance
+use kit::substances::pbr::{emissive, glass, sand}
+use spell::ir::{MATTER_GLASS, MATTER_ICE, MATTER_SAND}
+use state::{DUEL_RING_RADIUS, PERSONAL_WARD_RADIUS}
+use std::cmp::Eq
+
+pub const MAX_EXCAVATION_DEPTH: f32 = 0.50
+pub const MAX_WALL_HEIGHT: f32 = 2.20
+
+/// Kind of settled terrain deformation tracked for natural slump decay and fuel harvesting.
+pub enum TerrainForm: Copy + Eq {
+    Empty,
+    SandWall,
+    SlumpedMound,
+    VitrifiedWall,
+    PrismIceWall,
+    ScorchedCrater,
+    TrainingPillar,
+}
+
+pub struct TerrainRecord: Copy + Eq {
+    pub form: TerrainForm,
+    pub pos: vec3,
+    pub dir: vec3,
+    pub radius: f32,
+    pub height: f32,
+    pub age: f32,
+    pub coherence: f32,
+    pub temp_k: f32,
+}
+
+pub fn empty_terrain_record() -> TerrainRecord {
+    TerrainRecord {
+        form: TerrainForm::Empty,
+        pos: vec3(0.0),
+        dir: vec3(1.0, 0.0, 0.0),
+        radius: 0.0,
+        height: 0.0,
+        age: 0.0,
+        coherence: 0.0,
+        temp_k: 295.0,
+    }
+}
+
+/// Thin adapter owning bounded `WorldEdits` (`<= 32` ops) plus coherence/slump lifecycle metadata.
+pub struct ArenaTerrain: Copy + Eq {
+    pub edits: WorldEdits,
+    pub records: [TerrainRecord; 32],
+    pub count: u32,
+    pub dirty: bool,
+}
+
+pub fn arena_terrain_init() -> ArenaTerrain {
+    ArenaTerrain {
+        edits: world_edits(),
+        records: [empty_terrain_record(); 32],
+        count: 0,
+        dirty: false,
+    }
+}
+
+/// Personal ward guard: returns true iff `p` is safely outside both living casters' body wards.
+pub fn terrain_outside_wards(p: vec3, caster_a: vec3, caster_b: vec3) -> bool {
+    length(p.xz - caster_a.xz) >= PERSONAL_WARD_RADIUS &&
+        length(p.xz - caster_b.xz) >= PERSONAL_WARD_RADIUS
+}
+
+/// Pushes `p` outside any personal ward and inside the courtyard mantle so terrain parts around
+/// casters instead of trapping or burying them.
+fn part_around_wards(p: vec3, caster_a: vec3, caster_b: vec3) -> vec3 {
+    var xz = p.xz
+    let r = length(xz)
+    if r > DUEL_RING_RADIUS - 0.35 {
+        xz = xz * ((DUEL_RING_RADIUS - 0.35) / r)
+    }
+    let da = xz - caster_a.xz
+    let la = length(da)
+    if la < PERSONAL_WARD_RADIUS + 0.18 {
+        let dir = if la > 1.0e-4 { da / la } else { vec2(0.0, 1.0) }
+        xz = caster_a.xz + dir * (PERSONAL_WARD_RADIUS + 0.18)
+    }
+    let db = xz - caster_b.xz
+    let lb = length(db)
+    if lb < PERSONAL_WARD_RADIUS + 0.18 {
+        let dir = if lb > 1.0e-4 { db / lb } else { vec2(0.0, -1.0) }
+        xz = caster_b.xz + dir * (PERSONAL_WARD_RADIUS + 0.18)
+    }
+    vec3(xz.x, clamp(p.y, -MAX_EXCAVATION_DEPTH, MAX_WALL_HEIGHT), xz.y)
+}
+
+/// Finds a free slot or smoothly evicts the oldest lowest-coherence slot when at 32-op budget.
+fn allocate_slot(t: mut ArenaTerrain) -> u32 {
+    if t.count < MAX_WORLD_EDITS {
+        let idx = t.count
+        t.count += 1
+        return idx
+    }
+    var victim: u32 = 0
+    var worst_score: f32 = 1.0e9
+    for i in 0..MAX_WORLD_EDITS {
+        let rec = t.records[i]
+        if rec.form == TerrainForm::Empty {
+            return i
+        }
+        // Lower coherence & older age are evicted first (training pillar protected unless full).
+        let protect = if rec.form == TerrainForm::TrainingPillar { 50.0 } else { 0.0 }
+        let score = rec.coherence * 20.0 - rec.age + protect
+        if score < worst_score {
+            worst_score = score
+            victim = i
+        }
+    }
+    victim
+}
+
+/// Rebuilds the compact 1,536-byte `WorldEdits` log from active `TerrainRecord`s.
+pub fn rebuild_world_edits(t: mut ArenaTerrain) {
+    var log = world_edits()
+    for i in 0..MAX_WORLD_EDITS {
+        let r = t.records[i]
+        if r.form == TerrainForm::Empty || r.coherence <= 0.02 {
+            continue
+        }
+        if r.form == TerrainForm::ScorchedCrater {
+            let depth = min(r.radius * 0.45, MAX_EXCAVATION_DEPTH)
+            let glow = if r.temp_k > 650.0 {
+                Some(
+                    Substance {
+                        kelvin: min(r.temp_k, 1950.0),
+                        emissivity: 0.85,
+                        ..emissive(vec3(1.0, 0.56, 0.22), vec3(0.0), roughness: 0.55)
+                    },
+                )
+            } else {
+                None
+            }
+            log.append(edit_sphere_sub(vec3(r.pos.x, 0.08 - depth * 0.35, r.pos.z), radius: min(r.radius, 0.62), k: 0.06, interior: glow))
+        } else if r.form == TerrainForm::SandWall || r.form == TerrainForm::TrainingPillar {
+            let h = clamp(r.height * clamp(r.coherence, 0.28, 1.0), 0.25, MAX_WALL_HEIGHT)
+            let rad = clamp(r.radius, 0.22, 0.55)
+            let sub = sand(vec3(0.76, 0.62, 0.40))
+            log.append(edit_capsule_add(vec3(r.pos.x, 0.0, r.pos.z), vec3(r.pos.x, h, r.pos.z), radius: rad, k: 0.09, sub: sub))
+        } else if r.form == TerrainForm::SlumpedMound {
+            let rad = clamp(r.radius * 1.15, 0.28, 0.78)
+            let sub = sand(vec3(0.70, 0.56, 0.36))
+            log.append(edit_sphere_add(vec3(r.pos.x, 0.04, r.pos.z), radius: rad, k: 0.10, sub: sub))
+        } else if r.form == TerrainForm::VitrifiedWall {
+            let h = clamp(r.height, 0.40, MAX_WALL_HEIGHT)
+            let sub = Substance {
+                kelvin: if r.temp_k > 750.0 { min(r.temp_k, 2001.0) } else { 0.0 },
+                emissivity: if r.temp_k > 750.0 { 0.72 } else { 0.0 },
+                ..glass(vec3(0.92, 0.84, 0.72), roughness: 0.06, ior: 1.52)
+            }
+            log.append(edit_capsule_add(vec3(r.pos.x, 0.0, r.pos.z), vec3(r.pos.x, h, r.pos.z), radius: clamp(r.radius, 0.20, 0.48), k: 0.05, sub: sub))
+        } else if r.form == TerrainForm::PrismIceWall {
+            let h = clamp(r.height, 0.40, MAX_WALL_HEIGHT)
+            let sub = glass(vec3(0.74, 0.92, 1.0), roughness: 0.04, ior: 1.31)
+            log.append(edit_capsule_add(vec3(r.pos.x, 0.0, r.pos.z), vec3(r.pos.x, h, r.pos.z), radius: clamp(r.radius, 0.20, 0.46), k: 0.04, sub: sub))
+        }
+    }
+    t.edits = log
+    t.dirty = false
+}
+
+/// Commits a bounded terrain edit (parted cleanly around living caster wards).
+pub fn commit_terrain_edit(
+    t: mut ArenaTerrain,
+    form: TerrainForm,
+    raw_pos: vec3,
+    dir: vec3,
+    radius: f32,
+    height: f32,
+    temp_k: f32,
+    caster_a: vec3,
+    caster_b: vec3,
+) -> u32 {
+    let safe_pos = part_around_wards(raw_pos, caster_a, caster_b)
+    let idx = allocate_slot(mut t)
+    t.records[idx] = TerrainRecord {
+        form,
+        pos: safe_pos,
+        dir,
+        radius: clamp(radius, 0.20, 0.75),
+        height: clamp(height, 0.25, MAX_WALL_HEIGHT),
+        age: 0.0,
+        coherence: 1.0,
+        temp_k,
+    }
+    rebuild_world_edits(mut t)
+    idx
+}
+
+/// Vitrifies the nearest standing sand wall into a glowing 2,001 K rigid silica glass shield.
+pub fn vitrify_nearest_wall(t: mut ArenaTerrain, near: vec3) -> bool {
+    var best_i: u32 = MAX_WORLD_EDITS
+    var best_d: f32 = 2.6
+    for i in 0..MAX_WORLD_EDITS {
+        let r = t.records[i]
+        if r.form == TerrainForm::SandWall || r.form == TerrainForm::TrainingPillar {
+            let d = length(r.pos.xz - near.xz)
+            if d < best_d {
+                best_d = d
+                best_i = i
+            }
+        }
+    }
+    if best_i < MAX_WORLD_EDITS {
+        t.records[best_i].form = TerrainForm::VitrifiedWall
+        t.records[best_i].temp_k = 2001.0
+        t.records[best_i].coherence = 1.0
+        t.records[best_i].age = 0.0
+        rebuild_world_edits(mut t)
+        return true
+    }
+    false
+}
+
+/// Shatters and removes the nearest rigid glass/ice wall (returning its center for shard launch).
+pub fn shatter_nearest_rigid_wall(t: mut ArenaTerrain, near: vec3) -> Option<vec3> {
+    var best_i: u32 = MAX_WORLD_EDITS
+    var best_d: f32 = 3.2
+    for i in 0..MAX_WORLD_EDITS {
+        let r = t.records[i]
+        if r.form == TerrainForm::VitrifiedWall || r.form == TerrainForm::PrismIceWall {
+            let d = length(r.pos.xz - near.xz)
+            if d < best_d {
+                best_d = d
+                best_i = i
+            }
+        }
+    }
+    if best_i < MAX_WORLD_EDITS {
+        let pos = t.records[best_i].pos
+        t.records[best_i] = empty_terrain_record()
+        rebuild_world_edits(mut t)
+        return Some(pos)
+    }
+    None
+}
+
+/// Advances natural coherence slump and thermal cooling (`dt` seconds).
+pub fn step_arena_terrain(t: mut ArenaTerrain, dt: f32, decay_rate: f32) {
+    var changed = false
+    for i in 0..MAX_WORLD_EDITS {
+        let r = t.records[i]
+        if r.form == TerrainForm::Empty {
+            continue
+        }
+        t.records[i].age += dt
+        if r.temp_k > 295.0 {
+            t.records[i].temp_k = max(295.0, r.temp_k - (r.temp_k - 295.0) * min(dt * 0.22, 0.5))
+        }
+        if r.form == TerrainForm::SandWall {
+            t.records[i].coherence = max(0.0, r.coherence - dt * decay_rate)
+            // After ~12 s, unbound sand wall slumps into a harvestable low mound!
+            if t.records[i].age > 11.5 || t.records[i].coherence < 0.35 {
+                t.records[i].form = TerrainForm::SlumpedMound
+                t.records[i].coherence = 0.85
+                t.records[i].age = 0.0
+                changed = true
+            }
+        } else if r.form == TerrainForm::SlumpedMound {
+            t.records[i].coherence = max(0.0, r.coherence - dt * 0.04)
+            if t.records[i].coherence <= 0.05 {
+                t.records[i] = empty_terrain_record()
+                changed = true
+            }
+        } else if r.form == TerrainForm::VitrifiedWall || r.form == TerrainForm::PrismIceWall {
+            t.records[i].coherence = max(0.0, r.coherence - dt * 0.025)
+            if t.records[i].coherence <= 0.05 {
+                t.records[i] = empty_terrain_record()
+                changed = true
+            }
+        } else if r.form == TerrainForm::ScorchedCrater {
+            t.records[i].coherence = max(0.0, r.coherence - dt * 0.035)
+            if t.records[i].coherence <= 0.05 {
+                t.records[i] = empty_terrain_record()
+                changed = true
+            }
+        }
+    }
+    if changed {
+        rebuild_world_edits(mut t)
+    }
+}
+
+/// Clean ward release wave: dissolves all terrain edits back to pristine courtyard.
+pub fn reset_arena_terrain(t: mut ArenaTerrain) {
+    t.edits = world_edits()
+    t.records = [empty_terrain_record(); 32]
+    t.count = 0
+    t.dirty = false
+}
+
+/// Counts currently active terrain ops (asserted `<= 32` everywhere).
+pub fn active_terrain_count(t: ArenaTerrain) -> u32 {
+    t.edits.count
+}

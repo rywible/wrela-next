@@ -1,6 +1,6 @@
 // Top-level HTML/CSS/SVG overlay coordinator connecting the WebGPU browser host,
-// controller-first focus router, 8-way radial SVG word wheel, grimoire workbench,
-// instant deterministic duel replay controls, and account/trade/guild shell.
+// controller-first focus router, live WASM-driven 8-way radial SVG word wheel,
+// grimoire workbench, slow-motion contact replay controls, and account/trade/guild shell.
 
 import { ControllerFocusRouter } from "./focus.js";
 import { createWordWheel } from "./wheel.js";
@@ -13,6 +13,8 @@ const PANELS = ["wheel", "grimoire", "replay", "shell"];
 export function mountOverlay({ host, replay, onReplayShare }) {
   let activePanel = replay ? "replay" : "wheel";
   let replayActive = Boolean(replay);
+  let lastSnapshot = null;
+  const pendingCommands = [];
 
   const wheelHost = document.getElementById("wheel-host");
   const grimoireEl = document.getElementById("panel-grimoire");
@@ -21,19 +23,41 @@ export function mountOverlay({ host, replay, onReplayShare }) {
   const sentenceEl = document.getElementById("sentence-text");
   const metricsEl = document.getElementById("hud-metrics");
 
+  // Create compact live status & flux/coherence/guard bar strip above the wheel (zero layout churn).
+  const wheelPanel = document.getElementById("panel-wheel");
+  const gaugesBar = document.createElement("div");
+  gaugesBar.id = "arena-live-gauges";
+  gaugesBar.className = "hud-pill";
+  gaugesBar.style.marginBottom = "10px";
+  gaugesBar.style.fontSize = "0.76rem";
+  gaugesBar.style.gap = "12px";
+  gaugesBar.textContent = "DUEL · FLUX 100 · COH 100 · GUARD 100 vs 100";
+  if (wheelPanel && wheelHost) {
+    wheelPanel.insertBefore(gaugesBar, wheelHost);
+  }
+
+  function queueWasmCommand(cmd) {
+    pendingCommands.push(cmd);
+  }
+
   const wheel = createWordWheel(wheelHost, {
     onSpeak(words) {
       if (sentenceEl) sentenceEl.textContent = words.join(" · ");
-      const isGlassParry = words[0] === "through" && words[1] === "sand";
-      wheel.updateParryTelegraph(
-        isGlassParry ? "PARRY LANDED: molten glass branch formed" : "burn · air · strike",
-        isGlassParry ? "SHATTERING GLASS — COOLING" : 'PARRY WINDOW: ANSWER "through · sand"',
-        !isGlassParry,
-      );
+    },
+    onWasmPick(slot) {
+      queueWasmCommand(`PICK:${slot}`);
     },
   });
 
-  const grimoire = mountGrimoire(grimoireEl, { wheel });
+  const grimoire = mountGrimoire(grimoireEl, {
+    wheel,
+    onCommand: queueWasmCommand,
+    onSparMode: () => {
+      queueWasmCommand("MODE:0");
+      setPanel("wheel");
+    },
+  });
+
   const replayCtrl = mountReplay(replayEl, {
     initialReplay: replay,
     onShare: onReplayShare,
@@ -75,19 +99,40 @@ export function mountOverlay({ host, replay, onReplayShare }) {
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return;
     const k = e.key.toLowerCase();
     if (k === "l") setPanel("wheel");
-    else if (k === "g") setPanel("grimoire");
-    else if (k === "r") setPanel("replay");
-    else if (k === "t") setPanel("shell");
+    else if (k === "g") setPanel(activePanel === "grimoire" ? "wheel" : "grimoire");
+    else if (k === "v") setPanel(activePanel === "replay" ? "wheel" : "replay");
+    else if (k === "t") setPanel(activePanel === "shell" ? "wheel" : "shell");
   });
+
+  function applyLiveSnapshot(snap) {
+    lastSnapshot = snap;
+    if (sentenceEl && typeof snap.sentence === "string") {
+      const catTag = snap.cat ? ` [${snap.cat}]` : "";
+      sentenceEl.textContent = `${snap.sentence}${catTag}`;
+    }
+    wheel.applyWasmSnapshot(snap);
+    if (gaugesBar) {
+      const modeTag = snap.mode === "noncombat" ? "NON-COMBAT" : `DUEL (${snap.ai || "Rival"})`;
+      const langTag = snap.fluent === false ? "MYSTERY" : "FLUENT";
+      const rallyTag = snap.rallyDepth ? ` · RALLY x${snap.rallyDepth}` : "";
+      const bankTag = snap.banked > 0 ? ` · BANK +${snap.banked}` : "";
+      const cueTag = snap.cue && snap.cue !== "Clean physical resonance." ? ` · ${snap.cue}` : "";
+      gaugesBar.textContent =
+        `${modeTag} [${langTag}] · FLUX ${snap.flux ?? 100} · COH ${snap.coherence ?? 100}` +
+        ` · GUARD ${snap.guard ?? 100} vs ${snap.rivalGuard ?? 100}${rallyTag}${bankTag}${cueTag}`;
+    }
+    grimoire.onWasmSnapshot?.(snap);
+  }
 
   setPanel(activePanel);
 
   return {
     setPanel,
     getActivePanel: () => activePanel,
+    getLastSnapshot: () => lastSnapshot,
     onGamepadButton(_pad, button, pressed) {
       if (activePanel === "wheel" && button === 0 && pressed) {
         wheel.commitSelected();
@@ -114,6 +159,17 @@ export function mountOverlay({ host, replay, onReplayShare }) {
       metricsEl.textContent = `${fps.toFixed(0)} fps · VRAM ${vramLiveMib.toFixed(0)}/${vramBudgetMib} MiB · WASM ${wasmMib.toFixed(0)} MiB${epoch ? ` · E${epoch}` : ""}`;
     },
     handleHostService(service, body) {
+      if (service === "app/arena/sync") {
+        try {
+          const snap = JSON.parse(new TextDecoder().decode(body));
+          applyLiveSnapshot(snap);
+        } catch {}
+        if (pendingCommands.length > 0) {
+          const next = pendingCommands.shift();
+          return typeof next === "string" ? next : JSON.stringify(next);
+        }
+        return "";
+      }
       if (service === "ui/panel") {
         setPanel(new TextDecoder().decode(body));
         return "ok";

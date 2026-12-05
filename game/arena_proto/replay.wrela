@@ -1,0 +1,163 @@
+// Deterministic input recorder and slow-motion contact replay controller (`game/arena_proto/replay.wrela`).
+// Records compact per-frame deterministic inputs & simulation checksums so pressing `V` scrubs
+// and refines the last clash in slow motion (`paced.wrela` / `Sight::replay_refine_beside`)
+// and reproduces the exact contact frame bit-for-bit.
+
+use spell::seed::mix_u32
+use std::cmp::Eq
+
+pub const REPLAY_RING_CAP: u32 = 300 // 5.0 s at 60 Hz
+
+/// Deterministic per-frame snapshot recorded inside the duel ward.
+pub struct ReplayTickSnap: Copy + Eq {
+    pub frame: u32,
+    pub time_s: f32,
+    pub player_pos: vec3,
+    pub rival_pos: vec3,
+    pub packet_pos: vec3,
+    pub packet_energy: f32,
+    pub rally_depth: u32,
+    pub is_contact: bool,
+    pub state_hash: u32,
+}
+
+pub fn empty_replay_snap() -> ReplayTickSnap {
+    ReplayTickSnap {
+        frame: 0,
+        time_s: 0.0,
+        player_pos: vec3(-2.75, 0.0, 0.20),
+        rival_pos: vec3(3.35, 0.0, 0.05),
+        packet_pos: vec3(0.0, 1.35, 0.0),
+        packet_energy: 0.0,
+        rally_depth: 0,
+        is_contact: false,
+        state_hash: 0,
+    }
+}
+
+/// Quantized bit-exact state digest for verifying deterministic replay equivalence.
+pub fn compute_contact_digest(
+    frame: u32,
+    player_pos: vec3,
+    rival_pos: vec3,
+    packet_pos: vec3,
+    packet_energy: f32,
+    rally_depth: u32,
+) -> u32 {
+    var h = mix_u32(frame ^ 0x434F4E54)
+    h = mix_u32(h ^ bitcast_u32(player_pos.x))
+    h = mix_u32(h ^ bitcast_u32(player_pos.z))
+    h = mix_u32(h ^ bitcast_u32(rival_pos.x))
+    h = mix_u32(h ^ bitcast_u32(rival_pos.z))
+    h = mix_u32(h ^ bitcast_u32(packet_pos.x))
+    h = mix_u32(h ^ bitcast_u32(packet_pos.y))
+    h = mix_u32(h ^ bitcast_u32(packet_energy))
+    mix_u32(h ^ rally_depth)
+}
+
+/// Circular replay log with slow-motion contact scrubbing (`V`).
+pub struct ReplayBuffer: Copy + Eq {
+    pub ring: [ReplayTickSnap; 300],
+    pub write_idx: u32,
+    pub recorded: u32,
+    pub contact_idx: u32,
+    pub has_contact: bool,
+    pub active: bool,
+    pub scrub_cursor: f32, // fractional offset inside `[0..recorded)`
+    pub speed: f32,        // 0.25x slow-motion by default (0.0 = frozen for `paced.wrela` refinement)
+}
+
+pub fn replay_buffer_init() -> ReplayBuffer {
+    ReplayBuffer {
+        ring: [empty_replay_snap(); 300],
+        write_idx: 0,
+        recorded: 0,
+        contact_idx: 0,
+        has_contact: false,
+        active: false,
+        scrub_cursor: 0.0,
+        speed: 0.25,
+    }
+}
+
+/// Appends one deterministic frame record (skipped while playing back a replay).
+pub fn replay_record_frame(
+    buf: mut ReplayBuffer,
+    frame: u32,
+    time_s: f32,
+    player_pos: vec3,
+    rival_pos: vec3,
+    packet_pos: vec3,
+    packet_energy: f32,
+    rally_depth: u32,
+    is_contact: bool,
+) {
+    if buf.active {
+        return
+    }
+    let idx = buf.write_idx
+    let digest = compute_contact_digest(frame, player_pos, rival_pos, packet_pos, packet_energy, rally_depth)
+    buf.ring[idx] = ReplayTickSnap {
+        frame,
+        time_s,
+        player_pos,
+        rival_pos,
+        packet_pos,
+        packet_energy,
+        rally_depth,
+        is_contact,
+        state_hash: digest,
+    }
+    if is_contact {
+        buf.contact_idx = idx
+        buf.has_contact = true
+    }
+    buf.write_idx = (idx + 1) % REPLAY_RING_CAP
+    if buf.recorded < REPLAY_RING_CAP {
+        buf.recorded += 1
+    }
+}
+
+/// Toggles slow-motion contact replay on `V`, jumping cleanly to ~0.75 s before the last contact!
+pub fn replay_toggle(buf: mut ReplayBuffer) -> bool {
+    if buf.active {
+        buf.active = false
+        return false
+    }
+    if buf.recorded == 0 {
+        return false
+    }
+    buf.active = true
+    buf.speed = 0.25
+    let target = if buf.has_contact {
+        (buf.contact_idx + REPLAY_RING_CAP - min(45, buf.recorded - 1)) % REPLAY_RING_CAP
+    } else {
+        (buf.write_idx + REPLAY_RING_CAP - min(60, buf.recorded)) % REPLAY_RING_CAP
+    }
+    buf.scrub_cursor = f32(target)
+    true
+}
+
+/// Advances replay cursor at slow-motion `speed` (0.25x) and returns the current `ReplayTickSnap`
+/// plus whether the cursor has reached the exact contact moment (triggering `paced.wrela` refinement).
+pub fn replay_step(buf: mut ReplayBuffer) -> (ReplayTickSnap, bool) {
+    if !buf.active || buf.recorded == 0 {
+        return (empty_replay_snap(), false)
+    }
+    let idx = u32(buf.scrub_cursor) % REPLAY_RING_CAP
+    let snap = buf.ring[idx]
+    let at_contact = buf.has_contact && idx == buf.contact_idx
+    if !at_contact {
+        let next = buf.scrub_cursor + max(buf.speed, 0.05)
+        buf.scrub_cursor = if next >= f32(REPLAY_RING_CAP) { next - f32(REPLAY_RING_CAP) } else { next }
+    }
+    (snap, at_contact)
+}
+
+/// Returns the recorded contact snapshot for deterministic bit-for-bit verification.
+pub fn replay_contact_snap(buf: ReplayBuffer) -> Option<ReplayTickSnap> {
+    if !buf.has_contact {
+        return None
+    }
+    Some(buf.ring[buf.contact_idx])
+}

@@ -1,0 +1,544 @@
+// 4-Channel Physical Field Bus IR (`FieldBusIR`) restricted strictly to Tape ISA v3 opcodes
+// (`toolchain/ir/src/tape/mod.rs` and `v3.rs`).
+// When Phase 6 (`toolchain/tape-jit/`) lands, `FieldBusIR` lowers directly to live Tape v3
+// bytecode without gameplay or UI changes.
+
+use grammar::{ParseResult, Token, parse_tokens}
+use morph::{
+    AFFIX_AL, AFFIX_EN, AFFIX_IR, AFFIX_OS, AFFIX_UN, Cat, ROOT_AGAINST, ROOT_BACK, ROOT_BEHIND,
+    ROOT_BELOW, ROOT_BOLT, ROOT_BRAZIER, ROOT_FAN, ROOT_FIRE, ROOT_FLOOR, ROOT_FORCE, ROOT_FROM,
+    ROOT_GLASS, ROOT_HOLD, ROOT_ICE, ROOT_INTO, ROOT_LIGHTNING, ROOT_RING, ROOT_SAND, ROOT_SPLIT,
+    ROOT_STONE, ROOT_STREAM, ROOT_THAT, ROOT_THROUGH, ROOT_WALL, ROOT_WATER, ROOT_WIDE, ROOT_WIND,
+    TriggerKind,
+}
+use seed::{SeededLexicon, mix_u32}
+use std::cmp::Eq
+use std::derive::Box3
+use std::hash::StateHash
+
+// =================================================================================================
+// Tape ISA v3 Opcode Subset (matches `toolchain/ir/src/tape/mod.rs` discriminants 1-to-1)
+// =================================================================================================
+
+pub const OP_NOP: u8 = 255
+pub const OP_ADD: u8 = 4
+pub const OP_SUB: u8 = 5
+pub const OP_MUL: u8 = 6
+pub const OP_MIN: u8 = 8
+pub const OP_MAX: u8 = 9
+pub const OP_ABS: u8 = 11
+pub const OP_SIN: u8 = 14
+pub const OP_COS: u8 = 15
+pub const OP_MIX: u8 = 24
+pub const OP_SMIN: u8 = 29
+pub const OP_SMAX: u8 = 30
+pub const OP_LEN3: u8 = 40
+pub const OP_NORM3: u8 = 41
+pub const OP_NOISE3: u8 = 48
+pub const OP_SD_BOX: u8 = 51
+pub const OP_SD_CAPSULE: u8 = 52
+pub const OP_SD_ROUND_CONE: u8 = 53
+pub const OP_SD_TORUS: u8 = 54
+pub const OP_CALL_SUBTAPE: u8 = 70
+pub const OP_FOLD_SYMM: u8 = 72
+pub const OP_MOD_CELL: u8 = 73
+pub const OP_MOD_POLAR: u8 = 74
+
+/// Verifies that an IR node opcode lies strictly inside the allowed Tape ISA v3 subset.
+pub fn is_valid_tape_v3_op(op: u8) -> bool {
+    op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_MIN || op == OP_MAX ||
+        op == OP_ABS || op == OP_SIN || op == OP_COS || op == OP_MIX || op == OP_SMIN ||
+        op == OP_SMAX || op == OP_LEN3 || op == OP_NORM3 || op == OP_NOISE3 ||
+        op == OP_SD_BOX || op == OP_SD_CAPSULE || op == OP_SD_ROUND_CONE || op == OP_SD_TORUS ||
+        op == OP_CALL_SUBTAPE || op == OP_FOLD_SYMM || op == OP_MOD_CELL || op == OP_MOD_POLAR
+}
+
+/// One bounded pure expression DAG node over Tape ISA v3 ops.
+pub struct IrNode: Copy + Eq + StateHash {
+    pub op: u8,
+    pub src_a: u8,
+    pub src_b: u8,
+    pub channel: u8, // 0=form_sdf, 1=temp_k, 2=momentum, 3=charge, 4=matter
+    pub param0: f32,
+    pub param1: f32,
+}
+
+pub fn ir_node(op: u8, src_a: u8, src_b: u8, channel: u8, param0: f32, param1: f32) -> IrNode {
+    IrNode { op, src_a, src_b, channel, param0, param1 }
+}
+
+pub const MAX_IR_NODES: u32 = 16
+
+// =================================================================================================
+// Physical channel enumerations
+// =================================================================================================
+
+pub const FORM_BOLT: u8 = 0
+pub const FORM_FAN: u8 = 1
+pub const FORM_WALL: u8 = 2
+pub const FORM_RING: u8 = 3
+pub const FORM_STREAM: u8 = 4
+pub const FORM_VEIL: u8 = 5
+
+pub const ENERGY_NONE: u8 = 0
+pub const ENERGY_LIGHTNING: u8 = 1
+pub const ENERGY_FIRE: u8 = 2
+pub const ENERGY_WIND: u8 = 3
+pub const ENERGY_FORCE: u8 = 4
+pub const ENERGY_HEATSINK: u8 = 5  // `un-fire`
+pub const ENERGY_STILL: u8 = 6     // `un-wind`
+
+pub const MATTER_NONE: u8 = 0
+pub const MATTER_SAND: u8 = 1
+pub const MATTER_WATER: u8 = 2
+pub const MATTER_GLASS: u8 = 3
+pub const MATTER_ICE: u8 = 4
+pub const MATTER_STONE: u8 = 5
+pub const MATTER_STEAM: u8 = 6
+
+pub const SOURCE_CASTER: u8 = 0
+pub const SOURCE_THAT: u8 = 1
+pub const SOURCE_BELOW: u8 = 2
+pub const SOURCE_BRAZIER: u8 = 3
+pub const SOURCE_FLOOR: u8 = 4
+
+/// Behavior flags packed into `FieldBusIR::flags`.
+pub const FLAG_HOLD: u32 = 1
+pub const FLAG_SPLIT: u32 = 2
+pub const FLAG_WIDE: u32 = 4
+pub const FLAG_NARROW: u32 = 8
+pub const FLAG_ECHO: u32 = 16       // `-os` second pulse 0.45 s later
+pub const FLAG_RELEASE: u32 = 32    // `-al` brittle shatter / radial burst
+pub const FLAG_SUSTAIN: u32 = 64    // `-en` stretched duration
+pub const FLAG_BEHIND: u32 = 128    // converges behind target
+pub const FLAG_QUENCH_TRAP: u32 = 256
+pub const FLAG_VITRIFY_AMBUSH: u32 = 512
+
+/// Answer / parry contact resolution operator (`Spell \ Spell`).
+pub enum ContactOp: Copy + Eq + StateHash {
+    None,
+    SafeBlock,   // Tier 1 (1 flick): survive on timing alone
+    Volley,      // Tier 2 (2 flicks): redirect + escalate rally
+    Transmute,   // Tier 3 (2 flicks): fuse into persistent sculpture + counter-window
+    Bank,        // Tier 4 (2 flicks): ground/store energy into ArenaFuel crater or hand
+}
+
+/// Temporal envelope for staged 1.2–2.0 s cast telegraphs and release curves.
+pub struct Envelope: Copy + Eq + StateHash {
+    pub telegraph_s: f32,    // 1.2..2.0 s buildup before release
+    pub hold_s: f32,         // extra compression/feint delay (`hold`)
+    pub active_s: f32,       // travel / manifestation window
+    pub decay_s: f32,        // natural cooling / slump persistence
+    pub echo_delay_s: f32,   // 0.0 or 0.45 s for `-os`
+}
+
+/// Complete lowered physical field program for any live cast, parry, or grimoire page.
+pub struct FieldBusIR: Copy + Eq + StateHash {
+    pub valid: bool,
+    pub cat: Cat,
+    pub bound_lo: vec3,
+    pub bound_hi: vec3,
+    pub form_kind: u8,
+    pub energy_kind: u8,
+    pub matter_kind: u8,
+    pub source_kind: u8,
+    pub temp_k: f32,          // thermal channel (K; ambient 295 K, <273 K = heat-sink, up to 30,000 K)
+    pub charge: f32,          // electrical ionization [0..1.5]
+    pub momentum: f32,        // kinetic / pressure impulse (m/s equivalent)
+    pub coherence: f32,       // spatial binding field [0..1]
+    pub radius: f32,          // characteristic half-width (m)
+    pub spread: f32,          // lateral angular/spatial spread (m)
+    pub timing: Envelope,
+    pub contact_op: ContactOp,
+    pub flags: u32,
+    pub word_count: u32,
+    pub subtape_hash: u32,
+    pub node_count: u32,
+    pub nodes: [IrNode; 16],
+}
+
+/// Staged prefix projection (`project_prefix`) for Word 1 / Word 2 / Word 3+ telegraphs.
+pub struct TelegraphSpec: Copy + Eq {
+    pub stage: u32,           // 0 = idle, 1 = awakening, 2 = form tension, 3 = compression/chord
+    pub energy_kind: u8,
+    pub matter_kind: u8,
+    pub form_kind: u8,
+    pub source_kind: u8,
+    pub temp_k: f32,
+    pub has_hold: bool,
+    pub has_split: bool,
+    pub is_chord: bool,       // true for pre-compiled grimoire pages
+    pub telegraph_s: f32,
+}
+
+fn push_node(nodes: mut [IrNode; 16], count: mut u32, node: IrNode) -> u8 {
+    if count >= MAX_IR_NODES {
+        return u8(MAX_IR_NODES - 1)
+    }
+    let idx = count
+    nodes[idx] = node
+    count += 1
+    u8(idx)
+}
+
+/// Lowers any valid token sequence into a pure Tape ISA v3 `FieldBusIR`.
+pub fn lower_to_ir(tokens: [Token], lex: SeededLexicon, fuel_present: bool) -> FieldBusIR {
+    let parsed: ParseResult = parse_tokens(tokens)
+    var nodes = [ir_node(OP_NOP, 0, 0, 0, 0.0, 0.0); 16]
+    var node_count: u32 = 0
+
+    var form_kind = FORM_BOLT
+    var has_explicit_form = false
+    var energy_kind = ENERGY_NONE
+    var matter_kind = MATTER_NONE
+    var source_kind = SOURCE_CASTER
+    var flags: u32 = 0
+    var contact_op = ContactOp::None
+    var has_through = false
+    var has_into = false
+    var has_back = false
+    var has_against = false
+    var has_from = false
+    var hash: u32 = lex.season_seed ^ 0x51A7F00D
+
+    let n = tokens.len()
+    let is_answer = n > 0 && tokens[0].trigger == TriggerKind::Answer
+
+    for i in 0..n {
+        let w = tokens[i].word
+        let r = w.root
+        let a = w.affixes
+        hash = mix_u32(hash ^ (u32(r) * 131 + u32(a) * 17 + i * 31))
+
+        if (a & AFFIX_EN) != 0 { flags = flags | FLAG_SUSTAIN }
+        if (a & AFFIX_AL) != 0 { flags = flags | FLAG_RELEASE }
+        if (a & AFFIX_OS) != 0 { flags = flags | FLAG_ECHO }
+        if (a & AFFIX_IR) != 0 { has_through = true }
+
+        // Energy roots
+        if r == ROOT_LIGHTNING {
+            if energy_kind == ENERGY_NONE || (matter_kind == MATTER_SAND && form_kind == FORM_WALL) {
+                if matter_kind == MATTER_SAND && form_kind == FORM_WALL {
+                    flags = flags | FLAG_VITRIFY_AMBUSH
+                }
+                energy_kind = ENERGY_LIGHTNING
+            }
+        } else if r == ROOT_FIRE {
+            if (a & AFFIX_UN) != 0 {
+                energy_kind = ENERGY_HEATSINK
+            } else {
+                energy_kind = ENERGY_FIRE
+            }
+        } else if r == ROOT_WIND {
+            if (a & AFFIX_UN) != 0 {
+                energy_kind = ENERGY_STILL
+            } else {
+                energy_kind = ENERGY_WIND
+            }
+        } else if r == ROOT_FORCE {
+            energy_kind = ENERGY_FORCE
+        } else if r == ROOT_SAND {
+            matter_kind = MATTER_SAND
+        } else if r == ROOT_WATER {
+            matter_kind = MATTER_WATER
+        } else if r == ROOT_GLASS {
+            matter_kind = MATTER_GLASS
+        } else if r == ROOT_ICE {
+            matter_kind = MATTER_ICE
+        } else if r == ROOT_STONE {
+            matter_kind = MATTER_STONE
+        } else if r == ROOT_BOLT {
+            form_kind = FORM_BOLT
+            has_explicit_form = true
+        } else if r == ROOT_FAN {
+            form_kind = FORM_FAN
+            has_explicit_form = true
+        } else if r == ROOT_WALL {
+            form_kind = FORM_WALL
+            has_explicit_form = true
+        } else if r == ROOT_RING {
+            form_kind = FORM_RING
+            has_explicit_form = true
+        } else if r == ROOT_STREAM {
+            form_kind = FORM_STREAM
+            has_explicit_form = true
+        } else if r == ROOT_THROUGH {
+            has_through = true
+        } else if r == ROOT_INTO {
+            has_into = true
+        } else if r == ROOT_AGAINST {
+            has_against = true
+        } else if r == ROOT_BACK {
+            has_back = true
+        } else if r == ROOT_FROM {
+            has_from = true
+        } else if r == ROOT_HOLD {
+            flags = flags | FLAG_HOLD
+        } else if r == ROOT_WIDE {
+            if (a & AFFIX_UN) != 0 {
+                flags = flags | FLAG_NARROW
+            } else {
+                flags = flags | FLAG_WIDE
+            }
+        } else if r == ROOT_SPLIT {
+            flags = flags | FLAG_SPLIT
+        } else if r == ROOT_BEHIND {
+            flags = flags | FLAG_BEHIND
+        } else if r == ROOT_THAT {
+            source_kind = SOURCE_THAT
+        } else if r == ROOT_BELOW {
+            source_kind = SOURCE_BELOW
+        } else if r == ROOT_BRAZIER {
+            source_kind = SOURCE_BRAZIER
+        } else if r == ROOT_FLOOR {
+            source_kind = SOURCE_FLOOR
+        }
+    }
+
+    // Implicit physical defaults on early release (`docs/spell-language.md` §2.2).
+    if !has_explicit_form {
+        if matter_kind != MATTER_NONE && energy_kind == ENERGY_NONE {
+            form_kind = FORM_VEIL
+        } else if (flags & FLAG_SUSTAIN) != 0 && energy_kind == ENERGY_FIRE {
+            form_kind = FORM_STREAM
+        } else {
+            form_kind = FORM_BOLT
+        }
+    }
+
+    // Determine Answer / Parry `ContactOp` from the 4-tier parry ladder.
+    if is_answer || parsed.cat == Cat::SpellUnderSpell {
+        if has_into && has_through && matter_kind == MATTER_WATER && energy_kind == ENERGY_HEATSINK {
+            contact_op = ContactOp::Transmute
+            flags = flags | FLAG_QUENCH_TRAP
+        } else if has_back {
+            contact_op = ContactOp::Volley
+        } else if has_through || (has_into && form_kind == FORM_WALL) {
+            contact_op = ContactOp::Transmute
+        } else if has_into || has_from {
+            contact_op = ContactOp::Bank
+        } else if has_against || n == 1 || matter_kind != MATTER_NONE {
+            contact_op = ContactOp::SafeBlock
+        } else {
+            contact_op = ContactOp::Volley
+        }
+    }
+
+    // Physical channel parameters derived purely from physics & seasonal constants.
+    var temp_k: f32 = 295.0
+    var charge: f32 = 0.0
+    var momentum: f32 = 8.0
+    var coherence: f32 = 0.78
+
+    if energy_kind == ENERGY_LIGHTNING {
+        temp_k = 30000.0
+        charge = 1.0
+        momentum = 16.0
+        coherence = 0.82
+    } else if energy_kind == ENERGY_FIRE {
+        temp_k = 2400.0
+        charge = 0.08
+        momentum = 11.0
+        coherence = 0.76
+    } else if energy_kind == ENERGY_HEATSINK {
+        temp_k = 195.0
+        charge = 0.0
+        momentum = 9.0
+        coherence = 0.84
+    } else if energy_kind == ENERGY_WIND {
+        temp_k = 290.0
+        charge = 0.05
+        momentum = 22.0
+        coherence = 0.72
+    } else if energy_kind == ENERGY_STILL {
+        temp_k = 285.0
+        charge = 0.0
+        momentum = -12.0
+        coherence = 0.88
+    } else if energy_kind == ENERGY_FORCE {
+        temp_k = 310.0
+        charge = 0.15
+        momentum = 26.0
+        coherence = 0.80
+    } else if matter_kind != MATTER_NONE {
+        temp_k = if matter_kind == MATTER_ICE { 260.0 } else { 300.0 }
+        momentum = 10.0
+        coherence = 0.82
+    }
+
+    // Source leverage (court fuel / brazier boosts thermal/charge density cleanly).
+    if has_from && (source_kind == SOURCE_BRAZIER || source_kind == SOURCE_THAT || fuel_present) {
+        if source_kind == SOURCE_BRAZIER {
+            temp_k = max(temp_k, 4200.0)
+            if (flags & FLAG_NARROW) != 0 && (flags & FLAG_HOLD) != 0 {
+                // Page IV — The Borrowed Sun compresses brazier heat into a 6,000 K blue-white lance.
+                temp_k = 6000.0
+            }
+        } else if source_kind == SOURCE_THAT {
+            temp_k = max(temp_k, lex.consts.silica_melt_k)
+            charge = max(charge, 0.72)
+        }
+    }
+
+    // Affix & cadence physical transformations.
+    if (flags & FLAG_SUSTAIN) != 0 {
+        coherence = clamp(coherence + 0.08, 0.0, 1.0)
+    }
+    if (flags & FLAG_NARROW) != 0 {
+        temp_k = if temp_k > 350.0 { temp_k * 1.35 } else { temp_k }
+        momentum = momentum * 1.25
+        coherence = clamp(coherence + 0.06, 0.0, 1.0)
+    }
+    if (flags & FLAG_WIDE) != 0 {
+        momentum = momentum * 0.85
+    }
+    if (flags & FLAG_HOLD) != 0 {
+        // Hold compresses the field, raising temperature & coherence.
+        if temp_k > 350.0 {
+            temp_k = temp_k * 1.18
+        }
+        coherence = clamp(coherence + 0.05, 0.0, 1.0)
+    }
+    if (flags & FLAG_RELEASE) != 0 {
+        momentum = momentum * 1.45
+    }
+
+    // Characteristic geometry extents (m).
+    var radius: f32 = match form_kind {
+        0 => 0.14,  // bolt
+        1 => 0.95,  // fan
+        2 => 1.35,  // wall
+        3 => 1.05,  // ring
+        4 => 0.24,  // stream
+        _ => 0.85,  // veil
+    }
+    var spread: f32 = match form_kind {
+        0 => 0.18,
+        1 => 1.45,
+        2 => 1.65,
+        3 => 1.15,
+        4 => 0.35,
+        _ => 0.95,
+    }
+    if (flags & FLAG_WIDE) != 0 {
+        radius = radius * 1.35
+        spread = spread * 1.45
+    }
+    if (flags & FLAG_NARROW) != 0 {
+        radius = max(radius * 0.52, 0.055)
+        spread = max(spread * 0.45, 0.08)
+    }
+
+    // Staged 1.2 s to 2.0 s telegraph envelope (premade pages 1.5..2.0 s).
+    let base_telegraph = if n >= 5 {
+        1.60
+    } else {
+        1.22 + 0.14 * f32(min(n, 4) - 1)
+    }
+    let hold_extra = if (flags & FLAG_HOLD) != 0 { 0.35 } else { 0.0 }
+    let telegraph_s = clamp(base_telegraph + hold_extra, 1.20, 2.00)
+    let active_s = if (flags & FLAG_SUSTAIN) != 0 { 1.60 } else if form_kind == FORM_WALL { 1.20 } else { 0.72 }
+    let decay_s = if form_kind == FORM_WALL { 12.0 } else if matter_kind == MATTER_GLASS || matter_kind == MATTER_ICE { 28.0 } else { 3.5 }
+    let echo_delay_s = if (flags & FLAG_ECHO) != 0 { 0.45 } else { 0.0 }
+
+    // Emit Tape ISA v3 pure expression DAG nodes for the 4 physical channels.
+    // Channel 0: Form SDF primitive + domain symmetry/warp.
+    var form_op = OP_SD_CAPSULE
+    if form_kind == FORM_WALL { form_op = OP_SD_BOX } else if form_kind == FORM_FAN { form_op = OP_SD_ROUND_CONE } else if form_kind == FORM_RING { form_op = OP_SD_TORUS } else if form_kind == FORM_VEIL { form_op = OP_LEN3 }
+
+    if (flags & FLAG_SPLIT) != 0 {
+        let _ = push_node(mut nodes, mut node_count, ir_node(OP_FOLD_SYMM, 0, 1, 0, spread, 0.0))
+    }
+    if form_kind == FORM_RING {
+        let _ = push_node(mut nodes, mut node_count, ir_node(OP_MOD_POLAR, 0, 4, 0, radius, 0.12))
+    }
+    let f_id = push_node(mut nodes, mut node_count, ir_node(form_op, 0, 0, 0, radius, spread))
+    let n_id = push_node(mut nodes, mut node_count, ir_node(OP_NOISE3, 0, 0, 0, 2.4, 0.06))
+    let _ = push_node(mut nodes, mut node_count, ir_node(OP_SMIN, f_id, n_id, 0, 0.08, 0.0))
+
+    // Channel 1: Thermal field T(p, t)
+    let _ = push_node(mut nodes, mut node_count, ir_node(OP_MIX, f_id, 0, 1, temp_k, 295.0))
+    // Channel 2: Momentum / pressure v(p, t), P(p, t)
+    let _ = push_node(mut nodes, mut node_count, ir_node(OP_NORM3, 0, 0, 2, momentum, spread))
+    // Channel 3: Charge / ionization E(p, t)
+    if charge > 0.01 {
+        let _ = push_node(mut nodes, mut node_count, ir_node(OP_SIN, n_id, 0, 3, charge, 18.0))
+    }
+    // Channel 4: Matter coherence + optional subtape call for multi-stage pages
+    if matter_kind != MATTER_NONE {
+        let _ = push_node(mut nodes, mut node_count, ir_node(OP_MUL, f_id, 0, 4, coherence, f32(matter_kind)))
+    }
+    if n >= 5 {
+        let _ = push_node(mut nodes, mut node_count, ir_node(OP_CALL_SUBTAPE, 0, 0, 0, f32(hash & 65535), f32(n)))
+    }
+
+    let bound_r = max(radius, spread) + 0.65
+
+    FieldBusIR {
+        valid: parsed.ok,
+        cat: parsed.cat,
+        bound_lo: vec3(-bound_r, 0.0, -bound_r),
+        bound_hi: vec3(bound_r, 2.4, bound_r),
+        form_kind,
+        energy_kind,
+        matter_kind,
+        source_kind,
+        temp_k,
+        charge,
+        momentum,
+        coherence,
+        radius,
+        spread,
+        timing: Envelope {
+            telegraph_s,
+            hold_s: if (flags & FLAG_HOLD) != 0 { 0.60 } else { 0.0 },
+            active_s,
+            decay_s,
+            echo_delay_s,
+        },
+        contact_op,
+        flags,
+        word_count: n,
+        subtape_hash: hash,
+        node_count,
+        nodes,
+    }
+}
+
+/// Projects a live prefix `tokens[0..k]` into an immediate telegraph cue (`Word 1` awakening,
+/// `Word 2` form tension, `Word 3+` compression/feint, or harmonic chord for grimoire pages).
+pub fn project_prefix(tokens: [Token], lex: SeededLexicon) -> TelegraphSpec {
+    let n = tokens.len()
+    if n == 0 {
+        return TelegraphSpec {
+            stage: 0,
+            energy_kind: ENERGY_NONE,
+            matter_kind: MATTER_NONE,
+            form_kind: FORM_BOLT,
+            source_kind: SOURCE_CASTER,
+            temp_k: 295.0,
+            has_hold: false,
+            has_split: false,
+            is_chord: false,
+            telegraph_s: 0.0,
+        }
+    }
+    let ir = lower_to_ir(tokens, lex, true)
+    TelegraphSpec {
+        stage: min(n, 3),
+        energy_kind: ir.energy_kind,
+        matter_kind: ir.matter_kind,
+        form_kind: ir.form_kind,
+        source_kind: ir.source_kind,
+        temp_k: ir.temp_k,
+        has_hold: (ir.flags & FLAG_HOLD) != 0,
+        has_split: (ir.flags & FLAG_SPLIT) != 0,
+        is_chord: n >= 5,
+        telegraph_s: ir.timing.telegraph_s,
+    }
+}
+
+/// Analytic conservative spatial envelope `Box3` for a lowered `FieldBusIR`.
+pub fn ir_bound(ir: FieldBusIR) -> Box3 {
+    Box3 { lo: ir.bound_lo, hi: ir.bound_hi }
+}

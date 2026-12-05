@@ -1,0 +1,72 @@
+// Spell intersection adapter (`game/arena_proto/contact.wrela`): isolates the upgrade seam for
+// Phase 7 `ccd4` and `surface_velocity` while using exact interval-safe `engine::matter::contact`
+// for certified contact timing checks and fast deterministic 60 Hz clash resolution in duels.
+
+use engine::matter::contact::{Contact, contact}
+use std::cmp::Eq
+use std::derive::Box3
+use std::field::{Bound, Surface, sphere}
+
+/// Space-time intersection result between an incoming spell and a defender's answer or ward.
+pub struct SpellClash: Copy + Eq {
+    pub hit: bool,
+    pub timing_err_ms: f32, // negative = answer fired early, positive = answer fired late
+    pub point: vec3,
+    pub normal: vec3,
+    pub overlap: f32,       // [0..1] geometric capture quality
+}
+
+/// Fast deterministic moving-packet contact evaluator at 60 Hz (seam for Phase 7 `ccd4`).
+/// `packet_pos` moves along `packet_vel` toward `defender_pos`; `answer_time_s` is the defender's
+/// parry release offset relative to exact ward arrival `eta_s`.
+pub fn resolve_packet_contact(
+    packet_pos: vec3,
+    packet_vel: vec3,
+    packet_radius: f32,
+    defender_pos: vec3,
+    answer_radius: f32,
+    timing_err_ms: f32,
+) -> SpellClash {
+    let to_def = defender_pos + vec3(0.0, 1.35, 0.0) - packet_pos
+    let dist = length(to_def)
+    let normal = if dist > 1.0e-4 { to_def / dist } else { vec3(1.0, 0.0, 0.0) }
+    let reach = packet_radius + answer_radius + 0.55
+    let hit = dist <= reach || abs(timing_err_ms) <= 220.0
+    let timing_quality = clamp(1.0 - abs(timing_err_ms) / 260.0, 0.0, 1.0)
+    let spatial_quality = clamp(1.0 - max(dist - reach * 0.5, 0.0) / max(reach, 0.25), 0.0, 1.0)
+    let overlap = if hit { clamp(0.55 * timing_quality + 0.45 * spatial_quality, 0.0, 1.0) } else { 0.0 }
+    let contact_pt = defender_pos + vec3(0.0, 1.35, 0.0) - normal * min(dist * 0.5, 1.15)
+    SpellClash {
+        hit,
+        timing_err_ms,
+        point: contact_pt,
+        normal,
+        overlap,
+    }
+}
+
+/// Certified space-time contact timestamp between two moving spell spheres via compiler interval
+/// arithmetic (`engine::matter::contact::contact`), guaranteeing bit-identical replay timing.
+pub fn certified_spell_contact(
+    origin_a: vec3,
+    vel_a: vec3,
+    radius_a: f32,
+    origin_b: vec3,
+    vel_b: vec3,
+    radius_b: f32,
+    t_from: f32,
+    t_to: f32,
+) -> Contact {
+    let region = Box3 { lo: vec3(-6.5, -0.5, -6.5), hi: vec3(6.5, 4.0, 6.5) }
+    let speed = max(length(vel_a) + length(vel_b), 1.0)
+    contact(
+        |t: f32| sphere(radius_a).translate(origin_a + vel_a * t),
+        |t: f32| sphere(radius_b).translate(origin_b + vel_b * t),
+        t_from,
+        t_to,
+        region,
+        moment: 0.001,
+        speed: speed,
+        size: 0.05,
+    )
+}

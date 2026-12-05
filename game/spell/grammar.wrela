@@ -1,0 +1,487 @@
+// Constrained Combinatory Categorial Grammar (CCG) parser and O(1) client wheel filter.
+//
+// Invariants:
+// - 6 atomic categories, max slash depth <= 2.
+// - Deterministic left-to-right reduction using Forward Application (>), Backward Application (<),
+//   Forward Composition (>B), and implicit physical defaults on early trigger release.
+// - Full incremental parser state fits in a single `u32` (stack up to 3 Cat tags + depth + trigger).
+// - `can_follow(state, cat)` executes in O(1) (< 1 us) with 0 ambiguities and 0 dead-end prefixes.
+
+use morph::{
+    Cat, ROOT_BLANK_FUEL, ROOT_BLANK_MATTER, TriggerKind, WordId, cat_code, cat_from_code, word_cat,
+    word_is_valid,
+}
+use std::cmp::Eq
+use std::collections::Vec
+use std::hash::StateHash
+
+/// One spoken or authored token in a spell sentence.
+pub struct Token: Copy + Eq + StateHash {
+    pub word: WordId,
+    pub trigger: TriggerKind,
+    pub timestamp_ms: u16,
+}
+
+pub fn tok(word: WordId, trigger: TriggerKind = TriggerKind::Strike, timestamp_ms: u16 = 0) -> Token {
+    Token { word, trigger, timestamp_ms }
+}
+
+/// Which CCG combinator fired at a reduction step (for diagnostics and 0-ambiguity proofs).
+pub enum Combinator: Copy + Eq {
+    Shift,
+    ForwardApp,     // A / B + B => A
+    BackwardApp,    // A + (A \ B) => B
+    ForwardComp,    // A / B + B / C => A / C
+    ImplicitClose,  // Early-release default closure
+}
+
+/// Result of parsing a complete token sequence (live cast, parry answer, or grimoire page).
+pub struct ParseResult: Copy + Eq {
+    pub ok: bool,
+    pub ambiguous: bool,
+    pub cat: Cat,
+    pub steps: u32,
+    pub used_default: bool,
+    pub blank_kind: u8, // 0 = none, 1 = Fuel (Spell / Fuel), 2 = Matter (Spell / Matter)
+}
+
+// =================================================================================================
+// u32-packed incremental parser state (for < 1 us local client wheel filtering)
+//
+// Bit layout of `state: u32`:
+//   bits  0.. 4 : top category code (0..15, 0 = empty)
+//   bits  4.. 8 : second stack slot (0..15)
+//   bits  8..12 : third stack slot (0..15)
+//   bits 12..16 : prefix length (0..15)
+//   bit  16     : trigger (0 = Strike, 1 = Answer)
+//   bit  17     : has_open_blank (Fuel or Matter template blank seen)
+//   bits 18..20 : blank_kind (0 = none, 1 = Fuel, 2 = Matter)
+// =================================================================================================
+
+pub fn state_init(trigger: TriggerKind) -> u32 {
+    let tb: u32 = match trigger {
+        TriggerKind::Strike => 0,
+        TriggerKind::Answer => 1,
+    }
+    tb << 16
+}
+
+pub fn state_top(s: u32) -> u32 {
+    s & 15
+}
+
+pub fn state_second(s: u32) -> u32 {
+    (s >> 4) & 15
+}
+
+pub fn state_third(s: u32) -> u32 {
+    (s >> 8) & 15
+}
+
+pub fn state_len(s: u32) -> u32 {
+    (s >> 12) & 15
+}
+
+pub fn state_trigger(s: u32) -> TriggerKind {
+    if ((s >> 16) & 1) != 0 { TriggerKind::Answer } else { TriggerKind::Strike }
+}
+
+fn state_pack(c0: u32, c1: u32, c2: u32, len: u32, trig: u32, blank: u32) -> u32 {
+    (c0 & 15) | ((c1 & 15) << 4) | ((c2 & 15) << 8) | ((min(len, 15) & 15) << 12) | ((trig & 1) << 16) | ((blank & 3) << 18)
+}
+
+/// Attempts one deterministic CCG reduction on the top two categories `(left, right)`.
+/// Returns `(reduced_cat, combinator)` when a unique rule applies, or `None` when none applies.
+/// Also counts how many rules matched (`match_count`) so tests can assert `match_count <= 1`
+/// (zero ambiguity across the entire grammar).
+pub fn try_reduce_pair(left: Cat, right: Cat) -> (Option<Cat>, Combinator, u32) {
+    var matched: u32 = 0
+    var out: Option<Cat> = None
+    var comb = Combinator::Shift
+
+    // 1. Forward Application (`>`): `A / B + B => A`
+    let fwd_app: Option<Cat> = match left {
+        Cat::SpellOverForm => match right {
+            Cat::Form => Some(Cat::Spell),
+            _ => None,
+        },
+        Cat::SpellOverMatter => match right {
+            Cat::Matter => Some(Cat::Spell),
+            _ => None,
+        },
+        Cat::SpellOverFuel => match right {
+            Cat::Fuel => Some(Cat::Spell),
+            _ => None,
+        },
+        Cat::ModOverMatter => match right {
+            Cat::Matter | Cat::Form | Cat::Fuel => Some(Cat::SpellUnderSpell),
+            _ => None,
+        },
+        Cat::ModOverFuel => match right {
+            Cat::Fuel | Cat::Matter | Cat::Form => Some(Cat::SpellUnderSpell),
+            _ => None,
+        },
+        Cat::ModOverCadence => match right {
+            Cat::Cadence | Cat::Form => Some(Cat::SpellUnderSpell),
+            _ => None,
+        },
+        Cat::FormOverForm => match right {
+            Cat::Form => Some(Cat::Form),
+            _ => None,
+        },
+        Cat::SourcePrefix => match right {
+            Cat::Fuel | Cat::Matter => Some(Cat::SpellOverForm),
+            _ => None,
+        },
+        // Matter opener + Form (`sand · wall` => `Spell`), Fuel opener + SourcePrefix (`[Blank: Fuel] · from` => `Spell / Form`).
+        Cat::Matter => match right {
+            Cat::Form => Some(Cat::Spell),
+            _ => None,
+        },
+        Cat::Fuel => match right {
+            Cat::SourcePrefix => Some(Cat::SpellOverForm),
+            _ => None,
+        },
+        _ => None,
+    }
+    if let Some(c) = fwd_app {
+        matched += 1
+        out = Some(c)
+        comb = Combinator::ForwardApp
+    }
+
+    // 2. Backward Application (`<`): `A + (A \ B) => B` and modifier chaining on open/closed spells.
+    let bwd_app: Option<Cat> = match left {
+        Cat::Spell => match right {
+            Cat::SpellUnderSpell | Cat::Cadence => Some(Cat::Spell),
+            // Multi-stage spell continuation (e.g. `sand · wall · hold · lightning · through · wall · wall-al`):
+            Cat::SpellOverForm => Some(Cat::SpellOverForm),
+            Cat::Form => Some(Cat::Spell),
+            _ => None,
+        },
+        Cat::SpellUnderSpell => match right {
+            // Chaining modifiers inside a complex parry page (`into · floor · split · through · water · un-fire`):
+            Cat::SpellUnderSpell | Cat::Cadence => Some(Cat::SpellUnderSpell),
+            _ => None,
+        },
+        Cat::SpellOverForm => match right {
+            // Cadence / modifier inserted before Form (`lightning · hold · bolt` or `from · split · ring`):
+            Cat::SpellUnderSpell | Cat::Cadence => Some(Cat::SpellOverForm),
+            _ => None,
+        },
+        Cat::SourcePrefix => match right {
+            // `from · brazier` already handled above; `from · split` allows cadence on sourced spell.
+            Cat::SpellUnderSpell | Cat::Cadence => Some(Cat::SpellOverForm),
+            _ => None,
+        },
+        _ => None,
+    }
+    if let Some(c) = bwd_app {
+        matched += 1
+        out = Some(c)
+        comb = Combinator::BackwardApp
+    }
+
+    // 3. Forward Composition (`>B`): `A / B + B / C => A / C` and `Source + Energy => Spell / Form`.
+    let fwd_comp: Option<Cat> = match left {
+        Cat::SpellOverForm => match right {
+            Cat::FormOverForm => Some(Cat::SpellOverForm),
+            // Sourced energy composition (`from · brazier · fire-en` => `Spell / Form`).
+            Cat::SpellOverForm => Some(Cat::SpellOverForm),
+            _ => None,
+        },
+        Cat::FormOverForm => match right {
+            Cat::FormOverForm => Some(Cat::FormOverForm),
+            _ => None,
+        },
+        _ => None,
+    }
+    if let Some(c) = fwd_comp {
+        matched += 1
+        out = Some(c)
+        comb = Combinator::ForwardComp
+    }
+
+    (out, comb, matched)
+}
+
+/// True when `state` can legally terminate immediately on trigger release (either directly or via
+/// deterministic implicit physical defaults).
+pub fn can_complete_state(state: u32) -> bool {
+    let c0 = state_top(state)
+    let c1 = state_second(state)
+    let c2 = state_third(state)
+    if c0 == 0 || c1 != 0 || c2 != 0 {
+        return false
+    }
+    let Some(cat) = cat_from_code(c0) else { return false }
+    match state_trigger(state) {
+        TriggerKind::Strike => match cat {
+            // Complete Spell, or open head closed by implicit physical default (`bolt` / `veil` / `that`).
+            Cat::Spell | Cat::SpellOverForm | Cat::SpellOverMatter | Cat::SpellOverFuel | Cat::Matter | Cat::Energy => true,
+            _ => false,
+        },
+        TriggerKind::Answer => match cat {
+            // Complete `Spell \ Spell`, or Tier 1 1-flick safe block (`Matter` => `Against · Matter`).
+            Cat::SpellUnderSpell | Cat::Matter | Cat::Cadence => true,
+            _ => false,
+        },
+    }
+}
+
+/// Maximum live wheel depth for the `< 1 us` client wheel automaton (4 flicks; grimoire pages can be longer).
+pub const LIVE_WHEEL_MAX_DEPTH: u32 = 4
+
+/// Advances a live wheel parser `state` by one token of category `cat`, enforcing deterministic
+/// reduction and no dead-end prefixes within `max_depth`. Returns `Some((next_state, steps, ambiguous))`.
+pub fn step_parser(state: u32, cat: Cat, max_depth: u32) -> Option<(u32, u32, bool)> {
+    let len = state_len(state)
+    if len >= max_depth {
+        return None
+    }
+    let trig_u: u32 = match state_trigger(state) {
+        TriggerKind::Strike => 0,
+        TriggerKind::Answer => 1,
+    }
+    let blank = (state >> 18) & 3
+    let c0 = state_top(state)
+    let c1 = state_second(state)
+    let c2 = state_third(state)
+
+    // Empty stack: accept valid openers for this trigger channel.
+    if c0 == 0 {
+        let valid_opener = match state_trigger(state) {
+            TriggerKind::Strike => match cat {
+                Cat::Spell | Cat::Energy | Cat::Matter | Cat::SpellOverForm | Cat::SpellOverMatter | Cat::SpellOverFuel | Cat::SourcePrefix | Cat::Fuel => true,
+                _ => false,
+            },
+            TriggerKind::Answer => match cat {
+                Cat::SpellUnderSpell | Cat::Matter | Cat::ModOverMatter | Cat::ModOverFuel | Cat::ModOverCadence | Cat::Cadence => true,
+                _ => false,
+            },
+        }
+        if !valid_opener {
+            return None
+        }
+        // Prevent a 1-slot remaining stack from opening a slash category that cannot close in time.
+        let next = state_pack(cat_code(cat), 0, 0, len + 1, trig_u, blank)
+        if len + 1 == max_depth && !can_complete_state(next) {
+            return None
+        }
+        return Some((next, 1, false))
+    }
+
+    // Non-empty stack: try immediate deterministic reduction with `c0` first.
+    let Some(top_cat) = cat_from_code(c0) else { return None }
+    let (red, _comb, mcnt) = try_reduce_pair(top_cat, cat)
+    var steps: u32 = 1
+    var amb = mcnt > 1
+
+    if let Some(rc) = red {
+        // On the Answer trigger, `Matter + Form` (e.g. `sand · wall`) acts as a `Spell \ Spell` barrier.
+        var cur = if trig_u == 1 && rc == Cat::Spell { Cat::SpellUnderSpell } else { rc }
+        var s1 = c1
+        var s2 = c2
+        // Cascade reduction down the tiny stack (depth <= 2).
+        if s1 != 0 {
+            if let Some(left1) = cat_from_code(s1) {
+                let (r2, _c2, m2) = try_reduce_pair(left1, cur)
+                if m2 > 1 { amb = true }
+                if let Some(rc2) = r2 {
+                    cur = rc2
+                    s1 = s2
+                    s2 = 0
+                    steps += 1
+                    if s1 != 0 {
+                        if let Some(left2) = cat_from_code(s1) {
+                            let (r3, _c3, m3) = try_reduce_pair(left2, cur)
+                            if m3 > 1 { amb = true }
+                            if let Some(rc3) = r3 {
+                                cur = rc3
+                                s1 = 0
+                                steps += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Prevent leaving an un-completable stack with too few tokens remaining.
+        let next = state_pack(cat_code(cur), s1, s2, len + 1, trig_u, blank)
+        if len + 1 == max_depth && !can_complete_state(next) {
+            return None
+        }
+        // Never allow a non-empty stack tail (`s1 != 0`) that cannot cascade-close in remaining depth.
+        if s1 != 0 && len + 2 > max_depth {
+            return None
+        }
+        return Some((next, steps, amb))
+    }
+
+    // Otherwise, allow shifting a relation/modifier onto a complete `Spell` or `Spell \ Spell`
+    // (or `Spell / Form`) when there is room for its argument within `max_depth` (`len + 2 <= max_depth`).
+    let can_shift = c1 == 0 && (len + 2 <= max_depth) && match top_cat {
+        Cat::Spell | Cat::SpellOverForm => match cat {
+            Cat::ModOverMatter | Cat::ModOverFuel | Cat::ModOverCadence | Cat::SourcePrefix => true,
+            _ => false,
+        },
+        Cat::SpellUnderSpell => match cat {
+            Cat::ModOverMatter | Cat::ModOverFuel | Cat::ModOverCadence => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    if !can_shift {
+        return None
+    }
+    let next = state_pack(cat_code(cat), c0, c1, len + 1, trig_u, blank)
+    Some((next, steps, amb))
+}
+
+/// O(1) client wheel legality check (`< 1 us` per slot): returns true iff speaking a word of
+/// category `cat` from parser `state` keeps the prefix grammatically valid and completable
+/// within `LIVE_WHEEL_MAX_DEPTH`.
+pub fn can_follow(state: u32, cat: Cat) -> bool {
+    step_parser(state, cat, LIVE_WHEEL_MAX_DEPTH).is_some()
+}
+
+/// Full deterministic parse of a token slice (works for 1–4 word live casts AND longer 4–15 word
+/// grimoire pages). Normalizes in `< 20` steps with zero backtracking.
+pub fn parse_tokens(tokens: [Token]) -> ParseResult {
+    let n = tokens.len()
+    if n == 0 || n > 15 {
+        return ParseResult {
+            ok: false,
+            ambiguous: false,
+            cat: Cat::Spell,
+            steps: 0,
+            used_default: false,
+            blank_kind: 0,
+        }
+    }
+    let trigger = tokens[0].trigger
+    var state = state_init(trigger)
+    var total_steps: u32 = 0
+    var any_amb = false
+    var blank_kind: u8 = 0
+
+    for i in 0..n {
+        let t = tokens[i]
+        if !word_is_valid(t.word) {
+            return ParseResult {
+                ok: false,
+                ambiguous: any_amb,
+                cat: Cat::Spell,
+                steps: total_steps,
+                used_default: false,
+                blank_kind,
+            }
+        }
+        if t.word.root == ROOT_BLANK_FUEL {
+            if blank_kind != 0 {
+                // At most 1 open blank slot per template page.
+                return ParseResult {
+                    ok: false,
+                    ambiguous: any_amb,
+                    cat: Cat::Spell,
+                    steps: total_steps,
+                    used_default: false,
+                    blank_kind,
+                }
+            }
+            blank_kind = 1
+        } else if t.word.root == ROOT_BLANK_MATTER {
+            if blank_kind != 0 {
+                return ParseResult {
+                    ok: false,
+                    ambiguous: any_amb,
+                    cat: Cat::Spell,
+                    steps: total_steps,
+                    used_default: false,
+                    blank_kind,
+                }
+            }
+            blank_kind = 2
+        }
+        let cat = word_cat(t.word, trigger)
+        let Some((next, st, amb)) = step_parser(state, cat, 15) else {
+            return ParseResult {
+                ok: false,
+                ambiguous: any_amb,
+                cat: Cat::Spell,
+                steps: total_steps,
+                used_default: false,
+                blank_kind,
+            }
+        }
+        state = next
+        total_steps += st
+        if amb {
+            any_amb = true
+        }
+    }
+
+    if !can_complete_state(state) {
+        return ParseResult {
+            ok: false,
+            ambiguous: any_amb,
+            cat: Cat::Spell,
+            steps: total_steps,
+            used_default: false,
+            blank_kind,
+        }
+    }
+
+    let top = cat_from_code(state_top(state)).unwrap_or(Cat::Spell)
+    var used_default = false
+    var final_cat = match trigger {
+        TriggerKind::Strike => match top {
+            Cat::Spell => Cat::Spell,
+            Cat::SpellOverForm | Cat::SpellOverMatter | Cat::SpellOverFuel | Cat::Matter | Cat::Energy => {
+                used_default = true
+                total_steps += 1
+                Cat::Spell
+            },
+            _ => top,
+        },
+        TriggerKind::Answer => match top {
+            Cat::SpellUnderSpell => Cat::SpellUnderSpell,
+            Cat::Matter | Cat::Cadence => {
+                used_default = true
+                total_steps += 1
+                Cat::SpellUnderSpell
+            },
+            _ => top,
+        },
+    }
+
+    // Abstract over a single template blank slot (`[Blank: Fuel]` => `Spell / Fuel`, `[Blank: Matter]` => `Spell / Matter`).
+    if blank_kind == 1 && final_cat == Cat::Spell {
+        final_cat = Cat::SpellOverFuel
+    } else if blank_kind == 2 && final_cat == Cat::Spell {
+        final_cat = Cat::SpellOverMatter
+    }
+
+    ParseResult {
+        ok: true,
+        ambiguous: any_amb,
+        cat: final_cat,
+        steps: total_steps,
+        used_default,
+        blank_kind,
+    }
+}
+
+/// Fills a single blank slot in a Template Page token sequence with a live wheel `fill_word`.
+pub fn instantiate_template(page_tokens: [Token], fill_word: WordId) -> Vec<Token> {
+    var out: Vec<Token> = Vec::with_capacity(page_tokens.len())
+    for i in 0..page_tokens.len() {
+        let t = page_tokens[i]
+        if t.word.root == ROOT_BLANK_FUEL || t.word.root == ROOT_BLANK_MATTER {
+            out.push(Token { word: fill_word, trigger: t.trigger, timestamp_ms: t.timestamp_ms })
+        } else {
+            out.push(t)
+        }
+    }
+    out
+}

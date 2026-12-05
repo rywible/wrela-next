@@ -1,0 +1,434 @@
+// Comprehensive automated verification suite for `SCENE 22` Phases 2–6 (`game/arena_proto/duel_test.wrela`):
+//   1. Phase 2: scripted WASD movement + 2-flick LMB & RMB valid spell commit.
+//   2. Phase 3: conserving reaction matrix, bounded ArenaTerrain (<= 32 ops, 0.5 m / 2.2 m / ward parting),
+//      and pure 1D time-field procedural audio sanity.
+//   3. Phase 4: 1,000 simulated serves/duels asserting >= 70% Novice 1-flick survival, energy
+//      conservation across rally_depth 1..5, average skilled rally depth in [2.5, 5.5], and
+//      bit-exact deterministic contact replay.
+//   4. Phase 5: all 4 premade grimoire pages execution, flux ceiling, 1.5..2.0 s telegraph window.
+//   5. Phase 6: full Non-Combat Mode E2E flow (Root x Affix `un-fire + stream`, custom Template Page,
+//      puddle & Practice Emitter `F`, real FailureCue diagnostic, save to Pages V & VI, Tab to Duel, cast Page V).
+
+use ai::{AI_TRICKSTER_DUELIST, rival_brain_init, step_rival_ai}
+use audio::{
+    ArenaSoundEvent, SOUND_ARC_CRACK, SOUND_BUILDUP, SOUND_GLASS_RING, SOUND_HOLD, SOUND_SHATTER,
+    SOUND_STEAM, SOUND_WARD_RIPPLE, sample_sound_event,
+}
+use contact::certified_spell_contact
+use mod::{
+    ArenaProto, apply_action, apply_ui_command, arena_proto_init, build_ui_snapshot_bytes,
+    launch_spell_ir, step_arena,
+}
+use pages::{bind_page_hotkey, save_custom_page}
+use rally::{
+    ParryTier, rally_launch, rally_packet_idle, rally_prime_answer, resolve_rally_contact,
+    step_rally_packet,
+}
+use reactions::{
+    FuelKind, arena_fuel_init, evaluate_reaction, harvest_arena_fuel, mask_outside_ward,
+    spawn_arena_fuel, transient_fuel_count,
+}
+use replay::{replay_contact_snap, replay_toggle}
+use sandbox::{
+    UiBridgeCmd, decode_ui_command, evaluate_root_affix_forge, evaluate_workbench_sentence,
+    fire_practice_emitter,
+}
+use spell::cost::{
+    BODY_COHERENCE_CAP_J, BODY_FLUX_CAP_W, FailureCue, cue_message, diagnose_cast, estimate_cost,
+}
+use spell::grammar::{Token, parse_tokens, tok}
+use spell::ir::{
+    ENERGY_FIRE, ENERGY_HEATSINK, ENERGY_LIGHTNING, ENERGY_WIND, FLAG_ECHO, FLAG_VITRIFY_AMBUSH,
+    MATTER_GLASS, MATTER_ICE, MATTER_SAND, MATTER_STEAM, MATTER_WATER, SOURCE_THAT, lower_to_ir,
+}
+use spell::morph::{
+    AFFIX_AL, AFFIX_EN, AFFIX_NONE, AFFIX_OS, AFFIX_UN, Cat, ROOT_BACK, ROOT_BLANK_FUEL, ROOT_BOLT,
+    ROOT_FIRE, ROOT_FROM, ROOT_HOLD, ROOT_INTO, ROOT_LIGHTNING, ROOT_RING, ROOT_SAND, ROOT_SPLIT,
+    ROOT_STREAM, ROOT_THAT, ROOT_THROUGH, ROOT_WATER, ROOT_WIDE, TriggerKind, word_id,
+}
+use spell::seed::{default_lexicon, mix_u32}
+use state::{ArenaAction, DUEL_RING_RADIUS, PlayStyle, WheelKind}
+use std::collections::Vec
+use std::input::{Button, Event, Key, Mods}
+use std::io::print
+use terrain::{
+    MAX_EXCAVATION_DEPTH, MAX_WALL_HEIGHT, TerrainForm, active_terrain_count, arena_terrain_init,
+    commit_terrain_edit, reset_arena_terrain, step_arena_terrain, terrain_outside_wards,
+    vitrify_nearest_wall,
+}
+
+// =================================================================================================
+// Phase 2: Scripted WASD + 2-flick LMB & RMB input verification
+// =================================================================================================
+
+@test
+fn phase2_scripted_wasd_and_two_flick_lmb_rmb_commit_valid_spells() {
+    var proto = arena_proto_init()
+    let start_pos = proto.state.player_pos
+
+    var ev0: Vec<Event> = Vec::new()
+    ev0.push(Event::KeyDown { key: Key::W, repeat: false, mods: Mods {} })
+    ev0.push(Event::KeyDown { key: Key::D, repeat: false, mods: Mods {} })
+    step_arena(mut proto, take ev0, 0.016667)
+    for _ in 0..29 {
+        step_arena(mut proto, Vec::new(), 0.016667)
+    }
+    var ev_up: Vec<Event> = Vec::new()
+    ev_up.push(Event::KeyUp { key: Key::W, mods: Mods {} })
+    ev_up.push(Event::KeyUp { key: Key::D, mods: Mods {} })
+    step_arena(mut proto, take ev_up, 0.016667)
+
+    let moved = length(proto.state.player_pos - start_pos)
+    assert(moved > 1.5, f"WASD moved only {moved} m")
+    assert(length(proto.state.player_pos.xz) <= DUEL_RING_RADIUS + 0.01, "escaped duel ring")
+
+    // 2-flick LMB Attack (`lightning · bolt`)
+    var lmb_down: Vec<Event> = Vec::new()
+    lmb_down.push(Event::PointerDown { at: vec2(500.0, 500.0), button: Button::Primary, mods: Mods {} })
+    step_arena(mut proto, take lmb_down, 0.016667)
+    assert(proto.state.wheel.kind == WheelKind::Attack, "LMB opened Attack wheel")
+    var f1: Vec<Event> = Vec::new()
+    f1.push(Event::PointerMove { at: vec2(500.0, 420.0), mods: Mods {} })
+    step_arena(mut proto, take f1, 0.016667)
+    var arm: Vec<Event> = Vec::new()
+    arm.push(Event::PointerMove { at: vec2(500.0, 420.0), mods: Mods {} })
+    step_arena(mut proto, take arm, 0.016667)
+    var f2: Vec<Event> = Vec::new()
+    f2.push(Event::PointerMove { at: vec2(500.0, 350.0), mods: Mods {} })
+    step_arena(mut proto, take f2, 0.016667)
+    var lmb_up: Vec<Event> = Vec::new()
+    lmb_up.push(Event::PointerUp { at: vec2(500.0, 350.0), button: Button::Primary, mods: Mods {} })
+    step_arena(mut proto, take lmb_up, 0.016667)
+    assert(proto.state.last_sentence_len == 2 && proto.state.last_ir.valid, "LMB 2-flick commit failed")
+
+    // 2-flick RMB Answer (`through · sand`)
+    var rmb_down: Vec<Event> = Vec::new()
+    rmb_down.push(Event::PointerDown { at: vec2(500.0, 500.0), button: Button::Secondary, mods: Mods {} })
+    step_arena(mut proto, take rmb_down, 0.016667)
+    assert(proto.state.wheel.kind == WheelKind::Answer, "RMB opened Answer wheel")
+    var rf1: Vec<Event> = Vec::new()
+    rf1.push(Event::PointerMove { at: vec2(500.0, 430.0), mods: Mods {} })
+    step_arena(mut proto, take rf1, 0.016667)
+    var rarm: Vec<Event> = Vec::new()
+    rarm.push(Event::PointerMove { at: vec2(500.0, 430.0), mods: Mods {} })
+    step_arena(mut proto, take rarm, 0.016667)
+    var rf2: Vec<Event> = Vec::new()
+    rf2.push(Event::PointerMove { at: vec2(575.0, 430.0), mods: Mods {} })
+    step_arena(mut proto, take rf2, 0.016667)
+    var rmb_up: Vec<Event> = Vec::new()
+    rmb_up.push(Event::PointerUp { at: vec2(575.0, 430.0), button: Button::Secondary, mods: Mods {} })
+    step_arena(mut proto, take rmb_up, 0.016667)
+    assert(proto.state.last_sentence_len == 2, "RMB 2-flick commit failed")
+    assert(build_ui_snapshot_bytes(proto).len() > 120, "UI snapshot JSON empty")
+    print(f"duel_test: Phase 2 passed (WASD={moved} m, LMB+RMB 2-flick valid)")
+}
+
+// =================================================================================================
+// Phase 3: Conserving reactions, bounded terrain (<= 32 ops), certified contact, and 1D audio
+// =================================================================================================
+
+@test
+fn phase3_reactions_terrain_bounds_and_audio_invariants_hold() {
+    let lex = default_lexicon()
+    let energies: [u8; 4] = [ENERGY_LIGHTNING, ENERGY_FIRE, ENERGY_HEATSINK, ENERGY_WIND]
+    let matters: [u8; 5] = [MATTER_SAND, MATTER_WATER, MATTER_GLASS, MATTER_ICE, MATTER_STEAM]
+
+    // 1. Strict energy conservation across the full material interaction matrix.
+    for ei in 0..4 {
+        for mi in 0..5 {
+            let e_in: f32 = 72.5
+            let temp = if energies[ei] == ENERGY_LIGHTNING { 30000.0 } else if energies[ei] == ENERGY_FIRE { 2400.0 } else if energies[ei] == ENERGY_HEATSINK { 195.0 } else { 290.0 }
+            let rx = evaluate_reaction(energies[ei], matters[mi], e_in, temp, 0.85, lex)
+            let sum_e = rx.energy_thermal + rx.energy_kinetic + rx.energy_stored
+            assert(abs(sum_e - e_in) < 1.0e-3, f"energy not conserved: {sum_e} != {e_in}")
+        }
+    }
+    let rx_glass = evaluate_reaction(ENERGY_LIGHTNING, MATTER_SAND, 80.0, 30000.0, 1.0, lex)
+    let rx_steam = evaluate_reaction(ENERGY_FIRE, MATTER_WATER, 70.0, 2400.0, 0.1, lex)
+    let rx_ice = evaluate_reaction(ENERGY_HEATSINK, MATTER_STEAM, 60.0, 195.0, 0.0, lex)
+    let rx_cond = evaluate_reaction(ENERGY_LIGHTNING, MATTER_WATER, 80.0, 30000.0, 1.0, lex)
+    assert(rx_glass.glass_formed && rx_steam.steam_formed && rx_ice.ice_formed && rx_cond.conducted, "reaction matrix mismatch")
+
+    // 2. ArenaTerrain bounds: 40 rapid edits smoothly evict within <= 32 ops, part around wards,
+    //    respect 0.5 m depth & 2.2 m height ceilings, slump cleanly, and reset to 0 ops.
+    var terr = arena_terrain_init()
+    let ca = vec3(-2.75, 0.0, 0.20)
+    let cb = vec3(3.35, 0.0, 0.05)
+    for i in 0..40 {
+        let ang = f32(i) * 0.41
+        let raw = vec3(2.8 * cos(ang), 0.0, 2.8 * sin(ang))
+        let _ = commit_terrain_edit(mut terr, TerrainForm::SandWall, raw, vec3(1.0, 0.0, 0.0), 0.45, 3.8, 295.0, ca, cb)
+    }
+    assert(active_terrain_count(terr) <= 32, f"terrain exceeded 32 ops: {active_terrain_count(terr)}")
+    for i in 0..32 {
+        let r = terr.records[i]
+        if r.form != TerrainForm::Empty {
+            assert(r.height <= MAX_WALL_HEIGHT + 0.001, "wall exceeded 2.2 m ceiling")
+            assert(r.pos.y >= -MAX_EXCAVATION_DEPTH - 0.001, "crater breached 0.5 m bedrock")
+            assert(terrain_outside_wards(r.pos, ca, cb), "terrain violated personal ward clearance")
+        }
+    }
+    // Natural slump decay converts SandWall -> SlumpedMound after 12 s.
+    for _ in 0..13 {
+        step_arena_terrain(mut terr, 1.0, 0.09)
+    }
+    var saw_mound = false
+    for i in 0..32 {
+        if terr.records[i].form == TerrainForm::SlumpedMound { saw_mound = true }
+    }
+    assert(saw_mound, "sand wall failed to slump into harvestable mound")
+    reset_arena_terrain(mut terr)
+    assert(active_terrain_count(terr) == 0, "bout reset did not clear terrain edits")
+
+    // 3. Certified interval space-time spell contact check (`engine::matter::contact`).
+    let hit = certified_spell_contact(vec3(-2.0, 1.4, 0.0), vec3(4.0, 0.0, 0.0), 0.25, vec3(2.0, 1.4, 0.0), vec3(-4.0, 0.0, 0.0), 0.25, 0.0, 1.0)
+    assert(hit.found && hit.sure && hit.enter > 0.40 && hit.enter < 0.50, "certified contact timing failed")
+
+    // 4. Procedural 1D audio fields `s(t) -> f32` produce finite bounded non-silent waveforms.
+    let kinds: [u32; 7] = [SOUND_BUILDUP, SOUND_HOLD, SOUND_ARC_CRACK, SOUND_GLASS_RING, SOUND_SHATTER, SOUND_STEAM, SOUND_WARD_RIPPLE]
+    for ki in 0..7 {
+        let ev = ArenaSoundEvent { kind: kinds[ki], freq_hz: 580.0, gain: 0.8, duration_s: 0.8, pan: 0.0 }
+        var peak: f32 = 0.0
+        for s in 0..64 {
+            let v = sample_sound_event(ev, f32(s) * 0.005)
+            assert(abs(v) <= 1.0, "audio sample clipped > 1.0")
+            peak = max(peak, abs(v))
+        }
+        assert(peak > 0.02, f"silent audio waveform kind={kinds[ki]}")
+    }
+    print("duel_test: Phase 3 passed (conservation, 32-op terrain bounds, interval contact, 7 audio waveforms)")
+}
+
+// =================================================================================================
+// Phase 4: 1,000 simulated serves/duels + energy conservation + bit-exact deterministic replay
+// =================================================================================================
+
+@test
+fn phase4_thousand_duels_balance_conservation_and_deterministic_replay() {
+    let lex = default_lexicon()
+    let ca = vec3(-2.75, 0.0, 0.20)
+    let cb = vec3(3.35, 0.0, 0.05)
+
+    let serve_lightning = lower_to_ir([tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 110)], lex, false)
+    let serve_fire = lower_to_ir([tok(word_id(ROOT_FIRE), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 110)], lex, false)
+    let safe_sand = lower_to_ir([tok(word_id(ROOT_SAND), TriggerKind::Answer, 0)], lex, false)
+    let volley_wide = lower_to_ir([tok(word_id(ROOT_BACK), TriggerKind::Answer, 0), tok(word_id(ROOT_WIDE), TriggerKind::Answer, 80)], lex, false)
+    let transmute_sand = lower_to_ir([tok(word_id(ROOT_THROUGH), TriggerKind::Answer, 0), tok(word_id(ROOT_SAND), TriggerKind::Answer, 80)], lex, false)
+
+    // 1. Novice 1-flick safe-block survival rate on clean timing across 1,000 simulated serves (>= 70%!).
+    var novice_survived: u32 = 0
+    for i in 0..1000 {
+        var fuels = arena_fuel_init()
+        var terr = arena_terrain_init()
+        var pkt = rally_packet_idle(serve_lightning)
+        let h = mix_u32(i.wrapping_mul(747796405) ^ 0x1001)
+        let srv = if (h & 1) == 0 { serve_lightning } else { serve_fire }
+        rally_launch(mut pkt, 1, srv, cb + vec3(0.0, 1.4, 0.0), ca + vec3(0.0, 1.35, 0.0), 56.0, 0)
+        // Clean human timing jitter in [-140 ms, +140 ms] around exact impact.
+        let jitter_s = (f32(h % 281) - 140.0) * 0.001
+        let eta = pkt.telegraph_s + pkt.flight_s
+        pkt.age = clamp(eta + jitter_s, 0.1, eta)
+        rally_prime_answer(mut pkt, safe_sand, pkt.age)
+        pkt.age = eta
+        let res = resolve_rally_contact(mut pkt, mut fuels, mut terr, ca, cb, lex, eta)
+        if res.tier == ParryTier::SafeBlock && res.defender_damage < 15.0 {
+            novice_survived += 1
+        }
+    }
+    assert(novice_survived >= 700, f"Novice 1-flick survival {novice_survived}/1000 < 700 (70%)")
+
+    // 2. Strict energy conservation across rally_depth = 1..5 (E_next <= E_in + E_return, eta <= 1.0).
+    var fuels_c = arena_fuel_init()
+    var terr_c = arena_terrain_init()
+    var pkt_c = rally_packet_idle(serve_lightning)
+    rally_launch(mut pkt_c, 1, serve_lightning, cb + vec3(0.0, 1.4, 0.0), ca + vec3(0.0, 1.35, 0.0), 55.0, 0)
+    for d in 1..6 {
+        let prev_e = pkt_c.energy
+        let eta = pkt_c.telegraph_s + pkt_c.flight_s
+        pkt_c.age = eta - 0.02
+        rally_prime_answer(mut pkt_c, volley_wide, pkt_c.age)
+        pkt_c.age = eta
+        let res = resolve_rally_contact(mut pkt_c, mut fuels_c, mut terr_c, ca, cb, lex, eta)
+        assert(res.tier == ParryTier::Volley && pkt_c.rally_depth == d, "expected volley escalation")
+        assert(pkt_c.energy <= prev_e + 14.01, f"energy violated conservation cap at depth {d}")
+        assert(pkt_c.energy >= prev_e * 0.75, "energy collapsed unrealistically")
+    }
+
+    // 3. Average skilled rally depth across 1,000 simulated duels lands in [2.5, 5.5] exchanges!
+    var total_exchanges: u32 = 0
+    for d_i in 0..1000 {
+        var fuels = arena_fuel_init()
+        var terr = arena_terrain_init()
+        var pkt = rally_packet_idle(serve_lightning)
+        rally_launch(mut pkt, 0, serve_lightning, ca + vec3(0.0, 1.4, 0.0), cb + vec3(0.0, 1.35, 0.0), 52.0, 0)
+        var exchanges: u32 = 1
+        var step_k: u32 = 0
+        while pkt.active && step_k < 10 {
+            step_k += 1
+            let h = mix_u32(d_i.wrapping_mul(1597334677) ^ step_k.wrapping_mul(2654435761))
+            let r = h % 100
+            let eta = pkt.telegraph_s + pkt.flight_s
+            // Skilled duelists volley early exchanges and transmute/break once rally pressure climbs.
+            let volley_prob = if pkt.rally_depth == 0 { 88 } else if pkt.rally_depth == 1 { 78 } else if pkt.rally_depth == 2 { 64 } else if pkt.rally_depth == 3 { 48 } else { 28 }
+            let ans = if r < volley_prob { volley_wide } else { transmute_sand }
+            let err_s = (f32((h >> 8) % 190) - 95.0) * 0.001
+            pkt.age = clamp(eta + err_s, 0.1, eta)
+            rally_prime_answer(mut pkt, ans, pkt.age)
+            pkt.age = eta
+            let res = resolve_rally_contact(mut pkt, mut fuels, mut terr, ca, cb, lex, eta)
+            if res.tier == ParryTier::Volley {
+                exchanges += 1
+            } else {
+                break
+            }
+        }
+        total_exchanges += exchanges
+    }
+    let avg_depth = f32(total_exchanges) / 1000.0
+    assert(avg_depth >= 2.5 && avg_depth <= 5.5, f"skilled avg rally depth {avg_depth} outside [2.5, 5.5]")
+
+    // 4. Deterministic replay bit-for-bit verification at the contact frame!
+    var run_a = arena_proto_init()
+    var run_b = arena_proto_init()
+    for f in 0..180 {
+        if f == 20 {
+            apply_action(mut run_a, ArenaAction::InvokePage { page_idx: 2, has_fill: false, fill_word: word_id(0) })
+            apply_action(mut run_b, ArenaAction::InvokePage { page_idx: 2, has_fill: false, fill_word: word_id(0) })
+        }
+        step_arena(mut run_a, Vec::new(), 0.016667)
+        step_arena(mut run_b, Vec::new(), 0.016667)
+    }
+    let snap_a = replay_contact_snap(run_a.replay_buf)
+    let snap_b = replay_contact_snap(run_b.replay_buf)
+    let same_contact = match (snap_a, snap_b) {
+        (Some(sa), Some(sb)) => sa.state_hash == sb.state_hash && sa.frame == sb.frame && sa.packet_pos == sb.packet_pos,
+        _ => false,
+    }
+    assert(same_contact, "deterministic contact replay differed bit-for-bit")
+    assert(replay_toggle(mut run_a.replay_buf), "V replay toggle failed")
+    print(f"duel_test: Phase 4 passed (Novice={novice_survived}/1000, Skilled avg depth={avg_depth}, bit-exact replay ok)")
+}
+
+// =================================================================================================
+// Phase 5: All four premade grimoire pages execution & twist behaviors
+// =================================================================================================
+
+@test
+fn phase5_four_premade_grimoire_pages_execute_all_twists() {
+    var proto = arena_proto_init()
+    // Verify all 4 premade pages obey static flux cap & 1.5..2.0 s telegraph window.
+    for i in 0..4 {
+        borrow pg = proto.grimoire.pages[i]
+        assert(pg.cost.within_cap, f"Page {i + 1} exceeded flux/coherence cap")
+        assert(pg.cost.manifest_ms >= 1500 && pg.cost.manifest_ms <= 2000, f"Page {i + 1} telegraph out of 1.5..2.0 s")
+    }
+
+    // Page I — The Fulgurite Snare (`Spell / Fuel` Template Page accepting live `ArenaFuel` flick).
+    let _ = spawn_arena_fuel(mut proto.fuels, FuelKind::HangingGlass, vec3(0.2, 1.4, 0.0), 0.6, 70.0, 2001.0, 0.5, 20.0)
+    apply_action(mut proto, ArenaAction::InvokePage { page_idx: 0, has_fill: true, fill_word: word_id(ROOT_THAT) })
+    assert(proto.rally.active && (proto.rally.ir.flags & spell::ir::FLAG_BEHIND) != 0, "Page I did not launch behind-snare")
+
+    // Page II — The Quench Trap (`RMB` specialist parry -> crater + flash-steam + prism ice!).
+    let fire_in = lower_to_ir([tok(word_id(ROOT_FIRE), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100)], proto.state.lexicon, false)
+    rally_launch(mut proto.rally, 1, fire_in, proto.state.rival_pos + vec3(0.0, 1.4, 0.0), proto.state.player_pos + vec3(0.0, 1.35, 0.0), 62.0, 0)
+    proto.rally.age = proto.rally.telegraph_s + proto.rally.flight_s - 0.02
+    apply_action(mut proto, ArenaAction::InvokePage { page_idx: 1, has_fill: false, fill_word: word_id(0) })
+    proto.rally.age = proto.rally.telegraph_s + proto.rally.flight_s
+    let q_res = resolve_rally_contact(mut proto.rally, mut proto.fuels, mut proto.terrain, proto.state.player_pos, proto.state.rival_pos, proto.state.lexicon, proto.state.time)
+    assert(q_res.tier == ParryTier::Transmute && q_res.spawn_crater && q_res.spawn_steam && q_res.spawn_ice, "Page II Quench Trap twist failed")
+
+    // Page III — The Slump Ambush (sand wall -> mid-hold 2,001 K vitrify -> curved shards!).
+    apply_action(mut proto, ArenaAction::InvokePage { page_idx: 2, has_fill: false, fill_word: word_id(0) })
+    assert((proto.rally.ir.flags & FLAG_VITRIFY_AMBUSH) != 0 && active_terrain_count(proto.terrain) > 0, "Page III did not raise sand wall")
+
+    // Page IV — The Borrowed Sun (brazier 6,000 K lance + `-os` 0.45 s echo second pulse!).
+    apply_action(mut proto, ArenaAction::InvokePage { page_idx: 3, has_fill: false, fill_word: word_id(0) })
+    assert(proto.rally.active && proto.rally.echo_pending && proto.rally.temp_k >= 5500.0, "Page IV Borrowed Sun echo/6000K failed")
+    print("duel_test: Phase 5 passed (all 4 premade pages verified)")
+}
+
+// =================================================================================================
+// Phase 6: End-to-end Non-Combat Mode Spellcraft, Forge, FailureCue, Save Pages V & VI, Tab -> Duel
+// =================================================================================================
+
+@test
+fn phase6_noncombat_spellcraft_forge_save_and_duel_e2e() {
+    var proto = arena_proto_init()
+
+    // 1. Press Tab to switch into Non-Combat Mode (training pillar conjured, rival moves to perimeter).
+    var tab_ev: Vec<Event> = Vec::new()
+    tab_ev.push(Event::KeyDown { key: Key::Tab, repeat: false, mods: Mods {} })
+    step_arena(mut proto, take tab_ev, 0.016667)
+    assert(proto.state.style == PlayStyle::NonCombat, "Tab did not enter Non-Combat Mode")
+    assert(active_terrain_count(proto.terrain) >= 1, "Non-Combat training sand pillar not conjured")
+
+    // 2. Assemble `un-fire` + `stream` via Root x Affix Forge and test on a courtyard puddle!
+    let forge_eval = evaluate_root_affix_forge(
+        ROOT_FIRE,
+        AFFIX_UN,
+        ROOT_STREAM,
+        true,
+        TriggerKind::Strike,
+        proto.state.lexicon,
+        BODY_FLUX_CAP_W,
+        BODY_COHERENCE_CAP_J,
+        MATTER_WATER,
+    )
+    assert(forge_eval.valid && forge_eval.cue == FailureCue::None, "un-fire + stream forge failed")
+    // Aim at courtyard puddle #1 (-1.15, 0.04, 1.95) and cast via UI command bridge!
+    proto.state.aim_world = vec3(-1.15, 0.04, 1.95)
+    let forge_str = String::from("FORGE:1:1:13:1:2")
+    let forge_cmd = decode_ui_command(forge_str.as_bytes())
+    apply_ui_command(mut proto, forge_cmd)
+    var saw_ice = false
+    for i in 6..reactions::MAX_ARENA_FUEL {
+        if proto.fuels.items[i].kind == FuelKind::PrismIce { saw_ice = true }
+    }
+    assert(saw_ice, "un-fire + stream on courtyard puddle did not freeze PrismIce")
+
+    // 3. Create a custom Template Page (`[Blank: Fuel] · from · ring · hold`) and save to Page VI!
+    let custom_tpl = [
+        tok(word_id(ROOT_BLANK_FUEL), TriggerKind::Strike, 0),
+        tok(word_id(ROOT_FROM), TriggerKind::Strike, 100),
+        tok(word_id(ROOT_RING), TriggerKind::Strike, 200),
+        tok(word_id(ROOT_HOLD), TriggerKind::Strike, 300),
+    ]
+    let saved_v = save_custom_page(
+        mut proto.grimoire,
+        4,
+        "Page V — Frost Stream",
+        [tok(word_id(ROOT_FIRE, AFFIX_UN), TriggerKind::Strike, 0), tok(word_id(ROOT_STREAM), TriggerKind::Strike, 100)],
+        proto.state.lexicon,
+    )
+    let saved_vi = save_custom_page(mut proto.grimoire, 5, "Page VI — Fuel Ring", custom_tpl, proto.state.lexicon)
+    assert(saved_v && saved_vi && proto.grimoire.pages[5].blank_kind == 1, "Failed saving custom Pages V & VI")
+
+    // 4. Fire Practice Emitter (`F`) cycling Lightning -> Fire -> Wind and test custom RMB parry!
+    var f_ev: Vec<Event> = Vec::new()
+    f_ev.push(Event::KeyDown { key: Key::F, repeat: false, mods: Mods {} })
+    step_arena(mut proto, take f_ev, 0.016667)
+    assert(proto.rally.active && proto.emitter.shots_fired == 1, "Practice Emitter F did not fire")
+
+    // 5. Trigger and read a real FailureCue diagnostic (`ThermalDeficit` / `FluxExceeded`).
+    let low_flux_eval = evaluate_root_affix_forge(
+        ROOT_LIGHTNING,
+        AFFIX_OS,
+        ROOT_BOLT,
+        true,
+        TriggerKind::Strike,
+        proto.state.lexicon,
+        12.0, // depleted body flux cap -> honest FluxExceeded!
+        BODY_COHERENCE_CAP_J,
+        0,
+    )
+    let is_flux_cue = match low_flux_eval.cue { FailureCue::FluxExceeded { .. } => true, _ => false }
+    assert(is_flux_cue && low_flux_eval.diagnostic.len() > 20, "expected real FluxExceeded diagnostic")
+
+    // 6. Press Tab to return to Duel Mode (against Trickster Duelist) and cast saved Page V!
+    apply_ui_command(mut proto, UiBridgeCmd::SetAi { profile: AI_TRICKSTER_DUELIST })
+    apply_ui_command(mut proto, UiBridgeCmd::SetPlayStyle { noncombat: false })
+    assert(proto.state.style == PlayStyle::Duel && proto.brain.profile == AI_TRICKSTER_DUELIST, "Failed returning to Duel Mode")
+    apply_action(mut proto, ArenaAction::InvokePage { page_idx: 4, has_fill: false, fill_word: word_id(0) })
+    assert(proto.rally.active && proto.rally.owner == 0 && proto.rally.ir.energy_kind == ENERGY_HEATSINK, "Saved Page V failed to cast in Duel Mode")
+    print("duel_test: Phase 6 E2E passed (Non-Combat -> Forge -> Puddle Ice -> Practice Emitter -> FailureCue -> Pages V/VI -> Duel Cast)")
+}

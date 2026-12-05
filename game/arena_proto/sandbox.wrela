@@ -1,0 +1,288 @@
+// Non-Combat Mode Spellcraft Sandbox & Interactive Workbench (`game/arena_proto/sandbox.wrela`):
+//   - On-demand `PracticeEmitter` (`F`) cycling steady Lightning, Fire, and Wind test bolts.
+//   - Conjurable training sand pillar beside existing courtyard puddles and braziers.
+//   - Root x Affix Forge and live Sentence Composer evaluation returning real `FailureCue`s.
+//   - Lightweight deterministic command decoder for `web/ui/grimoire.js` -> WASM bridge.
+
+use reactions::{ArenaFuelRegistry, FuelKind, spawn_arena_fuel}
+use spell::cost::{
+    BODY_COHERENCE_CAP_J, BODY_FLUX_CAP_W, FailureCue, StaticCost, cue_message, diagnose_cast,
+    estimate_cost,
+}
+use spell::grammar::{Token, parse_tokens, tok}
+use spell::ir::{FieldBusIR, MATTER_NONE, MATTER_SAND, MATTER_WATER, lower_to_ir}
+use spell::mod::format_sentence
+use spell::morph::{
+    AFFIX_NONE, Cat, ROOT_BOLT, ROOT_FIRE, ROOT_LIGHTNING, ROOT_WIND, TriggerKind, WordId,
+    cat_label, word_id,
+}
+use spell::seed::SeededLexicon
+use std::cmp::Eq
+use std::collections::Vec
+use terrain::{ArenaTerrain, TerrainForm, commit_terrain_edit}
+
+/// On-demand Non-Combat Mode test emitter cycling Lightning, Fire, and Wind serves on `F`.
+pub struct PracticeEmitter: Copy + Eq {
+    pub cycle_idx: u32, // 0 = Lightning, 1 = Fire, 2 = Wind
+    pub pos: vec3,
+    pub shots_fired: u32,
+}
+
+pub fn practice_emitter_init() -> PracticeEmitter {
+    PracticeEmitter {
+        cycle_idx: 0,
+        pos: vec3(3.15, 1.48, 0.08),
+        shots_fired: 0,
+    }
+}
+
+/// Fires the next steady test bolt from `PracticeEmitter` (cycling Lightning -> Fire -> Wind).
+pub fn fire_practice_emitter(em: mut PracticeEmitter, lex: SeededLexicon) -> (FieldBusIR, String) {
+    let elem = em.cycle_idx % 3
+    em.cycle_idx = (elem + 1) % 3
+    em.shots_fired += 1
+    let root = if elem == 0 { ROOT_LIGHTNING } else if elem == 1 { ROOT_FIRE } else { ROOT_WIND }
+    let label = if elem == 0 { "LIGHTNING · BOLT" } else if elem == 1 { "FIRE · BOLT" } else { "WIND · BOLT" }
+    let toks = [
+        tok(word_id(root), TriggerKind::Strike, 0),
+        tok(word_id(ROOT_BOLT), TriggerKind::Strike, 120),
+    ]
+    var ir = lower_to_ir(toks, lex, false)
+    // Give generous steady 1.55 s telegraph so players can practice custom RMB parry pages comfortably.
+    ir.timing.telegraph_s = 1.55
+    (ir, f"PRACTICE EMITTER: {label}")
+}
+
+/// Conjures a training sand pillar in Non-Combat Mode beside the courtyard puddles and braziers.
+pub fn conjure_training_pillar(
+    terrain: mut ArenaTerrain,
+    fuels: mut ArenaFuelRegistry,
+    caster_a: vec3,
+    caster_b: vec3,
+) {
+    let pillar_pos = vec3(0.45, 0.0, -1.55)
+    let _ = commit_terrain_edit(
+        mut terrain,
+        TerrainForm::TrainingPillar,
+        pillar_pos,
+        vec3(0.0, 1.0, 0.0),
+        0.42,
+        1.55,
+        295.0,
+        caster_a,
+        caster_b,
+    )
+    let _ = spawn_arena_fuel(
+        mut fuels,
+        FuelKind::TrainingPillar,
+        vec3(pillar_pos.x, 0.75, pillar_pos.z),
+        0.55,
+        80.0,
+        295.0,
+        0.0,
+        9999.0,
+    )
+}
+
+/// Structured evaluation returned by Root x Affix Forge and Sentence Composer test-casts.
+pub struct ForgeVerdict {
+    pub valid: bool,
+    pub cat: Cat,
+    pub ir: FieldBusIR,
+    pub cost: StaticCost,
+    pub cue: FailureCue,
+    pub sentence: String,
+    pub diagnostic: String,
+}
+
+/// Evaluates an arbitrary workbench token sequence against real physics & seasonal constants.
+pub fn evaluate_workbench_sentence(
+    tokens: [Token],
+    lex: SeededLexicon,
+    available_flux: f32,
+    available_coh: f32,
+    target_matter: u8,
+) -> ForgeVerdict {
+    let parsed = parse_tokens(tokens)
+    let ir = lower_to_ir(tokens, lex, false)
+    let cost = estimate_cost(ir, lex, false, 0)
+    let cue = diagnose_cast(ir, cost, lex, available_flux, available_coh, 0.0, target_matter)
+    let sent = format_sentence(tokens, lex)
+    let diag = cue_message(cue)
+    ForgeVerdict {
+        valid: parsed.ok && ir.valid,
+        cat: parsed.cat,
+        ir,
+        cost,
+        cue,
+        sentence: sent,
+        diagnostic: diag,
+    }
+}
+
+/// Assembles a `Root x Affix` combination (optionally paired with a Form root) and evaluates its
+/// real physical behavior & `FailureCue` diagnostic at rest.
+pub fn evaluate_root_affix_forge(
+    root: u16,
+    affixes: u8,
+    form_root: u16,
+    has_form: bool,
+    trigger: TriggerKind,
+    lex: SeededLexicon,
+    available_flux: f32,
+    available_coh: f32,
+    target_matter: u8,
+) -> ForgeVerdict {
+    var toks: Vec<Token> = Vec::with_capacity(2)
+    toks.push(tok(word_id(root, affixes), trigger, 0))
+    if has_form {
+        toks.push(tok(word_id(form_root, AFFIX_NONE), trigger, 120))
+    }
+    evaluate_workbench_sentence(toks, lex, available_flux, available_coh, target_matter)
+}
+
+// =================================================================================================
+// Compact WebUI -> WASM command decoder (line-oriented `KEY=VAL` or compact command tokens sent
+// back in the response bytes of `app/arena/sync` by `web/ui/overlay.js` / `web/ui/grimoire.js`)
+// =================================================================================================
+
+pub enum UiBridgeCmd: Copy + Eq {
+    None,
+    WheelPick { slot: u32 },
+    SetAi { profile: u8 },
+    SetPlayStyle { noncombat: bool },
+    ToggleFluent,
+    FireEmitter,
+    ConjurePillar,
+    ResetArena,
+    BindPage { key_slot: u8, page_idx: u8 },
+    ForgeCast { root: u16, affixes: u8, form_root: u16, has_form: bool, target_matter: u8 },
+    ComposerCast { trigger: TriggerKind, count: u32, tokens: [Token; 8] },
+    SaveComposerPage { slot_idx: u8, trigger: TriggerKind, count: u32, tokens: [Token; 8] },
+}
+
+fn parse_u32_slice(bytes: [u8], start: u32, end: u32) -> u32 {
+    var v: u32 = 0
+    for i in start..end {
+        let b = bytes[i]
+        if b >= 48 && b <= 57 {
+            v = v * 10 + u32(b - 48)
+        }
+    }
+    v
+}
+
+/// Parses compact colon-delimited WebUI bridge commands:
+///   `PICK:<slot>`
+///   `AI:<0|1|2>`
+///   `MODE:<0=duel|1=noncombat>`
+///   `FLUENT` | `EMITTER` | `PILLAR` | `RESET`
+///   `BIND:<key_slot>:<page_idx>`
+///   `FORGE:<root>:<affixes>:<form_root>:<has_form>:<target_matter>`
+///   `CAST:<trig>:<count>:<r0>,<a0>;<r1>,<a1>;...`
+///   `SAVE:<slot_idx>:<trig>:<count>:<r0>,<a0>;...`
+pub fn decode_ui_command(bytes: [u8]) -> UiBridgeCmd {
+    let n = bytes.len()
+    if n < 2 {
+        return UiBridgeCmd::None
+    }
+    // Split on `:` (58) into up to 8 fields (start, end).
+    var starts: [u32; 8] = [0; 8]
+    var ends: [u32; 8] = [0; 8]
+    var nf: u32 = 0
+    var cur: u32 = 0
+    for i in 0..(n + 1) {
+        if i == n || bytes[i] == 58 {
+            if nf < 8 {
+                starts[nf] = cur
+                ends[nf] = i
+                nf += 1
+            }
+            cur = i + 1
+        }
+    }
+    if nf == 0 {
+        return UiBridgeCmd::None
+    }
+    let b0 = bytes[starts[0]]
+    let b1 = if ends[0] > starts[0] + 1 { bytes[starts[0] + 1] } else { 0 }
+
+    // PICK (P=80, I=73) vs PILLAR (P=80, I=73, L=76)
+    if b0 == 80 && b1 == 73 {
+        if ends[0] - starts[0] == 4 && nf >= 2 {
+            return UiBridgeCmd::WheelPick { slot: parse_u32_slice(bytes, starts[1], ends[1]) }
+        }
+        return UiBridgeCmd::ConjurePillar
+    }
+    // AI (A=65, I=73)
+    if b0 == 65 && b1 == 73 && nf >= 2 {
+        return UiBridgeCmd::SetAi { profile: u8(parse_u32_slice(bytes, starts[1], ends[1]) % 3) }
+    }
+    // MODE (M=77, O=79)
+    if b0 == 77 && b1 == 79 && nf >= 2 {
+        return UiBridgeCmd::SetPlayStyle { noncombat: parse_u32_slice(bytes, starts[1], ends[1]) != 0 }
+    }
+    // FLUENT (F=70, L=76)
+    if b0 == 70 && b1 == 76 {
+        return UiBridgeCmd::ToggleFluent
+    }
+    // EMITTER (E=69, M=77)
+    if b0 == 69 && b1 == 77 {
+        return UiBridgeCmd::FireEmitter
+    }
+    // RESET (R=82, E=69)
+    if b0 == 82 && b1 == 69 {
+        return UiBridgeCmd::ResetArena
+    }
+    // BIND (B=66, I=73)
+    if b0 == 66 && b1 == 73 && nf >= 3 {
+        return UiBridgeCmd::BindPage {
+            key_slot: u8(parse_u32_slice(bytes, starts[1], ends[1])),
+            page_idx: u8(parse_u32_slice(bytes, starts[2], ends[2])),
+        }
+    }
+    // FORGE (F=70, O=79)
+    if b0 == 70 && b1 == 79 && nf >= 6 {
+        return UiBridgeCmd::ForgeCast {
+            root: u16(parse_u32_slice(bytes, starts[1], ends[1])),
+            affixes: u8(parse_u32_slice(bytes, starts[2], ends[2])),
+            form_root: u16(parse_u32_slice(bytes, starts[3], ends[3])),
+            has_form: parse_u32_slice(bytes, starts[4], ends[4]) != 0,
+            target_matter: u8(parse_u32_slice(bytes, starts[5], ends[5])),
+        }
+    }
+    // CAST (C=67, A=65) or SAVE (S=83, A=65)
+    let is_cast = b0 == 67 && b1 == 65 && nf >= 4
+    let is_save = b0 == 83 && b1 == 65 && nf >= 5
+    if is_cast || is_save {
+        let off: u32 = if is_save { 1 } else { 0 }
+        let slot_idx = if is_save { u8(parse_u32_slice(bytes, starts[1], ends[1])) } else { 4 }
+        let trig = if parse_u32_slice(bytes, starts[1 + off], ends[1 + off]) != 0 { TriggerKind::Answer } else { TriggerKind::Strike }
+        let raw_s = starts[3 + off]
+        let raw_e = ends[3 + off]
+        var toks = [tok(word_id(ROOT_FIRE), trig, 0); 8]
+        var cnt: u32 = 0
+        var p = raw_s
+        while p < raw_e && cnt < 8 {
+            // Find `,` (44) and `;` (59)
+            var comma = p
+            while comma < raw_e && bytes[comma] != 44 && bytes[comma] != 59 {
+                comma += 1
+            }
+            var semi = comma
+            while semi < raw_e && bytes[semi] != 59 {
+                semi += 1
+            }
+            let r = u16(parse_u32_slice(bytes, p, comma))
+            let a = if comma < semi { u8(parse_u32_slice(bytes, comma + 1, semi)) } else { 0 }
+            toks[cnt] = tok(word_id(r, a), trig, u16(cnt * 100))
+            cnt += 1
+            p = semi + 1
+        }
+        if is_save {
+            return UiBridgeCmd::SaveComposerPage { slot_idx, trigger: trig, count: cnt, tokens: toks }
+        }
+        return UiBridgeCmd::ComposerCast { trigger: trig, count: cnt, tokens: toks }
+    }
+    UiBridgeCmd::None
+}
