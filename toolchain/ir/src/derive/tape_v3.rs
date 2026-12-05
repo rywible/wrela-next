@@ -77,6 +77,13 @@ const SKIP_IF_GT: u32 = 85;
 const DIV: u32 = 7;
 const NEG: u32 = 11;
 const SQRT: u32 = 13;
+const SIN: u32 = 14;
+const COS: u32 = 15;
+const ABS_SIN: u32 = 87;
+const AFFINE_P: u32 = 88;
+const SMOOTHSTEP_C: u32 = 89;
+const MIX_C: u32 = 90;
+const SIN_C: u32 = 91;
 
 const REG_ACC: u32 = 32;
 const REG_TOS: u32 = 33;
@@ -150,6 +157,7 @@ pub struct PendingTapeV3 {
     /// Constant table entries (static `f32` or runtime capture `ValueId`).
     pub consts: Vec<(f32, Option<ValueId>)>,
     pub out_packed: u32,
+    pub sparse_mask: u32,
     pub peak_regs: u32,
     pub use_acc: bool,
     pub has_int: bool,
@@ -292,6 +300,11 @@ fn is_pure_subtape_slice(slice: &[(u32, u32)], patch_set: &HashSet<usize>, base:
             || code == RET_SUBTAPE
             || code == SKIP_IF_SCALE_LT
             || code == SKIP_IF_GT
+            || code == FBM3
+            || code == AFFINE_P
+            || code == SMOOTHSTEP_C
+            || code == MIX_C
+            || code == SIN_C
         {
             return false;
         }
@@ -535,7 +548,8 @@ fn emit_wrapper_body(m: &mut Module, p: PendingTapeV3, subtape_call_indices: &[u
         }
     }
 
-    let op_len_v = g.let_(&mut body, u32t, Expr::Const(Const::U32(p.insts.len() as u32)));
+    let op_len_packed = (p.insts.len() as u32) | ((p.sparse_mask & 0x7FFF) << 16);
+    let op_len_v = g.let_(&mut body, u32t, Expr::Const(Const::U32(op_len_packed)));
     let out_packed_v = g.let_(&mut body, u32t, Expr::Const(Const::U32(p.out_packed)));
     let peak_v = g.let_(&mut body, u32t, Expr::Const(Const::U32(p.peak_regs)));
     let hdr = g.let_(
@@ -2432,7 +2446,7 @@ fn fold_const_builtin(b: Builtin, cs: &[SymConst]) -> Option<SymConst> {
 // ============================================================================
 
 fn op_arity(code: u32) -> u32 {
-    if code < ADD || (code >= WX && code <= WZ) {
+    if code < ADD || (code >= WX && code <= WZ) || code == AFFINE_P {
         0
     } else if code <= SMIN
         || code == STEP
@@ -2467,6 +2481,10 @@ fn op_arity(code: u32) -> u32 {
         || code == MUL_C
         || code == BOX_AX
         || code == HERMITE3
+        || code == ABS_SIN
+        || code == SMOOTHSTEP_C
+        || code == MIX_C
+        || code == SIN_C
     {
         1
     } else if code == DOT3 || code == BOXNOISE3 {
@@ -2504,7 +2522,7 @@ fn pack_inst64_v3(op: BuildOp, dst_in: u32, pa_in: u32, pb_in: u32, pt_in: u32) 
     let b_lo = pb & 0xFF;
     let b_hi = (pb >> 8) & 1;
     let c_val = op.c.const_or_zero();
-    if code <= CONST || (code >= WX && code <= WZ) {
+    if code <= CONST || (code >= WX && code <= WZ) || code == AFFINE_P {
         let w0 = (code & 0x7F) | (dst << 7);
         return (w0, c_val.to_bits());
     }
@@ -2515,6 +2533,9 @@ fn pack_inst64_v3(op: BuildOp, dst_in: u32, pa_in: u32, pb_in: u32, pt_in: u32) 
         || code == ADD_C
         || code == MUL_C
         || code == BOX_AX
+        || code == SMOOTHSTEP_C
+        || code == MIX_C
+        || code == SIN_C
     {
         let w0 = (code & 0x7F) | (dst << 7) | (a_lo << 16);
         return (w0, c_val.to_bits());
@@ -2540,6 +2561,11 @@ fn pack_inst64_v3(op: BuildOp, dst_in: u32, pa_in: u32, pb_in: u32, pt_in: u32) 
         return (w0, w1);
     }
     let pt = pt_in & 0x1FF;
+    if code == FBM3 {
+        let vidx = c_val.to_bits() & 0x3FFF;
+        let w1 = pt | (vidx << 10) | (a_hi << 24) | (b_hi << 25);
+        return (w0, w1);
+    }
     let half_bit: u32 = if c_val >= 0.5 { 1 } else { 0 };
     let w1 = pt | (half_bit << 9) | (a_hi << 24) | (b_hi << 25);
     (w0, w1)
@@ -2844,27 +2870,135 @@ fn emit_value_noise_build(
     }
 }
 
+/// Allocates a 4-aligned static `vec4` entry in `consts` (deduplicated by bit pattern) and
+/// returns its `vec4u` index relative to `const_off`.
+fn alloc_const_vec4(
+    consts: &mut Vec<ConstOrCap>,
+    vec_map: &mut HashMap<[u32; 4], u32>,
+    v: [f32; 4],
+) -> u32 {
+    let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits()];
+    if let Some(&idx) = vec_map.get(&key) {
+        return idx;
+    }
+    while consts.len() % 4 != 0 {
+        consts.push(ConstOrCap::Const(0.0));
+    }
+    let idx = (consts.len() / 4) as u32;
+    for c in v {
+        consts.push(ConstOrCap::Const(c));
+    }
+    vec_map.insert(key, idx);
+    idx
+}
+
+/// Allocates a 4-aligned `vec4` entry in `consts` that may mix static constants and runtime
+/// captures (deduplicated when all 4 lanes are static).
+fn alloc_const_vec4_mixed(
+    consts: &mut Vec<ConstOrCap>,
+    vec_map: &mut HashMap<[u32; 4], u32>,
+    v: [ConstOrCap; 4],
+) -> u32 {
+    if let (Some(c0), Some(c1), Some(c2), Some(c3)) =
+        (v[0].as_const(), v[1].as_const(), v[2].as_const(), v[3].as_const())
+    {
+        return alloc_const_vec4(consts, vec_map, [c0, c1, c2, c3]);
+    }
+    while consts.len() % 4 != 0 {
+        consts.push(ConstOrCap::Const(0.0));
+    }
+    let idx = (consts.len() / 4) as u32;
+    for c in v {
+        consts.push(c);
+    }
+    idx
+}
+
+/// Evaluates whether an optimized `BuildOp` at `idx` is an exact static affine function
+/// `kx * p.x + ky * p.y + kz * p.z + bias`.
+fn affine_of_op(ops: &[BuildOp], consts: &[ConstOrCap], idx: u32) -> Option<[f32; 4]> {
+    let op = *ops.get(idx as usize)?;
+    match op.code {
+        X => Some([1.0, 0.0, 0.0, -op.c.as_const()?]),
+        Y => Some([0.0, 1.0, 0.0, -op.c.as_const()?]),
+        Z => Some([0.0, 0.0, 1.0, -op.c.as_const()?]),
+        CONST => Some([0.0, 0.0, 0.0, op.c.as_const()?]),
+        AFFINE_P => {
+            let vidx = op.c.as_const()?.to_bits() as usize * 4;
+            Some([
+                consts.get(vidx)?.as_const()?,
+                consts.get(vidx + 1)?.as_const()?,
+                consts.get(vidx + 2)?.as_const()?,
+                consts.get(vidx + 3)?.as_const()?,
+            ])
+        }
+        MUL_C => {
+            let k = affine_of_op(ops, consts, op.a)?;
+            let s = op.c.as_const()?;
+            Some([k[0] * s, k[1] * s, k[2] * s, k[3] * s])
+        }
+        ADD_C => {
+            let k = affine_of_op(ops, consts, op.a)?;
+            let b = op.c.as_const()?;
+            Some([k[0], k[1], k[2], k[3] + b])
+        }
+        NEG => {
+            let k = affine_of_op(ops, consts, op.a)?;
+            Some([-k[0], -k[1], -k[2], -k[3]])
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a 1D static affine chain `u * scale + bias` from `ops[idx]`.
+fn affine1d_of(ops: &[BuildOp], idx: u32) -> Option<(u32, f32, f32)> {
+    let op = *ops.get(idx as usize)?;
+    match op.code {
+        MUL_C => {
+            let s = op.c.as_const()?;
+            let oa = *ops.get(op.a as usize)?;
+            if oa.code == ADD_C && let Some(b) = oa.c.as_const() {
+                Some((oa.a, s, b * s))
+            } else {
+                Some((op.a, s, 0.0))
+            }
+        }
+        ADD_C => {
+            let b = op.c.as_const()?;
+            let oa = *ops.get(op.a as usize)?;
+            if oa.code == MUL_C && let Some(s) = oa.c.as_const() {
+                Some((oa.a, s, b))
+            } else {
+                Some((op.a, 1.0, b))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Compiles extracted `BuildOp`s into scheduled, register-allocated, accumulator-hybrid 64-bit
-/// Tape ISA v3 instructions `(w0, w1)` + runtime capture patches.
+/// Tape ISA v3/v4 instructions `(w0, w1)` + runtime capture patches + sparse `Substance` mask.
 #[allow(clippy::too_many_arguments)]
 fn compile_build_ops_to_v3(
     raw_ops: Vec<BuildOp>,
-    consts: Vec<ConstOrCap>,
+    mut consts: Vec<ConstOrCap>,
     keep: u32,
     max_regs: u32,
     is_distance: bool,
-) -> (Vec<(u32, u32)>, Vec<(u32, ValueId)>, Vec<(f32, Option<ValueId>)>, u32, u32, bool, bool) {
+) -> (Vec<(u32, u32)>, Vec<(u32, ValueId)>, Vec<(f32, Option<ValueId>)>, u32, u32, u32, bool, bool) {
     let raw_n = raw_ops.len();
     if raw_n == 0 {
-        return (Vec::new(), Vec::new(), Vec::new(), 0, 0, false, false);
+        return (Vec::new(), Vec::new(), Vec::new(), 0, 0, 0, false, false);
     }
     // Substance tapes emit `(0.0, Substance)` (`keep == 19`), where slot 0 is an unused dummy `0.0`.
     // Dropping it (`eff_keep = 18`) frees 1 scarce register so patterned finishes fit in `tape_32`.
     let drop_dummy = keep == 19 && raw_n >= 19;
-    let eff_keep = if drop_dummy { 18 } else { keep.min(raw_n as u32) as usize };
+    let is_substance = !is_distance && drop_dummy;
+    let mut eff_keep = if drop_dummy { 18 } else { keep.min(raw_n as u32) as usize };
     let raw_keep_start = raw_n - keep.min(raw_n as u32) as usize + usize::from(drop_dummy);
     let native_noise = !is_distance && keep > 2 && raw_n < 4000;
     let remat_zero_arity = raw_n < 12000;
+    let mut const_vec_map: HashMap<[u32; 4], u32> = HashMap::new();
 
     // 1. Copy-propagation + GVN/CSE + NOISE3/BOXNOISE3/FBM3 lowering + FMA + FADE5 fusion + constant folding.
     let mut ops: Vec<BuildOp> = Vec::with_capacity(raw_n);
@@ -2954,6 +3088,38 @@ fn compile_build_ops_to_v3(
             let fr0 = consts.get(base).copied().unwrap_or(ConstOrCap::Const(1.0));
             let octs = consts.get(base + 1).and_then(|c| c.as_const()).unwrap_or(4.0).clamp(1.0, 8.0) as u32;
             let gain = consts.get(base + 2).and_then(|c| c.as_const()).unwrap_or(0.5);
+            if is_substance && native_noise && raw_n < 2000 {
+                let ra = remat_if_old(&mut ops, na, remat_zero_arity, 16);
+                let rb = remat_if_old(&mut ops, nb, remat_zero_arity, 16);
+                let rt = remat_if_old(&mut ops, nt, remat_zero_arity, 16);
+                let o1 = octs.min(4);
+                let vidx1 = alloc_const_vec4_mixed(
+                    &mut consts,
+                    &mut const_vec_map,
+                    [
+                        fr0,
+                        ConstOrCap::Const(o1 as f32),
+                        ConstOrCap::Const(gain),
+                        ConstOrCap::Const(0.0),
+                    ],
+                );
+                let mut res = push_build(&mut ops, FBM3, ra, rb, rt, ConstOrCap::Const(f32::from_bits(vidx1)));
+                if octs > 4 && let Some(fr_v) = fr0.as_const() {
+                    let vidx2 = alloc_const_vec4(
+                        &mut consts,
+                        &mut const_vec_map,
+                        [fr_v * 16.0, (octs - 4) as f32, gain, 4.0],
+                    );
+                    let hi = push_build(&mut ops, FBM3, ra, rb, rt, ConstOrCap::Const(f32::from_bits(vidx2)));
+                    let g4 = gain * gain * gain * gain;
+                    let scaled = push_build(&mut ops, MUL_C, hi, 0, 0, ConstOrCap::Const(g4));
+                    res = push_build(&mut ops, ADD, res, scaled, 0, ConstOrCap::Const(0.0));
+                }
+                if octs <= 4 || fr0.as_const().is_some() {
+                    map[i] = res;
+                    continue;
+                }
+            }
             let mut acc_n = push_build(&mut ops, CONST, 0, 0, 0, ConstOrCap::Const(0.0));
             let mut amp = 1.0f32;
             let mut fr_mul = 1.0f32;
@@ -3058,6 +3224,17 @@ fn compile_build_ops_to_v3(
                     continue;
                 }
             }
+            // Tape ISA v4 `MIX_C`: `mix(CONST(c0), CONST(c1), t)` -> 1 instruction, 0 const regs!
+            if is_substance
+                && ops[na as usize].code == CONST
+                && ops[nb as usize].code == CONST
+                && let (Some(c0), Some(c1)) = (ops[na as usize].c.as_const(), ops[nb as usize].c.as_const())
+            {
+                let rt = remat_if_old(&mut ops, nt, remat_zero_arity, 16);
+                let vidx = alloc_const_vec4(&mut consts, &mut const_vec_map, [c0, c1 - c0, 0.0, 0.0]);
+                map[i] = push_build_gvn(&mut ops, &mut gvn, MIX_C, rt, 0, 0, ConstOrCap::Const(f32::from_bits(vidx)));
+                continue;
+            }
         }
         if can_fold && (code == MIN || code == MAX) && na == nb {
             map[i] = na;
@@ -3096,6 +3273,18 @@ fn compile_build_ops_to_v3(
             {
                 map[i] = push_build_gvn(&mut ops, &mut gvn, ob.code, 0, 0, 0, ConstOrCap::Const(c0 - k));
                 continue;
+            }
+            // Tape ISA v4 `AFFINE_P`: fold multi-axis linear combinations of `p` into 1 op!
+            if is_substance
+                && let (Some(ka), Some(kb)) = (affine_of_op(&ops, &consts, na), affine_of_op(&ops, &consts, nb))
+            {
+                let k = [ka[0] + kb[0], ka[1] + kb[1], ka[2] + kb[2], ka[3] + kb[3]];
+                let nz = usize::from(k[0] != 0.0) + usize::from(k[1] != 0.0) + usize::from(k[2] != 0.0);
+                if nz >= 2 {
+                    let vidx = alloc_const_vec4(&mut consts, &mut const_vec_map, k);
+                    map[i] = push_build_gvn(&mut ops, &mut gvn, AFFINE_P, 0, 0, 0, ConstOrCap::Const(f32::from_bits(vidx)));
+                    continue;
+                }
             }
             // PGO superop `SQ_ADD`: `MUL(x, x) + MUL(y, y)` -> `SQ_ADD(x, y)`.
             if oa.code == MUL && ob.code == MUL && oa.a == oa.b && ob.a == ob.b {
@@ -3153,6 +3342,18 @@ fn compile_build_ops_to_v3(
                 map[i] = push_build_gvn(&mut ops, &mut gvn, oa.code, 0, 0, 0, ConstOrCap::Const(c0 + k));
                 continue;
             }
+            // Tape ISA v4 `AFFINE_P` on subtraction of two affine-in-`p` expressions.
+            if is_substance
+                && let (Some(ka), Some(kb)) = (affine_of_op(&ops, &consts, na), affine_of_op(&ops, &consts, nb))
+            {
+                let k = [ka[0] - kb[0], ka[1] - kb[1], ka[2] - kb[2], ka[3] - kb[3]];
+                let nz = usize::from(k[0] != 0.0) + usize::from(k[1] != 0.0) + usize::from(k[2] != 0.0);
+                if nz >= 2 {
+                    let vidx = alloc_const_vec4(&mut consts, &mut const_vec_map, k);
+                    map[i] = push_build_gvn(&mut ops, &mut gvn, AFFINE_P, 0, 0, 0, ConstOrCap::Const(f32::from_bits(vidx)));
+                    continue;
+                }
+            }
             // PGO superop `BOX_AX`: `ABS(x) - ConstOrCap(c)` -> `BOX_AX(x, c)` (3 ops -> 1 op!).
             if oa.code == ABS && ob.code == CONST {
                 let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, 16);
@@ -3205,9 +3406,15 @@ fn compile_build_ops_to_v3(
                 map[i] = push_build_gvn(&mut ops, &mut gvn, FADE5, base_f, 0, 0, ConstOrCap::Const(0.0));
                 continue;
             }
-            // PGO superop `HERMITE3`: `u = clamp01(x); u * u * (3 - 2 * u)` -> `HERMITE3(x)`.
+            // PGO superop `HERMITE3` / Tape ISA v4 `SMOOTHSTEP_C`: `u = clamp01(s*x + b); u^2*(3-2u)`.
             if let Some(base_x) = match_hermite3(&ops, na, nb) {
-                map[i] = push_build_gvn(&mut ops, &mut gvn, HERMITE3, base_x, 0, 0, ConstOrCap::Const(0.0));
+                if is_substance && let Some((u_src, sc, bi)) = affine1d_of(&ops, base_x) {
+                    let ru = remat_if_old(&mut ops, u_src, remat_zero_arity, 16);
+                    let vidx = alloc_const_vec4(&mut consts, &mut const_vec_map, [sc, bi, 0.0, 0.0]);
+                    map[i] = push_build_gvn(&mut ops, &mut gvn, SMOOTHSTEP_C, ru, 0, 0, ConstOrCap::Const(f32::from_bits(vidx)));
+                } else {
+                    map[i] = push_build_gvn(&mut ops, &mut gvn, HERMITE3, base_x, 0, 0, ConstOrCap::Const(0.0));
+                }
                 continue;
             }
             // PGO superop `MUL_C`: `x * ConstOrCap(c)` -> `MUL_C(x, c)` (2 ops -> 1 op!).
@@ -3288,6 +3495,22 @@ fn compile_build_ops_to_v3(
                 continue;
             }
         }
+        // Tape ISA v4 `ABS_SIN` & `SIN_C` superinstructions for `Substance` finishes.
+        if can_fold && is_substance && code == ABS && ops[na as usize].code == SIN {
+            let sin_a = ops[na as usize].a;
+            let ra = remat_if_old(&mut ops, sin_a, remat_zero_arity, 16);
+            map[i] = push_build_gvn(&mut ops, &mut gvn, ABS_SIN, ra, 0, 0, ConstOrCap::Const(0.0));
+            continue;
+        }
+        if can_fold && is_substance && (code == SIN || code == COS)
+            && let Some((u_src, sc, bi)) = affine1d_of(&ops, na)
+        {
+            let ru = remat_if_old(&mut ops, u_src, remat_zero_arity, 16);
+            let bi_use = if code == COS { bi + std::f32::consts::FRAC_PI_2 } else { bi };
+            let vidx = alloc_const_vec4(&mut consts, &mut const_vec_map, [sc, bi_use, 0.0, 0.0]);
+            map[i] = push_build_gvn(&mut ops, &mut gvn, SIN_C, ru, 0, 0, ConstOrCap::Const(f32::from_bits(vidx)));
+            continue;
+        }
         let ra = if ar >= 1 { remat_if_old(&mut ops, na, remat_zero_arity, 24) } else { na };
         let rb = if ar >= 2 { remat_if_old(&mut ops, nb, remat_zero_arity, 24) } else { nb };
         let rt = if ar == 3 { remat_if_old(&mut ops, nt, remat_zero_arity, 24) } else { nt };
@@ -3314,15 +3537,42 @@ fn compile_build_ops_to_v3(
         map[i] = push_build(&mut ops, code, ra, rb, rt, op.c);
     }
 
+    // Sparse `Substance` constant-channel hoisting: skip emitting compile-time constant `0.0`
+    // fields `4..18` (and `ior == 1.5` in bit 14) so typical finishes only keep 4-6 live outputs
+    // instead of 18, freeing 12+ L1 registers and cutting finish bytecode length.
+    let mut sparse_mask: u32 = 0;
+    let mut kept_srcs: Vec<u32> = Vec::with_capacity(eff_keep);
+    if is_substance && eff_keep == 18 {
+        for j in 0..4 {
+            kept_srcs.push(map[raw_keep_start + j]);
+        }
+        for k in 0..14usize {
+            let src = map[raw_keep_start + 4 + k];
+            let sop = ops[src as usize];
+            if sop.code == CONST && sop.c.as_const() == Some(0.0) {
+                sparse_mask |= 1u32 << k;
+            } else if k == 4 && sop.code == CONST && sop.c.as_const() == Some(1.5) {
+                sparse_mask |= 1u32 << 14;
+            } else {
+                kept_srcs.push(src);
+            }
+        }
+        eff_keep = kept_srcs.len();
+    } else {
+        for j in 0..eff_keep {
+            kept_srcs.push(map[raw_keep_start + j]);
+        }
+    }
+
     // Ensure final `eff_keep` outputs sit contiguously at the tail of `ops`.
     if eff_keep > 0 {
         let mut contiguous = true;
-        let first_k = map[raw_keep_start] as usize;
+        let first_k = kept_srcs[0] as usize;
         if first_k + eff_keep != ops.len() {
             contiguous = false;
         } else {
             for j in 0..eff_keep {
-                if map[raw_keep_start + j] as usize != first_k + j {
+                if kept_srcs[j] as usize != first_k + j {
                     contiguous = false;
                     break;
                 }
@@ -3330,7 +3580,7 @@ fn compile_build_ops_to_v3(
         }
         if !contiguous {
             for j in 0..eff_keep {
-                let src = map[raw_keep_start + j];
+                let src = kept_srcs[j];
                 let sop = ops[src as usize];
                 if op_arity(sop.code) == 0 {
                     ops.push(sop);
@@ -3405,7 +3655,7 @@ fn compile_build_ops_to_v3(
             .collect();
         let flags = if bvh_has_int { FLAG_HAS_INT } else { 0 };
         let out_packed = (bvh_out_reg & 0xFFFF) | ((bvh_peak & 0x3FFF) << 16) | flags;
-        return (bvh_insts, bvh_patches, const_out, out_packed, bvh_peak, false, bvh_has_int);
+        return (bvh_insts, bvh_patches, const_out, out_packed, 0, bvh_peak, false, bvh_has_int);
     }
 
     // 3 & 4. Evaluate BOTH Top-Down Sethi-Ullman DFS AND original topological order under
@@ -3558,7 +3808,7 @@ fn compile_build_ops_to_v3(
     let out_base = if eff_keep > 0 { phys[keep_start] } else { 0 };
     let flags = (if use_acc { FLAG_ACC_V3 } else { 0 }) | (if has_int { FLAG_HAS_INT } else { 0 });
     let out_packed = (out_base & 0xFFFF) | ((peak_regs & 0x3FFF) << 16) | flags;
-    (insts, cap_patches, const_out, out_packed, peak_regs, use_acc, has_int)
+    (insts, cap_patches, const_out, out_packed, sparse_mask, peak_regs, use_acc, has_int)
 }
 
 fn alloc_regs_linear_scan(ops: &[BuildOp], eff_keep: usize, max_regs: u32) -> (Vec<u32>, u32) {
@@ -4799,7 +5049,7 @@ pub fn derive_tape_v3(
     m.types = updated_types;
     m.functions[wrapper_fn.index()] = updated_g;
 
-    let (insts, cap_patches, const_out, out_packed, peak_regs, use_acc, has_int) =
+    let (insts, cap_patches, const_out, out_packed, sparse_mask, peak_regs, use_acc, has_int) =
         compile_build_ops_to_v3(ops, consts, keep, max_regs, !with);
 
     // Backward DCE on `cap_body`: strip dead primal evaluations so only runtime capture
@@ -4817,6 +5067,7 @@ pub fn derive_tape_v3(
         cap_patches,
         consts: const_out,
         out_packed,
+        sparse_mask,
         peak_regs,
         use_acc,
         has_int,

@@ -27,8 +27,8 @@ pub(package) const FIN_TILE: u32 = 8
 const FINISH_SAME: f32 = 0.5
 
 /// The share of the pixels whose finish is worked out afresh each frame, at the least: one in
-/// this many (`finish_binned_cs`).
-pub(package) const FINISH_FRESH: u32 = 32
+/// this many (`finish_binned_cs`: 1/8 staggered refresh keeps subpixel-reused finishes crisp).
+pub(package) const FINISH_FRESH: u32 = 8
 
 /// Samples baked distance directly inside brick `slot`'s `[lo, lo + BRICK * voxel]` bounds.
 fn slot_dist_at(
@@ -50,6 +50,7 @@ fn try_reuse_finish(
     x: u32,
     y: u32,
     w: u32,
+    at_n: vec3,
     at_w: f32,
     i: u32,
     v: View,
@@ -72,7 +73,7 @@ fn try_reuse_finish(
     }
     if same_view != 0 {
         let was = last_place.load(x, y)
-        if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at_w) < FINISH_SAME * fp {
+        if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at_w) < FINISH_SAME * fp && dot(was.xyz, at_n) > 0.992 {
             gbuf.store_at(x, y, GBUF_A, last_gbuf.load(x, y, GBUF_A))
             gbuf.store_at(x, y, GBUF_B, last_gbuf.load(x, y, GBUF_B))
             gbuf.store_at(x, y, GBUF_C, last_gbuf.load(x, y, GBUF_C))
@@ -81,6 +82,7 @@ fn try_reuse_finish(
         }
         return false
     }
+    let rfp = fp * max(v.across, 1.0)
     let d0 = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let p0 = v.at + d0 * at_w
     let lp = lv.pixel_of(p0) - lv.jitter
@@ -89,7 +91,9 @@ fn try_reuse_finish(
         let ly = u32(lp.y)
         let was = last_place.load(lx, ly)
         let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
-        if last_which.load(lx, ly) == w && was.w > 0.0 && length(p_prev - p0) < FINISH_SAME * fp {
+        let dp = p_prev - p0
+        let max_d = 1.6 * rfp
+        if last_which.load(lx, ly) == w && was.w > 0.0 && abs(dot(dp, at_n)) < 0.35 * rfp && dot(dp, dp) < max_d * max_d && dot(was.xyz, at_n) > 0.992 {
             gbuf.store_at(x, y, GBUF_A, last_gbuf.load(lx, ly, GBUF_A))
             gbuf.store_at(x, y, GBUF_B, last_gbuf.load(lx, ly, GBUF_B))
             gbuf.store_at(x, y, GBUF_C, last_gbuf.load(lx, ly, GBUF_C))
@@ -266,7 +270,7 @@ fn finish_binned_body(
                 let at = place.load(x, y)
                 if at.w > 0.0 {
                     let st_y = if has_strain != 0 { strain.load(x, y).y } else { 0.0 }
-                    if !try_reuse_finish(x, y, w, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, st_y, same_view, fresh, mut gbuf) {
+                    if !try_reuse_finish(x, y, w, at.xyz, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, st_y, same_view, fresh, mut gbuf) {
                         need_eval = true
                         kind = k
                         let _ = sh.or(0, 1 << k)

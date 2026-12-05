@@ -1128,7 +1128,7 @@ impl Store {
         self.tapes_cpu[h + 3] = vec4u(s_op, s_len, s_c, s_out)
         self.tapes_cpu[h + 4] = vec4u(m_op, m_len, m_c, m_out)
         self.tapes_dirty = true
-        s_len <= MAX_FIN_OPS && s_peak <= FIN_REGS
+        (s_len & 0xFFFF) <= MAX_FIN_OPS && s_peak <= FIN_REGS
     }
 
     /// The side of a cell of a kind's tree (m): the store's coarsest brick.
@@ -3470,11 +3470,11 @@ impl Store {
         }
         let reuse_ready = self.fin_kept && self.last_kept && self.last_place.width() == w && self.last_place.height() == h
         let same_cam = self.fin_warm && self.last_kept && self.fin_last_view.at == v.at && self.fin_last_view.forward == v.forward && self.fin_last_view.right == v.right && self.fin_last_view.up == v.up && self.fin_last_view.focal == v.focal
-        let jitter_shift = length(v.jitter - self.fin_last_view.jitter) * max(v.across, 1.0)
-        let jitter_unreusable = same_cam && jitter_shift >= 0.5
-        let reuse: u32 = if reuse_ready && !jitter_unreusable { 1 } else { 0 }
+        // Algebra 7 analytical footprint band-limiting allows subpixel-jittered world-space
+        // finish reprojection with normal+depth discontinuity guards and 1/8 staggered refresh.
+        let reuse: u32 = if reuse_ready { 1 } else { 0 }
         let same_view: u32 = if reuse != 0 && same_cam && self.fin_last_view.jitter == v.jitter { 1 } else { 0 }
-        let fresh: u32 = if self.sun_stale > 0 { 8 } else { FINISH_FRESH }
+        let fresh: u32 = if self.sun_stale > 0 { 4 } else { FINISH_FRESH }
         self.flush_tapes()
         let has_strain: u32 = if self.joined_any { 1 } else { 0 }
         let step_budget = f32(limits().step_work) * 1000.0 * 0.40
@@ -3510,16 +3510,12 @@ impl Store {
                 y0 += bh
             }
         }
-        if !jitter_unreusable {
-            copy_texture(from: gbuf.layer(GBUF_A), to: self.fin_gbuf.layer_mut(GBUF_A))
-            copy_texture(from: gbuf.layer(GBUF_B), to: self.fin_gbuf.layer_mut(GBUF_B))
-            copy_texture(from: gbuf.layer(GBUF_C), to: self.fin_gbuf.layer_mut(GBUF_C))
-            copy_texture(from: gbuf.layer(GBUF_N), to: self.fin_gbuf.layer_mut(GBUF_N))
-            copy_texture(from: which.level(0), to: self.fin_which.level_mut(0))
-            self.fin_kept = true
-        } else {
-            self.fin_kept = false
-        }
+        copy_texture(from: gbuf.layer(GBUF_A), to: self.fin_gbuf.layer_mut(GBUF_A))
+        copy_texture(from: gbuf.layer(GBUF_B), to: self.fin_gbuf.layer_mut(GBUF_B))
+        copy_texture(from: gbuf.layer(GBUF_C), to: self.fin_gbuf.layer_mut(GBUF_C))
+        copy_texture(from: gbuf.layer(GBUF_N), to: self.fin_gbuf.layer_mut(GBUF_N))
+        copy_texture(from: which.level(0), to: self.fin_which.level_mut(0))
+        self.fin_kept = true
         self.fin_warm = true
         self.fin_last_view = v
     }
