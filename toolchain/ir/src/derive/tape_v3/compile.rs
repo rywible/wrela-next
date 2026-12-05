@@ -880,7 +880,7 @@ pub(super) fn compile_build_ops_to_v3(
             })
             .collect();
         let flags = if bvh_has_int { FLAG_HAS_INT } else { 0 };
-        let out_packed = (bvh_out_reg & 0xFFFF) | ((bvh_peak & 0x3FFF) << 16) | flags;
+        let out_packed = (bvh_out_reg & 0xFFFF) | ((bvh_peak & HEADER_PEAK_MASK) << 16) | flags;
         return (bvh_insts, bvh_patches, const_out, out_packed, 0, bvh_peak, false, bvh_has_int);
     }
 
@@ -1033,7 +1033,7 @@ pub(super) fn compile_build_ops_to_v3(
 
     let out_base = if eff_keep > 0 { phys[keep_start] } else { 0 };
     let flags = (if use_acc { FLAG_ACC_V3 } else { 0 }) | (if has_int { FLAG_HAS_INT } else { 0 });
-    let out_packed = (out_base & 0xFFFF) | ((peak_regs & 0x3FFF) << 16) | flags;
+    let out_packed = (out_base & 0xFFFF) | ((peak_regs & HEADER_PEAK_MASK) << 16) | flags;
     (insts, cap_patches, const_out, out_packed, sparse_mask, peak_regs, use_acc, has_int)
 }
 

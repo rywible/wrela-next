@@ -1288,4 +1288,195 @@ mod tests {
             report.first_counterexample
         );
     }
+
+    #[test]
+    fn tape_v4c_compact_opcode_arity_masks_and_f12_are_bit_exact() {
+        use crate::tape::v4c::*;
+
+        // 1. Verify arity-coded 7-bit opcode map invariants and bijection.
+        for c in C_NOP..=C_LEN3 {
+            assert_eq!(c & 0x70, 0, "unary opcode {c} must have (c & 0x70) == 0");
+            assert_eq!(c & 0x30, 0, "unary opcode {c} must not set has_b");
+            if c != C_NOP {
+                let v3 = compact_to_v3_op(c).expect("compact->v3");
+                assert_eq!(v3_to_compact_op(v3), Some(c));
+            }
+        }
+        for c in C_ADD..=C_FOLD_SYMM {
+            assert_ne!(c & 0x30, 0, "binary opcode {c} must set has_b");
+            assert_ne!(c & 0x60, 0x20, "binary opcode {c} must not set has_t");
+            let v3 = compact_to_v3_op(c).expect("compact->v3");
+            assert_eq!(v3_to_compact_op(v3), Some(c));
+        }
+        for c in C_FMA..=C_HASH {
+            assert_ne!(c & 0x30, 0, "ternary opcode {c} must set has_b");
+            assert_eq!(c & 0x60, 0x20, "ternary opcode {c} must set has_t");
+            let v3 = compact_to_v3_op(c).expect("compact->v3");
+            assert_eq!(v3_to_compact_op(v3), Some(c));
+        }
+        for c in C_X..=C_NORM3 {
+            assert_eq!(c & 0x60, 0x40, "scalar-imm opcode {c} must set is_imm");
+            let v3 = compact_to_v3_op(c).expect("compact->v3");
+            assert_eq!(v3_to_compact_op(v3), Some(c));
+        }
+        for c in C_AFFINE_P..=C_RET_SUBTAPE {
+            assert_eq!(c & 0x60, 0x60, "high opcode {c} must be in 96..=127");
+            let v3 = compact_to_v3_op(c).expect("compact->v3");
+            assert_eq!(v3_to_compact_op(v3), Some(c));
+        }
+
+        // 2. Verify `encode_f12` / `decode_f12` / `decode_f12_from_word` 0-ULP bit-exactness.
+        let exact_f12 = [0.0f32, -0.0, 1.0, -1.0, 0.5, -0.5, 2.0, 3.0, 0.25, 0.75, 1.5, 6.0, 10.0, -15.0, 64.0, 0.0625];
+        for &x in &exact_f12 {
+            let imm = encode_f12(x).unwrap_or_else(|| panic!("{x} must encode in f12"));
+            assert_eq!(decode_f12(imm).to_bits(), x.to_bits(), "f12 round-trip mismatch for {x}");
+            let word = pack_i(C_CONST, 7, 0, imm, false);
+            assert_eq!(decode_f12_from_word(word).to_bits(), x.to_bits(), "word f12 decode mismatch for {x}");
+        }
+        let non_f12 = [0.1f32, 0.3, std::f32::consts::PI, 1e-5, 1.0009766, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for &x in &non_f12 {
+            assert!(encode_f12(x).is_none(), "{x} must not falsely encode in f12");
+        }
+    }
+
+    #[test]
+    fn tape_v4c_compact_matches_v3_zero_ulp_across_all_formats_and_modes() {
+        use crate::tape::v4c::*;
+
+        let w_r = |code: u32, dst: u32, a: u32, b: u32, t: u32| -> (u32, u32) {
+            ((code & 0x7F) | (dst << 7) | ((a & 0xFF) << 16) | ((b & 0xFF) << 24), t & 0x1FF)
+        };
+        let w_i = |code: u32, dst: u32, a: u32, c: f32| -> (u32, u32) {
+            ((code & 0x7F) | (dst << 7) | ((a & 0xFF) << 16), c.to_bits())
+        };
+        let w_s = |code: u32, dst: u32, a: u32, b: u32, c: f32| -> (u32, u32) {
+            ((code & 0x7F) | (dst << 7) | ((a & 0xFF) << 16) | ((b & 0xFF) << 24), c.to_bits())
+        };
+
+        // 1. Non-ACC comprehensive program covering Format R (unary/binary/ternary/vec3/FOLD_SYMM),
+        //    Format I (f12 inline, pool fallback, runtime capture, pool4 AFFINE_P..SIN_C), Format S (SMIN/SMAX).
+        let existing_consts: Vec<(f32, Option<u32>)> = vec![
+            (1.25, None), (-0.5, None), (0.75, None), (0.125, None), // vidx 0: AFFINE_P
+            (2.0, None), (0.3, None), (0.0, None), (0.0, None),      // vidx 1: SMOOTHSTEP_C / MIX_C / SIN_C
+        ];
+        let v3_insts: Vec<(u32, u32)> = vec![
+            w_i(v3_op::X, 0, 0, 0.0),                        // f12 inline
+            w_i(v3_op::Y, 1, 0, 0.3),                        // pool fallback
+            w_i(v3_op::Z, 2, 0, 0.0),                        // f12 inline
+            w_i(v3_op::WX, 3, 0, 0.5),                       // f12 inline
+            w_i(v3_op::WY, 4, 0, 0.1),                       // pool fallback
+            w_i(v3_op::WZ, 5, 0, 0.0),                       // capture slot (idx 5)
+            w_r(v3_op::FOLD_SYMM, 6, 0, 0b101, 0),           // abs(x), y, abs(z) -> 6..8
+            w_r(v3_op::DOT3, 9, 6, 3, 0),
+            w_r(v3_op::LEN3, 10, 6, 0, 0),
+            w_i(v3_op::NORM3, 11, 6, 1.0),
+            w_r(v3_op::BOXNOISE3, 12, 6, 3, 0),
+            w_r(v3_op::ADD, 13, 9, 10, 0),
+            w_r(v3_op::SUB, 14, 13, 11, 0),
+            w_r(v3_op::MUL, 15, 14, 12, 0),
+            w_r(v3_op::DIV, 16, 15, 10, 0),
+            w_r(v3_op::FMA, 17, 15, 16, 12),
+            w_r(v3_op::FMS, 18, 17, 11, 9),
+            w_r(v3_op::SAT_FMA, 19, 18, 12, 11),
+            w_r(v3_op::MIX, 20, 17, 18, 19),
+            w_r(v3_op::SELECT, 21, 14, 20, 19),
+            w_r(v3_op::NOISE3, 22, 0, 1, 2),
+            w_r(v3_op::HASH, 23, 0, 1, 2),
+            w_i(v3_op::ADD_C, 24, 22, 0.25),                 // f12 inline
+            w_i(v3_op::MUL_C, 25, 24, 3.1415927),            // pool fallback
+            w_i(v3_op::POW, 26, 10, 1.5),                    // f12 inline
+            w_i(v3_op::BOX_AX, 27, 25, 0.35),                // pool fallback
+            w_r(v3_op::SQ_ADD, 28, 26, 27, 0),
+            w_r(v3_op::LEN2, 29, 26, 27, 0),
+            w_r(v3_op::FADE5, 30, 19, 0, 0),
+            w_r(v3_op::HERMITE3, 31, 19, 0, 0),
+            w_r(v3_op::ABS_SIN, 32, 28, 0, 0),
+            w_r(v3_op::EXP, 33, 31, 0, 0),
+            w_r(v3_op::LOG, 34, 33, 0, 0),
+            w_r(v3_op::FLOOR, 35, 29, 0, 0),
+            w_r(v3_op::FRACT, 36, 29, 0, 0),
+            w_r(v3_op::STEP, 37, 35, 36, 0),
+            w_r(v3_op::MOD, 38, 29, 30, 0),
+            w_r(v3_op::ATAN2, 39, 36, 34, 0),
+            ((v3_op::AFFINE_P) | (40 << 7), 0),
+            ((v3_op::SMOOTHSTEP_C) | (41 << 7) | (40 << 16), 1),
+            ((v3_op::MIX_C) | (42 << 7) | (41 << 16), 1),
+            ((v3_op::SIN_C) | (43 << 7) | (42 << 16), 1),
+            w_s(v3_op::SMIN, 44, 43, 39, 0.2),               // Format S
+            w_s(v3_op::SMAX, 45, 44, 38, 0.15),              // Format S
+            w_r(v3_op::COPY, 46, 45, 0, 0),                  // 45 ops -> len % 4 == 1 (3 NOP tail)
+        ];
+        let cap_patches = [(5u32, 77u32)]; // inst 5 (`WZ`) runtime capture
+        let comp = try_encode_compact_from_v3(&v3_insts, &cap_patches, &existing_consts, 47, false, false)
+            .expect("must encode compact-32");
+        assert!(comp.f12_inlined >= 5, "expected f12 inlines, got {}", comp.f12_inlined);
+        assert!(comp.pool_scalars >= 4, "expected pool fallbacks, got {}", comp.pool_scalars);
+        assert_eq!(comp.quads.len(), (v3_insts.len() + 3) / 4);
+        assert_eq!(comp.quads.last().unwrap()[3], C_NOP);
+
+        // Simulate runtime capture patch (value = 0.42f32) in both v3 and compact const table.
+        let cap_val = 0.42f32;
+        let mut v3_patched = v3_insts.clone();
+        v3_patched[5].1 = cap_val.to_bits();
+        let v3_consts: Vec<f32> = existing_consts.iter().map(|c| c.0).collect();
+        let comp_consts: Vec<f32> = comp
+            .consts
+            .iter()
+            .map(|&(v, cap)| if cap == Some(77) { cap_val } else { v })
+            .collect();
+
+        for (p, w) in [
+            ([0.7, -1.3, 0.4], [0.2, 0.5, 0.1]),
+            ([-2.1, 0.9, 1.8], [0.05, 0.05, 0.05]),
+        ] {
+            let ref_out = eval_v3_raw(&v3_patched, &v3_consts, p, w, false, 40, 7);
+            let cmp_out = eval_compact_32(&comp.quads, &comp_consts, p, w, false, 40, 7);
+            for k in 0..7 {
+                assert_eq!(
+                    ref_out[k].to_bits(),
+                    cmp_out[k].to_bits(),
+                    "non-ACC 0-ULP mismatch at lane {k}: ref={} cmp={}",
+                    ref_out[k],
+                    cmp_out[k]
+                );
+            }
+        }
+
+        // 2. ACC mode (`use_acc = true`, `REG_ACC`/`REG_TOS`/`REG_NOS`) + Format C subtape call.
+        let acc_v3 = vec![
+            w_i(v3_op::X, REG_ACC, 0, 0.25),
+            w_i(v3_op::Y, REG_ACC, 0, -0.5),
+            w_r(v3_op::MUL, REG_ACC, REG_ACC, REG_TOS, 0),
+            w_i(v3_op::ADD_C, 0, REG_ACC, 0.123456),
+        ];
+        let acc_comp = try_encode_compact_from_v3::<u32>(&acc_v3, &[], &[], 8, true, false)
+            .expect("ACC tape must encode compact-32");
+        let acc_consts: Vec<f32> = acc_comp.consts.iter().map(|c| c.0).collect();
+        let ref_acc = eval_v3_raw(&acc_v3, &[], [1.5, -0.75, 0.2], [0.0; 3], true, 0, 1);
+        let cmp_acc = eval_compact_32(&acc_comp.quads, &acc_consts, [1.5, -0.75, 0.2], [0.0; 3], true, 0, 1);
+        assert_eq!(ref_acc[0].to_bits(), cmp_acc[0].to_bits(), "ACC 0-ULP mismatch");
+
+        // 3. Format C (`CALL_SUBTAPE` / `RET_SUBTAPE`) evaluation.
+        let sub_words = vec![
+            pack_i(C_ADD_C, 0, 0, encode_f12(2.0).unwrap(), false),
+            pack_c(C_RET_SUBTAPE, 0, 0),
+        ];
+        let sub_quads = pack_quads(&sub_words);
+        let main_words = vec![
+            pack_i(C_X, 0, 0, encode_f12(0.0).unwrap(), false),
+            pack_c(C_CALL_SUBTAPE, 0, 2),
+        ];
+        let main_quads = pack_quads(&main_words);
+        let out_c = eval_compact_32_with_subtapes(&main_quads, &sub_quads, &[], [3.5, 0.0, 0.0], [0.0; 3], false, 0, 1);
+        assert_eq!(out_c[0].to_bits(), 5.5f32.to_bits());
+
+        // 4. Eligibility rejections: has_int, peak_regs overflow, 64-bit-only ops.
+        assert!(try_encode_compact_from_v3::<u32>(&acc_v3, &[], &[], 8, true, true).is_none());
+        assert!(try_encode_compact_from_v3::<u32>(&acc_v3, &[], &[], 33, true, false).is_none());
+        assert!(try_encode_compact_from_v3::<u32>(&acc_v3, &[], &[], 65, false, false).is_none());
+        for bad_op in [27u32 /*LOAD*/, 30 /*FBM3*/, 75 /*SKIP_IF_SCALE_LT*/, 85 /*SKIP_IF_GT*/, 86 /*MAT4_ACT*/] {
+            let bad = vec![(bad_op, 0)];
+            assert!(try_encode_compact_from_v3::<u32>(&bad, &[], &[], 4, false, false).is_none());
+        }
+    }
 }

@@ -43,6 +43,9 @@ pub struct PendingTapeV3 {
     pub is_distance: bool,
 }
 
+/// Flip to `true` in Phase 3 once the Core WebGPU Tape VM decodes `FLAG_COMPACT_32`.
+pub(super) const EMIT_LIVE_COMPACT_32: bool = false;
+
 /// Module-wide pool accumulating all build-time compiled Tape v3 programs and finalizing shared
 /// SHA-256 deduplicated subtapes (`CALL_SUBTAPE`/`RET_SUBTAPE`) in one pass at the end of `drain()`.
 #[derive(Debug, Default)]
@@ -53,6 +56,8 @@ pub struct TapeV3Pool {
     pub subtape_vec4s: Vec<[u32; 4]>,
     pub subtape_calls_emitted: u32,
     pub insts_saved_by_subtapes: u32,
+    pub compact_tapes: u32,
+    pub compact_vec4s_saved: u32,
 }
 
 impl TapeV3Pool {
@@ -217,7 +222,28 @@ impl TapeV3Pool {
                     p.insts = new_insts;
                 }
             }
-            emit_wrapper_body(m, p, &subtape_call_indices);
+            let compact = if subtape_call_indices.is_empty() {
+                crate::tape::v4c::try_encode_compact_from_v3(
+                    &p.insts,
+                    &p.cap_patches,
+                    &p.consts,
+                    p.peak_regs,
+                    p.use_acc,
+                    p.has_int,
+                )
+            } else {
+                None
+            };
+            let live_compact = if let Some(comp) = compact {
+                let v3_v4 = (p.insts.len() + 1) / 2 + (p.consts.len() + 3) / 4;
+                let c_v4 = comp.quads.len() + (comp.consts.len() + 3) / 4;
+                self.compact_tapes += 1;
+                self.compact_vec4s_saved += v3_v4.saturating_sub(c_v4) as u32;
+                if EMIT_LIVE_COMPACT_32 { Some(comp) } else { None }
+            } else {
+                None
+            };
+            emit_wrapper_body(m, p, &subtape_call_indices, live_compact);
         }
 
         // 3. Emit the shared `SubtapeTable` into every `tape_v3_subtapes` call site.
@@ -235,7 +261,7 @@ impl TapeV3Pool {
             crate::tape::isa_mine::prune_cold_opcodes_wgsl(&mined_isa.wgsl_module, &live_opcodes);
         if std::env::var_os("WRELA_PGO_LOG").is_some() {
             eprintln!(
-                "pgo tape_v4: wprof={} mined_ops={} pruned_cases={} weighted_insts={} sparse_ch_saved={} subtape_calls={} subtape_saved={} superops[FBM3={} FMA={} ADD_C={} MUL_C={} FMS={} BOX_AX={} SQ_ADD={} LEN2={} HERMITE3={} SAT_FMA={} SMAX={} ABS_SIN={} AFFINE_P={} SMOOTHSTEP_C={} MIX_C={} SIN_C={}]",
+                "pgo tape_v4: wprof={} mined_ops={} pruned_cases={} weighted_insts={} sparse_ch_saved={} subtape_calls={} subtape_saved={} compact_tapes={} compact_vec4s_saved={} superops[FBM3={} FMA={} ADD_C={} MUL_C={} FMS={} BOX_AX={} SQ_ADD={} LEN2={} HERMITE3={} SAT_FMA={} SMAX={} ABS_SIN={} AFFINE_P={} SMOOTHSTEP_C={} MIX_C={} SIN_C={}]",
                 wprof.is_some(),
                 mined_isa.ops.len(),
                 pruned_cases,
@@ -243,6 +269,8 @@ impl TapeV3Pool {
                 pgo_sparse_saved,
                 self.subtape_calls_emitted,
                 self.insts_saved_by_subtapes,
+                self.compact_tapes,
+                self.compact_vec4s_saved,
                 pgo_superops[0], pgo_superops[1], pgo_superops[2], pgo_superops[3],
                 pgo_superops[4], pgo_superops[5], pgo_superops[6], pgo_superops[7],
                 pgo_superops[8], pgo_superops[9], pgo_superops[10], pgo_superops[11],
@@ -387,25 +415,37 @@ fn emit_subtape_loader_body(
     m.functions[fid.index()] = g;
 }
 
-fn emit_wrapper_body(m: &mut Module, p: PendingTapeV3, subtape_call_indices: &[u32]) {
+fn emit_wrapper_body(
+    m: &mut Module,
+    p: PendingTapeV3,
+    subtape_call_indices: &[u32],
+    compact: Option<crate::tape::v4c::CompactEncoded<ValueId>>,
+) {
     let u32t = m.types.u32();
+    let is_compact = compact.is_some();
+    let (consts_ref, op_vec4s, op_count, out_packed) = if let Some(comp) = compact {
+        let count = comp.words.len() as u32;
+        (comp.consts, comp.quads, count, p.out_packed | FLAG_COMPACT_32)
+    } else {
+        let mut op_vec4s: Vec<[u32; 4]> = Vec::with_capacity((p.insts.len() + 1) / 2);
+        let mut oi = 0usize;
+        while oi < p.insts.len() {
+            let (w0a, w1a) = p.insts[oi];
+            let (w0b, w1b) = if oi + 1 < p.insts.len() { p.insts[oi + 1] } else { (0, 0) };
+            op_vec4s.push([w0a, w1a, w0b, w1b]);
+            oi += 2;
+        }
+        (p.consts, op_vec4s, p.insts.len() as u32, p.out_packed)
+    };
     let mut const_vec4s: Vec<[u32; 4]> = Vec::new();
     let mut ci = 0usize;
-    while ci < p.consts.len() {
-        let c0 = p.consts[ci].0.to_bits();
-        let c1 = if ci + 1 < p.consts.len() { p.consts[ci + 1].0.to_bits() } else { 0 };
-        let c2 = if ci + 2 < p.consts.len() { p.consts[ci + 2].0.to_bits() } else { 0 };
-        let c3 = if ci + 3 < p.consts.len() { p.consts[ci + 3].0.to_bits() } else { 0 };
+    while ci < consts_ref.len() {
+        let c0 = consts_ref[ci].0.to_bits();
+        let c1 = if ci + 1 < consts_ref.len() { consts_ref[ci + 1].0.to_bits() } else { 0 };
+        let c2 = if ci + 2 < consts_ref.len() { consts_ref[ci + 2].0.to_bits() } else { 0 };
+        let c3 = if ci + 3 < consts_ref.len() { consts_ref[ci + 3].0.to_bits() } else { 0 };
         const_vec4s.push([c0, c1, c2, c3]);
         ci += 4;
-    }
-    let mut op_vec4s: Vec<[u32; 4]> = Vec::with_capacity((p.insts.len() + 1) / 2);
-    let mut oi = 0usize;
-    while oi < p.insts.len() {
-        let (w0a, w1a) = p.insts[oi];
-        let (w0b, w1b) = if oi + 1 < p.insts.len() { p.insts[oi + 1] } else { (0, 0) };
-        op_vec4s.push([w0a, w1a, w0b, w1b]);
-        oi += 2;
     }
 
     let const_data = if !const_vec4s.is_empty() {
@@ -445,7 +485,7 @@ fn emit_wrapper_body(m: &mut Module, p: PendingTapeV3, subtape_call_indices: &[u
             push_by_ref,
         );
     }
-    for (idx, &(_, cap_opt)) in p.consts.iter().enumerate() {
+    for (idx, &(_, cap_opt)) in consts_ref.iter().enumerate() {
         if let Some(cap_v) = cap_opt {
             let bits = g.let_(&mut body, u32t, Expr::Bitcast(cap_v, Scalar::U32));
             let cidx = g.let_(&mut body, u32t, Expr::Const(Const::U32(idx as u32)));
@@ -480,23 +520,25 @@ fn emit_wrapper_body(m: &mut Module, p: PendingTapeV3, subtape_call_indices: &[u
         );
     }
 
-    // 3. Patch runtime capture floats directly into `w1`.
-    for &(inst_idx, cap_v) in &p.cap_patches {
-        let bits = g.let_(&mut body, u32t, Expr::Bitcast(cap_v, Scalar::U32));
-        let iidx = g.let_(&mut body, u32t, Expr::Const(Const::U32(inst_idx)));
-        body.push(Stmt::Eval(Expr::Call(
-            p.helpers.patch_w1_fn,
-            vec![
-                Arg::Place(Place::root(PlaceRoot::Param(p.out_param))),
-                Arg::Value(op_off),
-                Arg::Value(iidx),
-                Arg::Value(bits),
-            ],
-        )));
+    // 3. Patch runtime capture floats directly into `w1` (64-bit v3 only; compact-32 patches `const_off`).
+    if !is_compact {
+        for &(inst_idx, cap_v) in &p.cap_patches {
+            let bits = g.let_(&mut body, u32t, Expr::Bitcast(cap_v, Scalar::U32));
+            let iidx = g.let_(&mut body, u32t, Expr::Const(Const::U32(inst_idx)));
+            body.push(Stmt::Eval(Expr::Call(
+                p.helpers.patch_w1_fn,
+                vec![
+                    Arg::Place(Place::root(PlaceRoot::Param(p.out_param))),
+                    Arg::Value(op_off),
+                    Arg::Value(iidx),
+                    Arg::Value(bits),
+                ],
+            )));
+        }
     }
 
     // 4. Rebase any `CALL_SUBTAPE` targets by `subtape_base`.
-    if !subtape_call_indices.is_empty() {
+    if !is_compact && !subtape_call_indices.is_empty() {
         let sub_base = g.let_(&mut body, u32t, Expr::Param(p.subtape_base_param));
         for &call_idx in subtape_call_indices {
             let iidx = g.let_(&mut body, u32t, Expr::Const(Const::U32(call_idx)));
@@ -512,9 +554,9 @@ fn emit_wrapper_body(m: &mut Module, p: PendingTapeV3, subtape_call_indices: &[u
         }
     }
 
-    let op_len_packed = (p.insts.len() as u32) | ((p.sparse_mask & 0x7FFF) << 16);
+    let op_len_packed = op_count | ((p.sparse_mask & 0x7FFF) << 16);
     let op_len_v = g.let_(&mut body, u32t, Expr::Const(Const::U32(op_len_packed)));
-    let out_packed_v = g.let_(&mut body, u32t, Expr::Const(Const::U32(p.out_packed)));
+    let out_packed_v = g.let_(&mut body, u32t, Expr::Const(Const::U32(out_packed)));
     let peak_v = g.let_(&mut body, u32t, Expr::Const(Const::U32(p.peak_regs)));
     let hdr = g.let_(
         &mut body,
