@@ -726,7 +726,47 @@ pub(package) fn store_admin_cs(
         let zp = queues.load(o + 1)
         let z = zp & 0x7FFFFFFF
         let want_used = if zp & PIN_BIT != 0 { PINNED } else { frame }
+        let key0 = w - 1
+        let is_bare0 = (key0 & BARE_BIT) != 0
+        let wb0 = (key0 | BARE_BIT) + 1
+        let b0 = bucket_of(key0, z, mask) * WAYS
+        var has_way = false
         var slot = NO_SLOT
+        for k in 0..WAYS {
+            let e = il.kept + (b0 + k) * 2
+            let ew = idx.load(e)
+            if ew == 0 || ew == GONE {
+                has_way = true
+            } else if !is_bare0 && ew == wb0 && (idx.load(e + 1) >> 19) == z {
+                has_way = true
+            }
+        }
+        if !has_way {
+            for k in 0..WAYS {
+                if slot == NO_SLOT {
+                    let e = il.kept + (b0 + k) * 2
+                    let ew = idx.load(e)
+                    if ew != 0 && ew != GONE {
+                        let s = idx.load(e + 1) & 524287
+                        if s < slots {
+                            let u = idx.load(il.used + s)
+                            if u != PINNED && u + KEEP < frame {
+                                let (_, claimed) = idx.compare_exchange_weak(il.used + s, u, want_used)
+                                if claimed {
+                                    slot = s
+                                    has_way = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !has_way {
+            queues.store(o, 0)
+            let _ = queues.add(i: ql.counts + C_FULL, value: 1)
+            return
+        }
         var tries: u32 = 0
         for _t in 0..(TAKE_TRIES + PINNED_PASSED) {
             if slot == NO_SLOT && tries < TAKE_TRIES {
