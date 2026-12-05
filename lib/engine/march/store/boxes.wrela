@@ -23,9 +23,9 @@ use matter::world::joint_strain
 use picture::eye::View
 use std::field::smin_and_weight
 use std::gpu::{
-    Atomics, ClipPosition, DispatchArgs, DrawArgs, Flat, GlobalId, InstanceIndex, MipStep,
-    R16Float, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Sampler, Slots,
-    Targets2, Texels, TexelsArray, Texture, Texture3d, VertexIndex, WithDepth,
+    Atomics, ClipPosition, DispatchArgs, DrawArgs, Flat, GlobalId, InstanceIndex, LocalId,
+    R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Sampler, Shared, Slots, Targets2,
+    Texels, TexelsArray, Texture, Texture3d, VertexIndex, WithDepth, barrier,
 }
 use std::quat::Quat
 
@@ -75,13 +75,65 @@ fn world_vec4(world: [u32], o: u32) -> vec4 {
 /// Number of mip levels in the half-resolution reversed-Z Hi-Z min-depth pyramid.
 pub(package) const HIZ_LEVELS: u32 = 6
 
+/// Flat buffer layout for the 6-level reversed-Z Hi-Z min-depth pyramid (`Buffer<u32>` storing
+/// `bitcast_u32(depth)`), enabling AMD FidelityFX SPD-style multi-mip shared-memory reduction in
+/// 2 dispatches (`hiz_build_0` [mips 0..1] + `spd_hiz_cs` [mips 2..5]) without storage-texture
+/// aliasing or per-mip barriers.
+pub(package) struct HizLayout: Copy + GpuData {
+    pub off0: u32,
+    pub off1: u32,
+    pub off2: u32,
+    pub off3: u32,
+    pub off4: u32,
+    pub off5: u32,
+    pub w0: u32,
+    pub h0: u32,
+}
+
+pub(package) fn hiz_layout(hw: u32, hh: u32, levels: u32) -> (HizLayout, u32) {
+    var off: u32 = 0
+    let o0 = off
+    off += hw * hh
+    let o1 = off
+    if levels > 1 {
+        off += max(hw >> 1, 1) * max(hh >> 1, 1)
+    }
+    let o2 = off
+    if levels > 2 {
+        off += max(hw >> 2, 1) * max(hh >> 2, 1)
+    }
+    let o3 = off
+    if levels > 3 {
+        off += max(hw >> 3, 1) * max(hh >> 3, 1)
+    }
+    let o4 = off
+    if levels > 4 {
+        off += max(hw >> 4, 1) * max(hh >> 4, 1)
+    }
+    let o5 = off
+    if levels > 5 {
+        off += max(hw >> 5, 1) * max(hh >> 5, 1)
+    }
+    (HizLayout { off0: o0, off1: o1, off2: o2, off3: o3, off4: o4, off5: o5, w0: hw, h0: hh }, max(off, 1))
+}
+
+fn hiz_mip_off(hl: HizLayout, m: u32) -> u32 {
+    if m == 0 { hl.off0 } else if m == 1 { hl.off1 } else if m == 2 { hl.off2 } else if m == 3 { hl.off3 } else if m == 4 { hl.off4 } else { hl.off5 }
+}
+
+fn hiz_load_mip(hiz: [u32], hl: HizLayout, x: u32, y: u32, m: u32) -> f32 {
+    let mw = max(hl.w0 >> m, 1)
+    bitcast_f32(hiz[hiz_mip_off(hl, m) + y * mw + x])
+}
+
 /// Conservative reversed-Z Hi-Z occlusion test against the previous frame's static min-depth
 /// pyramid (`hiz`, built for `hiz_v`). Returns `true` only when every corner of the oriented box
 /// `[lo, hi]` transformed by `(turn, at)` projects strictly inside `hiz_v`'s viewport in front of
 /// the near plane and its nearest reversed-Z depth lies strictly behind the minimum depth of all
 /// covered Hi-Z texels (padded by `hiz_pad` full-res pixels for jitter and camera translation).
 fn hiz_occluded(
-    hiz: Texture<R32Float>,
+    hiz: [u32],
+    hl: HizLayout,
     hiz_v: View,
     hiz_levels: u32,
     hiz_pad: f32,
@@ -121,8 +173,8 @@ fn hiz_occluded(
     }
     let lo_p = max(raw_lo, vec2(0.0))
     let hi_p = min(raw_hi, hiz_v.size - vec2(1.0))
-    let hw = max(u32(hiz_v.size.x) / 2, 1)
-    let hh = max(u32(hiz_v.size.y) / 2, 1)
+    let hw = hl.w0
+    let hh = hl.h0
     let h_lo = vec2(floor(lo_p.x * 0.5), floor(lo_p.y * 0.5))
     let h_hi = vec2(floor(hi_p.x * 0.5), floor(hi_p.y * 0.5))
     let span = max(h_hi.x - h_lo.x + 1.0, h_hi.y - h_lo.y + 1.0)
@@ -147,10 +199,10 @@ fn hiz_occluded(
     let cy0 = min(y0, mh - 1)
     let cx1 = min(x1, mw - 1)
     let cy1 = min(y1, mh - 1)
-    let d00 = hiz.load(cx0, cy0, m)
-    let d10 = hiz.load(cx1, cy0, m)
-    let d01 = hiz.load(cx0, cy1, m)
-    let d11 = hiz.load(cx1, cy1, m)
+    let d00 = hiz_load_mip(hiz, hl, cx0, cy0, m)
+    let d10 = hiz_load_mip(hiz, hl, cx1, cy0, m)
+    let d01 = hiz_load_mip(hiz, hl, cx0, cy1, m)
+    let d11 = hiz_load_mip(hiz, hl, cx1, cy1, m)
     let hiz_min = min(min(d00, d10), min(d01, d11))
     max_rz < hiz_min - 1.0e-4
 }
@@ -196,14 +248,14 @@ fn hiz_pixel_depth(
     NEAR / max(pl.w * dot(d, v.forward), NEAR)
 }
 
-/// Builds half-resolution Hi-Z level 0 (conservative min reversed-Z depth across each 2×2 pixel
-/// footprint, with extra edge taps when `w` or `h` is odd).
+/// Builds half-resolution Hi-Z level 0 and (when `hw` and `hh` are even) fuses level 1 via
+/// workgroup shared memory (`Shared<f32, 64>` = 256 B) in one dispatch.
 @compute(8, 8)
 pub(package) fn hiz_build_0(
     w: u32,
     h: u32,
-    hw: u32,
-    hh: u32,
+    hl: HizLayout,
+    levels: u32,
     v: View,
     wl: WorldLayout,
     which_tex: Texture<R32Uint>,
@@ -212,69 +264,197 @@ pub(package) fn hiz_build_0(
     world: [u32],
     moves: [vec4],
     moves_n: u32,
-    hiz_out: mut Texels<R32Float>,
+    sh: mut Shared<f32, 64>,
+    hiz_out: mut Atomics<u32>,
     id: GlobalId,
+    lid: LocalId,
 ) {
-    if id.x >= hw || id.y >= hh {
-        return
-    }
-    let x0 = id.x * 2
-    let y0 = id.y * 2
-    let x1 = min(x0 + 1, w - 1)
-    let y1 = min(y0 + 1, h - 1)
-    var d = min(
-        min(
-            hiz_pixel_depth(x0, y0, v, wl, which_tex, vis_slot, place, world, moves, moves_n),
-            hiz_pixel_depth(x1, y0, v, wl, which_tex, vis_slot, place, world, moves, moves_n),
-        ),
-        min(
-            hiz_pixel_depth(x0, y1, v, wl, which_tex, vis_slot, place, world, moves, moves_n),
-            hiz_pixel_depth(x1, y1, v, wl, which_tex, vis_slot, place, world, moves, moves_n),
-        ),
-    )
-    let odd_x = (w & 1) == 1 && id.x + 1 == hw && x0 + 2 < w
-    let odd_y = (h & 1) == 1 && id.y + 1 == hh && y0 + 2 < h
-    if odd_x {
-        d = min(d, hiz_pixel_depth(x0 + 2, y0, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
-        d = min(d, hiz_pixel_depth(x0 + 2, y1, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
-    }
-    if odd_y {
-        d = min(d, hiz_pixel_depth(x0, y0 + 2, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
-        d = min(d, hiz_pixel_depth(x1, y0 + 2, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
+    let hw = hl.w0
+    let hh = hl.h0
+    var d: f32 = 0.0
+    if id.x < hw && id.y < hh {
+        let x0 = id.x * 2
+        let y0 = id.y * 2
+        let x1 = min(x0 + 1, w - 1)
+        let y1 = min(y0 + 1, h - 1)
+        d = min(
+            min(
+                hiz_pixel_depth(x0, y0, v, wl, which_tex, vis_slot, place, world, moves, moves_n),
+                hiz_pixel_depth(x1, y0, v, wl, which_tex, vis_slot, place, world, moves, moves_n),
+            ),
+            min(
+                hiz_pixel_depth(x0, y1, v, wl, which_tex, vis_slot, place, world, moves, moves_n),
+                hiz_pixel_depth(x1, y1, v, wl, which_tex, vis_slot, place, world, moves, moves_n),
+            ),
+        )
+        let odd_x = (w & 1) == 1 && id.x + 1 == hw && x0 + 2 < w
+        let odd_y = (h & 1) == 1 && id.y + 1 == hh && y0 + 2 < h
         if odd_x {
-            d = min(d, hiz_pixel_depth(x0 + 2, y0 + 2, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
+            d = min(d, hiz_pixel_depth(x0 + 2, y0, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
+            d = min(d, hiz_pixel_depth(x0 + 2, y1, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
         }
+        if odd_y {
+            d = min(d, hiz_pixel_depth(x0, y0 + 2, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
+            d = min(d, hiz_pixel_depth(x1, y0 + 2, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
+            if odd_x {
+                d = min(d, hiz_pixel_depth(x0 + 2, y0 + 2, v, wl, which_tex, vis_slot, place, world, moves, moves_n))
+            }
+        }
+        hiz_out.store(hl.off0 + id.y * hw + id.x, bitcast_u32(d))
     }
-    hiz_out.store(id, d)
+    let ch = sh.chunk(lid)
+    sh.write(ch, 0, d)
+    barrier(mut sh)
+    if levels >= 2 && (hw & 1) == 0 && (hh & 1) == 0 && (lid.x & 1) == 0 && (lid.y & 1) == 0 && id.x + 1 < hw && id.y + 1 < hh {
+        let base = lid.y * 8 + lid.x
+        let d1 = min(
+            min(sh.get(base), sh.get(base + 1)),
+            min(sh.get(base + 8), sh.get(base + 9)),
+        )
+        let w1 = max(hw >> 1, 1)
+        hiz_out.store(hl.off1 + (id.y >> 1) * w1 + (id.x >> 1), bitcast_u32(d1))
+    }
 }
 
-/// Conservative min-depth Hi-Z mip downsample (handles non-power-of-two odd dimensions).
-@compute(8, 8)
-pub(package) fn hiz_downsample(step: mut MipStep<R32Float>, w: u32, h: u32, id: GlobalId) {
-    if id.x >= w || id.y >= h {
-        return
-    }
-    let prev = step.source_size()
-    let x0 = id.x * 2
-    let y0 = id.y * 2
-    let x1 = min(x0 + 1, prev.x - 1)
-    let y1 = min(y0 + 1, prev.y - 1)
+/// Conservative NPOT 2x2 (+ odd edge) min-depth reduction reading a level from workgroup shared memory.
+fn hiz_min_sh(sh: Shared<f32, 3840>, px: u32, py: u32, pw: u32, ph: u32, dw: u32, dh: u32) -> f32 {
+    let x0 = px * 2
+    let y0 = py * 2
+    let x1 = min(x0 + 1, pw - 1)
+    let y1 = min(y0 + 1, ph - 1)
     var d = min(
-        min(step.load(x0, y0), step.load(x1, y0)),
-        min(step.load(x0, y1), step.load(x1, y1)),
+        min(sh.get(y0 * pw + x0), sh.get(y0 * pw + x1)),
+        min(sh.get(y1 * pw + x0), sh.get(y1 * pw + x1)),
     )
-    let odd_x = (prev.x & 1) == 1 && id.x + 1 == w && x0 + 2 < prev.x
-    let odd_y = (prev.y & 1) == 1 && id.y + 1 == h && y0 + 2 < prev.y
+    let odd_x = (pw & 1) == 1 && px + 1 == dw && x0 + 2 < pw
+    let odd_y = (ph & 1) == 1 && py + 1 == dh && y0 + 2 < ph
     if odd_x {
-        d = min(d, min(step.load(x0 + 2, y0), step.load(x0 + 2, y1)))
+        d = min(d, min(sh.get(y0 * pw + x0 + 2), sh.get(y1 * pw + x0 + 2)))
     }
     if odd_y {
-        d = min(d, min(step.load(x0, y0 + 2), step.load(x1, y0 + 2)))
+        d = min(d, min(sh.get((y0 + 2) * pw + x0), sh.get((y0 + 2) * pw + x1)))
         if odd_x {
-            d = min(d, step.load(x0 + 2, y0 + 2))
+            d = min(d, sh.get((y0 + 2) * pw + x0 + 2))
         }
     }
-    step.store(id, d)
+    d
+}
+
+/// Conservative NPOT 2x2 (+ odd edge) min-depth reduction reading a level from `hiz_buf`.
+fn hiz_min_buf(hiz: mut Atomics<u32>, src_off: u32, px: u32, py: u32, pw: u32, ph: u32, dw: u32, dh: u32) -> f32 {
+    let x0 = px * 2
+    let y0 = py * 2
+    let x1 = min(x0 + 1, pw - 1)
+    let y1 = min(y0 + 1, ph - 1)
+    var d = min(
+        min(bitcast_f32(hiz.load(src_off + y0 * pw + x0)), bitcast_f32(hiz.load(src_off + y0 * pw + x1))),
+        min(bitcast_f32(hiz.load(src_off + y1 * pw + x0)), bitcast_f32(hiz.load(src_off + y1 * pw + x1))),
+    )
+    let odd_x = (pw & 1) == 1 && px + 1 == dw && x0 + 2 < pw
+    let odd_y = (ph & 1) == 1 && py + 1 == dh && y0 + 2 < ph
+    if odd_x {
+        d = min(d, min(bitcast_f32(hiz.load(src_off + y0 * pw + x0 + 2)), bitcast_f32(hiz.load(src_off + y1 * pw + x0 + 2))))
+    }
+    if odd_y {
+        d = min(d, min(bitcast_f32(hiz.load(src_off + (y0 + 2) * pw + x0)), bitcast_f32(hiz.load(src_off + (y0 + 2) * pw + x1))))
+        if odd_x {
+            d = min(d, bitcast_f32(hiz.load(src_off + (y0 + 2) * pw + x0 + 2)))
+        }
+    }
+    d
+}
+
+/// AMD FidelityFX SPD-style Single-Pass Downsample Hi-Z kernel (`op == 0`: reduces mips `2..levels`
+/// in 1 single workgroup inside `Shared<f32, 3840>` = 15,360 B with exact NPOT odd-edge handling;
+/// `op == 1`: single-mip fallback for >1440p native resolutions or odd mip-0 dimensions).
+@compute(16, 16)
+pub(package) fn spd_hiz_cs(
+    op: u32,
+    mip: u32,
+    levels: u32,
+    hl: HizLayout,
+    sh: mut Shared<f32, 3840>,
+    hiz: mut Atomics<u32>,
+    id: GlobalId,
+    lid: LocalId,
+) {
+    if op == 1 {
+        let pw = max(hl.w0 >> (mip - 1), 1)
+        let ph = max(hl.h0 >> (mip - 1), 1)
+        let dw = max(hl.w0 >> mip, 1)
+        let dh = max(hl.h0 >> mip, 1)
+        if id.x < dw && id.y < dh {
+            let d = hiz_min_buf(mut hiz, hiz_mip_off(hl, mip - 1), id.x, id.y, pw, ph, dw, dh)
+            hiz.store(hiz_mip_off(hl, mip) + id.y * dw + id.x, bitcast_u32(d))
+        }
+        return
+    }
+    let ch = sh.chunk(lid)
+    let tid = lid.y * 16 + lid.x
+    // Level 2 from Level 1 in `hiz`, stored to `hiz[off2..]` and `sh[0..n2]`.
+    let w1 = max(hl.w0 >> 1, 1)
+    let h1 = max(hl.h0 >> 1, 1)
+    let w2 = max(hl.w0 >> 2, 1)
+    let h2 = max(hl.h0 >> 2, 1)
+    let n2 = w2 * h2
+    if levels > 2 {
+        for k in 0..15 {
+            let idx = tid + k * 256
+            if idx < n2 {
+                let d = hiz_min_buf(mut hiz, hl.off1, idx % w2, idx / w2, w1, h1, w2, h2)
+                hiz.store(hl.off2 + idx, bitcast_u32(d))
+                sh.write(ch, k, d)
+            }
+        }
+    }
+    barrier(mut sh)
+
+    // Level 3 from Level 2 in `sh[0..n2]`, staged in registers before overwriting `sh[0..n3]`.
+    let w3 = max(hl.w0 >> 3, 1)
+    let h3 = max(hl.h0 >> 3, 1)
+    let n3 = w3 * h3
+    var v0: f32 = 0.0
+    var v1: f32 = 0.0
+    var v2: f32 = 0.0
+    var v3: f32 = 0.0
+    if levels > 3 {
+        if tid < n3 { v0 = hiz_min_sh(sh, tid % w3, tid / w3, w2, h2, w3, h3) }
+        if tid + 256 < n3 { let i1 = tid + 256; v1 = hiz_min_sh(sh, i1 % w3, i1 / w3, w2, h2, w3, h3) }
+        if tid + 512 < n3 { let i2 = tid + 512; v2 = hiz_min_sh(sh, i2 % w3, i2 / w3, w2, h2, w3, h3) }
+        if tid + 768 < n3 { let i3 = tid + 768; v3 = hiz_min_sh(sh, i3 % w3, i3 / w3, w2, h2, w3, h3) }
+    }
+    barrier(mut sh)
+    if levels > 3 {
+        if tid < n3 { sh.write(ch, 0, v0); hiz.store(hl.off3 + tid, bitcast_u32(v0)) }
+        if tid + 256 < n3 { let i1 = tid + 256; sh.write(ch, 1, v1); hiz.store(hl.off3 + i1, bitcast_u32(v1)) }
+        if tid + 512 < n3 { let i2 = tid + 512; sh.write(ch, 2, v2); hiz.store(hl.off3 + i2, bitcast_u32(v2)) }
+        if tid + 768 < n3 { let i3 = tid + 768; sh.write(ch, 3, v3); hiz.store(hl.off3 + i3, bitcast_u32(v3)) }
+    }
+    barrier(mut sh)
+
+    // Level 4 from Level 3 in `sh[0..n3]`.
+    let w4 = max(hl.w0 >> 4, 1)
+    let h4 = max(hl.h0 >> 4, 1)
+    let n4 = w4 * h4
+    var d4: f32 = 0.0
+    if levels > 4 && tid < n4 {
+        d4 = hiz_min_sh(sh, tid % w4, tid / w4, w3, h3, w4, h4)
+    }
+    barrier(mut sh)
+    if levels > 4 && tid < n4 {
+        sh.write(ch, 0, d4)
+        hiz.store(hl.off4 + tid, bitcast_u32(d4))
+    }
+    barrier(mut sh)
+
+    // Level 5 from Level 4 in `sh[0..n4]`.
+    let w5 = max(hl.w0 >> 5, 1)
+    let h5 = max(hl.h0 >> 5, 1)
+    let n5 = w5 * h5
+    if levels > 5 && tid < n5 {
+        let d5 = hiz_min_sh(sh, tid % w5, tid / w5, w4, h4, w5, h5)
+        hiz.store(hl.off5 + tid, bitcast_u32(d5))
+    }
 }
 
 /// Unified visibility & slot-listing kernel (`op`: 0 = `instances_seen`, 1 = `kinds_slotted(fill=0)`,
@@ -291,7 +471,8 @@ pub(package) fn draw_list_a(
     world: [u32],
     idx: [u32],
     v: View,
-    hiz: Texture<R32Float>,
+    hiz: [u32],
+    hl: HizLayout,
     hiz_v: View,
     hiz_levels: u32,
     hiz_pad: f32,
@@ -308,7 +489,7 @@ pub(package) fn draw_list_a(
         }
         let (lo, hi) = box_of(world, wl, id.x)
         if in_view(v, 0.5 * (lo + hi), 0.5 * length(hi - lo)) &&
-            !hiz_occluded(hiz, hiz_v, hiz_levels, hiz_pad, lo, hi, Quat::identity(), vec3(0.0)) {
+            !hiz_occluded(hiz, hl, hiz_v, hiz_levels, hiz_pad, lo, hi, Quat::identity(), vec3(0.0)) {
             let n = draw.add(i: dl.kind_seen + k, value: 1)
             draw.store(dl.of_kind + k * cap + n, id.x)
         }
@@ -415,7 +596,8 @@ pub(package) fn draw_list_b(
     mask: u32,
     world: [u32],
     v: View,
-    hiz: Texture<R32Float>,
+    hiz: [u32],
+    hl: HizLayout,
     hiz_v: View,
     hiz_levels: u32,
     hiz_pad: f32,
@@ -611,7 +793,7 @@ pub(package) fn draw_list_b(
     }
     if f32(k) < floor(near_asked) ||
         !in_view(v, wcentre, r) ||
-        hiz_occluded(hiz, hiz_v, hiz_levels, hiz_pad, blo, bhi, pl.turn, pl.at) {
+        hiz_occluded(hiz, hl, hiz_v, hiz_levels, hiz_pad, blo, bhi, pl.turn, pl.at) {
         return
     }
     let far_raw = log2(max((dist + r) * px, 1.0e-9) / fine) + bias

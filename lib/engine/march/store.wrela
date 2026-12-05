@@ -58,9 +58,9 @@ use march::baked::{
 use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
 use march::lights::{Light, LightPatch, Lights, MOVED_MOST, PATCHES_PER_LIGHT, lights, no_light, no_patch}
 use march::store::boxes::{
-    BOX_BUCKETS, FIN_SLICES, HIZ_LEVELS, JOIN_WORDS, PARTNER_WORDS, PLANES_LISTED_CAP,
+    BOX_BUCKETS, FIN_SLICES, HIZ_LEVELS, HizLayout, JOIN_WORDS, PARTNER_WORDS, PLANES_LISTED_CAP,
     box_fs, box_vs, draw_args_setup, draw_list_a, draw_list_b,
-    hiz_build_0, hiz_downsample, joined_fs, joined_vs, plane_fs, plane_vs, resolve_cs,
+    hiz_build_0, hiz_layout, joined_fs, joined_vs, plane_fs, plane_vs, resolve_cs, spd_hiz_cs,
 }
 use march::store::cache::{
     ASKS, ASK_WORDS, COUNTS, C_ASKED, C_FULL, C_LATE, C_OVER, C_REFUSED, C_SEEN, C_TAKEN, FINE,
@@ -103,7 +103,7 @@ use std::derive::{Box3, tape_v3_pack, tape_v3_pack_with, tape_v3_subtapes}
 use std::field::{Bound, Field, Material, Physical, Placement, Surface}
 use std::gpu::{
     Address, ArrayPass4, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter,
-    GpuBuffer, GpuSpan, R16Float, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float,
+    GpuBuffer, GpuSpan, R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float,
     Sampler, StoreOp, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass,
     begin_pass2_with_depth, buffer, copy, copy_buffer_to_texture3d_slice, copy_texture, dispatch,
     draw, features, kernel_work, label, limits, mip_levels, read, sampler, texture, texture3d,
@@ -509,7 +509,8 @@ pub struct Store {
     /// Per-pixel strain `(fold_bump_m, subsurface_boost, 0, 0)` for joined body seams (1x1 unless `joined_any`).
     strain: Texture<Rgba16Float>,
     /// 6-level half-resolution reversed-Z Hi-Z min-depth pyramid for static brick/instance culling.
-    hiz: Texture<R32Float>,
+    hiz: GpuBuffer<u32>,
+    hiz_lay: HizLayout,
     hiz_levels: u32,
     hiz_view: View,
     hiz_valid: bool,
@@ -791,7 +792,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         partner_args: buffer(1),
         vis_slot: texture(width: 1, height: 1),
         strain: writable_texture(width: 1, height: 1),
-        hiz: writable_texture(width: 1, height: 1, levels: 1),
+        hiz: buffer(1),
+        hiz_lay: HizLayout { off0: 0, off1: 0, off2: 0, off3: 0, off4: 0, off5: 0, w0: 1, h0: 1 },
         hiz_levels: 1,
         hiz_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         hiz_valid: false,
@@ -3212,9 +3214,11 @@ impl Store {
         if self.vis_slot.width() != w || self.vis_slot.height() != h {
             self.vis_slot = texture(width: w, height: h)
         }
-        if self.hiz.width() != hw || self.hiz.height() != hh {
+        if self.hiz_lay.w0 != hw || self.hiz_lay.h0 != hh {
             self.hiz_levels = min(HIZ_LEVELS, mip_levels(hw, hh))
-            self.hiz = writable_texture(width: hw, height: hh, levels: self.hiz_levels)
+            let (hl, hlen) = hiz_layout(hw, hh, self.hiz_levels)
+            self.hiz_lay = hl
+            self.hiz = buffer(hlen)
             self.hiz_valid = false
         }
         let move_dist = length(v.at - self.hiz_view.at)
@@ -3231,14 +3235,14 @@ impl Store {
         // its place; and each pair of an instance in view and a brick (or plane node) of its
         // kind asked whether it is drawn.
         write(mut self.store_draw, self.d_lay.kind_seen, [0; KINDS])
-        dispatch(draw_list_a.bind(op: 0, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, draw: mut self.store_draw), groups: ((self.count + 63) / 64, 1, 1))
+        dispatch(draw_list_a.bind(op: 0, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, draw: mut self.store_draw), groups: ((self.count + 63) / 64, 1, 1))
         let np = u32(self.plane_list.len()) / 2
         if self.slotted_dirty {
             write(mut self.store_draw, self.d_lay.kind_counts, [0; KINDS])
-            dispatch(draw_list_a.bind(op: 1, count: self.slots, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: ((self.slots + 63) / 64, 1, 1))
+            dispatch(draw_list_a.bind(op: 1, count: self.slots, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: ((self.slots + 63) / 64, 1, 1))
             dispatch(draw_args_setup.bind(op: 3, cap: self.laid, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, fin_counts: self.fin_counts.items(), scatter_args: mut self.pair_args, partner_args: mut self.plane_pairs, draw_args: mut self.box_args), over: 1)
             write(mut self.store_draw, self.d_lay.kind_counts, [0; KINDS])
-            dispatch(draw_list_a.bind(op: 2, count: self.slots, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: ((self.slots + 63) / 64, 1, 1))
+            dispatch(draw_list_a.bind(op: 2, count: self.slots, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: ((self.slots + 63) / 64, 1, 1))
             self.slotted_dirty = false
         }
         write(mut self.store_draw, self.d_lay.listed_count, [0])
@@ -3250,13 +3254,13 @@ impl Store {
         // Fused brick + plane pair prefix-sums in a single 1-thread dispatch.
         dispatch(draw_args_setup.bind(op: 4, cap: self.laid, run: 1, runs: 1, do_flag: if np > 0 { 1 } else { 0 }, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, fin_counts: self.fin_counts.items(), scatter_args: mut self.pair_args, partner_args: mut self.plane_pairs, draw_args: mut self.box_args), over: 1)
         dispatch(
-            draw_list_b.bind(op: 0, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
+            draw_list_b.bind(op: 0, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
             groups: self.pair_args.at(0),
         )
         var partner_run: u32 = 64
         var partner_runs: u32 = 1
         if self.joined_any {
-            let pw = kernel_work(draw_list_b.bind(op: 2, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw))
+            let pw = kernel_work(draw_list_b.bind(op: 2, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw))
             partner_run = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / (f32(pw) + 200.0)) / 64, 1) * 64
             partner_runs = (self.slots + partner_run - 1) / partner_run
             if self.partner_args.len() < partner_runs {
@@ -3269,14 +3273,14 @@ impl Store {
             over: max(partner_runs, 3),
         )
         dispatch(
-            draw_list_b.bind(op: 1, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
+            draw_list_b.bind(op: 1, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
             groups: self.scatter_args.at(0),
             most: max((self.slots + 63) / 64, 1),
         )
         if self.joined_any {
             for r in 0..partner_runs {
                 dispatch(
-                    draw_list_b.bind(op: 2, cap: self.cap, list_cap: self.slots, from: r * partner_run, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
+                    draw_list_b.bind(op: 2, cap: self.cap, list_cap: self.slots, from: r * partner_run, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
                     groups: self.partner_args.at(r),
                     most: max((partner_run + 63) / 64, 1),
                 )
@@ -3290,7 +3294,7 @@ impl Store {
                     plane_pairs_most += self.plane_spans[k * 2 + 1]
                 }
             }
-            dispatch(draw_list_a.bind(op: 3, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: self.plane_pairs.at(0), most: max((plane_pairs_most + 63) / 64, 1))
+            dispatch(draw_list_a.bind(op: 3, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: self.plane_pairs.at(0), most: max((plane_pairs_most + 63) / 64, 1))
         }
         dispatch(
             draw_args_setup.bind(op: 1, cap: PLANES_LISTED_CAP, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, fin_counts: self.fin_counts.items(), scatter_args: mut self.scatter_args, partner_args: mut self.partner_args, draw_args: mut self.plane_args),
@@ -3362,17 +3366,30 @@ impl Store {
             over: (w, h),
         )
         label("store_hiz")
+        // AMD FidelityFX SPD-style 2-dispatch Hi-Z build: `hiz_build_0` builds mip 0 (+ mip 1 when
+        // `hw` and `hh` are even), and 1-workgroup `spd_hiz_cs` reduces mips 2..levels in shared memory.
         dispatch(
-            hiz_build_0.bind(w: w, h: h, hw: hw, hh: hh, v: v, wl: self.w_lay, which_tex: which, vis_slot: self.vis_slot, place: place, world: self.store_world.items(), moves: moves, moves_n: moves_n, hiz_out: self.hiz.level_mut(0)),
-            over: (hw, hh),
+            hiz_build_0.bind(w: w, h: h, hl: self.hiz_lay, levels: self.hiz_levels, v: v, wl: self.w_lay, which_tex: which, vis_slot: self.vis_slot, place: place, world: self.store_world.items(), moves: moves, moves_n: moves_n, hiz_out: mut self.hiz),
+            groups: ((hw + 7) / 8, (hh + 7) / 8, 1),
         )
-        for m in 1..self.hiz_levels {
-            let mw = max(hw >> m, 1)
-            let mh = max(hh >> m, 1)
-            dispatch(
-                hiz_downsample.bind(step: self.hiz.mip_step(m), w: mw, h: mh),
-                over: (mw, mh),
-            )
+        let fused_m1 = self.hiz_levels >= 2 && (hw & 1) == 0 && (hh & 1) == 0
+        if self.hiz_levels >= 2 && !fused_m1 {
+            let mw1 = max(hw >> 1, 1)
+            let mh1 = max(hh >> 1, 1)
+            dispatch(spd_hiz_cs.bind(op: 1, mip: 1, levels: self.hiz_levels, hl: self.hiz_lay, hiz: mut self.hiz), groups: ((mw1 + 15) / 16, (mh1 + 15) / 16, 1))
+        }
+        if self.hiz_levels > 2 {
+            let mw2 = max(hw >> 2, 1)
+            let mh2 = max(hh >> 2, 1)
+            if mw2 * mh2 <= 3840 {
+                dispatch(spd_hiz_cs.bind(op: 0, mip: 2, levels: self.hiz_levels, hl: self.hiz_lay, hiz: mut self.hiz), groups: (1, 1, 1))
+            } else {
+                for m in 2..self.hiz_levels {
+                    let mw = max(hw >> m, 1)
+                    let mh = max(hh >> m, 1)
+                    dispatch(spd_hiz_cs.bind(op: 1, mip: m, levels: self.hiz_levels, hl: self.hiz_lay, hiz: mut self.hiz), groups: ((mw + 15) / 16, (mh + 15) / 16, 1))
+                }
+            }
         }
         self.hiz_view = v
         self.hiz_valid = true
