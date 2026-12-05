@@ -141,3 +141,57 @@ fn phase3_pgo_superops_and_sah_bvh_run_live_on_game_kinds() {
     assert(cpgo > 0 && ppgo > 0 && tpgo > 0, "expected live PGO superinstructions on game Kinds")
     assert(cskips >= 8 && pskips >= 2, f"expected live compile-time SAH BVH SKIP_IF_GT headers on citadel({cskips}) and arena_pillars({pskips})")
 }
+
+@test
+fn phase6_zero_patch_zk_tape_streaming_and_reaction_invariants() {
+    // 1. Server builds a zero-knowledge single-MTU Tape v3 packet (`<= 1,200 B`, `0` secret bytes).
+    var ops: std::collections::Vec<vec2u> = std::collections::Vec::new()
+    ops.push(vec2u(0 | (0 << 7), bitcast_u32(1.0)))
+    ops.push(vec2u(1 | (1 << 7), bitcast_u32(0.5)))
+    ops.push(vec2u(2 | (2 << 7), bitcast_u32(-2.0)))
+    ops.push(vec2u(33 | (3 << 7) | (0 << 16), 0))
+    ops.push(vec2u(76 | (3 << 7) | (3 << 16), bitcast_u32(-0.4)))
+    let wire = std::net::zk_tape_encode(pair_id: 777, out_reg: 3, peak_regs: 4, lipschitz: 1.0, ops: ops).expect("valid ZK packet")
+    assert(u32(wire.len()) <= std::net::ZK_TAPE_MAX_MTU, "packet fits inside single 1200 B MTU")
+    let pkt = std::net::zk_tape_verify(wire).expect("client verifies ZK packet")
+    let gpu_vecs = std::net::zk_tape_to_gpu_vecs(pkt)
+    assert(gpu_vecs.len() == 3, "streamed Tape packs into O(1) GPU buffer with 0 new pipelines")
+
+    // 2. Client executes seasonal Reaction Tape (`lightning + sand -> fulgurite`) with exact
+    //    mass/energy conservation and VM-level `RX_MASK_OUTSIDE_VOLUME` protection (true-name ward).
+    var rx_ops = [engine::matter::edits::rx_nop(); 16]
+    rx_ops[0] = engine::matter::edits::rx_mask_outside_volume()
+    rx_ops[1] = engine::matter::edits::rx_convert_phase(0.80, 0.75, 0.15, 0.10)
+    rx_ops[2] = engine::matter::edits::rx_transfer(engine::matter::edits::POOL_MASS_A, engine::matter::edits::POOL_MASS_B, 0.50, 1100.0)
+    rx_ops[3] = engine::matter::edits::rx_set_matter(9, 1100.0, 1.0, 0.22)
+    let rx = engine::matter::edits::ReactionTape { len: 4, ruleset_id: 2, flags: 3, pad: 0, ops: rx_ops }
+    assert(engine::matter::edits::verify_reaction_tape(rx), "seasonal reaction tape verified")
+
+    let no_ward = engine::matter::edits::ExclusionSphere { center: vec3(0.0), radius: 0.0, owner_id: 0, active: 0, pad0: 0, pad1: 0 }
+    let wards = [
+        engine::matter::edits::ExclusionSphere { center: vec3(0.0, 1.0, 0.0), radius: 1.5, owner_id: 1, active: 1, pad0: 0, pad1: 0 },
+        no_ward,
+        no_ward,
+        no_ward,
+    ]
+    let st_out = engine::matter::edits::ReactionState {
+        pos: vec3(4.0, 0.2, 0.0),
+        matter_a: 1, matter_b: 2, new_matter: 1,
+        mass_a: 3.0, mass_b: 1.0,
+        energy_in: 6.0e6, thermal_j: 0.0, kinetic_j: 0.0, light_j: 0.0,
+        temp_k: 300.0, charge: 1.0, phase: 0.0, mask_blocked: 0, splice_radius: 0.0,
+    }
+    let after = engine::matter::edits::eval_reaction_tape(rx, st_out, wards)
+    assert(after.new_matter == 9 && after.mask_blocked == 0, "fulgurite forms outside ward")
+    assert(abs(after.total_mass() - st_out.total_mass()) < 1.0e-5, "mass conserved exactly")
+    assert(abs(after.total_energy() - st_out.total_energy()) < 1.0, "energy conserved exactly")
+
+    let st_in = engine::matter::edits::ReactionState { pos: vec3(0.2, 1.0, 0.2), ..st_out }
+    let blocked = engine::matter::edits::eval_reaction_tape(rx, st_in, wards)
+    assert(blocked.mask_blocked == 1 && blocked.new_matter == st_in.new_matter && blocked.splice_radius == 0.0, "exclusion mask blocks mutation inside caster ward")
+
+    // 3. Evaluate streamed Tape v3 bytecode directly on the O(1) GPU Tape VM (`eval_dist_tape` & Algebra 2)!
+    let d_in = engine::march::store::tape::debug_eval_streamed_tape(gpu_vecs, 5, 3, vec3(1.0, 0.5, -2.0))
+    let d_out = engine::march::store::tape::debug_eval_streamed_tape(gpu_vecs, 5, 3, vec3(2.0, 0.5, -2.0))
+    assert(abs(d_in + 0.4) < 1.0e-5 && abs(d_out - 0.6) < 1.0e-5, f"streamed Tape evaluates exact SDF: in={d_in} out={d_out}")
+}
