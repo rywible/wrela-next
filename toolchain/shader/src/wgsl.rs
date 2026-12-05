@@ -688,6 +688,8 @@ impl<'m> Writer<'m> {
         out.push_str(&self.globals);
         out.push_str(&self.constants);
         out.push_str(&self.helper_defs());
+        if self.functions.contains("_w_f32b(") { out.push_str("fn _w_f32b(u: u32) -> f32 { return bitcast<f32>(u); }\n"); }
+        if self.functions.contains("_w_f16b(") { out.push_str("fn _w_f16b(u: u32) -> f16 { return bitcast<vec2<f16>>(u).x; }\n"); }
         out.push_str(&self.functions);
         if self.minify { compact_wgsl(&out) } else { out }
     }
@@ -714,32 +716,20 @@ fn literal(c: &ir::Const) -> R<String> {
 
 fn f32_literal(x: f32) -> String {
     let bits = x.to_bits();
-    if !x.is_finite() || bits == 0x8000_0000 || (bits & 0x7FFF_FFFF) != 0 && x.is_subnormal() {
-        return format!("bitcast<f32>({bits:#010x}u)");
-    }
+    if !x.is_finite() { return format!("_w_f32b({bits:#010x}u)"); }
+    if bits == 0x8000_0000 || (bits & 0x7FFF_FFFF) != 0 && x.is_subnormal() { return format!("bitcast<f32>({bits:#010x}u)"); }
     let s = format!("{x:?}");
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        format!("{s}f")
-    } else {
-        format!("{s}.0f")
-    }
+    if s.contains('.') || s.contains('e') || s.contains('E') { format!("{s}f") } else { format!("{s}.0f") }
 }
 
 fn half_literal(h: half::f16) -> String {
     let bits = h.to_bits();
     let x = h.to_f32();
-    let exp = (bits >> 10) & 0x1F;
-    let frac = bits & 0x3FF;
-    let is_subnormal = exp == 0 && frac != 0;
-    if !x.is_finite() || bits == 0x8000 || is_subnormal {
-        return format!("bitcast<vec2<f16>>({:#010x}u).x", u32::from(bits));
-    }
+    let is_subnormal = ((bits >> 10) & 0x1F) == 0 && (bits & 0x3FF) != 0;
+    if !x.is_finite() { return format!("_w_f16b({:#010x}u)", u32::from(bits)); }
+    if bits == 0x8000 || is_subnormal { return format!("bitcast<vec2<f16>>({:#010x}u).x", u32::from(bits)); }
     let s = format!("{x:?}");
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        format!("{s}h")
-    } else {
-        format!("{s}.0h")
-    }
+    if s.contains('.') || s.contains('e') || s.contains('E') { format!("{s}h") } else { format!("{s}.0h") }
 }
 
 // ---- function writer -----------------------------------------------------------------------------

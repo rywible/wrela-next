@@ -381,8 +381,9 @@ fn float_constants_at_the_edges_validate() {
         }
     });
     let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
-    assert!(wgsl.contains("bitcast<f32>(0x7f800000u)"), "{wgsl}");
-    assert!(wgsl.contains("bitcast<f32>(0xff800000u)"), "{wgsl}");
+    assert!(wgsl.contains("fn _w_f32b(u: u32) -> f32 { return bitcast<f32>(u); }"), "{wgsl}");
+    assert!(wgsl.contains("_w_f32b(0x7f800000u)"), "{wgsl}");
+    assert!(wgsl.contains("_w_f32b(0xff800000u)"), "{wgsl}");
 }
 
 fn over_buffer(
