@@ -188,9 +188,41 @@ impl TapeV3Pool {
         //    accumulator-stack boundary hazards (chunk starts with empty acc or uses regfile only)
         //    are candidates, guaranteeing bit-for-bit equivalence on every GPU interpreter.
         const BLOCK_LEN: usize = 10;
-        let mut counts: HashMap<[u8; 32], (u32, Vec<(u32, u32)>)> = HashMap::new();
+        let wprof = crate::pgo::Wprof::load_active();
+        let mut counts: HashMap<[u8; 32], (u32, u64, Vec<(u32, u32)>)> = HashMap::new();
         let mut patch_sets: Vec<HashSet<usize>> = Vec::with_capacity(self.pending.len());
+        let mut pgo_superops: [u64; 16] = [0; 16];
+        let mut pgo_total_insts: u64 = 0;
+        let mut pgo_sparse_saved: u64 = 0;
         for p in &self.pending {
+            let weight = wprof
+                .as_deref()
+                .map(|w| w.tape_heat_weight(p.is_distance))
+                .unwrap_or(1);
+            pgo_total_insts += (p.insts.len() as u64) * weight;
+            pgo_sparse_saved += u64::from(p.sparse_mask.count_ones()) * weight;
+            for &(w0, _) in &p.insts {
+                let c = w0 & 0x7F;
+                match c {
+                    FBM3 => pgo_superops[0] += weight,
+                    FMA => pgo_superops[1] += weight,
+                    ADD_C => pgo_superops[2] += weight,
+                    MUL_C => pgo_superops[3] += weight,
+                    FMS => pgo_superops[4] += weight,
+                    BOX_AX => pgo_superops[5] += weight,
+                    SQ_ADD => pgo_superops[6] += weight,
+                    LEN2 => pgo_superops[7] += weight,
+                    HERMITE3 => pgo_superops[8] += weight,
+                    SAT_FMA => pgo_superops[9] += weight,
+                    SMAX => pgo_superops[10] += weight,
+                    ABS_SIN => pgo_superops[11] += weight,
+                    AFFINE_P => pgo_superops[12] += weight,
+                    SMOOTHSTEP_C => pgo_superops[13] += weight,
+                    MIX_C => pgo_superops[14] += weight,
+                    SIN_C => pgo_superops[15] += weight,
+                    _ => {}
+                }
+            }
             let pset: HashSet<usize> = p.cap_patches.iter().map(|&(idx, _)| idx as usize).collect();
             // Skip tiny tapes or tapes using REG_ACC (stack state across calls must stay clean).
             if !p.use_acc && p.insts.len() >= BLOCK_LEN * 2 {
@@ -200,8 +232,9 @@ impl TapeV3Pool {
                         let hash = hash_insts(&p.insts[i..i + BLOCK_LEN]);
                         let e = counts
                             .entry(hash)
-                            .or_insert_with(|| (0, p.insts[i..i + BLOCK_LEN].to_vec()));
+                            .or_insert_with(|| (0, 0, p.insts[i..i + BLOCK_LEN].to_vec()));
                         e.0 += 1;
+                        e.1 += weight;
                         i += BLOCK_LEN;
                     } else {
                         i += 1;
@@ -212,15 +245,15 @@ impl TapeV3Pool {
         }
 
         // Intern every repeated block (count >= 2) into the shared module-wide SubtapeTable
-        // (`<= 64 KiB` = `4096 vec4u` L1/L2 budget!).
+        // (`<= 64 KiB` = `4096 vec4u` L1/L2 budget!), prioritized by PGO dynamic heat!
         let mut subtape_map: HashMap<[u8; 32], (u32, u32)> = HashMap::new();
         let mut subtape_vec4s: Vec<[u32; 4]> = Vec::new();
-        let mut candidates: Vec<([u8; 32], u32, Vec<(u32, u32)>)> = counts
+        let mut candidates: Vec<([u8; 32], u64, Vec<(u32, u32)>)> = counts
             .into_iter()
-            .filter(|(_, (c, _))| *c >= 2)
-            .map(|(h, (c, body))| (h, c, body))
+            .filter(|(_, (c, _, _))| *c >= 2)
+            .map(|(h, (_, w, body))| (h, w, body))
             .collect();
-        // Highest savings first, deterministic tie-break by SHA-256 digest.
+        // Highest PGO-weighted savings first, deterministic tie-break by SHA-256 digest.
         candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         for (hash, _cnt, body) in candidates {
@@ -284,6 +317,20 @@ impl TapeV3Pool {
         let subtape_fns = std::mem::take(&mut self.subtape_fns);
         for (fid, helpers) in subtape_fns {
             emit_subtape_loader_body(m, fid, helpers, &subtape_vec4s);
+        }
+        if std::env::var_os("WRELA_PGO_LOG").is_some() {
+            eprintln!(
+                "pgo tape_v4: wprof={} weighted_insts={} sparse_ch_saved={} subtape_calls={} subtape_saved={} superops[FBM3={} FMA={} ADD_C={} MUL_C={} FMS={} BOX_AX={} SQ_ADD={} LEN2={} HERMITE3={} SAT_FMA={} SMAX={} ABS_SIN={} AFFINE_P={} SMOOTHSTEP_C={} MIX_C={} SIN_C={}]",
+                wprof.is_some(),
+                pgo_total_insts,
+                pgo_sparse_saved,
+                self.subtape_calls_emitted,
+                self.insts_saved_by_subtapes,
+                pgo_superops[0], pgo_superops[1], pgo_superops[2], pgo_superops[3],
+                pgo_superops[4], pgo_superops[5], pgo_superops[6], pgo_superops[7],
+                pgo_superops[8], pgo_superops[9], pgo_superops[10], pgo_superops[11],
+                pgo_superops[12], pgo_superops[13], pgo_superops[14], pgo_superops[15],
+            );
         }
     }
 }
@@ -2998,6 +3045,10 @@ fn compile_build_ops_to_v3(
     let raw_keep_start = raw_n - keep.min(raw_n as u32) as usize + usize::from(drop_dummy);
     let native_noise = !is_distance && keep > 2 && raw_n < 4000;
     let remat_zero_arity = raw_n < 12000;
+    let (remat_short, remat_long) = crate::pgo::Wprof::load_active()
+        .as_deref()
+        .map(|p| p.tape_remat_windows())
+        .unwrap_or((16, 24));
     let mut const_vec_map: HashMap<[u32; 4], u32> = HashMap::new();
 
     // 1. Copy-propagation + GVN/CSE + NOISE3/BOXNOISE3/FBM3 lowering + FMA + FADE5 fusion + constant folding.
@@ -3089,9 +3140,9 @@ fn compile_build_ops_to_v3(
             let octs = consts.get(base + 1).and_then(|c| c.as_const()).unwrap_or(4.0).clamp(1.0, 8.0) as u32;
             let gain = consts.get(base + 2).and_then(|c| c.as_const()).unwrap_or(0.5);
             if is_substance && native_noise && raw_n < 2000 {
-                let ra = remat_if_old(&mut ops, na, remat_zero_arity, 16);
-                let rb = remat_if_old(&mut ops, nb, remat_zero_arity, 16);
-                let rt = remat_if_old(&mut ops, nt, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, na, remat_zero_arity, remat_short);
+                let rb = remat_if_old(&mut ops, nb, remat_zero_arity, remat_short);
+                let rt = remat_if_old(&mut ops, nt, remat_zero_arity, remat_short);
                 let o1 = octs.min(4);
                 let vidx1 = alloc_const_vec4_mixed(
                     &mut consts,
@@ -3230,7 +3281,7 @@ fn compile_build_ops_to_v3(
                 && ops[nb as usize].code == CONST
                 && let (Some(c0), Some(c1)) = (ops[na as usize].c.as_const(), ops[nb as usize].c.as_const())
             {
-                let rt = remat_if_old(&mut ops, nt, remat_zero_arity, 16);
+                let rt = remat_if_old(&mut ops, nt, remat_zero_arity, remat_short);
                 let vidx = alloc_const_vec4(&mut consts, &mut const_vec_map, [c0, c1 - c0, 0.0, 0.0]);
                 map[i] = push_build_gvn(&mut ops, &mut gvn, MIX_C, rt, 0, 0, ConstOrCap::Const(f32::from_bits(vidx)));
                 continue;
@@ -3288,35 +3339,35 @@ fn compile_build_ops_to_v3(
             }
             // PGO superop `SQ_ADD`: `MUL(x, x) + MUL(y, y)` -> `SQ_ADD(x, y)`.
             if oa.code == MUL && ob.code == MUL && oa.a == oa.b && ob.a == ob.b {
-                let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, 16);
-                let rb = remat_if_old(&mut ops, ob.a, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, remat_short);
+                let rb = remat_if_old(&mut ops, ob.a, remat_zero_arity, remat_short);
                 let (ca, cb) = if ra > rb { (rb, ra) } else { (ra, rb) };
                 map[i] = push_build_gvn(&mut ops, &mut gvn, SQ_ADD, ca, cb, 0, ConstOrCap::Const(0.0));
                 continue;
             }
             // PGO superop `ADD_C`: `x + ConstOrCap(c)` -> `ADD_C(x, c)` (fuses CONST into w1!).
             if ob.code == CONST {
-                let ra = remat_if_old(&mut ops, na, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, na, remat_zero_arity, remat_short);
                 map[i] = push_build_gvn(&mut ops, &mut gvn, ADD_C, ra, 0, 0, ob.c);
                 continue;
             }
             if oa.code == CONST {
-                let rb = remat_if_old(&mut ops, nb, remat_zero_arity, 16);
+                let rb = remat_if_old(&mut ops, nb, remat_zero_arity, remat_short);
                 map[i] = push_build_gvn(&mut ops, &mut gvn, ADD_C, rb, 0, 0, oa.c);
                 continue;
             }
             if oa.code == MUL {
-                let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, 16);
-                let rb = remat_if_old(&mut ops, oa.b, remat_zero_arity, 16);
-                let rt = remat_if_old(&mut ops, nb, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, remat_short);
+                let rb = remat_if_old(&mut ops, oa.b, remat_zero_arity, remat_short);
+                let rt = remat_if_old(&mut ops, nb, remat_zero_arity, remat_short);
                 let (ca, cb) = if ra > rb { (rb, ra) } else { (ra, rb) };
                 map[i] = push_build_gvn(&mut ops, &mut gvn, FMA, ca, cb, rt, ConstOrCap::Const(0.0));
                 continue;
             }
             if ob.code == MUL {
-                let ra = remat_if_old(&mut ops, ob.a, remat_zero_arity, 16);
-                let rb = remat_if_old(&mut ops, ob.b, remat_zero_arity, 16);
-                let rt = remat_if_old(&mut ops, na, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, ob.a, remat_zero_arity, remat_short);
+                let rb = remat_if_old(&mut ops, ob.b, remat_zero_arity, remat_short);
+                let rt = remat_if_old(&mut ops, na, remat_zero_arity, remat_short);
                 let (ca, cb) = if ra > rb { (rb, ra) } else { (ra, rb) };
                 map[i] = push_build_gvn(&mut ops, &mut gvn, FMA, ca, cb, rt, ConstOrCap::Const(0.0));
                 continue;
@@ -3356,7 +3407,7 @@ fn compile_build_ops_to_v3(
             }
             // PGO superop `BOX_AX`: `ABS(x) - ConstOrCap(c)` -> `BOX_AX(x, c)` (3 ops -> 1 op!).
             if oa.code == ABS && ob.code == CONST {
-                let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, remat_short);
                 map[i] = push_build_gvn(&mut ops, &mut gvn, BOX_AX, ra, 0, 0, ob.c);
                 continue;
             }
@@ -3364,15 +3415,15 @@ fn compile_build_ops_to_v3(
             if ob.code == CONST
                 && let Some(cv) = ob.c.as_const()
             {
-                let ra = remat_if_old(&mut ops, na, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, na, remat_zero_arity, remat_short);
                 map[i] = push_build_gvn(&mut ops, &mut gvn, ADD_C, ra, 0, 0, ConstOrCap::Const(-cv));
                 continue;
             }
             // PGO superop `FMS`: `MUL(a, b) - t` -> `FMS(a, b, t)`.
             if oa.code == MUL {
-                let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, 16);
-                let rb = remat_if_old(&mut ops, oa.b, remat_zero_arity, 16);
-                let rt = remat_if_old(&mut ops, nb, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, oa.a, remat_zero_arity, remat_short);
+                let rb = remat_if_old(&mut ops, oa.b, remat_zero_arity, remat_short);
+                let rt = remat_if_old(&mut ops, nb, remat_zero_arity, remat_short);
                 let (ca, cb) = if ra > rb { (rb, ra) } else { (ra, rb) };
                 map[i] = push_build_gvn(&mut ops, &mut gvn, FMS, ca, cb, rt, ConstOrCap::Const(0.0));
                 continue;
@@ -3409,7 +3460,7 @@ fn compile_build_ops_to_v3(
             // PGO superop `HERMITE3` / Tape ISA v4 `SMOOTHSTEP_C`: `u = clamp01(s*x + b); u^2*(3-2u)`.
             if let Some(base_x) = match_hermite3(&ops, na, nb) {
                 if is_substance && let Some((u_src, sc, bi)) = affine1d_of(&ops, base_x) {
-                    let ru = remat_if_old(&mut ops, u_src, remat_zero_arity, 16);
+                    let ru = remat_if_old(&mut ops, u_src, remat_zero_arity, remat_short);
                     let vidx = alloc_const_vec4(&mut consts, &mut const_vec_map, [sc, bi, 0.0, 0.0]);
                     map[i] = push_build_gvn(&mut ops, &mut gvn, SMOOTHSTEP_C, ru, 0, 0, ConstOrCap::Const(f32::from_bits(vidx)));
                 } else {
@@ -3419,12 +3470,12 @@ fn compile_build_ops_to_v3(
             }
             // PGO superop `MUL_C`: `x * ConstOrCap(c)` -> `MUL_C(x, c)` (2 ops -> 1 op!).
             if ob.code == CONST {
-                let ra = remat_if_old(&mut ops, na, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, na, remat_zero_arity, remat_short);
                 map[i] = push_build_gvn(&mut ops, &mut gvn, MUL_C, ra, 0, 0, ob.c);
                 continue;
             }
             if oa.code == CONST {
-                let rb = remat_if_old(&mut ops, nb, remat_zero_arity, 16);
+                let rb = remat_if_old(&mut ops, nb, remat_zero_arity, remat_short);
                 map[i] = push_build_gvn(&mut ops, &mut gvn, MUL_C, rb, 0, 0, oa.c);
                 continue;
             }
@@ -3445,7 +3496,7 @@ fn compile_build_ops_to_v3(
                 && cv != 0.0
                 && (1.0 / cv).is_finite()
             {
-                let ra = remat_if_old(&mut ops, na, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, na, remat_zero_arity, remat_short);
                 map[i] = push_build_gvn(&mut ops, &mut gvn, MUL_C, ra, 0, 0, ConstOrCap::Const(1.0 / cv));
                 continue;
             }
@@ -3453,8 +3504,8 @@ fn compile_build_ops_to_v3(
         // PGO superop `LEN2`: `SQRT(SQ_ADD(a, b))` -> `LEN2(a, b)` (4 ops -> 1 op!).
         if can_fold && code == SQRT && ops[na as usize].code == SQ_ADD {
             let sq = ops[na as usize];
-            let ra = remat_if_old(&mut ops, sq.a, remat_zero_arity, 16);
-            let rb = remat_if_old(&mut ops, sq.b, remat_zero_arity, 16);
+            let ra = remat_if_old(&mut ops, sq.a, remat_zero_arity, remat_short);
+            let rb = remat_if_old(&mut ops, sq.b, remat_zero_arity, remat_short);
             let (ca, cb) = if ra > rb { (rb, ra) } else { (ra, rb) };
             map[i] = push_build_gvn(&mut ops, &mut gvn, LEN2, ca, cb, 0, ConstOrCap::Const(0.0));
             continue;
@@ -3462,9 +3513,9 @@ fn compile_build_ops_to_v3(
         // PGO superop `SAT_FMA`: `CLAMP01(FMA(a, b, t))` -> `SAT_FMA(a, b, t)`.
         if can_fold && code == CLAMP01 && ops[na as usize].code == FMA {
             let fm = ops[na as usize];
-            let ra = remat_if_old(&mut ops, fm.a, remat_zero_arity, 16);
-            let rb = remat_if_old(&mut ops, fm.b, remat_zero_arity, 16);
-            let rt = remat_if_old(&mut ops, fm.t, remat_zero_arity, 16);
+            let ra = remat_if_old(&mut ops, fm.a, remat_zero_arity, remat_short);
+            let rb = remat_if_old(&mut ops, fm.b, remat_zero_arity, remat_short);
+            let rt = remat_if_old(&mut ops, fm.t, remat_zero_arity, remat_short);
             let (ca, cb) = if ra > rb { (rb, ra) } else { (ra, rb) };
             map[i] = push_build_gvn(&mut ops, &mut gvn, SAT_FMA, ca, cb, rt, ConstOrCap::Const(0.0));
             continue;
@@ -3488,8 +3539,8 @@ fn compile_build_ops_to_v3(
             {
                 let sa = ops[oa.a as usize].a;
                 let sb = ops[oa.b as usize].a;
-                let ra = remat_if_old(&mut ops, sa, remat_zero_arity, 16);
-                let rb = remat_if_old(&mut ops, sb, remat_zero_arity, 16);
+                let ra = remat_if_old(&mut ops, sa, remat_zero_arity, remat_short);
+                let rb = remat_if_old(&mut ops, sb, remat_zero_arity, remat_short);
                 let (ca, cb) = if ra > rb { (rb, ra) } else { (ra, rb) };
                 map[i] = push_build_gvn(&mut ops, &mut gvn, SMAX, ca, cb, 0, oa.c);
                 continue;
@@ -3498,22 +3549,22 @@ fn compile_build_ops_to_v3(
         // Tape ISA v4 `ABS_SIN` & `SIN_C` superinstructions for `Substance` finishes.
         if can_fold && is_substance && code == ABS && ops[na as usize].code == SIN {
             let sin_a = ops[na as usize].a;
-            let ra = remat_if_old(&mut ops, sin_a, remat_zero_arity, 16);
+            let ra = remat_if_old(&mut ops, sin_a, remat_zero_arity, remat_short);
             map[i] = push_build_gvn(&mut ops, &mut gvn, ABS_SIN, ra, 0, 0, ConstOrCap::Const(0.0));
             continue;
         }
         if can_fold && is_substance && (code == SIN || code == COS)
             && let Some((u_src, sc, bi)) = affine1d_of(&ops, na)
         {
-            let ru = remat_if_old(&mut ops, u_src, remat_zero_arity, 16);
+            let ru = remat_if_old(&mut ops, u_src, remat_zero_arity, remat_short);
             let bi_use = if code == COS { bi + std::f32::consts::FRAC_PI_2 } else { bi };
             let vidx = alloc_const_vec4(&mut consts, &mut const_vec_map, [sc, bi_use, 0.0, 0.0]);
             map[i] = push_build_gvn(&mut ops, &mut gvn, SIN_C, ru, 0, 0, ConstOrCap::Const(f32::from_bits(vidx)));
             continue;
         }
-        let ra = if ar >= 1 { remat_if_old(&mut ops, na, remat_zero_arity, 24) } else { na };
-        let rb = if ar >= 2 { remat_if_old(&mut ops, nb, remat_zero_arity, 24) } else { nb };
-        let rt = if ar == 3 { remat_if_old(&mut ops, nt, remat_zero_arity, 24) } else { nt };
+        let ra = if ar >= 1 { remat_if_old(&mut ops, na, remat_zero_arity, remat_long) } else { na };
+        let rb = if ar >= 2 { remat_if_old(&mut ops, nb, remat_zero_arity, remat_long) } else { nb };
+        let rt = if ar == 3 { remat_if_old(&mut ops, nt, remat_zero_arity, remat_long) } else { nt };
         if can_fold && !is_vector_op(code) && !is_pair_op(code) && (ar >= 1 || !remat_zero_arity) {
             let (ca, cb) = if matches!(code, ADD | MUL | MIN | MAX | SMIN) && ra > rb {
                 (rb, ra)

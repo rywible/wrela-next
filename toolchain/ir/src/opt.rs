@@ -48,6 +48,7 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
     // The calls left are to the kept functions, which take values: only a store writes a
     // local. The entry points and the kept functions they reach are kept (and optimized).
     keep_reachable(m, &keep);
+    let wprof = crate::pgo::Wprof::load_active();
     for i in 0..m.functions.len() {
         let mut f = std::mem::take(&mut m.functions[i]);
         crate::unroll::unroll(m, &mut f);
@@ -119,10 +120,15 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
         // Catch any remaining locals made promotable by `narrow_loads` / `forward`, then run
         // rate lifting, ray-invariant lifting, and fuel-bounded E-Graph execution optimization.
         ssa_changed |= crate::ssa::promote_to_ssa(m, &mut f);
+        let kprof = wprof.as_deref().and_then(|p| p.kernel(&f.name));
+        let eg_iters = wprof
+            .as_deref()
+            .map(|p| p.egraph_iters_for(&f.name))
+            .unwrap_or(crate::egraph::MAX_ITERS);
         let ro_stats = crate::rates_opt::optimize_rates(m, &mut f, &crate::rates_opt::RateOptConfig::default());
         let rl_stats = crate::ray_lift::lift_ray_invariants(m, &mut f);
         let stab_stats = crate::egraph::optimize_stability(m, &mut f);
-        let eg_stats = crate::egraph::optimize_execution(m, &mut f);
+        let eg_stats = crate::egraph::optimize_execution_with_iters(m, &mut f, eg_iters);
         let erased_guards = erase_proven_refinement_guards(m, &mut f);
         if ssa_changed
             || ro_stats.licm_hoisted > 0
@@ -135,8 +141,8 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
             cse(&mut f);
             dce(&mut f);
         }
-        // Occupancy-aware live-range rematerialization guided by `wrela-sim` oracle.
-        let _rp = crate::reg_pressure::schedule_register_pressure(m, &mut f);
+        // Occupancy-aware live-range rematerialization guided by live `.wprof` + `wrela-sim` oracle.
+        let _rp = crate::reg_pressure::schedule_register_pressure_pgo(m, &mut f, kprof);
         // Last: the calls left are the ones a browser's compiler writes out at each place.
         crate::merge_calls::merge_calls(m, &mut f);
         m.functions[i] = f;

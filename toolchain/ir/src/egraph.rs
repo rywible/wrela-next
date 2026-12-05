@@ -52,8 +52,18 @@ pub struct EGraphStats {
 /// Optimizes pure algebraic subgraphs of `f` for runtime execution cost.
 /// Automatically restricts to [`RuleMode::Exact`] when `m.exact` is true.
 pub fn optimize_execution(m: &mut Module, f: &mut Function) -> EGraphStats {
+    optimize_execution_with_iters(m, f, MAX_ITERS)
+}
+
+/// PGO-guided variant of [`optimize_execution`] allowing `.wprof` to allocate deeper saturation
+/// (`10` iters) to hot ALU kernels and lean saturation (`3` iters) to cold setup kernels.
+pub fn optimize_execution_with_iters(
+    m: &mut Module,
+    f: &mut Function,
+    max_iters: usize,
+) -> EGraphStats {
     let mode = if m.exact { RuleMode::Exact } else { RuleMode::Relaxed };
-    optimize_function(m, f, mode, CostModel::Execution, None)
+    optimize_function(m, f, mode, CostModel::Execution, None, max_iters.clamp(1, 16))
 }
 
 /// Optimizes pure algebraic subgraphs of `f` for tight mathematical enclosures (minimum active
@@ -64,7 +74,7 @@ pub fn optimize_enclosure(
     f: &mut Function,
     active_roots: Option<&HashSet<ValueId>>,
 ) -> EGraphStats {
-    optimize_function(m, f, RuleMode::Relaxed, CostModel::Enclosure, active_roots)
+    optimize_function(m, f, RuleMode::Relaxed, CostModel::Enclosure, active_roots, MAX_ITERS)
 }
 
 /// Phase 11 (§18): Optimizes pure algebraic subgraphs of `f` for numerical stability
@@ -75,7 +85,7 @@ pub fn optimize_stability(m: &mut Module, f: &mut Function) -> EGraphStats {
     if m.exact {
         return EGraphStats::default();
     }
-    optimize_function(m, f, RuleMode::Relaxed, CostModel::Stability, None)
+    optimize_function(m, f, RuleMode::Relaxed, CostModel::Stability, None, MAX_ITERS)
 }
 
 /// Evaluates the relative forward condition number `|x * f'(x) / f(x)|` numerically via
@@ -419,10 +429,10 @@ fn lanes_of(types: &Types, ty: TypeId) -> u64 {
     }
 }
 
-/// Runs up to `MAX_ITERS` iterations of equality saturation on `eg` within `MAX_ENODES`.
-fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode) {
+/// Runs up to `max_iters` iterations of equality saturation on `eg` within `MAX_ENODES`.
+fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize) {
     let f32_ty = types.f32();
-    for _iter in 0..MAX_ITERS {
+    for _iter in 0..max_iters {
         if eg.total_nodes >= MAX_ENODES {
             break;
         }
@@ -1578,11 +1588,12 @@ fn optimize_function(
     mode: RuleMode,
     model: CostModel,
     active_roots: Option<&HashSet<ValueId>>,
+    max_iters: usize,
 ) -> EGraphStats {
     let mut stats = EGraphStats::default();
     let mut body = std::mem::take(&mut f.body);
     let mut rename: HashMap<ValueId, ValueId> = HashMap::new();
-    optimize_block(&mut m.types, f, &mut body, mode, model, active_roots, &mut rename, &mut stats);
+    optimize_block(&mut m.types, f, &mut body, mode, model, active_roots, max_iters, &mut rename, &mut stats);
     if !rename.is_empty() {
         apply_renames(&mut body, &rename);
     }
@@ -1597,6 +1608,7 @@ fn optimize_block(
     mode: RuleMode,
     model: CostModel,
     active_roots: Option<&HashSet<ValueId>>,
+    max_iters: usize,
     rename: &mut HashMap<ValueId, ValueId>,
     stats: &mut EGraphStats,
 ) {
@@ -1604,12 +1616,12 @@ fn optimize_block(
     for s in b.iter_mut() {
         match s {
             Stmt::If { then, else_, .. } => {
-                optimize_block(types, f, then, mode, model, active_roots, rename, stats);
-                optimize_block(types, f, else_, mode, model, active_roots, rename, stats);
+                optimize_block(types, f, then, mode, model, active_roots, max_iters, rename, stats);
+                optimize_block(types, f, else_, mode, model, active_roots, max_iters, rename, stats);
             }
             Stmt::Loop { body, continuing, .. } => {
-                optimize_block(types, f, body, mode, model, active_roots, rename, stats);
-                optimize_block(types, f, continuing, mode, model, active_roots, rename, stats);
+                optimize_block(types, f, body, mode, model, active_roots, max_iters, rename, stats);
+                optimize_block(types, f, continuing, mode, model, active_roots, max_iters, rename, stats);
             }
             _ => {}
         }
@@ -1706,7 +1718,7 @@ fn optimize_block(
         .map(|(_, c, _)| *c)
         .sum();
 
-    saturate(&mut eg, types, mode);
+    saturate(&mut eg, types, mode, max_iters);
 
     let after_map = extract_best(&eg, types, model, &leaf_pos, active_roots);
     let mut improved_vals: Vec<(ValueId, usize, EClassId)> = Vec::new();
