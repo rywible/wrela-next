@@ -1926,7 +1926,7 @@ def compute_perf_diff(sim_data, timings, baseline):
     return {"baseline_commit": baseline.get("commit"), "machines": machines, "passes": pass_deltas}
 
 
-def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=False, fixed_time=None):
+def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=False, fixed_time=None, aov_dir=None):
     extra_sets = extra_sets or []
     target = target_name()
     use_tally = scene == 21 and view == 0 and not extra_sets
@@ -1952,6 +1952,9 @@ def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=F
     }
     if fixed_time is not None:
         rpc_req["fixed_time"] = float(fixed_time)
+    if aov_dir is not None:
+        os.makedirs(os.path.abspath(aov_dir), exist_ok=True)
+        rpc_req["aov_dir"] = os.path.abspath(aov_dir)
     try:
         gresp = gpu_rpc(rpc_req)
     except urllib.error.HTTPError as e:
@@ -2326,6 +2329,49 @@ def cmd_probe(args):
             f"luma={box_info['mean_luma']:.1f} [{box_info['min_luma']:.0f}..{box_info['max_luma']:.0f}]"
         )
     return 0
+
+
+def cmd_film_judge(args):
+    """Deterministic two-tier Film-Quality Visual Judge (Tier 1 AOV Physics + Tier 2 DINOv2/SigLIP)."""
+    judge_py = os.path.join(ROOT, "tools", "film_judge.py")
+    py = os.path.expanduser("~/.wrela/judge-venv/bin/python")
+    if not os.path.isfile(py):
+        py = sys.executable
+    if args.calibrate:
+        return subprocess.run([py, judge_py, "--calibrate"]).returncode
+    aov_dir = None
+    stress_dir = None
+    if args.image:
+        img_path = os.path.abspath(args.image)
+        aov_dir = os.path.abspath(args.aov_dir) if args.aov_dir else None
+    else:
+        touch_activity()
+        ensure_binaries()
+        w, h = parse_size(args.size)
+        extra_sets = parse_set_args(args.set)
+        base = os.path.join(WRELA_HOME, f"film_judge_s{args.scene}_v{args.view}")
+        os.makedirs(base, exist_ok=True)
+        img_path = os.path.join(base, "beauty.png")
+        aov_dir = base
+        stress_dir = base
+        gresp, _ = _render_still(
+            args.scene, args.view, w, h, img_path, extra_sets=extra_sets, fixed_time=0.0, aov_dir=aov_dir
+        )
+        if gresp is None:
+            return 1
+    heatmap = args.heatmap or os.path.join(WRELA_HOME, f"toyness_s{args.scene}_v{args.view}.png")
+    cmd = [py, judge_py, "--image", img_path, "--heatmap", os.path.abspath(heatmap)]
+    if aov_dir:
+        cmd += ["--aov-dir", aov_dir]
+    if stress_dir:
+        cmd += ["--stress-dir", stress_dir]
+    if args.brief:
+        cmd += ["--brief", args.brief]
+    if args.night:
+        cmd.append("--night")
+    if args.json:
+        cmd.append("--json")
+    return subprocess.run(cmd).returncode
 
 
 def cmd_golden(args):
@@ -2981,6 +3027,19 @@ def main():
     p_probe.add_argument("--set", action="append", default=[])
     p_probe.add_argument("--json", action="store_true")
 
+    p_fj = sub.add_parser("film-judge", help="Deterministic 2-tier Film-Quality Visual Judge (Tier 1 AOV Physics + Tier 2 DINOv2/SigLIP)")
+    p_fj.add_argument("scene", nargs="?", type=int, default=21)
+    p_fj.add_argument("view", nargs="?", type=int, default=0)
+    p_fj.add_argument("--calibrate", action="store_true", help="Run 12-image Calibration Suite (4/4 real PASS, 4/4 toys FAIL)")
+    p_fj.add_argument("--image", default=None, help="Judge an existing PNG offline")
+    p_fj.add_argument("--aov-dir", default=None, help="AOV directory paired with --image")
+    p_fj.add_argument("--brief", default=None, help="Plain physical brief for SigLIP alignment")
+    p_fj.add_argument("-o", "--heatmap", default=None, help="Output path for Patch Toyness Heatmap PNG")
+    p_fj.add_argument("--size", default="640x360")
+    p_fj.add_argument("--night", action="store_true")
+    p_fj.add_argument("--set", action="append", default=[])
+    p_fj.add_argument("--json", action="store_true")
+
     p_golden = sub.add_parser("golden", help="Verify or ratify a tracked golden PNG in tools/goldens/")
     p_golden.add_argument("scene", nargs="?", type=int, default=21)
     p_golden.add_argument("view", nargs="?", type=int, default=0)
@@ -3053,6 +3112,7 @@ def main():
         "diff": cmd_diff,
         "sheet": cmd_sheet,
         "probe": cmd_probe,
+        "film-judge": cmd_film_judge,
         "golden": cmd_golden,
         "perf": cmd_perf,
         "pgo": cmd_pgo,
