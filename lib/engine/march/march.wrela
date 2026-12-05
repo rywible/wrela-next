@@ -22,7 +22,7 @@
 use matter::matter::{Matter, SCOPE, matter}
 use matter::medium::{Medium, NoMedium, dual_hg_phase, medium_optical_depth_quad, multi_scatter_sun}
 use matter::sky::{Sky, Sun}
-use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt}
+use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt, sellmeier_ior, spectral_band_rgb, wos_sss_thickness}
 use matter::thermal::glow
 use march::caustics::{Caustics, caustics}
 use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
@@ -1635,7 +1635,6 @@ fn lit<M: Field<Substance>>(
     light_patches: [LightPatch],
     lights_n: u32,
     light_depth: Texture3d<R32Float>,
-    many_lights: [Light],
     many_n: u32,
     restir_res: [Reservoir],
     fb_w: u32,
@@ -1757,9 +1756,23 @@ fn lit<M: Field<Substance>>(
         e += (s.scatters(ns, star.way, to) + s.crystal_glint(p, ns, star.way, to, fp)) * (star.light * sun_w)
     }
     if s.subsurface > 0.03 {
-        // Approximate sun subsurface wrap and backlit glow (0.04 m nominal optical path when
-        // shadowed from behind, 0.015 m across sunlit terminator).
-        let sun_thick = if sun_vis_f > 0.5 { 0.015 } else { 0.06 }
+        // Sparse 1-step Walk-on-Spheres inscribed-sphere optical thickness probe (Sawhney & Crane,
+        // SIGGRAPH 2020) strictly on subsurface pixels (`0 ms` on opaque surfaces): `-d_in` is the
+        // exact inscribed sphere radius to the nearest exit boundary (`thickness ~ 2 * (-d_in)`).
+        var path_len: f32 = if sun_vis_f > 0.5 { 0.016 } else { 0.055 }
+        var wos_exited = false
+        if !given || (two && which.load(x, y) == 0xFFFFFFFF) {
+            let p_wos = p - n * max(fp * 1.5, 0.006)
+            let d_in = w.within(p_wos) / max(w.steep(), 1.0)
+            if d_in >= -0.002 {
+                path_len = 0.006
+                wos_exited = true
+            } else {
+                path_len = 0.006 + clamp(-2.0 * d_in, 0.010, 0.16)
+                wos_exited = true
+            }
+        }
+        let sun_thick = wos_sss_thickness(path_len, wos_exited, sun_vis_f)
         e += s.subsurface_direct(ns, star.way, to, star.light * max(sun_vis_f, 0.25), sun_thick)
     }
     // (And the frame's other lights, each pixel's brightest, as their rays saw them.)
@@ -1769,7 +1782,7 @@ fn lit<M: Field<Substance>>(
     }
     // O(1) Spatiotemporal ReSTIR DI contribution from up to 1,024 dynamic micro-emitters.
     if many_n > 0 {
-        e += restir_shaded(s, p, ns, to, many_lights, many_n, restir_res[y * fb_w + x])
+        e += restir_shaded(s, p, ns, to, restir_res[y * fb_w + x])
     }
     // (The light all round it: the sky's, prefiltered (`march::skylight`), steered by SDF bent
     // normals and modulated by the half-res sparse radiance cache + contact/macro AO.)
@@ -2091,7 +2104,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             w.within(p_cur) * inv_steep
         }
         dv_exit = dv
-        let do_grin = dv < 0.0 && has_core && (-dv) > 0.002 && (is_step & 1) == 1
+        let do_grin = dv < 0.0 && ((has_core && (-dv) > 0.002 && (is_step & 1) == 1) || (is_shimmer && (-dv) > 0.004))
         var n_step = vec3(0.0, 1.0, 0.0)
         if dv >= 0.0 || do_grin {
             n_step = if store_trans && from_store && two {
@@ -2107,11 +2120,11 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             }
             let (ro, ok_exit) = snell(cur_dir, -n_exit, ior)
             r_out = ro
-            if ok_exit || bounces >= 1 {
+            if ok_exit || bounces >= 2 {
                 exited = ok_exit
                 break
             }
-            // TIR: reflect inward and continue marching inside the glass to the next exit face.
+            // Multi-bounce TIR (up to 2 internal bounces for crisp gem/glass/fulgurite facets).
             bounces += 1
             cur_dir = ro
             p_cur = p_cur - n_exit * max(fp * 1.5, 0.004)
@@ -2138,6 +2151,13 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
                     let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / ior)
                     cur_dir = normalize(cur_dir + bend)
                 }
+            } else if is_shimmer && do_grin {
+                // Eikonal curved-ray GRIN lensing for hot-air shimmer and spherical shockwave shells:
+                // bends rays continuously along `grad(n(p))` proportional to `(ior - 1)` shell gradient.
+                let dn_mag = (ior - 1.0) * 18.0 * exp(-2.2 * depth)
+                let dn_grad = n_step * dn_mag
+                let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / max(ior, 1.0))
+                cur_dir = normalize(cur_dir + bend)
             }
             prev_dv = dv
             p_cur += cur_dir * adv
@@ -2210,7 +2230,22 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             let ss_p = place.load(sx, sy)
             let eye_dist = length(p_bg - v.at)
             if ss_h.w <= 0.01 && ss_p.w > 0.0 && abs(ss_p.w - eye_dist) < 0.25 + 0.08 * eye_dist {
-                bg_rad = ss_h.xyz
+                if !is_shimmer && ior > 1.15 && t_bg > 0.02 {
+                    // 4-band hero-wavelength Sellmeier screen-space prism dispersion (Wilkie et al. 2014).
+                    var disp_acc = vec3(0.0)
+                    for bnd in 0..4 {
+                        let ior_b = sellmeier_ior(ior, bnd)
+                        let (rb, ok_b) = snell(cur_dir, -n_exit, ior_b)
+                        let pb = o_bg + (if ok_b { rb } else { r_out }) * t_bg
+                        let spb = v.pixel_of(pb) - v.jitter
+                        let b_uv = clamp((spb + vec2(0.5)) / max(v.size, vec2(1.0)), vec2(0.002), vec2(0.998))
+                        let b_col = max(hdr_in.sample_level(smp, b_uv, 0.0).xyz, vec3(0.0))
+                        disp_acc += b_col * spectral_band_rgb(bnd)
+                    }
+                    bg_rad = disp_acc
+                } else {
+                    bg_rad = ss_h.xyz
+                }
                 used_ss = true
             }
         }
@@ -2237,16 +2272,15 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             bg_rad = e_bg
         }
     } else if exited && !is_shimmer {
-        // Chromatically dispersed sky refraction (3-channel IOR spread across RGB).
-        let disp = 0.028
-        let (r_r, ok_r) = snell(cur_dir, -n_exit, max(ior - disp, 1.01))
-        let (r_b, ok_b) = snell(cur_dir, -n_exit, ior + disp)
-        let dir_r = if ok_r { r_r } else { r_out }
-        let dir_b = if ok_b { r_b } else { r_out }
-        let sky_r = refract_sky(sky_maps, smp, star, dir_r, rough_bg).x
-        let sky_g = refract_sky(sky_maps, smp, star, r_out, rough_bg).y
-        let sky_b = refract_sky(sky_maps, smp, star, dir_b, rough_bg).z
-        bg_rad = vec3(sky_r, sky_g, sky_b)
+        // 4-band hero-wavelength Sellmeier spectral sky dispersion (640, 580, 520, 455 nm).
+        var disp_sky = vec3(0.0)
+        for bnd in 0..4 {
+            let ior_b = sellmeier_ior(ior, bnd)
+            let (rb, ok_b) = snell(cur_dir, -n_exit, ior_b)
+            let dir_b = if ok_b { rb } else { r_out }
+            disp_sky += refract_sky(sky_maps, smp, star, dir_b, rough_bg) * spectral_band_rgb(bnd)
+        }
+        bg_rad = disp_sky
     } else if thick * min_sigma <= 4.0 {
         // Unexited interior ray or low-IOR air/shockwave envelope: evaluate sky refraction once
         // (grazing unexited air envelopes continue along `d` to avoid grazing silhouette seams).
@@ -3632,9 +3666,9 @@ impl MarchSight {
         let has_caustics_u: u32 = if self.has_caustics && pf.on != 0 { 1 } else { 0 }
         let lp = begin_pass(mut self.hdr, keep: false)
         if sun_last_a {
-            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_lights.items(), self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
         } else {
-            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_lights.items(), self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
         }
         lp.end()
         self.lights.reset_many_lights()
@@ -3948,7 +3982,6 @@ fn draw_lit_pass<M: Field<Substance>>(
     light_patches: GpuSpan<LightPatch>,
     lights_n: u32,
     light_depth: Texture3d<R32Float>,
-    many_lights: GpuSpan<Light>,
     many_n: u32,
     restir_res: GpuSpan<Reservoir>,
     rc_on: u32,
@@ -3970,7 +4003,7 @@ fn draw_lit_pass<M: Field<Substance>>(
     let use_live = given && two
     for k in 0..band_count(lb, height) {
         band(lp, k, lb, width, height)
-        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: given, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, many_lights: many_lights, many_n: many_n, restir_res: restir_res, fb_w: width, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med, use_live: use_live), vertices: 3)
+        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: given, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, many_n: many_n, restir_res: restir_res, fb_w: width, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med, use_live: use_live), vertices: 3)
     }
 }
 

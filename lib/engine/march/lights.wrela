@@ -44,21 +44,33 @@ const RESTIR_CANDS: u32 = 8
 const RESTIR_M_TEMP: u32 = 20
 const RESTIR_M_SPATIAL: u32 = 40
 
-/// Spatiotemporal ReSTIR DI reservoir (32 bytes, Bitterli et al., SIGGRAPH 2020):
+/// Spatiotemporal ReSTIR DI reservoir (64 bytes, Bitterli et al., SIGGRAPH 2020):
 /// - `y_m`: low 16 bits = winning emitter index (`RESTIR_NONE` if empty), high 16 bits = stream count `M`.
 /// - `w_sum`, `w_out`, `p_hat`: RIS weight sum, unbiased shading weight `W`, and target PDF.
 /// - `n_depth`: `(nx, ny, nz, depth)` surface sample metadata for exact temporal & spatial rejection.
+/// - `at_rad`, `pwr_w`: pre-fetched winning emitter `(at.xyz, radius)` and `(power.xyz, w_out)` so
+///   `lit` shades in O(1) with a single buffer binding (saving 1 storage buffer slot for WebGPU core).
 pub struct Reservoir: Copy + GpuData {
     pub y_m: u32,
     pub w_sum: f32,
     pub w_out: f32,
     pub p_hat: f32,
     pub n_depth: vec4,
+    pub at_rad: vec4,
+    pub pwr_w: vec4,
 }
 
 /// Empty ReSTIR reservoir.
 pub fn empty_reservoir() -> Reservoir {
-    Reservoir { y_m: RESTIR_NONE, w_sum: 0.0, w_out: 0.0, p_hat: 0.0, n_depth: vec4(0.0) }
+    Reservoir {
+        y_m: RESTIR_NONE,
+        w_sum: 0.0,
+        w_out: 0.0,
+        p_hat: 0.0,
+        n_depth: vec4(0.0),
+        at_rad: vec4(0.0),
+        pwr_w: vec4(0.0),
+    }
 }
 
 /// Fast PCG hash for per-pixel spatiotemporal reservoir resampling.
@@ -103,6 +115,8 @@ pub fn restir_update(r: Reservoir, y: u32, w: f32, p_hat: f32, u: f32) -> Reserv
         w_out: r.w_out,
         p_hat: out_p,
         n_depth: r.n_depth,
+        at_rad: r.at_rad,
+        pwr_w: r.pwr_w,
     }
 }
 
@@ -125,6 +139,8 @@ pub fn restir_combine(dst: Reservoir, src: Reservoir, p_hat_at_dst: f32, m_cap: 
         w_out: dst.w_out,
         p_hat: if pick { p_hat_at_dst } else { dst.p_hat },
         n_depth: dst.n_depth,
+        at_rad: dst.at_rad,
+        pwr_w: dst.pwr_w,
     }
 }
 
@@ -140,22 +156,19 @@ pub fn restir_finalize(r: Reservoir) -> Reservoir {
     Reservoir { w_out, ..r }
 }
 
-/// Evaluates the winning ReSTIR DI micro-emitter in `lit` with full PBR scatter (`s.scatters`).
+/// Evaluates the winning pre-fetched ReSTIR DI micro-emitter in `lit` with full PBR scatter (`s.scatters`).
 pub fn restir_shaded(
     s: Substance,
     p: vec3,
     n: vec3,
     to: vec3,
-    many: [Light],
-    many_n: u32,
     res: Reservoir,
 ) -> vec3 {
-    let y = res.y_m & 0xFFFF
-    if y == RESTIR_NONE || y >= many_n || res.w_out <= 0.0 {
+    let w_out = res.pwr_w.w
+    if w_out <= 0.0 {
         return vec3(0.0)
     }
-    let l = many[y]
-    let d_vec = l.at - p
+    let d_vec = res.at_rad.xyz - p
     let d2 = dot(d_vec, d_vec)
     let dist = sqrt(max(d2, 1.0e-12))
     let l_dir = d_vec / dist
@@ -163,8 +176,9 @@ pub fn restir_shaded(
     if cos_l <= 0.0 {
         return vec3(0.0)
     }
-    let eff_d2 = max(d2, l.radius * l.radius + 0.04)
-    let irrad = l.power * (cos_l * res.w_out / eff_d2)
+    let rad = res.at_rad.w
+    let eff_d2 = max(d2, rad * rad + 0.04)
+    let irrad = res.pwr_w.xyz * (cos_l * w_out / eff_d2)
     s.scatters(n, l_dir, to) * irrad
 }
 
@@ -259,7 +273,8 @@ pub fn restir_di_cs(
     var st = restir_hash(id.x ^ frame.wrapping_mul(1664525) ^ op.wrapping_mul(2246822519))
 
     if op == 0 {
-        var r = Reservoir { y_m: RESTIR_NONE, w_sum: 0.0, w_out: 0.0, p_hat: 0.0, n_depth: vec4(n, depth) }
+        var r = empty_reservoir()
+        r.n_depth = vec4(n, depth)
         let n_cands = min(many_n, RESTIR_CANDS)
         let inv_p_src = f32(many_n)
         for c in 0..RESTIR_CANDS {
@@ -327,7 +342,14 @@ pub fn restir_di_cs(
             }
         }
     }
-    out_res[id] = restir_finalize(comb)
+    var out_r = restir_finalize(comb)
+    let win_y = out_r.y_m & 0xFFFF
+    if win_y < many_n && out_r.w_out > 0.0 {
+        let wl = many[win_y]
+        out_r.at_rad = vec4(wl.at, wl.radius)
+        out_r.pwr_w = vec4(wl.power, out_r.w_out)
+    }
+    out_res[id] = out_r
 }
 
 /// Oriented surface patches kept for each light (binned by dominant outward normal ±x, ±y, ±z).

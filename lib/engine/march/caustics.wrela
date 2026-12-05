@@ -21,7 +21,7 @@
 use march::common::{GBUF_C, ign}
 use march::lights::{LIGHTS_MOST, Light}
 use matter::sky::Sun
-use matter::substance::{Substance, ior_to_f0}
+use matter::substance::{Substance, ior_to_f0, sellmeier_ior, spectral_band_rgb}
 use matter::thermal::luminance
 use picture::eye::View
 use std::derive::caustic_focal_gain
@@ -114,8 +114,11 @@ fn caustic_prep_cs(
             var ray_dir = -star.way
             var src_rad = star.light
             var has_src = star.way.y > 0.02 && luminance(star.light) > 0.04
-            if !has_src && lights_n > 0 {
-                var best_e: f32 = 0.0
+            var best_e: f32 = if has_src { luminance(star.light) } else { 0.0 }
+            if lights_n > 0 {
+                // Compare dynamic local emitters (lightning, molten spells, lanterns) against sun
+                // irradiance at the transmissive cluster so close bright spells dynamically cast
+                // Weingarten curvature-guided caustics even in daylight!
                 for j in 0..LIGHTS_MOST {
                     if j < lights_n {
                         let l = lights[j]
@@ -312,33 +315,30 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         }
     }
 
-    for ch in 0..3 {
-        var r_out = r_g
-        var p_recv = p_g
-        if ch != 1 {
-            let ior_c = if ch == 0 { max(ior - CAUSTIC_DISP, 1.02) } else { ior + CAUSTIC_DISP }
-            let (rc, ok_c) = caustic_snell(r_in, -n_exit, ior_c)
-            if !ok_c {
-                continue
-            }
-            r_out = rc
-            let denom = dot(r_out, n_plane)
-            let t_c = if abs(denom) > 0.05 {
-                clamp(dot(p_g - p_exit_o, n_plane) / denom, 0.0, 14.0)
-            } else {
-                t_r
-            }
-            p_recv = p_exit_o + r_out * t_c
-        }
-        let cos_out = clamp(dot(r_out, n_exit), 0.0, 1.0)
-        let f_out = f0 + (1.0 - f0) * pow(1.0 - cos_out, 5.0)
-        let ch_absorb = if ch == 0 { absorb.x } else if ch == 1 { absorb.y } else { absorb.z }
-        let ch_src = if ch == 0 { src_rad.x } else if ch == 1 { src_rad.y } else { src_rad.z }
-        let flux_c = ch_src * cell_area * base_trans * (1.0 - f_out) * ch_absorb * caustic_focal_gain(k1_exit, k2_exit, t_r, ior)
-        if flux_c <= 1.0e-6 {
+    // 4-band hero-wavelength Sellmeier dispersed caustic splatting (640, 580, 520, 455 nm)
+    // weighted by analytical Weingarten exit-curvature focal gain.
+    let focal = caustic_focal_gain(k1_exit, k2_exit, t_r, ior)
+    for bnd in 0..4 {
+        let ior_b = sellmeier_ior(ior, bnd)
+        let (r_out, ok_b) = caustic_snell(r_in, -n_exit, ior_b)
+        if !ok_b {
             continue
         }
-        let sp = if ch == 1 { sp_g } else { v.pixel_of(p_recv) - v.jitter }
+        let denom = dot(r_out, n_plane)
+        let t_c = if abs(denom) > 0.05 {
+            clamp(dot(p_g - p_exit_o, n_plane) / denom, 0.0, 14.0)
+        } else {
+            t_r
+        }
+        let p_recv = p_exit_o + r_out * t_c
+        let cos_out = clamp(dot(r_out, n_exit), 0.0, 1.0)
+        let f_out = f0 + (1.0 - f0) * pow(1.0 - cos_out, 5.0)
+        let bw = spectral_band_rgb(bnd)
+        let flux_rgb = src_rad * absorb * bw * (cell_area * base_trans * (1.0 - f_out) * focal)
+        if flux_rgb.x + flux_rgb.y + flux_rgb.z <= 1.0e-6 {
+            continue
+        }
+        let sp = v.pixel_of(p_recv) - v.jitter
         if sp.x >= 0.0 && sp.y >= 0.0 && sp.x < fw && sp.y < fh && dot(p_recv - v.at, v.forward) > 0.05 {
             let px = min(u32(sp.x), u32(fw) - 1)
             let py = min(u32(sp.y), u32(fh) - 1)
@@ -351,26 +351,28 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
                     let view_dir = normalize(v.at - p_recv)
                     let fp2 = max(2.0 * v.pixel() * pl.w, 0.004)
                     let px_area = max((fp2 * fp2) / max(abs(dot(n_recv, view_dir)), 0.25), cell_area * 0.25)
-                    let irrad = min(flux_c / px_area, 28.0)
-                    let q_f = clamp(irrad * CAUSTIC_FIXED, 0.0, 2000000.0)
-                    if q_f >= 1.0 {
-                        // Bilinearly splat across 2x2 half-res texels to eliminate blocky half-res stepping.
-                        let hf = sp * 0.5 - vec2(0.5)
-                        let x0 = i32(floor(hf.x))
-                        let y0 = i32(floor(hf.y))
-                        let fx = clamp(hf.x - f32(x0), 0.0, 1.0)
-                        let fy = clamp(hf.y - f32(y0), 0.0, 1.0)
-                        for sy in 0..2 {
-                            let wy = if sy == 0 { 1.0 - fy } else { fy }
-                            let hy = u32(clamp(y0 + sy, 0, i32(hh) - 1))
-                            for sx in 0..2 {
-                                let wx = if sx == 0 { 1.0 - fx } else { fx }
-                                let hx = u32(clamp(x0 + sx, 0, i32(hw) - 1))
-                                let q = u32(q_f * (wx * wy) + 0.5)
-                                if q > 0 {
-                                    let _ = accum.add((hy * hw + hx) * 3 + ch, q)
-                                    accum.store(i: tile_off + (hy >> 3) * tw + (hx >> 3), value: 1)
-                                }
+                    let irrad_rgb = min(flux_rgb / px_area, vec3(28.0))
+                    let hf = sp * 0.5 - vec2(0.5)
+                    let x0 = i32(floor(hf.x))
+                    let y0 = i32(floor(hf.y))
+                    let fx = clamp(hf.x - f32(x0), 0.0, 1.0)
+                    let fy = clamp(hf.y - f32(y0), 0.0, 1.0)
+                    for sy in 0..2 {
+                        let wy = if sy == 0 { 1.0 - fy } else { fy }
+                        let hy = u32(clamp(y0 + sy, 0, i32(hh) - 1))
+                        for sx in 0..2 {
+                            let wx = if sx == 0 { 1.0 - fx } else { fx }
+                            let hx = u32(clamp(x0 + sx, 0, i32(hw) - 1))
+                            let bwt = wx * wy * CAUSTIC_FIXED
+                            let qr = u32(clamp(irrad_rgb.x * bwt, 0.0, 2000000.0) + 0.5)
+                            let qg = u32(clamp(irrad_rgb.y * bwt, 0.0, 2000000.0) + 0.5)
+                            let qb = u32(clamp(irrad_rgb.z * bwt, 0.0, 2000000.0) + 0.5)
+                            let base_idx = (hy * hw + hx) * 3
+                            if qr > 0 { let _ = accum.add(base_idx, qr) }
+                            if qg > 0 { let _ = accum.add(base_idx + 1, qg) }
+                            if qb > 0 { let _ = accum.add(base_idx + 2, qb) }
+                            if qr + qg + qb > 0 {
+                                accum.store(i: tile_off + (hy >> 3) * tw + (hx >> 3), value: 1)
                             }
                         }
                     }
