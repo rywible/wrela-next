@@ -1,0 +1,430 @@
+// Hero `SCENE 22` Duel Arena Unscripted Parry Showcase (`game/world/duel_court.wrela`):
+// Sunlit ruined marble & drifted quartz-sand courtyard where two casters trade a live CCG rally:
+//   - 3D Laplacian Dielectric Breakdown lightning branching through an airborne sand veil
+//   - Field-slaved sparse GPU MLS-MPM continuum swarm (`CONTINUUM = true`: avalanching sand +
+//     glowing 2,400 K molten silica droplets colliding with exact Tape SDF flagstones)
+//   - Hanging 2,001 K vitrified fulgurite glass crown throwing 4-band Sellmeier Weingarten caustics
+//   - Medium-born 3D Chladni quartz & plasma glyphs (`kit::shapes::glyphs::ChladniPlate`)
+//   - Translucent Airy wave-equation perimeter dome (`ThinFilmDome`) rippling on spell impact
+//   - Multi-scattered heterogeneous sand/steam plume (`DuelPlume`) lit by Volumetric ReSTIR.
+
+use engine::matter::discharge::{DielectricGraph, dielectric_breakdown, dielectric_sdf, joule_temp_at}
+use engine::matter::medium::{Medium, MediumSample, medium_thermal_emits}
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::swarm::{GrainSeed, Swarm}
+use engine::matter::thermal::glow
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use kit::materials::{MARBLE, SAND, SILICA_GLASS}
+use kit::shapes::glyphs::{ChladniPlate, ThinFilmDome, chladni_plate, thin_film_dome}
+use kit::substances::pbr::{glass, glazed, sand, stone}
+use std::cmp::Eq
+use std::field::{
+    Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, cylinder_distance,
+    hash_u32, material_into, smin,
+}
+use std::hash::StateHash
+
+fn court_rand01(x: u32) -> f32 {
+    f32(hash_u32(x) & 16777215) / 16777216.0
+}
+
+// =================================================================================================
+// 1. Sunlit Ruined Marble & Drifted Sand Courtyard (still, baked once in Store)
+// =================================================================================================
+
+pub struct DuelCourt: Copy + GpuData + Eq + StateHash {
+    pub harvest_depth: f32,
+}
+
+pub fn duel_court(harvest_depth: f32 = 0.0) -> DuelCourt {
+    DuelCourt { harvest_depth: clamp(harvest_depth, 0.0, 1.0) }
+}
+
+impl Surface for DuelCourt {
+    @budget(work: 192)
+    fn distance(self, p: vec3) -> f32 {
+        // Stepped sunlit travertine marble courtyard disc (`r = 6.5 m`, `y = 0`).
+        let d_top = cylinder_distance(p, vec2(0.0, 0.0), y_lo: -0.35, y_hi: 0.0, r: 6.4)
+        let d_step = cylinder_distance(p, vec2(0.0, 0.0), y_lo: -0.85, y_hi: -0.28, r: 7.4)
+        var d = min(d_top, d_step)
+
+        // Perimeter ruined travertine colonnade (5 fluted columns framing the back & sides,
+        // leaving the front camera arc open — 100% continuous with zero polar sector seams).
+        for ci in 0..5 {
+            let c_ang = -2.85 + f32(ci) * 0.675
+            let cx = cos(c_ang) * 5.65
+            let cz = sin(c_ang) * 5.65
+            let h_top = 3.1 + 0.55 * sin(f32(ci) * 1.9 + 0.3)
+            let rel = p - vec3(cx, 0.0, cz)
+            let rr = length(rel.xz)
+            let d_col = max(rr - 0.36, max(rel.y - h_top, -0.35 - rel.y))
+            let d_plinth = box_distance(rel, centre: vec3(0.0, 0.16, 0.0), half: vec3(0.52, 0.20, 0.52)) - 0.02
+            d = min(d, min(d_col, d_plinth))
+        }
+
+        // Drifted quartz sand banks along the right flank of the court (visible arena fuel!).
+        // When `harvest_depth > 0`, a smooth crater/slump carves visibly out of the bank.
+        let bank_c = vec3(1.65, -0.18, -1.25)
+        let q_b = (p - bank_c) * vec3(0.52, 1.85, 0.62)
+        var d_bank = (length(q_b) - 1.05) * 0.54
+        if self.harvest_depth > 0.01 {
+            let d_carve = length(p - vec3(1.45, 0.22, -1.10)) - (0.45 + 0.45 * self.harvest_depth)
+            d_bank = max(d_bank, -d_carve)
+        }
+        smin(d, d_bank, 0.12)
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(vec3(0.0, 1.4, 0.0), 8.2, 0.45)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.15
+    }
+}
+
+impl Physical for DuelCourt {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, MARBLE)
+        material_into(mut out, SAND)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        if p.x > 0.4 && p.y > 0.02 && p.y < 0.75 && p.z < 0.4 { SAND.density } else { MARBLE.density }
+    }
+}
+
+impl Field<Substance> for DuelCourt {
+    fn channels(self, p: vec3) -> Substance {
+        // Quartz sand drift banks have crystalline microfacet glint (`SAND` material).
+        let bank_d = length((p - vec3(1.65, -0.18, -1.25)) * vec3(0.52, 1.85, 0.62)) - 1.08
+        if bank_d < 0.06 && p.y > -0.02 {
+            let ripple = 0.008 * sin(p.x * 16.0 + p.z * 7.0)
+            let s = sand(vec3(0.84, 0.72, 0.50))
+            return Substance { micro: 0.48, bump: ripple, ..s }
+        }
+        // Sunlit warm travertine marble flagstones with recessed brass/gold duel circle inlays.
+        let r = length(p.xz)
+        let ring_in = abs(r - 2.35)
+        let ring_out = abs(r - 4.45)
+        let inlay = if abs(p.y) < 0.06 {
+            max(1.0 - smoothstep(0.035, 0.085, ring_in), 1.0 - smoothstep(0.04, 0.095, ring_out))
+        } else {
+            0.0
+        }
+        if inlay > 0.15 {
+            return Substance {
+                albedo: vec3(0.86, 0.68, 0.28),
+                roughness: 0.24,
+                metallic: 0.92,
+                ior: 1.5,
+                ..lambert(vec3(0.86, 0.68, 0.28))
+            }
+        }
+        if p.y > 0.05 {
+            // Warm sunlit travertine columns.
+            return stone(vec3(0.76, 0.70, 0.60), roughness: 0.62)
+        }
+        // Polished warm marble court floor with subtle veining, joint grooves, and clearcoat sheen for caustics!
+        let tile = min(abs(fract(p.x * 0.75) - 0.5), abs(fract(p.z * 0.75) - 0.5))
+        let seam = 1.0 - smoothstep(0.0, 0.025, tile)
+        let vein = 0.5 + 0.5 * sin(p.x * 3.1 + p.z * 2.3 + 0.8 * sin(p.x * 1.4 - p.z * 1.9))
+        let base_col = mix(vec3(0.79, 0.75, 0.69), vec3(0.62, 0.57, 0.51), smoothstep(0.72, 0.96, vein))
+        glazed(base_col * (1.0 - 0.28 * seam), mix(0.32, 0.72, seam), 0.25 * (1.0 - seam), micro: 0.12)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        DUEL_COURT_FACTS
+    }
+}
+
+const DUEL_COURT_FACTS: FieldFacts = prove_field_facts(DuelCourt { harvest_depth: 0.45 })
+
+// =================================================================================================
+// 2. Live 3D Dielectric Breakdown + Hanging 2,001 K Vitrified Fulgurite Glass Crown (moving)
+// =================================================================================================
+
+pub struct DuelGlassCrown: Copy + GpuData + Eq + StateHash {
+    pub graph: DielectricGraph,
+    pub bolt_alpha: f32,
+    pub glass_alpha: f32,
+    pub cool_s: f32,
+    pub peak_k: f32,
+}
+
+pub fn duel_glass_crown(
+    origin: vec3,
+    goal: vec3,
+    cloud_c: vec3,
+    cloud_r: f32,
+    spread: f32,
+    peak_k: f32,
+    bolt_alpha: f32,
+    glass_alpha: f32,
+    cool_s: f32,
+    seed: u32,
+) -> DuelGlassCrown {
+    let g = dielectric_breakdown(
+        origin,
+        goal,
+        vec3(-1.4, 1.3, 0.55),
+        0.55,
+        cloud_c,
+        cloud_r,
+        spread,
+        peak_k,
+        seed,
+    )
+    DuelGlassCrown {
+        graph: g,
+        bolt_alpha: clamp(bolt_alpha, 0.0, 1.0),
+        glass_alpha: clamp(glass_alpha, 0.0, 1.0),
+        cool_s: max(cool_s, 0.0),
+        peak_k,
+    }
+}
+
+impl Surface for DuelGlassCrown {
+    @budget(work: 1024)
+    fn distance(self, p: vec3) -> f32 {
+        if self.bolt_alpha <= 0.01 && self.glass_alpha <= 0.01 {
+            return 100.0
+        }
+        let inflate = 0.004 + 0.018 * self.glass_alpha
+        dielectric_sdf(self.graph, p, inflate)
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(self.graph.bound_center, self.graph.bound_radius + 0.25, 0.4)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.05
+    }
+}
+
+impl Physical for DuelGlassCrown {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, SILICA_GLASS)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        SILICA_GLASS.density
+    }
+}
+
+impl Field<Substance> for DuelGlassCrown {
+    fn channels(self, p: vec3) -> Substance {
+        if self.glass_alpha > 0.25 {
+            // Vitrified glowing 2,001 K fulgurite silica glass branch with refractive Sellmeier
+            // dispersion, Biot thermal core glow, and Airy cooling iridescence!
+            let tk = min(joule_temp_at(self.graph, p, 340.0, self.cool_s), 1820.0)
+            let g = glass(vec3(0.92, 0.96, 0.99), roughness: 0.05, ior: 1.52)
+            return Substance {
+                kelvin: tk,
+                core_kelvin: min(tk + 260.0 * exp(-0.35 * self.cool_s), 2050.0),
+                emissivity: 0.72,
+                film_nm: 380.0 * clamp(1.0 - self.cool_s * 0.18, 0.0, 1.0),
+                ..g
+            }
+        }
+        // Active 30,000 K dielectric breakdown plasma bolt.
+        let rad = glow(max(self.peak_k, 24000.0)) * (0.42 * self.bolt_alpha)
+        Substance {
+            albedo: vec3(0.92, 0.96, 1.0),
+            roughness: 0.08,
+            ior: 1.04,
+            emits: rad,
+            ..lambert(vec3(0.92, 0.96, 1.0))
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        DUEL_GLASS_CROWN_FACTS
+    }
+}
+
+const DUEL_GLASS_CROWN_FACTS: FieldFacts = prove_field_facts(
+    duel_glass_crown(
+        vec3(-2.7, 1.38, -0.13),
+        vec3(2.7, 1.38, -0.13),
+        vec3(0.25, 1.42, -0.18),
+        1.35,
+        1.45,
+        30000.0,
+        1.0,
+        0.75,
+        0.4,
+        0x5EEDBEEF,
+    ),
+)
+
+// =================================================================================================
+// 3. Field-Slaved Sparse GPU MLS-MPM Sand & Molten Silica Continuum Swarm (`CONTINUUM = true`)
+// =================================================================================================
+
+pub struct DuelSandCloud: Copy + GpuData {
+    pub epoch_id: u32,
+    pub cloud_center: vec3,
+    pub hot_share: f32,
+    pub wind_vec: vec3,
+}
+
+pub fn duel_sand_cloud(epoch_id: u32, cloud_center: vec3, hot_share: f32, wind_vec: vec3) -> DuelSandCloud {
+    DuelSandCloud { epoch_id, cloud_center, hot_share: clamp(hot_share, 0.0, 1.0), wind_vec }
+}
+
+impl Swarm for DuelSandCloud {
+    const ACTIVE: bool = true
+    const CONTINUUM: bool = true
+
+    fn count(self) -> u32 {
+        4096
+    }
+
+    fn epoch(self) -> u32 {
+        self.epoch_id
+    }
+
+    fn prewarm_steps(self) -> u32 {
+        18
+    }
+
+    fn continuum_origin(self) -> vec3 {
+        vec3(-4.8, -0.2, -4.8)
+    }
+
+    fn continuum_cell(self) -> f32 {
+        0.40
+    }
+
+    fn continuum_stiffness(self) -> f32 {
+        22.0
+    }
+
+    fn continuum_cohesion(self) -> f32 {
+        0.48
+    }
+
+    fn initial_temp_k(self, i: u32) -> f32 {
+        let h = court_rand01(i.wrapping_mul(193) + 7)
+        if h < self.hot_share {
+            1850.0 + 650.0 * court_rand01(i.wrapping_mul(97) + 13)
+        } else {
+            293.0
+        }
+    }
+
+    fn seed_at(self, i: u32) -> GrainSeed {
+        let u = court_rand01(i.wrapping_mul(31) + 1)
+        let v = court_rand01(i.wrapping_mul(67) + 3)
+        let w = court_rand01(i.wrapping_mul(113) + 5)
+        // Sweeping curved sand ribbon rising organically out of the carved quartz bank
+        // `(1.45, 0.22, -1.10)` up into an intercepting crescent veil around `cloud_center`.
+        let bank_p = vec3(1.45, 0.25, -1.10)
+        let arc_t = u
+        let spine = mix(bank_p, self.cloud_center + vec3(-0.75, 0.35, 0.15), arc_t) +
+            vec3(0.0, 0.72 * sin(arc_t * 3.14159265), 0.38 * sin(arc_t * 3.14159265))
+        let ang = v * 6.2831853
+        let spread_r = (0.18 + 0.78 * sin(arc_t * 3.14159265)) * sqrt(w)
+        let pos = spine + vec3(cos(ang) * spread_r * 0.65, sin(ang) * spread_r * 0.52, (w - 0.5) * 0.45)
+        let vel = vec3(-1.45, 1.85 - 1.1 * arc_t, 0.55 * (1.0 - arc_t)) + self.wind_vec * 0.25
+        GrainSeed {
+            pos,
+            radius: 0.010 + 0.013 * court_rand01(i.wrapping_mul(149) + 11),
+            vel,
+            life: 2.4 + 1.6 * u,
+        }
+    }
+
+    fn seed_delay(self, i: u32) -> f32 {
+        0.35 * court_rand01(i.wrapping_mul(53) + 9)
+    }
+
+    fn force_at(self, pos: vec3, _vel: vec3, _age: f32, h: f32) -> vec3 {
+        let to_c = self.cloud_center - pos
+        let swirl = vec3(-to_c.z, 0.35, to_c.x) * (1.8 + 0.8 * h)
+        vec3(0.0, -7.8, 0.0) + self.wind_vec + swirl
+    }
+
+    fn substance_at(self, pos: vec3, _vel: vec3, _age: f32, h: f32) -> Substance {
+        if h < self.hot_share {
+            return Substance {
+                albedo: vec3(0.95, 0.74, 0.38),
+                roughness: 0.14,
+                ior: 1.52,
+                ..lambert(vec3(0.95, 0.74, 0.38))
+            }
+        }
+        let s = sand(vec3(0.86, 0.73, 0.50))
+        Substance { micro: 0.45, ..s }
+    }
+}
+
+// =================================================================================================
+// 4. Multi-Scattering Airborne Sand & Thermal Plasma Plume (Volumetric ReSTIR)
+// =================================================================================================
+
+pub struct DuelPlume: Copy + GpuData {
+    pub center: vec3,
+    pub radius: f32,
+    pub density: f32,
+    pub temp_k: f32,
+}
+
+pub fn duel_plume(center: vec3, radius: f32, density: f32, temp_k: f32) -> DuelPlume {
+    DuelPlume { center, radius: max(radius, 0.4), density: max(density, 0.0), temp_k }
+}
+
+impl Medium for DuelPlume {
+    const ACTIVE: bool = true
+
+    fn sample_at(self, p: vec3) -> MediumSample {
+        let q = (p - self.center) / self.radius
+        let d2 = dot(q, q)
+        if d2 >= 3.2 {
+            return MediumSample { albedo: vec3(0.0), density: 0.0, emits: vec3(0.0), g: 0.0 }
+        }
+        let turb = 0.72 + 0.28 * sin(p.x * 4.5 + p.y * 3.2) * cos(p.z * 4.1 - p.y * 2.7)
+        let d = self.density * exp(-1.85 * d2) * turb
+        let core_w = exp(-4.0 * d2)
+        let em = medium_thermal_emits(min(self.temp_k * core_w, 1650.0), clamp(0.55 * (1.0 - core_w), 0.0, 0.90)) * 0.004
+        MediumSample {
+            albedo: vec3(0.86, 0.75, 0.56),
+            density: d,
+            emits: em,
+            g: 0.52,
+        }
+    }
+
+    fn bound(self) -> vec4 {
+        vec4(self.center, self.radius * 1.9)
+    }
+}
+
+/// Convenience constructors re-exported for `SCENE 22` in `game/scenes/main.wrela`.
+pub fn duel_glyph(center: vec3, normal: vec3, family: u32, m: u32, n: u32, affixes: u32, focus: f32, temp_k: f32, phase: f32) -> ChladniPlate {
+    chladni_plate(center, normal, 0.42, family, m, n, affixes, focus, temp_k, phase)
+}
+
+pub fn duel_ward_dome(impact_dir: vec3, impact_age: f32, impact_amp: f32) -> ThinFilmDome {
+    thin_film_dome(vec3(0.0, 0.0, 0.0), 6.5, impact_dir, impact_age, impact_amp)
+}
+
+@test
+fn duel_court_and_fulgurite_crown_are_field_sound() {
+    verify_field_soundness(duel_court(0.45), label: "duel_court")
+    let crown = duel_glass_crown(
+        vec3(-2.7, 1.38, -0.13),
+        vec3(2.7, 1.38, -0.13),
+        vec3(0.25, 1.42, -0.18),
+        1.35,
+        1.45,
+        30000.0,
+        1.0,
+        0.75,
+        0.4,
+        0x5EEDBEEF,
+    )
+    verify_field_soundness(crown, label: "duel_glass_crown")
+}

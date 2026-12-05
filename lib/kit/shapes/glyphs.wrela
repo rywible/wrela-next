@@ -1,0 +1,337 @@
+// Medium-born 3D physical glyphs (`ChladniPlate`) and Airy thin-film spherical wave-equation
+// domes (`ThinFilmDome`) plus modal-audio rally pitch escalation (`rally_audio_pitch_hz`).
+//
+// Pure fields in `lib/kit`: zero GPU code, zero meshes, zero textures. Every visual detail emerges
+// from physical eigenmodes (Chladni standing waves, Planck blackbody filaments, Airy thin-film
+// interference) with exact Lipschitz bounds.
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::thermal::glow
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use std::cmp::Eq
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface}
+use std::hash::StateHash
+use std::math::PI
+
+/// Medium-born 3D physical glyph field (`family`: 0 = plasma filament, 1 = Chladni quartz standing
+/// wave, 2 = Airy thin-film refractive lens). `focus` in `[0.18, 1.0]` controls optical nodal line
+/// sharpness (novice diffuse haze -> master razor-sharp geometry); `affix_marks` adds consistent
+/// structural rings/bars (`bit 0` = invert mirror arc, `bit 1` = sustain coil, `bit 3` = split bar).
+pub struct ChladniPlate: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub normal: vec3,
+    pub radius: f32,
+    pub family: u32,
+    pub mode_m: u32,
+    pub mode_n: u32,
+    pub affix_marks: u32,
+    pub focus: f32,
+    pub temp_k: f32,
+    pub phase: f32,
+}
+
+pub fn chladni_plate(
+    center: vec3,
+    normal: vec3,
+    radius: f32,
+    family: u32,
+    mode_m: u32,
+    mode_n: u32,
+    affix_marks: u32,
+    focus: f32,
+    temp_k: f32,
+    phase: f32,
+) -> ChladniPlate {
+    let nl = length(normal)
+    let n = if nl > 1.0e-5 { normal / nl } else { vec3(0.0, 0.0, 1.0) }
+    ChladniPlate {
+        center,
+        normal: n,
+        radius: max(radius, 0.08),
+        family,
+        mode_m: clamp(mode_m, 1, 6),
+        mode_n: clamp(mode_n, 1, 6),
+        affix_marks: affix_marks & 31,
+        focus: clamp(focus, 0.18, 1.0),
+        temp_k: clamp(temp_k, 293.0, 32000.0),
+        phase,
+    }
+}
+
+/// Evaluates the 2D Chladni standing-wave eigenmode `cos(m*pi*x)*cos(n*pi*y) - cos(n*pi*x)*cos(m*pi*y)`.
+pub fn chladni_eigen(u: f32, v: f32, m: u32, n: u32, phase: f32) -> f32 {
+    let fm = f32(m) * PI
+    let fn_v = f32(n) * PI
+    let a = cos(fm * u + phase) * cos(fn_v * v)
+    let b = cos(fn_v * u) * cos(fm * v + phase)
+    a - b
+}
+
+impl ChladniPlate {
+    fn local_uvz(self, p: vec3) -> vec3 {
+        let rel = p - self.center
+        let ref_v = if abs(self.normal.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+        let ax_u = normalize(cross(ref_v, self.normal))
+        let ax_v = cross(self.normal, ax_u)
+        vec3(dot(rel, ax_u), dot(rel, ax_v), dot(rel, self.normal))
+    }
+}
+
+impl Surface for ChladniPlate {
+    @budget(work: 160)
+    fn distance(self, p: vec3) -> f32 {
+        let q = self.local_uvz(p)
+        let r_xy = length(q.xy)
+        let ring_r = self.radius * 0.88
+        let tube_r = mix(0.016, 0.008, self.focus)
+        // Outer structural ring torus.
+        let d_ring = length(vec2(r_xy - ring_r, q.z)) - tube_r
+        // Inner Chladni nodal filigree projected onto a thin disc slab.
+        let un = q.x / self.radius
+        let vn = q.y / self.radius
+        let eig = abs(chladni_eigen(un, vn, self.mode_m, self.mode_n, self.phase))
+        let scale_g = 1.0 / (PI * f32(self.mode_m + self.mode_n) + 1.0)
+        let d_nodal_2d = max(eig * self.radius * scale_g - tube_r * 0.72, r_xy - ring_r)
+        let d_nodal = max(d_nodal_2d, abs(q.z) - tube_r * 0.85)
+        var d = min(d_ring, d_nodal)
+        // Consistent structural affix marks:
+        // `-en` (bit 1): trailing sustain halo ring outside `ring_r`.
+        if (self.affix_marks & 2) != 0 {
+            let d_coil = length(vec2(r_xy - self.radius * 1.06, q.z - 0.025)) - tube_r * 0.75
+            d = min(d, d_coil)
+        }
+        // `-al` (bit 3): vertical fracture split bar across the center.
+        if (self.affix_marks & 8) != 0 {
+            let d_bar = max(max(abs(q.x) - tube_r, abs(q.y) - self.radius * 0.95), abs(q.z) - tube_r)
+            d = min(d, d_bar)
+        }
+        d
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(self.center, self.radius * 1.25 + 0.08, 0.4)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.25
+    }
+}
+
+impl Physical for ChladniPlate {
+    fn materials(self, _out: mut std::collections::Vec<Material>) {}
+
+    fn density_near(self, _p: vec3) -> f32 {
+        0.0
+    }
+}
+
+impl Field<Substance> for ChladniPlate {
+    fn channels(self, p: vec3) -> Substance {
+        let q = self.local_uvz(p)
+        let r_xy = length(q.xy)
+        let sharpness = 0.55 + 0.45 * self.focus
+        if self.family == 0 {
+            // Energy glyph: crisp incandescent plasma filament (`temp_k` Planck blackbody).
+            let rad = glow(max(self.temp_k, 2600.0)) * (0.045 * sharpness)
+            return Substance {
+                albedo: vec3(0.95, 0.97, 1.0),
+                roughness: 0.15,
+                ior: 1.05,
+                emits: rad,
+                ..lambert(vec3(0.95, 0.97, 1.0))
+            }
+        }
+        if self.family == 1 {
+            // Matter glyph: standing-wave quartz dust with crisp crystalline glint + warm glow.
+            let pulse = 0.75 + 0.25 * sin(r_xy * 18.0 - self.phase * 2.0)
+            return Substance {
+                albedo: vec3(0.92, 0.80, 0.54),
+                roughness: mix(0.65, 0.18, self.focus),
+                ior: 1.54,
+                micro: 0.55 * self.focus,
+                emits: vec3(2.4, 1.5, 0.45) * (pulse * sharpness),
+                ..lambert(vec3(0.92, 0.80, 0.54))
+            }
+        }
+        // Form / Relation glyph: Airy thin-film refractive lens.
+        Substance {
+            albedo: vec3(0.96, 0.98, 1.0),
+            roughness: 0.06,
+            ior: 1.46,
+            transmission: 0.92,
+            film_nm: 340.0 + 180.0 * clamp(r_xy / self.radius, 0.0, 1.0),
+            emits: vec3(0.55, 0.85, 1.35) * (0.45 * sharpness),
+            ..lambert(vec3(0.96, 0.98, 1.0))
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        CHLADNI_PLATE_FACTS
+    }
+}
+
+const CHLADNI_PLATE_FACTS: FieldFacts = prove_field_facts(
+    ChladniPlate {
+        center: vec3(0.0, 1.4, 0.0),
+        normal: vec3(0.0, 0.0, 1.0),
+        radius: 0.42,
+        family: 2,
+        mode_m: 2,
+        mode_n: 3,
+        affix_marks: 10,
+        focus: 0.85,
+        temp_k: 2600.0,
+        phase: 0.5,
+    },
+)
+
+/// Airy Thin-Film Spherical Wave-Equation Dome (`ThinFilmDome`): hemispherical translucent barrier
+/// whose surface carries a live 2D spherical wave ripple radiating from `impact_dir`, modulating
+/// `film_nm` for iridescent Airy thin-film impact waves while staying nearly transparent when calm.
+pub struct ThinFilmDome: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub radius: f32,
+    pub impact_dir: vec3,
+    pub impact_age: f32,
+    pub impact_amp: f32,
+}
+
+pub fn thin_film_dome(
+    center: vec3,
+    radius: f32,
+    impact_dir: vec3,
+    impact_age: f32,
+    impact_amp: f32,
+) -> ThinFilmDome {
+    let il = length(impact_dir)
+    let idir = if il > 1.0e-5 { impact_dir / il } else { vec3(0.0, 0.6, -0.8) }
+    ThinFilmDome {
+        center,
+        radius: max(radius, 1.5),
+        impact_dir: idir,
+        impact_age: max(impact_age, 0.0),
+        impact_amp: clamp(impact_amp, 0.0, 1.0),
+    }
+}
+
+/// Evaluates the damped 2D spherical wave packet `u(theta, t)` traveling across the dome shell
+/// at angular distance `theta` (rad) from `impact_dir`.
+pub fn dome_wave_ripple(theta: f32, age: f32, amp: f32) -> f32 {
+    if amp <= 1.0e-4 || age < 0.0 {
+        return 0.0
+    }
+    let wave_speed: f32 = 2.6
+    let front = wave_speed * age
+    let dist_from_front = abs(theta - front)
+    let env = exp(-2.4 * dist_from_front) * exp(-0.85 * age)
+    let osc = cos(16.0 * theta - 24.0 * age)
+    amp * env * (0.55 + 0.45 * osc)
+}
+
+/// Acoustic damping factor for listeners outside vs inside a resonant protective dome.
+pub fn dome_muffle_gain(inside: bool, dome_stress: f32) -> f32 {
+    if inside {
+        1.0
+    } else {
+        clamp(0.32 - 0.12 * clamp(dome_stress, 0.0, 1.0), 0.14, 0.35)
+    }
+}
+
+/// Modal audio pitch escalation (Hz) coupling rally depth and Biot thermal/mechanical stress.
+pub fn rally_audio_pitch_hz(base_hz: f32, rally_depth: u32, stress: f32) -> f32 {
+    let semitone_step = f32(min(rally_depth, 10)) * 1.5 + clamp(stress, 0.0, 1.0) * 2.0
+    base_hz * exp2(semitone_step * (1.0 / 12.0))
+}
+
+impl Surface for ThinFilmDome {
+    @budget(work: 96)
+    fn distance(self, p: vec3) -> f32 {
+        let rel = p - self.center
+        let r = length(rel)
+        let d_shell = abs(r - self.radius) - 0.035
+        // Framed curved perimeter ribbon (`y in [0.08, 3.35]`, back hemisphere `z < 1.2`)
+        // so Airy impact ripples shimmer across the back ward wall without covering all sky pixels.
+        let d_y = max(self.center.y + 0.08 - p.y, p.y - (self.center.y + 3.35))
+        let d_z = p.z - (self.center.z + 1.2)
+        max(d_shell, max(d_y, d_z))
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(self.center, self.radius + 0.12, 0.25)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl Physical for ThinFilmDome {
+    fn materials(self, _out: mut std::collections::Vec<Material>) {}
+
+    fn density_near(self, _p: vec3) -> f32 {
+        0.0
+    }
+}
+
+impl Field<Substance> for ThinFilmDome {
+    fn channels(self, p: vec3) -> Substance {
+        let rel = p - self.center
+        let rl = max(length(rel), 1.0e-5)
+        let dir = rel / rl
+        let cos_th = clamp(dot(dir, self.impact_dir), -1.0, 1.0)
+        let theta = acos(cos_th)
+        let rip = dome_wave_ripple(theta, self.impact_age, self.impact_amp)
+        let rim = clamp(1.0 - abs(dir.y), 0.0, 1.0)
+        let film = 240.0 + 360.0 * clamp(rip + 0.12 * rim, 0.0, 1.0)
+        let emit_rip = vec3(0.45, 0.85, 1.55) * (rip * 2.4)
+        Substance {
+            albedo: vec3(0.95, 0.98, 1.0),
+            roughness: 0.05,
+            ior: 1.02 + 0.06 * rip,
+            transmission: 0.96,
+            film_nm: film,
+            emits: emit_rip,
+            ..lambert(vec3(0.95, 0.98, 1.0))
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        THIN_FILM_DOME_FACTS
+    }
+}
+
+const THIN_FILM_DOME_FACTS: FieldFacts = prove_field_facts(
+    ThinFilmDome {
+        center: vec3(0.0),
+        radius: 6.25,
+        impact_dir: vec3(0.0, 0.5, -0.866),
+        impact_age: 0.35,
+        impact_amp: 0.85,
+    },
+)
+
+@test
+fn physical_glyphs_airy_dome_wave_and_modal_pitch_behave_physically() {
+    let g_nov = chladni_plate(vec3(0.0, 1.5, 0.0), vec3(0.0, 0.0, 1.0), 0.45, 1, 2, 3, 2, 0.15, 293.0, 0.2)
+    let g_mst = chladni_plate(vec3(0.0, 1.5, 0.0), vec3(0.0, 0.0, 1.0), 0.45, 1, 2, 3, 2, 1.0, 293.0, 0.2)
+    // Master focus sharpens Chladni quartz roughness & emission clarity compared to novice.
+    let s_nov = g_nov.channels(vec3(0.40, 1.5, 0.0))
+    let s_mst = g_mst.channels(vec3(0.40, 1.5, 0.0))
+    assert(s_mst.roughness < s_nov.roughness && s_mst.emits.x > s_nov.emits.x)
+
+    // Spherical wave ripple peaks at the traveling wave front `theta == 2.6 * age` and decays with time.
+    let front_03 = dome_wave_ripple(0.78, 0.30, 1.0)
+    let far_03 = dome_wave_ripple(2.8, 0.30, 1.0)
+    let late = dome_wave_ripple(2.6, 3.0, 1.0)
+    assert(front_03 > far_03 * 3.0 && front_03 > late * 2.0, f"wave front localization failed: {front_03} vs {far_03} / {late}")
+
+    // Spectator outside dome gets acoustic muffling; rally pitch rises monotonically with rally_depth.
+    assert(dome_muffle_gain(false, 0.5) < 0.35 && dome_muffle_gain(true, 0.5) == 1.0)
+    let f0 = rally_audio_pitch_hz(240.0, 0, 0.0)
+    let f3 = rally_audio_pitch_hz(240.0, 3, 0.6)
+    assert(f3 > f0 * 1.25, f"rally pitch should escalate: {f0} -> {f3}")
+
+    // Contract verification: both ChladniPlate and ThinFilmDome satisfy Field<Substance> soundness.
+    verify_field_soundness(g_mst, label: "chladni_plate")
+    verify_field_soundness(thin_film_dome(vec3(0.0), 4.0, vec3(0.0, 0.5, -0.866), 0.3, 0.8), label: "thin_film_dome")
+}
