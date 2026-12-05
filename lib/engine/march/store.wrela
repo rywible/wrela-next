@@ -84,7 +84,7 @@ use march::store::fit_tape::fit_lod_tape_cs
 use march::store::grids::{
     SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, footprint, put_run, spatial_grid_cs,
 }
-use march::store::shadows::{SUN_FRESH, sun_through}
+use march::store::shadows::{SUN_FRESH, sun_through_wf_cs}
 use march::store::splice::{DYN_CTRL_VECS, DYN_HEAP_VECS, TRACE_CELLS, splice_tape_cs}
 use march::survey::{
     EMPTY, NODE_TEXELS, PLANE, PLANE_MOST, SAMPLES, SPLIT, SUB, Survey, Ways, analytic_node,
@@ -3582,14 +3582,25 @@ impl Store {
         let moved_hi = max(cur_hi, self.prev_moved_hi)
         self.prev_moved_lo = cur_lo
         self.prev_moved_hi = cur_hi
-        let pass = begin_pass(mut states, keep: false)
-        draw(
-            pass,
-            cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, sun_buf: self.store_sun.items(), sl: self.s_lay, world: self.store_world.items(), wl: self.w_lay, il: self.i_lay, ql: self.q_lay, place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, same_view: if same_pixel { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, moved_lo: moved_lo, moved_hi: moved_hi, last_frame: self.last_frame, stride: stride, ox: ox, oy: oy, last_stride: self.last_sun_stride, last_ox: self.last_sun_ox, last_oy: self.last_sun_oy, idx: mut self.store_index, queues: mut self.store_queues, atlas: self.atlas, smp: self.smp),
-            vertices: 3,
-        )
-        pass.end()
+        let sw = states.width()
+        let sh = states.height()
+        let tw = (sw + 7) / 8
+        let reuse_u: u32 = if reuse { 1 } else { 0 }
+        let same_u: u32 = if same_pixel { 1 } else { 0 }
+        let moved_u: u32 = if self.moved_at > self.last_frame { 1 } else { 0 }
+        let kw = kernel_work(sun_through_wf_cs.bind(out_w: sw, out_h: sh, y_off: 0, v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, sun_buf: self.store_sun.items(), sl: self.s_lay, world: self.store_world.items(), wl: self.w_lay, il: self.i_lay, ql: self.q_lay, place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: reuse_u, same_view: same_u, fresh: fresh, moved: moved_u, moved_lo: moved_lo, moved_hi: moved_hi, last_frame: self.last_frame, stride: stride, ox: ox, oy: oy, last_stride: self.last_sun_stride, last_ox: self.last_sun_ox, last_oy: self.last_sun_oy, idx: mut self.store_index, queues: mut self.store_queues, atlas: self.atlas, smp: self.smp, states_out: mut states))
+        let max_inv = max(u32(f32(limits().step_work) * 1000.0 * 0.40 / (f32(kw) + 250.0)), tw * 64)
+        let band_h = max(max_inv / max(tw * 64, 1), 1) * 8
+        var sy0: u32 = 0
+        while sy0 < sh {
+            let bh = min(band_h, sh - sy0)
+            let th = (bh + 7) / 8
+            dispatch(
+                sun_through_wf_cs.bind(out_w: sw, out_h: sh, y_off: sy0, v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, sun_buf: self.store_sun.items(), sl: self.s_lay, world: self.store_world.items(), wl: self.w_lay, il: self.i_lay, ql: self.q_lay, place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: reuse_u, same_view: same_u, fresh: fresh, moved: moved_u, moved_lo: moved_lo, moved_hi: moved_hi, last_frame: self.last_frame, stride: stride, ox: ox, oy: oy, last_stride: self.last_sun_stride, last_ox: self.last_sun_ox, last_oy: self.last_sun_oy, idx: mut self.store_index, queues: mut self.store_queues, atlas: self.atlas, smp: self.smp, states_out: mut states),
+                groups: (tw, th, 1),
+            )
+            sy0 += bh
+        }
     }
 
     /// The frame's rays toward the sun as the marcher left them (`sun`) and its surfaces (`place`,

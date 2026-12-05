@@ -16,49 +16,86 @@ use picture::eye::View
 use picture::screen::cover
 use std::field::Field
 use std::gpu::{
-    FragCoord, GlobalId, GpuSpan, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Targets2,
-    Texels, Texture, TextureArray, begin_pass, begin_pass2, dispatch, draw, label, texture,
+    FragCoord, GlobalId, GpuSpan, LocalId, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler,
+    Shared, SharedAtomics, Targets2, Texels, Texture, TextureArray, WorkgroupId, barrier,
+    begin_pass, begin_pass2, copy_texture, dispatch, draw, kernel_work, label, limits, texture,
     writable_texture,
 }
 use std::math::{PI, TAU}
 
-/// Fused half-resolution linear depth buffer (`R32Float`, 4 B/px) + quarter-resolution coarse SDF
-/// macro-AO & bent-normal compute pass (`0.25 m`, `0.70 m`, `1.50 m` radii): writes `half_depth`
-/// for every `(id.x, id.y)` and `macro_ao` for every even `(id.x, id.y)` in a single pass.
+/// Fused half-resolution linear depth buffer (`R32Float`, 4 B/px) + wavefront-compacted
+/// quarter-resolution coarse SDF macro-AO & bent-normal compute pass (`0.25 m`, `0.70 m`, `1.50 m`
+/// radii) with temporal checkerboard reuse: writes `half_depth` for every `(id.x, id.y)` and
+/// compacts ONLY active quarter-res AO probes (`<= 8` per 64-thread workgroup) into Warp 0.
 @compute(8, 8)
 fn half_depth_macro_ao_cs<O: Field<Substance>>(
     occ: O,
     v: View,
     place: Texture<Rgba32Float>,
+    macro_prev: Texture<Rgba16Float>,
+    same_cam: u32,
+    frame: u32,
     fw: u32,
     fh: u32,
     hw: u32,
     hh: u32,
     qw: u32,
     qh: u32,
+    sh: mut SharedAtomics<17>,
     half_out: mut Texels<R32Float>,
     macro_out: mut Texels<Rgba16Float>,
     id: GlobalId,
+    lid: LocalId,
+    wid: WorkgroupId,
 ) {
-    if id.x >= hw || id.y >= hh {
+    let tid = lid.y * 8 + lid.x
+    if tid == 0 {
+        sh.store(0, 0)
+    }
+    sh.barrier()
+    if id.x < hw && id.y < hh {
+        let x = min(id.x * 2, fw - 1)
+        let y = min(id.y * 2, fh - 1)
+        let at = place.load(x, y)
+        half_out.store_at(id.x, id.y, at.w)
+        if (id.x & 1) == 0 && (id.y & 1) == 0 {
+            let qx = id.x >> 1
+            let qy = id.y >> 1
+            if qx < qw && qy < qh {
+                if at.w <= 0.0 {
+                    macro_out.store_at(qx, qy, vec4(1.0, 0.0, 0.0, 0.0))
+                } else {
+                    var reused = false
+                    if same_cam != 0 && ((qx + qy + frame) & 1) == 1 {
+                        let prev = macro_prev.load(qx, qy)
+                        if prev.y > 0.0 && abs(prev.y - at.w) < 0.08 * max(at.w, 0.25) {
+                            macro_out.store_at(qx, qy, vec4(prev.x, at.w, prev.z, prev.w))
+                            reused = true
+                        }
+                    }
+                    if !reused {
+                        let slot = sh.add(0, 1)
+                        if slot < 16 {
+                            sh.store(1 + slot, lid.x | (lid.y << 3))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sh.barrier()
+    let n_act = sh.load(0)
+    if n_act == 0 || tid >= n_act {
         return
     }
-    let x = min(id.x * 2, fw - 1)
-    let y = min(id.y * 2, fh - 1)
+    let packed = sh.load(1 + tid)
+    let hx = wid.x * 8 + (packed & 7)
+    let hy = wid.y * 8 + ((packed >> 3) & 7)
+    let qx = hx >> 1
+    let qy = hy >> 1
+    let x = min(hx * 2, fw - 1)
+    let y = min(hy * 2, fh - 1)
     let at = place.load(x, y)
-    half_out.store_at(id.x, id.y, at.w)
-    if (id.x & 1) != 0 || (id.y & 1) != 0 {
-        return
-    }
-    let qx = id.x >> 1
-    let qy = id.y >> 1
-    if qx >= qw || qy >= qh {
-        return
-    }
-    if at.w <= 0.0 {
-        macro_out.store_at(qx, qy, vec4(1.0, 0.0, 0.0, 0.0))
-        return
-    }
     let n = at.xyz
     var bent_n = n
     var macro_vis = 1.0
@@ -221,39 +258,23 @@ fn refl_knee(c: vec3) -> vec3 {
 }
 
 /// Shared SSR + coarse SDF/radiance-cache off-screen reflection trace after unpacking surface `s` and `tilt`.
-fn reflect_trace_core<O: Field<Substance>>(
-    pixel: FragCoord,
-    occ: O,
+/// Stage 1 of Wavefront glossy reflections: screen-space exponential ray march + 3-step midpoint
+/// refinement against L2-resident `half_depth`.
+fn reflect_ssr_march(
+    px_f: vec2,
     v: View,
     hdr: Texture<Rgba16Float>,
-    place: Texture<Rgba32Float>,
     half_depth: Texture<R32Float>,
-    star: Sun,
-    lights: [Light],
-    lights_n: u32,
-    sky_maps: Texture<Rgba16Float>,
-    rc: RadianceField,
     smp: Sampler,
     hw: u32,
     hh: u32,
     p: vec3,
     n: vec3,
-    to: vec3,
+    refl: vec3,
     at_w: f32,
-    s: Substance,
-    tilt: vec2,
+    eff_rough: f32,
 ) -> vec4 {
-    let eff_rough = if s.coat > 0.05 { min(s.roughness, 0.12) } else { s.roughness }
-    let has_spec = (s.spec_weight() > 1.0e-4 && eff_rough < 0.42) || s.coat > 0.08
-    if !has_spec || s.transmission > 0.5 {
-        return vec4(0.0)
-    }
-    let ns_raw = apply_tilt(n, tilt, to)
-    let ns = normalize(mix(n, ns_raw, 0.45))
-    let refl = ns * (2.0 * dot(ns, to)) - to
-
-    // 1. Screen-space ray march (10 exponentially spaced steps + binary midpoint refinement).
-    let jit = ign(pixel.position.xy)
+    let jit = ign(px_f)
     let start = p + n * max(v.pixel() * at_w * 2.5, 0.018)
     var hit_col = vec3(0.0)
     var hit_alpha = 0.0
@@ -307,128 +328,184 @@ fn reflect_trace_core<O: Field<Substance>>(
             break
         }
     }
-
-    // 2. Off-screen glossy reflection fallback on SSR miss / screen-edge fade:
-    //    check active emitter spheres (off-screen flames/shards) and 12-step coarse `Baked` SDF ray
-    //    shaded via the world-space radiance cache (`rc_read`).
-    if hit_alpha < 0.85 {
-        var t_light: f32 = 18.0
-        var light_col = vec3(0.0)
-        var hit_light = false
-        for j in 0..LIGHTS_MOST {
-            if j < lights_n {
-                let l = lights[j]
-                if luminance(l.power) > 0.0 {
-                    let oc = start - l.at
-                    let b_l = dot(oc, refl)
-                    // Broaden sphere radius gently by surface roughness cone for smooth glossy lobes.
-                    let dist_l = max(-b_l, 0.1)
-                    let eff_rad = max(l.radius, 0.06) + eff_rough * dist_l * 0.28
-                    let h_l = b_l * b_l - (dot(oc, oc) - eff_rad * eff_rad)
-                    if h_l >= 0.0 {
-                        let t_hit = -b_l - sqrt(h_l)
-                        if t_hit > 0.02 && t_hit < t_light {
-                            t_light = t_hit
-                            let area = PI * max(eff_rad * eff_rad, 0.015)
-                            light_col = refl_knee(l.power / area)
-                            hit_light = true
-                        }
-                    }
-                }
-            }
-        }
-
-        var off_col = vec3(0.0)
-        var off_alpha: f32 = 0.0
-        var sdf_hit = false
-        var t_sdf: f32 = 0.04
-        var dv_hit: f32 = 0.0
-        let ob = occ.bound()
-        if ob.radius > 0.0 {
-            let oc = start - ob.centre
-            let b_o = dot(oc, refl)
-            let h_o = b_o * b_o - (dot(oc, oc) - ob.radius * ob.radius)
-            if h_o >= 0.0 {
-                let sr = sqrt(h_o)
-                let t_lo = max(-b_o - sr, 0.04)
-                let t_hi = min(-b_o + sr, t_light)
-                if t_lo < t_hi {
-                    t_sdf = t_lo
-                    for _s in 0..12 {
-                        if t_sdf >= t_hi {
-                            break
-                        }
-                        let dv = occ.distance(start + refl * t_sdf)
-                        if dv < 0.012 + 0.005 * t_sdf {
-                            sdf_hit = true
-                            dv_hit = dv
-                            break
-                        }
-                        t_sdf += max(dv, 0.025)
-                    }
-                }
-            }
-        }
-        let rough_fade = clamp(1.0 - (eff_rough - 0.12) / 0.36, 0.2, 0.92)
-        if sdf_hit {
-            let qh = start + refl * t_sdf
-            let eh = min(0.014 * t_sdf + 0.005, 0.08)
-            var gq = vec3(0.0)
-            for ci in 0..3 {
-                let tv = vec3(if ci == 0 { 1.0 } else { 0.0 }, if ci == 1 { 1.0 } else { 0.0 }, if ci == 2 { 1.0 } else { 0.0 })
-                gq += tv * (occ.distance(qh + tv * eh) - dv_hit)
-            }
-            let nq = normalize(gq + (-refl) * 1.0e-6)
-            let sh = occ.channels(qh)
-            var sun_v: f32 = 0.0
-            let ndl = dot(nq, star.way)
-            if ndl > 0.0 {
-                let os = qh + nq * (0.025 + 0.003 * t_sdf)
-                var u: f32 = 0.0
-                var lit_s = true
-                for _j in 0..4 {
-                    if u >= 12.0 {
-                        break
-                    }
-                    let hs = occ.distance(os + star.way * u)
-                    if hs < 0.01 + 0.004 * u {
-                        lit_s = false
-                        break
-                    }
-                    u += max(hs, 0.04)
-                }
-                sun_v = if lit_s { ndl } else { 0.0 }
-            }
-            let (rc_irr, rc_sky, rc_trust) = rc_read_fast(rc, qh, nq)
-            let sky_vis = if rc_trust > 0.0 { mix(1.0, rc_sky, rc_trust) } else { 1.0 }
-            let e_h = star.light * sun_v + sky_irradiance(sky_maps, smp, nq) * sky_vis + rc_irr * rc_trust
-            let diff_keep = (1.0 - clamp(sh.metallic, 0.0, 1.0)) * (1.0 - clamp(sh.transmission, 0.0, 1.0))
-            off_col = refl_knee(max(sh.given_off() + sh.albedo * (e_h * (diff_keep / PI)), vec3(0.0)))
-            off_alpha = rough_fade
-        } else if hit_light {
-            off_col = light_col
-            off_alpha = rough_fade
-        }
-        if off_alpha > 0.005 {
-            let out_a = hit_alpha + off_alpha * (1.0 - hit_alpha)
-            hit_col = (hit_col * hit_alpha + off_col * (off_alpha * (1.0 - hit_alpha))) / max(out_a, 1.0e-4)
-            hit_alpha = out_a
-        }
-    }
-
     vec4(hit_col, hit_alpha)
 }
 
-/// Half-resolution hybrid glossy reflections for G-buffer (`given == true`) scenes: omits `w: W`
-/// so total sampled textures stay at `13 <= 16` even when `occ` is `Baked`.
-@fragment
-fn reflect_trace_gbuf<O: Field<Substance>>(
+/// Stage 2 of Wavefront glossy reflections: off-screen emitter spheres + 10-step coarse `Baked`
+/// SDF ray shaded via the world-space radiance cache (`rc_read_fast`), composited under `ssr`.
+fn reflect_offscreen_trace<O: Field<Substance>>(
+    occ: O,
+    v: View,
+    star: Sun,
+    lights: [Light],
+    lights_n: u32,
+    sky_maps: Texture<Rgba16Float>,
+    rc: RadianceField,
+    smp: Sampler,
+    p: vec3,
+    n: vec3,
+    refl: vec3,
+    at_w: f32,
+    eff_rough: f32,
+    ssr: vec4,
+) -> vec4 {
+    let start = p + n * max(v.pixel() * at_w * 2.5, 0.018)
+    var hit_col = ssr.xyz
+    var hit_alpha = ssr.w
+    var t_light: f32 = 18.0
+    var light_col = vec3(0.0)
+    var hit_light = false
+    for j in 0..LIGHTS_MOST {
+        if j < lights_n {
+            let l = lights[j]
+            if luminance(l.power) > 0.0 {
+                let oc = start - l.at
+                let b_l = dot(oc, refl)
+                let dist_l = max(-b_l, 0.1)
+                let eff_rad = max(l.radius, 0.06) + eff_rough * dist_l * 0.28
+                let h_l = b_l * b_l - (dot(oc, oc) - eff_rad * eff_rad)
+                if h_l >= 0.0 {
+                    let t_hit = -b_l - sqrt(h_l)
+                    if t_hit > 0.02 && t_hit < t_light {
+                        t_light = t_hit
+                        let area = PI * max(eff_rad * eff_rad, 0.015)
+                        light_col = refl_knee(l.power / area)
+                        hit_light = true
+                    }
+                }
+            }
+        }
+    }
+
+    var off_col = vec3(0.0)
+    var off_alpha: f32 = 0.0
+    var sdf_hit = false
+    var t_sdf: f32 = 0.04
+    var dv_hit: f32 = 0.0
+    let ob = occ.bound()
+    if ob.radius > 0.0 {
+        let oc = start - ob.centre
+        let b_o = dot(oc, refl)
+        let h_o = b_o * b_o - (dot(oc, oc) - ob.radius * ob.radius)
+        if h_o >= 0.0 {
+            let sr = sqrt(h_o)
+            let t_lo = max(-b_o - sr, 0.04)
+            let t_hi = min(-b_o + sr, t_light)
+            if t_lo < t_hi {
+                t_sdf = t_lo
+                for _s in 0..10 {
+                    if t_sdf >= t_hi {
+                        break
+                    }
+                    let dv = occ.distance(start + refl * t_sdf)
+                    if dv < 0.012 + 0.005 * t_sdf {
+                        sdf_hit = true
+                        dv_hit = dv
+                        break
+                    }
+                    t_sdf += max(dv, 0.025)
+                }
+            }
+        }
+    }
+    let rough_fade = clamp(1.0 - (eff_rough - 0.12) / 0.36, 0.2, 0.92)
+    if sdf_hit {
+        let qh = start + refl * t_sdf
+        let eh = min(0.014 * t_sdf + 0.005, 0.08)
+        var gq = vec3(0.0)
+        for ci in 0..3 {
+            let tv = vec3(if ci == 0 { 1.0 } else { 0.0 }, if ci == 1 { 1.0 } else { 0.0 }, if ci == 2 { 1.0 } else { 0.0 })
+            gq += tv * (occ.distance(qh + tv * eh) - dv_hit)
+        }
+        let nq = normalize(gq + (-refl) * 1.0e-6)
+        let sh = occ.channels(qh)
+        var sun_v: f32 = 0.0
+        let ndl = dot(nq, star.way)
+        if ndl > 0.0 {
+            let os = qh + nq * (0.025 + 0.003 * t_sdf)
+            var u: f32 = 0.0
+            var lit_s = true
+            for _j in 0..4 {
+                if u >= 12.0 {
+                    break
+                }
+                let hs = occ.distance(os + star.way * u)
+                if hs < 0.01 + 0.004 * u {
+                    lit_s = false
+                    break
+                }
+                u += max(hs, 0.04)
+            }
+            sun_v = if lit_s { ndl } else { 0.0 }
+        }
+        let (rc_irr, rc_sky, rc_trust) = rc_read_fast(rc, qh, nq)
+        let sky_vis = if rc_trust > 0.0 { mix(1.0, rc_sky, rc_trust) } else { 1.0 }
+        let e_h = star.light * sun_v + sky_irradiance(sky_maps, smp, nq) * sky_vis + rc_irr * rc_trust
+        let diff_keep = (1.0 - clamp(sh.metallic, 0.0, 1.0)) * (1.0 - clamp(sh.transmission, 0.0, 1.0))
+        off_col = refl_knee(max(sh.given_off() + sh.albedo * (e_h * (diff_keep / PI)), vec3(0.0)))
+        off_alpha = rough_fade
+    } else if hit_light {
+        off_col = light_col
+        off_alpha = rough_fade
+    }
+    if off_alpha > 0.005 {
+        let out_a = hit_alpha + off_alpha * (1.0 - hit_alpha)
+        hit_col = (hit_col * hit_alpha + off_col * (off_alpha * (1.0 - hit_alpha))) / max(out_a, 1.0e-4)
+        hit_alpha = out_a
+    }
+    vec4(hit_col, hit_alpha)
+}
+
+fn reflect_trace_core<O: Field<Substance>>(
     pixel: FragCoord,
     occ: O,
     v: View,
     hdr: Texture<Rgba16Float>,
     place: Texture<Rgba32Float>,
     half_depth: Texture<R32Float>,
+    star: Sun,
+    lights: [Light],
+    lights_n: u32,
+    sky_maps: Texture<Rgba16Float>,
+    rc: RadianceField,
+    smp: Sampler,
+    hw: u32,
+    hh: u32,
+    p: vec3,
+    n: vec3,
+    to: vec3,
+    at_w: f32,
+    s: Substance,
+    tilt: vec2,
+) -> vec4 {
+    let eff_rough = if s.coat > 0.05 { min(s.roughness, 0.12) } else { s.roughness }
+    let has_spec = (s.spec_weight() > 1.0e-4 && eff_rough < 0.42) || s.coat > 0.08
+    if !has_spec || s.transmission > 0.5 {
+        return vec4(0.0)
+    }
+    let ns_raw = apply_tilt(n, tilt, to)
+    let ns = normalize(mix(n, ns_raw, 0.45))
+    let refl = ns * (2.0 * dot(ns, to)) - to
+    let ssr = reflect_ssr_march(pixel.position.xy, v, hdr, half_depth, smp, hw, hh, p, n, refl, at_w, eff_rough)
+    if ssr.w >= 0.85 {
+        return ssr
+    }
+    reflect_offscreen_trace(occ, v, star, lights, lights_n, sky_maps, rc, smp, p, n, refl, at_w, eff_rough, ssr)
+}
+
+/// Wavefront-compacted half-resolution hybrid glossy reflections (`@compute(8, 8)`, Laine et al.
+/// HPG 2013) with temporal checkerboard reuse: Stage 1 reuses static-camera odd pixels and runs
+/// fast SSR, compacting ONLY SSR misses into `SharedAtomics<65>` so Stage 2 traces off-screen
+/// coarse SDF + emitter + RC rays densely in Warp 0 with zero divergent idle lanes.
+@compute(8, 8)
+fn reflect_trace_wf_cs<O: Field<Substance>>(
+    occ: O,
+    v: View,
+    hdr: Texture<Rgba16Float>,
+    place: Texture<Rgba32Float>,
+    half_depth: Texture<R32Float>,
+    prev_depth: Texture<R32Float>,
+    prev_refl: Texture<Rgba16Float>,
     gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     star: Sun,
@@ -437,38 +514,104 @@ fn reflect_trace_gbuf<O: Field<Substance>>(
     sky_maps: Texture<Rgba16Float>,
     rc: RadianceField,
     two: bool,
+    same_cam: u32,
+    frame: u32,
+    hw: u32,
+    hh: u32,
+    y_off: u32,
     smp: Sampler,
-) -> vec4 {
+    sh: mut SharedAtomics<65>,
+    sh_ssr: mut Shared<vec4, 64>,
+    refl_out: mut Texels<Rgba16Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let tid = lid.y * 8 + lid.x
+    let ch = sh_ssr.chunk(lid)
+    if tid == 0 {
+        sh.store(0, 0)
+    }
+    sh.barrier()
+    var ssr_val = vec4(0.0)
+    let hx = wid.x * 8 + lid.x
+    let hy = y_off + wid.y * 8 + lid.y
+    if hx < hw && hy < hh {
+        let hd = half_depth.load(hx, hy)
+        if hd <= 0.0 {
+            refl_out.store_at(hx, hy, vec4(0.0))
+        } else if same_cam != 0 && ((hx + hy + frame) & 1) == 1 && abs(prev_depth.load(hx, hy) - hd) < 0.04 * max(hd, 0.25) {
+            refl_out.store_at(hx, hy, prev_refl.load(hx, hy))
+        } else {
+            let fw = u32(v.size.x)
+            let fh = u32(v.size.y)
+            let x = min(hx * 2, fw - 1)
+            let y = min(hy * 2, fh - 1)
+            let rough_g = gbuf.load(x, y, GBUF_A).w
+            let vc_g = gbuf.load(x, y, GBUF_C)
+            let eff_r = if vc_g.w > 0.05 { min(rough_g, 0.12) } else { rough_g }
+            if vc_g.y > 0.5 || (eff_r >= 0.42 && vc_g.w <= 0.08) || hdr.load(x, y).w > 0.5 {
+                refl_out.store_at(hx, hy, vec4(0.0))
+            } else {
+                let at = place.load(x, y)
+                if at.w <= 0.0 {
+                    refl_out.store_at(hx, hy, vec4(0.0))
+                } else {
+                    let s = gbuffer_substance(gbuf, x, y)
+                    let has_spec = (s.spec_weight() > 1.0e-4 && eff_r < 0.42) || s.coat > 0.08
+                    if !has_spec || s.transmission > 0.5 {
+                        refl_out.store_at(hx, hy, vec4(0.0))
+                    } else {
+                        let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+                        let n = at.xyz
+                        let p = v.at + d * at.w
+                        let tilt = if two && which.load(x, y) == 0xFFFFFFFF { vec2(0.0) } else { gbuf.load(x, y, GBUF_N).yz }
+                        let ns_raw = apply_tilt(n, tilt, -d)
+                        let ns = normalize(mix(n, ns_raw, 0.45))
+                        let refl = ns * (2.0 * dot(ns, -d)) + d
+                        ssr_val = reflect_ssr_march(vec2(f32(hx) + 0.5, f32(hy) + 0.5), v, hdr, half_depth, smp, hw, hh, p, n, refl, at.w, eff_r)
+                        if ssr_val.w >= 0.85 {
+                            refl_out.store_at(hx, hy, ssr_val)
+                        } else {
+                            let dst = sh.add(0, 1)
+                            if dst < 64 {
+                                sh.store(1 + dst, lid.x | (lid.y << 3))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sh_ssr.write(ch, 0, ssr_val)
+    barrier(mut sh_ssr)
+    sh.barrier()
+    let n_miss = sh.load(0)
+    if n_miss == 0 || tid >= n_miss {
+        return
+    }
+    let packed = sh.load(1 + tid)
+    let lx = packed & 7
+    let ly = (packed >> 3) & 7
+    let hx = wid.x * 8 + lx
+    let hy = y_off + wid.y * 8 + ly
     let fw = u32(v.size.x)
     let fh = u32(v.size.y)
-    let hw = half_depth.width()
-    let hh = half_depth.height()
-    let hx = min(u32(pixel.position.x), hw - 1)
-    let hy = min(u32(pixel.position.y), hh - 1)
-    if half_depth.load(hx, hy) <= 0.0 {
-        return vec4(0.0)
-    }
     let x = min(hx * 2, fw - 1)
     let y = min(hy * 2, fh - 1)
-    let rough_g = gbuf.load(x, y, GBUF_A).w
-    let vc_g = gbuf.load(x, y, GBUF_C)
-    let eff_r = if vc_g.w > 0.05 { min(rough_g, 0.12) } else { rough_g }
-    if vc_g.y > 0.5 || (eff_r >= 0.42 && vc_g.w <= 0.08) {
-        return vec4(0.0)
-    }
-    if hdr.load(x, y).w > 0.5 {
-        return vec4(0.0)
-    }
     let at = place.load(x, y)
-    if at.w <= 0.0 {
-        return vec4(0.0)
-    }
     let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let n = at.xyz
     let p = v.at + d * at.w
-    let s = gbuffer_substance(gbuf, x, y)
+    let rough_g = gbuf.load(x, y, GBUF_A).w
+    let coat_g = gbuf.load(x, y, GBUF_C).w
+    let eff_r = if coat_g > 0.05 { min(rough_g, 0.12) } else { rough_g }
     let tilt = if two && which.load(x, y) == 0xFFFFFFFF { vec2(0.0) } else { gbuf.load(x, y, GBUF_N).yz }
-    reflect_trace_core(pixel, occ, v, hdr, place, half_depth, star, lights, lights_n, sky_maps, rc, smp, hw, hh, p, n, -d, at.w, s, tilt)
+    let ns_raw = apply_tilt(n, tilt, -d)
+    let ns = normalize(mix(n, ns_raw, 0.45))
+    let refl = ns * (2.0 * dot(ns, -d)) + d
+    let ssr_saved = sh_ssr.get(ly * 8 + lx)
+    let out_c = reflect_offscreen_trace(occ, v, star, lights, lights_n, sky_maps, rc, smp, p, n, refl, at.w, eff_r, ssr_saved)
+    refl_out.store_at(hx, hy, out_c)
 }
 
 /// Half-resolution hybrid glossy reflections for direct-field (`given == false`) scenes.
@@ -640,11 +783,18 @@ fn reflect_apply<W: Field<Substance>>(
 /// Half-res contact AO, quarter-res SDF macro-AO, half-res radiance cache, and hybrid glossy reflection state.
 pub struct ReflectAo {
     raw_refl: Texture<Rgba16Float>,
+    raw_refl_prev: Texture<Rgba16Float>,
     pub half_depth: Texture<R32Float>,
+    half_depth_prev: Texture<R32Float>,
     macro_ao: Texture<Rgba16Float>,
+    macro_ao_prev: Texture<Rgba16Float>,
     pub raw_ao: Texture<Rgba16Float>,
     pub raw_rc: Texture<Rgba16Float>,
     pub out: Texture<Rgba16Float>,
+    prev_v: View,
+    frame: u32,
+    ao_warm: bool,
+    refl_warm: bool,
     half_w: u32,
     half_h: u32,
     full_w: u32,
@@ -653,12 +803,19 @@ pub struct ReflectAo {
 
 pub fn reflect_ao() -> ReflectAo {
     ReflectAo {
-        raw_refl: texture(width: 1, height: 1),
+        raw_refl: writable_texture(width: 1, height: 1),
+        raw_refl_prev: texture(width: 1, height: 1),
         half_depth: writable_texture(width: 1, height: 1),
-        macro_ao: texture(width: 1, height: 1),
+        half_depth_prev: texture(width: 1, height: 1),
+        macro_ao: writable_texture(width: 1, height: 1),
+        macro_ao_prev: texture(width: 1, height: 1),
         raw_ao: texture(width: 1, height: 1),
         raw_rc: texture(width: 1, height: 1),
         out: texture(width: 1, height: 1),
+        prev_v: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
+        frame: 0,
+        ao_warm: false,
+        refl_warm: false,
         half_w: 0,
         half_h: 0,
         full_w: 0,
@@ -673,11 +830,16 @@ impl ReflectAo {
         let qw = max(hw / 2, 1)
         let qh = max(hh / 2, 1)
         if self.half_w != hw || self.half_h != hh {
-            self.raw_refl = texture(width: hw, height: hh)
+            self.raw_refl = writable_texture(width: hw, height: hh)
+            self.raw_refl_prev = texture(width: hw, height: hh)
             self.half_depth = writable_texture(width: hw, height: hh)
+            self.half_depth_prev = texture(width: hw, height: hh)
             self.macro_ao = writable_texture(width: qw, height: qh)
+            self.macro_ao_prev = texture(width: qw, height: qh)
             self.raw_ao = texture(width: hw, height: hh)
             self.raw_rc = texture(width: hw, height: hh)
+            self.ao_warm = false
+            self.refl_warm = false
             self.half_w = hw
             self.half_h = hh
         }
@@ -688,21 +850,27 @@ impl ReflectAo {
         }
     }
 
-    /// Runs half-res depth downsample, quarter-res coarse SDF macro-AO & bent normals, and
-    /// half-res horizon contact AO + radiance cache readout before `lit`.
+    /// Runs half-res depth downsample, wavefront-compacted quarter-res coarse SDF macro-AO &
+    /// bent normals (with temporal checkerboard reuse), and half-res horizon contact AO + RC readout.
     pub fn trace_ao<O: Field<Substance>>(mut self, occ: O, v: View, place: Texture<Rgba32Float>, rc: RadianceField, fw: u32, fh: u32) {
         self.ensure(fw, fh)
+        self.frame += 1
+        let same_cam_b = self.ao_warm && self.prev_v.at == v.at && self.prev_v.forward == v.forward && self.prev_v.right == v.right && self.prev_v.up == v.up && self.prev_v.focal == v.focal
+        let same_cam: u32 = if same_cam_b { 1 } else { 0 }
         label("march_ao")
         dispatch(
-            half_depth_macro_ao_cs.bind(occ: occ, v: v, place: place, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, qw: max(self.half_w / 2, 1), qh: max(self.half_h / 2, 1), half_out: mut self.half_depth, macro_out: mut self.macro_ao),
-            over: (self.half_w, self.half_h),
+            half_depth_macro_ao_cs.bind(occ: occ, v: v, place: place, macro_prev: self.macro_ao_prev, same_cam: same_cam, frame: self.frame, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, qw: max(self.half_w / 2, 1), qh: max(self.half_h / 2, 1), half_out: mut self.half_depth, macro_out: mut self.macro_ao),
+            groups: ((self.half_w + 7) / 8, (self.half_h + 7) / 8, 1),
         )
+        copy_texture(from: self.macro_ao.level(0), to: self.macro_ao_prev.level_mut(0))
+        self.ao_warm = true
         let p = begin_pass2(mut self.raw_ao, mut self.raw_rc, keep: false)
         draw(p, cover, contact_ao_trace.bind(v: v, place: place, half_depth: self.half_depth, macro_ao: self.macro_ao, rc: rc), vertices: 3)
         p.end()
     }
 
-    /// Runs half-res hybrid SSR + coarse SDF/emitter off-screen reflections after `lit` and composites into `self.out`.
+    /// Runs wavefront-compacted half-res hybrid SSR + coarse SDF/emitter off-screen reflections
+    /// after `lit` and composites into `self.out`.
     pub fn apply<W: Field<Substance>, O: Field<Substance>>(
         mut self,
         w: W,
@@ -722,14 +890,34 @@ impl ReflectAo {
         rc: RadianceField,
     ) {
         self.ensure(hdr_in.width(), hdr_in.height())
+        let same_cam_b = self.refl_warm && self.prev_v.at == v.at && self.prev_v.forward == v.forward && self.prev_v.right == v.right && self.prev_v.up == v.up && self.prev_v.focal == v.focal
+        let same_cam: u32 = if same_cam_b { 1 } else { 0 }
         label("march_reflect")
-        let p0 = begin_pass(mut self.raw_refl, keep: false)
         if given {
-            draw(p0, cover, reflect_trace_gbuf.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, smp: smp), vertices: 3)
+            let tw = (self.half_w + 7) / 8
+            let kw = kernel_work(reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: 0, smp: smp, refl_out: mut self.raw_refl))
+            let max_inv = max(u32(f32(limits().step_work) * 1000.0 * 0.40 / (f32(kw) + 250.0)), tw * 64)
+            let band_h = max(max_inv / max(tw * 64, 1), 1) * 8
+            var ry0: u32 = 0
+            while ry0 < self.half_h {
+                let bh = min(band_h, self.half_h - ry0)
+                let th = (bh + 7) / 8
+                dispatch(
+                    reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: ry0, smp: smp, refl_out: mut self.raw_refl),
+                    groups: (tw, th, 1),
+                )
+                ry0 += bh
+            }
+            copy_texture(from: self.raw_refl.level(0), to: self.raw_refl_prev.level_mut(0))
+            copy_texture(from: self.half_depth.level(0), to: self.half_depth_prev.level_mut(0))
+            self.refl_warm = true
         } else {
+            let p0 = begin_pass(mut self.raw_refl, keep: false)
             draw(p0, cover, reflect_trace_field.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, smp: smp), vertices: 3)
+            p0.end()
+            self.refl_warm = false
         }
-        p0.end()
+        self.prev_v = v
         let p1 = begin_pass(mut self.out, keep: false)
         draw(p1, cover, reflect_apply.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, gbuf: gbuf, which: which, given: given, two: given && two, sky_maps: sky_maps, smp: smp), vertices: 3)
         p1.end()

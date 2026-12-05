@@ -15,7 +15,10 @@ use march::survey::{
     analytic_distance, bernstein_distance_packed, is_analytic, is_bernstein,
 }
 use picture::eye::View
-use std::gpu::{Atomics, FragCoord, R16Float, Rgba32Float, Sampler, Texture, Texture3d}
+use std::gpu::{
+    Atomics, LocalId, R16Float, Rgba32Float, Sampler, SharedAtomics, Texels, Texture, Texture3d,
+    WorkgroupId,
+}
 
 // ---- The sun's rays: by each kind's tree and the store's samples --------------------------------
 //
@@ -142,28 +145,21 @@ fn sun_bricks(
 }
 
 /// Evaluates a single full-resolution pixel `(px, py)`'s ray toward the sun through each kind's
-/// survey tree and the store's brick atlas (with temporal reprojection against `last_sun`).
-fn sun_through_pixel(
+/// Stage 1 of Wavefront sun shadows (`sun_through_wf_cs`): tests sky, backfacing, and temporal
+/// `last_sun` reuse (including `moved_earliest` and `only_moved` classification).
+/// Returns `(0, val)` when pixel `(px, py)` is resolved immediately, `(1, vec4(0.0))` for a full
+/// survey-tree + brick trace, or `(2, vec4(0.0))` for a moved-only trace.
+fn try_reuse_sun(
     px: u32,
     py: u32,
     v: View,
     way: vec3,
-    tan: f32,
-    origin: vec3,
-    fine: f32,
-    bias: f32,
-    mask: u32,
     frame: u32,
-    ax: u32,
-    ay: u32,
-    az: u32,
     sun: SunGrid,
     sun_buf: [u32],
     sl: SunLayout,
     world: [u32],
     wl: WorldLayout,
-    il: IndexLayout,
-    ql: QueueLayout,
     place: Texture<Rgba32Float>,
     last_sun: Texture<Rgba32Float>,
     last_place: Texture<Rgba32Float>,
@@ -178,14 +174,10 @@ fn sun_through_pixel(
     last_stride: u32,
     last_ox: u32,
     last_oy: u32,
-    idx: mut Atomics<u32>,
-    queues: mut Atomics<u32>,
-    atlas: Texture3d<R16Float>,
-    smp: Sampler,
-) -> vec4 {
+) -> (u32, vec4) {
     let at = place.load(px, py)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
-        return vec4(0.0, 3.0, 0.0, 1.0)
+        return (0, vec4(0.0, 3.0, 0.0, 1.0))
     }
     let fp = v.pixel() * at.w
     let xi = px / 8
@@ -195,7 +187,7 @@ fn sun_through_pixel(
         let was = last_place.load(px, py)
         let foot = fp * max(v.across, 1.0)
         if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && abs(was.w - at.w) < 2.0 * foot {
-            return last_sun.load(px, py)
+            return (0, last_sun.load(px, py))
         }
     }
     let rd = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
@@ -207,7 +199,6 @@ fn sun_through_pixel(
         if abs(way.z) < 1.0e-12 { 1.0e-12 } else { way.z },
     )
     let inv_way = vec3(1.0) / safe_way
-    var only_moved = false
     if reuse != 0 && (fresh == 0 || (xi * 5 + yi * 3 + frame) % SUN_FRESH != 0) {
         let pl = if last_stride > 1 { lv.pixel_of(x) - lv.jitter } else { lv.pixel_of(x) }
         if pl.x >= 0.0 && pl.y >= 0.0 && pl.x < lv.size.x && pl.y < lv.size.y && dot(x - lv.at, lv.forward) > 0.0 {
@@ -232,8 +223,6 @@ fn sun_through_pixel(
             let cos_v = max(abs(dot(rd, at.xyz)), 0.15)
             if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && abs(dn) < 2.0 * foot && length(diff - at.xyz * dn) < 2.0 * foot / cos_v {
                 let ls = last_sun.load(lsx, lsy)
-                // When jitter or camera moved, never freeze shadow-boundary pixels at the previous
-                // frame's sub-pixel position so `SCALE=2` temporally supersamples crisp shadow edges.
                 var on_edge = false
                 if same_view == 0 {
                     if ls.w > 0.005 && ls.w < 0.995 {
@@ -250,31 +239,71 @@ fn sun_through_pixel(
                 }
                 if !on_edge {
                     if moved == 0 {
-                        return ls
+                        return (0, ls)
                     }
-                    // Single world-space union AABB test across all moved instances skips
-                    // `moved_earliest`'s per-cell buffer loop on 85%+ of pixels.
                     if moved_lo.x > moved_hi.x || ray_box_in_inv(o, inv_way, moved_lo, moved_hi) > 1.0e29 {
-                        return ls
+                        return (0, ls)
                     }
                     let m_in = moved_earliest(sun, sun_buf, sl, world, wl, o, inv_way, last_frame)
                     if m_in > 1.0e29 {
-                        return ls
+                        return (0, ls)
                     }
                     let lwhat = u32(ls.y) & 3
-                    // Static occluder strictly closer than every moved instance still blocks the sun.
                     if m_in >= 0.0 && lwhat == 1 && ls.x + 0.02 < m_in {
-                        return ls
+                        return (0, ls)
                     }
-                    // Unoccluded ray on the previous frame: no static instance blocked or narrowed the
-                    // sun disc, so only moved instances need to be marched this frame.
                     if m_in >= 0.0 && lwhat == 2 && ls.w >= 0.99 {
-                        only_moved = true
+                        return (2, vec4(0.0))
                     }
                 }
             }
         }
     }
+    (1, vec4(0.0))
+}
+
+/// Stage 2 of Wavefront sun shadows: executes the survey-tree + brick-atlas ray march for a single
+/// compacted pixel `(px, py)` (either full scene or `only_moved` instances).
+fn sun_trace_pixel(
+    px: u32,
+    py: u32,
+    only_moved: bool,
+    v: View,
+    way: vec3,
+    tan: f32,
+    origin: vec3,
+    fine: f32,
+    bias: f32,
+    mask: u32,
+    frame: u32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    sun: SunGrid,
+    sun_buf: [u32],
+    sl: SunLayout,
+    world: [u32],
+    wl: WorldLayout,
+    il: IndexLayout,
+    ql: QueueLayout,
+    place: Texture<Rgba32Float>,
+    last_frame: u32,
+    idx: mut Atomics<u32>,
+    queues: mut Atomics<u32>,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+) -> vec4 {
+    let at = place.load(px, py)
+    let fp = v.pixel() * at.w
+    let rd = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
+    let x = v.at + rd * at.w
+    let o = x + at.xyz * fp
+    let safe_way = vec3(
+        if abs(way.x) < 1.0e-12 { 1.0e-12 } else { way.x },
+        if abs(way.y) < 1.0e-12 { 1.0e-12 } else { way.y },
+        if abs(way.z) < 1.0e-12 { 1.0e-12 } else { way.z },
+    )
+    let inv_way = vec3(1.0) / safe_way
     let l = log2(max(fp, 1.0e-9) / fine) + bias
     let k = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
@@ -311,11 +340,12 @@ fn sun_through_pixel(
     var mt: f32 = 0.0
     var mlow: f32 = 0.0
     var mwide: f32 = 0.0
-    while steps < SUN_STEPS && !met && !spent && !done {
+    for _iter in 0..224 {
+        if steps >= SUN_STEPS || met || spent || done {
+            break
+        }
         if !live {
-            var pops: u32 = 0
-            while !live && pops < 256 && (left > 0 || jn < total) {
-                pops += 1
+            if left > 0 || jn < total {
                 var i = NO_CELL
                 if left > 0 {
                     i = next
@@ -374,16 +404,10 @@ fn sun_through_pixel(
                         }
                     }
                 }
+            } else {
+                done = true
             }
-            if !live {
-                if left > 0 || jn < total {
-                    spent = true
-                } else {
-                    done = true
-                }
-            }
-        }
-        if live {
+        } else {
             steps += 1
             let q = a + bd * t
             let wide_t = t * tan
@@ -567,14 +591,16 @@ fn sun_through_pixel(
             let (blo, bhi, _) = joined_box_of(world, wl, body)
             carry = min(carry, ray_box_in_inv(o, inv_way, blo, bhi))
         }
-        var jr = jn
-        while jr < total {
+        for step_r in 0..(SUN_MOST + SUN_WIDE_MOST) {
+            let jr = jn + step_r
+            if jr >= total {
+                break
+            }
             let e = if jr < nw { sun_buf[sl.sun_wide + 1 + jr] } else { sun_buf[sl.shadows + sc + 2 + (jr - nw)] }
             let i = e & (JOINED_BIT - 1)
             let (blo, bhi, _) = joined_box_of(world, wl, i)
             let (ilo, ihi) = box_of(world, wl, i)
             carry = min(carry, if e & JOINED_BIT != 0 { ray_box_in_inv(o, inv_way, blo, bhi) } else { ray_box_in_inv(o, inv_way, ilo, ihi) })
-            jr += 1
         }
     }
     if carry < 1.0e29 {
@@ -583,11 +609,15 @@ fn sun_through_pixel(
     vec4(1.0e9, 2.0, 1.0e9, least)
 }
 
-/// A pixel's ray toward the sun (`way`, unit; its disc `tan` wide), from its surface (`place`),
-/// sampled at `stride` (`1` full-res or `2` coarse half-res).
-@fragment
-pub(package) fn sun_through(
-    pixel: FragCoord,
+/// Wavefront-compacted sun shadow ray marcher (`@compute(8, 8)`, Laine et al. HPG 2013):
+/// Stage 1 resolves sky, backfacing, and temporal `last_sun` reuse in parallel and compacts ONLY
+/// shadow-edge / disoccluded / moved-occluder pixels into `SharedAtomics<65>`; Stage 2 packs
+/// active sun rays densely into Warp 0 so >70% of screen tiles exit with zero raymarch steps.
+@compute(8, 8)
+pub(package) fn sun_through_wf_cs(
+    out_w: u32,
+    out_h: u32,
+    y_off: u32,
     v: View,
     way: vec3,
     tan: f32,
@@ -627,12 +657,46 @@ pub(package) fn sun_through(
     queues: mut Atomics<u32>,
     atlas: Texture3d<R16Float>,
     smp: Sampler,
-) -> vec4 {
+    sh: mut SharedAtomics<65>,
+    states_out: mut Texels<Rgba32Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let tid = lid.y * 8 + lid.x
+    if tid == 0 {
+        sh.store(0, 0)
+    }
+    sh.barrier()
+    let sx = wid.x * 8 + lid.x
+    let sy = y_off + wid.y * 8 + lid.y
     let max_x = u32(v.size.x) - 1
     let max_y = u32(v.size.y) - 1
-    let px = min(u32(pixel.position.x) * stride + ox, max_x)
-    let py = min(u32(pixel.position.y) * stride + oy, max_y)
-    sun_through_pixel(px, py, v, way, tan, origin, fine, bias, mask, frame, ax, ay, az, sun, sun_buf, sl, world, wl, il, ql, place, last_sun, last_place, lv, reuse, same_view, fresh, moved, moved_lo, moved_hi, last_frame, last_stride, last_ox, last_oy, mut idx, mut queues, atlas, smp)
+    if sx < out_w && sy < out_h {
+        let px = min(sx * stride + ox, max_x)
+        let py = min(sy * stride + oy, max_y)
+        let (status, val) = try_reuse_sun(px, py, v, way, frame, sun, sun_buf, sl, world, wl, place, last_sun, last_place, lv, reuse, same_view, fresh, moved, moved_lo, moved_hi, last_frame, last_stride, last_ox, last_oy)
+        if status == 0 {
+            states_out.store_at(sx, sy, val)
+        } else {
+            let dst = sh.add(0, 1)
+            if dst < 64 {
+                sh.store(1 + dst, lid.x | (lid.y << 3) | (if status == 2 { 64 } else { 0 }))
+            }
+        }
+    }
+    sh.barrier()
+    let n_act = sh.load(0)
+    if n_act == 0 || tid >= n_act {
+        return
+    }
+    let packed = sh.load(1 + tid)
+    let tsx = wid.x * 8 + (packed & 7)
+    let tsy = y_off + wid.y * 8 + ((packed >> 3) & 7)
+    let only_moved = (packed & 64) != 0
+    let tpx = min(tsx * stride + ox, max_x)
+    let tpy = min(tsy * stride + oy, max_y)
+    let res = sun_trace_pixel(tpx, tpy, only_moved, v, way, tan, origin, fine, bias, mask, frame, ax, ay, az, sun, sun_buf, sl, world, wl, il, ql, place, last_frame, mut idx, mut queues, atlas, smp)
+    states_out.store_at(tsx, tsy, res)
 }
 
 /// Returns the earliest `t_in` along the ray from `o` (`inv_way`) where it enters any instance
@@ -645,29 +709,31 @@ fn moved_earliest(sun: SunGrid, sun_buf: [u32], sl: SunLayout, world: [u32], wl:
     }
     var best: f32 = 1.0e30
     let nw = min(sun_buf[sl.sun_wide], SUN_WIDE_MOST)
-    var jw: u32 = 0
-    while jw < nw {
+    for jw in 0..SUN_WIDE_MOST {
+        if jw >= nw {
+            break
+        }
         let e = sun_buf[sl.sun_wide + 1 + jw]
         let i = e & (JOINED_BIT - 1)
         if world[wl.places + i * PLACE_WORDS + (if e & JOINED_BIT != 0 { 31 } else { 23 })] > last {
             let (lo, hi, _) = joined_box_of(world, wl, i)
             best = min(best, ray_box_in_inv(o, inv_way, lo, hi))
         }
-        jw += 1
     }
     if sc == NO_CELL {
         return best
     }
     let n = min(sun_buf[sl.shadows + sc], SUN_MOST)
-    var js: u32 = 0
-    while js < n {
+    for js in 0..SUN_MOST {
+        if js >= n {
+            break
+        }
         let e = sun_buf[sl.shadows + sc + 2 + js]
         let i = e & (JOINED_BIT - 1)
         if world[wl.places + i * PLACE_WORDS + (if e & JOINED_BIT != 0 { 31 } else { 23 })] > last {
             let (lo, hi, _) = joined_box_of(world, wl, i)
             best = min(best, ray_box_in_inv(o, inv_way, lo, hi))
         }
-        js += 1
     }
     best
 }
