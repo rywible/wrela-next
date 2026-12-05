@@ -75,7 +75,7 @@ export function createWordWheel(container, { onSpeak, onWasmPick }) {
     wedges.push({ g, path, label });
   }
 
-  // Center seal showing current wheel mode / CCG depth.
+  // Center seal showing current wheel mode / CCG depth, contracting parry-timing ring, and radial flick needle.
   const core = document.createElementNS(SVG_NS, "circle");
   core.setAttribute("cx", String(cx));
   core.setAttribute("cy", String(cy));
@@ -83,6 +83,40 @@ export function createWordWheel(container, { onSpeak, onWasmPick }) {
   core.setAttribute("fill", "rgba(10,13,20,0.92)");
   core.setAttribute("stroke", "rgba(240,185,91,0.65)");
   core.setAttribute("stroke-width", "1.6");
+
+  // Contracting parry timing ring around the core (`parryEta`: 100 -> 0; pulses bright in sweet-spot).
+  const timingR = 39.5;
+  const timingCirc = 2 * Math.PI * timingR;
+  const timingRing = document.createElementNS(SVG_NS, "circle");
+  timingRing.setAttribute("cx", String(cx));
+  timingRing.setAttribute("cy", String(cy));
+  timingRing.setAttribute("r", String(timingR));
+  timingRing.setAttribute("fill", "none");
+  timingRing.setAttribute("stroke", "#67d8e8");
+  timingRing.setAttribute("stroke-width", "3.2");
+  timingRing.setAttribute("stroke-linecap", "round");
+  timingRing.setAttribute("stroke-dasharray", `${timingCirc.toFixed(1)} ${timingCirc.toFixed(1)}`);
+  timingRing.setAttribute("stroke-dashoffset", timingCirc.toFixed(1));
+  timingRing.setAttribute("transform", `rotate(-90 ${cx} ${cy})`);
+  timingRing.style.opacity = "0";
+
+  // Live radial mouse-flick vector needle inside center seal.
+  const flickLine = document.createElementNS(SVG_NS, "line");
+  flickLine.setAttribute("x1", String(cx));
+  flickLine.setAttribute("y1", String(cy));
+  flickLine.setAttribute("x2", String(cx));
+  flickLine.setAttribute("y2", String(cy));
+  flickLine.setAttribute("stroke", "#f0b95b");
+  flickLine.setAttribute("stroke-width", "2.2");
+  flickLine.setAttribute("stroke-linecap", "round");
+  flickLine.style.opacity = "0";
+  const flickDot = document.createElementNS(SVG_NS, "circle");
+  flickDot.setAttribute("cx", String(cx));
+  flickDot.setAttribute("cy", String(cy));
+  flickDot.setAttribute("r", "3.2");
+  flickDot.setAttribute("fill", "#fff2cc");
+  flickDot.style.opacity = "0";
+
   const coreText = document.createElementNS(SVG_NS, "text");
   coreText.setAttribute("x", String(cx));
   coreText.setAttribute("y", String(cy - 3));
@@ -100,7 +134,7 @@ export function createWordWheel(container, { onSpeak, onWasmPick }) {
   coreSub.setAttribute("text-anchor", "middle");
   coreSub.setAttribute("dominant-baseline", "middle");
   coreSub.textContent = "LMB / RMB";
-  svg.append(core, coreText, coreSub);
+  svg.append(core, timingRing, flickLine, flickDot, coreText, coreSub);
 
   container.appendChild(svg);
 
@@ -175,15 +209,15 @@ export function createWordWheel(container, { onSpeak, onWasmPick }) {
     }
     const wm = snap.wheelMode || "closed";
     if (wm === "answer") {
-      coreText.textContent = "ANSWER";
+      coreText.textContent = snap.parrySweet ? "PARRY!" : "ANSWER";
       coreSub.textContent = snap.depth > 0 ? `DEPTH ${snap.depth}` : "FIXED RMB";
-      core.setAttribute("stroke", "#67d8e8");
+      core.setAttribute("stroke", snap.parrySweet ? "#fff0b3" : "#67d8e8");
       container.style.opacity = "1";
-      container.style.transform = "scale(1.03)";
+      container.style.transform = "scale(1.04)";
     } else if (wm === "template") {
       coreText.textContent = "BLANK";
       coreSub.textContent = "FLICK FUEL";
-      core.setAttribute("stroke", "#ff7e29");
+      core.setAttribute("stroke", "#ff8833");
       container.style.opacity = "1";
       container.style.transform = "scale(1.06)";
     } else if (wm === "attack") {
@@ -194,11 +228,43 @@ export function createWordWheel(container, { onSpeak, onWasmPick }) {
       container.style.transform = "scale(1.02)";
     } else {
       coreText.textContent = snap.mode === "noncombat" ? "CRAFT" : "READY";
-      coreSub.textContent = "LMB / RMB";
-      core.setAttribute("stroke", "rgba(240,185,91,0.45)");
-      container.style.opacity = "0.78";
-      container.style.transform = "scale(0.94)";
+      coreSub.textContent = snap.counterMs > 0 ? "COUNTER!" : "LMB / RMB";
+      core.setAttribute("stroke", snap.counterMs > 0 ? "#ffd972" : "rgba(240,185,91,0.45)");
+      container.style.opacity = "0.80";
+      container.style.transform = "scale(0.95)";
     }
+
+    // Update contracting parry timing ring around the core.
+    const eta = typeof snap.parryEta === "number" ? snap.parryEta : -1;
+    if (eta >= 0) {
+      const frac = Math.max(0, Math.min(1, eta / 100));
+      timingRing.setAttribute("stroke-dashoffset", (timingCirc * (1 - frac)).toFixed(1));
+      timingRing.setAttribute("stroke", snap.parrySweet ? "#ffd972" : "#67d8e8");
+      timingRing.setAttribute("stroke-width", snap.parrySweet ? "4.4" : "2.8");
+      timingRing.style.opacity = "0.95";
+    } else {
+      timingRing.style.opacity = "0";
+    }
+
+    // Update live radial flick needle inside the center seal.
+    const fx = (typeof snap.flickX === "number" ? snap.flickX : 0) / 100;
+    const fy = (typeof snap.flickY === "number" ? snap.flickY : 0) / 100;
+    const fmag = Math.hypot(fx, fy);
+    if (wm !== "closed" && fmag > 0.12) {
+      const tx = cx + fx * 31;
+      const ty = cy + fy * 31;
+      flickLine.setAttribute("x2", tx.toFixed(1));
+      flickLine.setAttribute("y2", ty.toFixed(1));
+      flickLine.setAttribute("stroke", wm === "answer" ? "#67d8e8" : "#f0b95b");
+      flickLine.style.opacity = "0.9";
+      flickDot.setAttribute("cx", tx.toFixed(1));
+      flickDot.setAttribute("cy", ty.toFixed(1));
+      flickDot.style.opacity = "1";
+    } else {
+      flickLine.style.opacity = "0";
+      flickDot.style.opacity = "0";
+    }
+
     renderLabels();
     updateParryTelegraph(snap.incoming, snap.answer, Boolean(snap.urgent));
   }

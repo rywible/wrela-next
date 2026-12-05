@@ -4,15 +4,16 @@
 use engine::picture::eye::Eye
 use spell::morph::{TriggerKind, word_id}
 use state::{
-    ArenaAction, ArenaState, DUEL_RING_RADIUS, MIN_CASTER_SEPARATION, MOVE_SPEED_MPS, PlayStyle,
-    WheelKind, wheel_open, wheel_pick_slot,
+    ArenaAction, ArenaState, DASH_COOLDOWN_S, DASH_DURATION_S, DASH_SPEED_MPS, DUEL_RING_RADIUS,
+    MIN_CASTER_SEPARATION, MOVE_SPEED_MPS, PlayStyle, WheelKind, wheel_open, wheel_pick_slot,
 }
 use std::collections::Vec
 use std::input::{Button, Event, Key}
 
 /// Mouse flick tuning constants (tuned for crisp KB+Mouse feel while keeping 8-way stick parity).
-const FLICK_DEADZONE_PX: f32 = 22.0
-const FLICK_COMMIT_PX: f32 = 54.0
+const FLICK_DEADZONE_PX: f32 = 18.0
+const FLICK_COMMIT_PX: f32 = 48.0
+const FLICK_COOLDOWN_S: f32 = 0.012
 const MOUSE_LOOK_SENS: f32 = 0.0042
 
 /// Maps a 2D mouse delta `(dx, dy)` (screen pixels, +x right, +y down) to an 8-way octant `0..7`
@@ -43,20 +44,22 @@ pub fn clamp_to_courtyard(pos: vec3, other: vec3) -> vec3 {
     vec3(xz.x, 0.0, xz.y)
 }
 
-/// Computes the camera `Eye` for the active mode:
-/// - **Duel Mode:** Over-the-shoulder lock-on framing both casters and the court midpoint cleanly.
+/// Computes the ideal target `Eye` for the active mode (before spring smoothing & recoil shake):
+/// - **Duel Mode:** Over-the-shoulder lock-on framing both casters and the live clash midpoint cleanly.
 /// - **Non-Combat Mode:** Free mouse-aim over-the-shoulder camera looking across the courtyard.
-pub fn arena_camera(s: ArenaState) -> Eye {
+pub fn target_arena_camera(s: ArenaState, clash_focus: vec3, focus_weight: f32, tension_zoom: f32) -> Eye {
     if s.style == PlayStyle::Duel {
         let to_rival = s.rival_pos - s.player_pos
         let flat = vec3(to_rival.x, 0.0, to_rival.z)
         let dist = max(length(flat), 0.1)
         let fwd = flat / dist
         let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
-        // Over the player's right shoulder, elevated cleanly above chest-high sand walls & foreground braziers.
-        let cam_at = s.player_pos - fwd * 3.45 + right * 0.78 + vec3(0.0, 2.28, 0.0)
-        let mid = mix(s.player_pos, s.rival_pos, vec3(0.54)) + vec3(0.0, 1.32, 0.0)
-        return Eye { at: cam_at, toward: mid, wide: 0.62 }
+        // Over the player's right shoulder, elevated cleanly above waist-high walls & foreground braziers.
+        let cam_at = s.player_pos - fwd * (3.45 - tension_zoom * 0.25) + right * 0.80 + vec3(0.0, 2.26, 0.0)
+        let base_mid = mix(s.player_pos, s.rival_pos, vec3(0.54)) + vec3(0.0, 1.32, 0.0)
+        let toward = mix(base_mid, clash_focus, vec3(clamp(focus_weight, 0.0, 0.22)))
+        let wide = clamp(0.62 - tension_zoom * 0.065, 0.54, 0.64)
+        return Eye { at: cam_at, toward, wide }
     }
 
     // Non-Combat Mode: free yaw/pitch mouse look around the walkable courtyard.
@@ -65,6 +68,45 @@ pub fn arena_camera(s: ArenaState) -> Eye {
     let cam_at = s.player_pos - vec3(fwd.x, 0.0, fwd.z) * 3.15 + right * 0.72 + vec3(0.0, 2.05, 0.0)
     let toward = cam_at + fwd * 8.0
     Eye { at: cam_at, toward, wide: 0.64 }
+}
+
+/// Smoothly integrates the cinema director camera with exponential spring damping, tension zoom,
+/// and organic impact recoil shake (`cam_shake`).
+pub fn step_director_camera(
+    s: mut ArenaState,
+    clash_focus: vec3,
+    focus_weight: f32,
+    tension_zoom: f32,
+    dt: f32,
+) {
+    let tgt = target_arena_camera(s, clash_focus, focus_weight, tension_zoom)
+    if !s.cam_init || dt <= 0.0 {
+        s.cam_at = tgt.at
+        s.cam_toward = tgt.toward
+        s.cam_wide = tgt.wide
+        s.cam_init = true
+    } else {
+        let pos_k = 1.0 - exp(-11.5 * dt)
+        let aim_k = 1.0 - exp(-14.0 * dt)
+        s.cam_at = mix(s.cam_at, tgt.at, vec3(pos_k))
+        s.cam_toward = mix(s.cam_toward, tgt.toward, vec3(aim_k))
+        s.cam_wide = mix(s.cam_wide, tgt.wide, 1.0 - exp(-9.0 * dt))
+    }
+    s.cam_shake = max(s.cam_shake - dt * 4.8, 0.0)
+}
+
+/// Returns the active frame `Eye` (smoothed director camera + crisp damped clash recoil).
+pub fn arena_camera(s: ArenaState) -> Eye {
+    if !s.cam_init {
+        return target_arena_camera(s, vec3(0.0, 1.32, 0.0), 0.0, 0.0)
+    }
+    if s.cam_shake > 0.002 {
+        let amp = s.cam_shake * s.cam_shake * 0.14
+        let ph = s.time * 48.0
+        let jitter = vec3(sin(ph * 1.13) * amp, cos(ph * 1.57) * amp * 0.75, sin(ph * 0.89 + 1.4) * amp * 0.65)
+        return Eye { at: s.cam_at + jitter, toward: s.cam_toward + jitter * 0.45, wide: s.cam_wide }
+    }
+    Eye { at: s.cam_at, toward: s.cam_toward, wide: s.cam_wide }
 }
 
 /// Computes the aimed world point in Non-Combat Mode (ray-plane intersection with floor/objects).
@@ -131,7 +173,7 @@ pub fn step_arena_input(
         return ArenaAction::None
     }
 
-    // 1. WASD movement inside the courtyard ring (orbit/strafe in Duel, free walk in Non-Combat).
+    // 1. WASD movement + evasive Dash-Step (`Space`) inside the courtyard ring.
     var move_in = vec2(0.0)
     if s.input_state.held(Key::W) || s.input_state.held(Key::Up) { move_in.y += 1.0 }
     if s.input_state.held(Key::S) || s.input_state.held(Key::Down) { move_in.y -= 1.0 }
@@ -147,14 +189,39 @@ pub fn step_arena_input(
     }
     let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
 
+    s.dash_cooldown = max(s.dash_cooldown - dt, 0.0)
     let mlen = length(move_in)
-    if mlen > 0.01 {
-        let dir = (fwd * move_in.y + right * move_in.x) / mlen
-        s.player_vel = dir * MOVE_SPEED_MPS
+    let wish_dir = if mlen > 0.01 { (fwd * move_in.y + right * move_in.x) / mlen } else { vec3(0.0) }
+
+    // Trigger crisp athletic Dash-Step (`Space`) along held movement vector (or agile flank step).
+    if s.input_state.pressed(Key::Space) && s.dash_cooldown <= 0.0 {
+        s.dash_dir = if mlen > 0.01 { wish_dir } else { right }
+        s.dash_timer = DASH_DURATION_S
+        s.dash_cooldown = DASH_COOLDOWN_S
+        s.cam_shake = max(s.cam_shake, 0.14)
+    }
+
+    if s.dash_timer > 0.0 {
+        s.dash_timer = max(s.dash_timer - dt, 0.0)
+        let u = 1.0 - (s.dash_timer / DASH_DURATION_S)
+        let speed = mix(DASH_SPEED_MPS, MOVE_SPEED_MPS, u * u)
+        s.player_vel = s.dash_dir * speed
+        s.player_pos = clamp_to_courtyard(s.player_pos + s.player_vel * dt, s.rival_pos)
+    } else if mlen > 0.01 {
+        let target_vel = wish_dir * MOVE_SPEED_MPS
+        let blend = 1.0 - exp(-26.0 * dt)
+        s.player_vel = mix(s.player_vel, target_vel, vec3(blend))
         s.player_pos = clamp_to_courtyard(s.player_pos + s.player_vel * dt, s.rival_pos)
     } else {
-        s.player_vel = vec3(0.0)
+        let decel = 1.0 - exp(-30.0 * dt)
+        s.player_vel = mix(s.player_vel, vec3(0.0), vec3(decel))
+        if length(s.player_vel) > 0.04 {
+            s.player_pos = clamp_to_courtyard(s.player_pos + s.player_vel * dt, s.rival_pos)
+        } else {
+            s.player_vel = vec3(0.0)
+        }
     }
+    s.wheel.flick_cooldown = max(s.wheel.flick_cooldown - dt, 0.0)
 
     // Face opponent automatically in Duel Mode; free mouse look in Non-Combat Mode.
     if s.style == PlayStyle::Duel {
@@ -250,18 +317,25 @@ pub fn step_arena_input(
                 }
             }
         }
-        // Mouse radial flick gesture from anchor with clean deadzone re-arming.
+        // Mouse radial flick gesture from anchor with clean deadzone + anti-double-fire cooldown.
         if action == ArenaAction::None && s.input_state.pointer.x >= 0.0 && s.wheel.anchor.x >= 0.0 {
             let d = s.input_state.pointer - s.wheel.anchor
             let mag = length(d)
+            s.wheel.flick_vec = if mag > 1.0 {
+                (d / mag) * clamp(mag / FLICK_COMMIT_PX, 0.0, 1.0)
+            } else {
+                vec2(0.0)
+            }
             if mag >= FLICK_DEADZONE_PX {
                 s.wheel.selected = octant_from_delta(d.x, d.y)
-                if s.wheel.flick_armed && mag >= FLICK_COMMIT_PX {
+                if s.wheel.flick_armed && s.wheel.flick_cooldown <= 0.0 && mag >= FLICK_COMMIT_PX {
                     let (ok, pg) = wheel_pick_slot(mut s.wheel, s.wheel.selected, now_ms, 1)
                     if ok {
                         s.wheel.flick_armed = false
-                        // Re-anchor smoothly at pointer so a chained second flick feels effortless.
+                        s.wheel.flick_cooldown = FLICK_COOLDOWN_S
+                        // Re-anchor cleanly at pointer so a chained second flick feels buttery & instant.
                         s.wheel.anchor = s.input_state.pointer
+                        s.wheel.flick_vec = vec2(0.0)
                         if pg != 255 {
                             s.wheel.kind = WheelKind::Closed
                             action = ArenaAction::InvokePage { page_idx: pg, has_fill: false, fill_word: word_id(0) }

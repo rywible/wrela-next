@@ -23,18 +23,117 @@ export function mountOverlay({ host, replay, onReplayShare }) {
   const sentenceEl = document.getElementById("sentence-text");
   const metricsEl = document.getElementById("hud-metrics");
 
-  // Create compact live status & flux/coherence/guard bar strip above the wheel (zero layout churn).
+  // Compact visual status strip above the wheel (visual Flux/Coherence/Guard bars + clickable mode/AI/lang pills).
   const wheelPanel = document.getElementById("panel-wheel");
   const gaugesBar = document.createElement("div");
   gaugesBar.id = "arena-live-gauges";
   gaugesBar.className = "hud-pill";
   gaugesBar.style.marginBottom = "10px";
-  gaugesBar.style.fontSize = "0.76rem";
-  gaugesBar.style.gap = "12px";
-  gaugesBar.textContent = "DUEL · FLUX 100 · COH 100 · GUARD 100 vs 100";
+  gaugesBar.style.fontSize = "0.73rem";
+  gaugesBar.style.gap = "10px";
+  gaugesBar.style.display = "flex";
+  gaugesBar.style.alignItems = "center";
+  gaugesBar.style.flexWrap = "wrap";
+  gaugesBar.style.pointerEvents = "auto";
+
+  function mkMeter(label, color) {
+    const wrap = document.createElement("span");
+    wrap.style.display = "inline-flex";
+    wrap.style.alignItems = "center";
+    wrap.style.gap = "5px";
+    const lbl = document.createElement("span");
+    lbl.textContent = label;
+    lbl.style.opacity = "0.72";
+    lbl.style.fontSize = "0.66rem";
+    const track = document.createElement("span");
+    track.style.width = "46px";
+    track.style.height = "6px";
+    track.style.borderRadius = "3px";
+    track.style.background = "rgba(255,255,255,0.12)";
+    track.style.overflow = "hidden";
+    track.style.display = "inline-block";
+    const fill = document.createElement("span");
+    fill.style.display = "block";
+    fill.style.height = "100%";
+    fill.style.width = "100%";
+    fill.style.background = color;
+    fill.style.transformOrigin = "left center";
+    fill.style.transform = "scaleX(1)";
+    track.appendChild(fill);
+    wrap.append(lbl, track);
+    return { wrap, fill };
+  }
+
+  function mkChip(text, onClick) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    b.style.background = "rgba(240,185,91,0.14)";
+    b.style.border = "1px solid rgba(240,185,91,0.42)";
+    b.style.color = "#f6edd8";
+    b.style.borderRadius = "999px";
+    b.style.padding = "2px 8px";
+    b.style.fontSize = "0.68rem";
+    b.style.cursor = "pointer";
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  const modeChip = mkChip("DUEL", () => {
+    const isNon = lastSnapshot?.mode === "noncombat";
+    queueWasmCommand(isNon ? "MODE:0" : "MODE:1");
+  });
+  const aiChip = mkChip("Calm Partner", () => {
+    const next = ((lastSnapshot?.aiProfile ?? 0) + 1) % 3;
+    queueWasmCommand(`AI:${next}`);
+  });
+  const langChip = mkChip("FLUENT", () => queueWasmCommand("FLUENT"));
+
+  const mFlux = mkMeter("FLUX", "linear-gradient(90deg,#e09f3e,#ffd972)");
+  const mCoh = mkMeter("COH", "linear-gradient(90deg,#3fb8cc,#8cf0ff)");
+  const mGuard = mkMeter("YOU", "linear-gradient(90deg,#48c78e,#8ff5c6)");
+  const mRival = mkMeter("RIVAL", "linear-gradient(90deg,#d9534f,#ff9a76)");
+  const badgeExtra = document.createElement("span");
+  badgeExtra.style.color = "#ffd972";
+  badgeExtra.style.fontWeight = "700";
+  badgeExtra.style.fontSize = "0.70rem";
+
+  gaugesBar.append(modeChip, aiChip, langChip, mFlux.wrap, mCoh.wrap, mGuard.wrap, mRival.wrap, badgeExtra);
   if (wheelPanel && wheelHost) {
     wheelPanel.insertBefore(gaugesBar, wheelHost);
   }
+
+  // Diegetic Non-Combat Mode center crosshair reticle + aimed courtyard fuel label.
+  const reticle = document.createElement("div");
+  reticle.id = "noncombat-reticle";
+  reticle.style.position = "fixed";
+  reticle.style.left = "50%";
+  reticle.style.top = "50%";
+  reticle.style.transform = "translate(-50%,-50%)";
+  reticle.style.pointerEvents = "none";
+  reticle.style.opacity = "0";
+  reticle.style.transition = "opacity 160ms ease";
+  reticle.style.display = "flex";
+  reticle.style.flexDirection = "column";
+  reticle.style.alignItems = "center";
+  reticle.style.gap = "8px";
+  const retDot = document.createElement("div");
+  retDot.style.width = "10px";
+  retDot.style.height = "10px";
+  retDot.style.borderRadius = "50%";
+  retDot.style.border = "1.5px solid rgba(240,185,91,0.88)";
+  retDot.style.boxShadow = "0 0 8px rgba(240,185,91,0.55)";
+  const retLbl = document.createElement("div");
+  retLbl.style.fontSize = "0.68rem";
+  retLbl.style.letterSpacing = "0.08em";
+  retLbl.style.color = "#f6edd8";
+  retLbl.style.background = "rgba(10,13,20,0.72)";
+  retLbl.style.border = "1px solid rgba(240,185,91,0.35)";
+  retLbl.style.borderRadius = "999px";
+  retLbl.style.padding = "2px 9px";
+  retLbl.textContent = "BASALT DAIS · OPEN COURTYARD";
+  reticle.append(retDot, retLbl);
+  document.body.appendChild(reticle);
 
   function queueWasmCommand(cmd) {
     pendingCommands.push(cmd);
@@ -115,14 +214,28 @@ export function mountOverlay({ host, replay, onReplayShare }) {
     }
     wheel.applyWasmSnapshot(snap);
     if (gaugesBar) {
-      const modeTag = snap.mode === "noncombat" ? "NON-COMBAT" : `DUEL (${snap.ai || "Rival"})`;
-      const langTag = snap.fluent === false ? "MYSTERY" : "FLUENT";
-      const rallyTag = snap.rallyDepth ? ` · RALLY x${snap.rallyDepth}` : "";
-      const bankTag = snap.banked > 0 ? ` · BANK +${snap.banked}` : "";
-      const cueTag = snap.cue && snap.cue !== "Clean physical resonance." ? ` · ${snap.cue}` : "";
-      gaugesBar.textContent =
-        `${modeTag} [${langTag}] · FLUX ${snap.flux ?? 100} · COH ${snap.coherence ?? 100}` +
-        ` · GUARD ${snap.guard ?? 100} vs ${snap.rivalGuard ?? 100}${rallyTag}${bankTag}${cueTag}`;
+      const noncombat = snap.mode === "noncombat";
+      modeChip.textContent = noncombat ? "SPELLCRAFT" : "DUEL";
+      aiChip.textContent = snap.ai || "Calm Partner";
+      aiChip.style.opacity = noncombat ? "0.45" : "1";
+      langChip.textContent = snap.fluent === false ? "MYSTERY" : "FLUENT";
+      const clamp01 = (v) => Math.max(0, Math.min(1, Number(v ?? 100) / 100));
+      mFlux.fill.style.transform = `scaleX(${clamp01(snap.flux).toFixed(3)})`;
+      mCoh.fill.style.transform = `scaleX(${clamp01(snap.coherence).toFixed(3)})`;
+      mGuard.fill.style.transform = `scaleX(${clamp01(snap.guard).toFixed(3)})`;
+      mRival.fill.style.transform = `scaleX(${clamp01(snap.rivalGuard).toFixed(3)})`;
+
+      const extras = [];
+      if (snap.counterMs > 0) extras.push(`COUNTER ${(snap.counterMs / 1000).toFixed(1)}s`);
+      if (snap.rallyDepth > 0) extras.push(`RALLY x${snap.rallyDepth}`);
+      if (snap.banked > 0) extras.push(`BANK +${snap.banked}`);
+      if (snap.cue && snap.cue !== "Clean physical resonance.") extras.push(snap.cue);
+      badgeExtra.textContent = extras.join(" · ");
+
+      reticle.style.opacity = noncombat && activePanel === "wheel" ? "1" : "0";
+      if (typeof snap.aimLabel === "string") {
+        retLbl.textContent = snap.aimLabel;
+      }
     }
     grimoire.onWasmSnapshot?.(snap);
   }

@@ -282,11 +282,11 @@ pub struct ArenaFuelRegistry: Copy + Eq {
 /// Initializes the courtyard with its 4 permanent temple braziers and 2 glossy rain puddles.
 pub fn arena_fuel_init() -> ArenaFuelRegistry {
     var items = [empty_fuel(); 16]
-    // 4 coastal basalt temple braziers (matches `game/world/arena.wrela` brazier ring).
-    items[0] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(-4.2, 1.15, -3.2), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
-    items[1] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(4.2, 1.15, -3.2), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
-    items[2] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(-4.2, 1.15, 3.2), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
-    items[3] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(4.2, 1.15, 3.2), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
+    // 4 coastal basalt temple braziers (exact chalice flame coordinates from `game/world/arena.wrela`).
+    items[0] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(-4.2, 1.48, 2.3), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
+    items[1] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(4.4, 1.48, 2.1), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
+    items[2] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(-3.5, 1.48, -2.5), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
+    items[3] = ArenaFuelEntry { kind: FuelKind::Brazier, pos: vec3(3.7, 1.48, -2.4), radius: 0.55, energy: 90.0, temp_k: 2200.0, charge: 0.1, age: 0.0, max_life: 9999.0, permanent: true }
     // 2 rain-slick basalt puddles in the courtyard for fire+water steam & un-fire prism ice tests.
     items[4] = ArenaFuelEntry { kind: FuelKind::Puddle, pos: vec3(-1.15, 0.04, 1.95), radius: 1.05, energy: 50.0, temp_k: 288.0, charge: 0.0, age: 0.0, max_life: 9999.0, permanent: true }
     items[5] = ArenaFuelEntry { kind: FuelKind::Puddle, pos: vec3(1.55, 0.04, -1.65), radius: 1.05, energy: 50.0, temp_k: 288.0, charge: 0.0, age: 0.0, max_life: 9999.0, permanent: true }
@@ -353,16 +353,19 @@ pub fn fuel_matter_kind(kind: FuelKind) -> u8 {
     }
 }
 
-/// Harvests the best matching court `ArenaFuel` (`SOURCE_BRAZIER` => nearest brazier,
+/// Harvests the best matching court `ArenaFuel` (`SOURCE_BRAZIER` => best in-view/nearest brazier,
 /// `SOURCE_THAT` => nearest transient clash fuel or puddle/brazier).
-pub fn harvest_arena_fuel(
+pub fn harvest_arena_fuel_aimed(
     reg: mut ArenaFuelRegistry,
     from_pos: vec3,
+    aim_dir: vec3,
     source_kind: u8,
     consume_transient: bool,
 ) -> FuelHarvest {
     var best_i: u32 = MAX_ARENA_FUEL
     var best_score: f32 = 1.0e9
+    let has_aim = length(aim_dir) > 0.1
+    let fwd = if has_aim { normalize(aim_dir) } else { vec3(0.0) }
     for i in 0..MAX_ARENA_FUEL {
         let f = reg.items[i]
         if f.kind == FuelKind::Empty {
@@ -374,10 +377,19 @@ pub fn harvest_arena_fuel(
         if source_kind == SOURCE_FLOOR && f.kind != FuelKind::ScorchedCrater && f.kind != FuelKind::Puddle {
             continue
         }
-        let d = length(f.pos - from_pos)
+        let delta = f.pos - from_pos
+        let d = length(delta)
         // Prefer transient clash fuel (hanging glass, mounds, steam, craters) when speaking `from · that`.
         let priority_bias = if source_kind == SOURCE_THAT && !f.permanent { -4.5 } else { 0.0 }
-        let score = d + priority_bias
+        // When aiming forward in the courtyard, prefer braziers/fuel in the forward sightline so the
+        // siphon ribbon visibly pulls energy from the temple chalice in front of the caster.
+        let aim_bias = if has_aim && d > 0.25 {
+            let facing = dot(delta / d, fwd)
+            if facing > 0.10 { -4.8 * facing } else { 3.5 }
+        } else {
+            0.0
+        }
+        let score = d + priority_bias + aim_bias
         if score < best_score {
             best_score = score
             best_i = i
@@ -409,6 +421,45 @@ pub fn harvest_arena_fuel(
         temp_k: chosen.temp_k,
         charge: chosen.charge,
         matter_kind: fuel_matter_kind(chosen.kind),
+    }
+}
+
+/// Backward-compatible nearest-fuel harvest wrapper.
+pub fn harvest_arena_fuel(
+    reg: mut ArenaFuelRegistry,
+    from_pos: vec3,
+    source_kind: u8,
+    consume_transient: bool,
+) -> FuelHarvest {
+    harvest_arena_fuel_aimed(mut reg, from_pos, vec3(0.0), source_kind, consume_transient)
+}
+
+/// Returns a short readable label for the nearest courtyard fuel under `aim_world` (Non-Combat reticle).
+pub fn aimed_fuel_label(reg: ArenaFuelRegistry, aim_world: vec3) -> String {
+    var best_d: f32 = 1.85
+    var best_kind = FuelKind::Empty
+    for i in 0..MAX_ARENA_FUEL {
+        let f = reg.items[i]
+        if f.kind == FuelKind::Empty {
+            continue
+        }
+        let d = length(f.pos.xz - aim_world.xz) - f.radius * 0.65
+        if d < best_d {
+            best_d = d
+            best_kind = f.kind
+        }
+    }
+    match best_kind {
+        FuelKind::Brazier => String::from("TEMPLE BRAZIER · 2200 K FIRE"),
+        FuelKind::Puddle => String::from("RAIN PUDDLE · LIQUID WATER"),
+        FuelKind::HangingGlass => String::from("HANGING FULGURITE · MOLTEN GLASS"),
+        FuelKind::SandMound => String::from("SAND MOUND · GRANULAR SILICA"),
+        FuelKind::VitrifiedWall => String::from("VITRIFIED SPIRE · RIGID GLASS"),
+        FuelKind::SteamCloud => String::from("FLASH STEAM · SUPERHEATED VAPOR"),
+        FuelKind::ScorchedCrater => String::from("SCORCHED CRATER · STORED HEAT"),
+        FuelKind::PrismIce => String::from("PRISM ICE · CRYSTALLINE LATTICE"),
+        FuelKind::TrainingPillar => String::from("TRAINING PILLAR · DRY SAND"),
+        FuelKind::Empty => String::from("BASALT DAIS · OPEN COURTYARD"),
     }
 }
 
