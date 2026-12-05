@@ -1415,11 +1415,13 @@ def cmd_check(args):
     if args.out and gresp.get("png_out"):
         print(f"  png: {gresp['png_out']}")
     if web_data is not None:
-        b = web_data.get("bundle") or {}
+        cb = web_data.get("coldBoot") or {}
+        cal = web_data.get("calibration") or {}
         h = web_data.get("host") or {}
+        cal_s = f", cal={cal.get('tier')}/{cal.get('workgroupShape')}" if cal else ""
         print(
-            f"  web: PASS ({web_data.get('totalMs', 0):.0f}ms, bundle {b.get('brMib', 0):.2f}/{b.get('budgetMib', 6):.1f}MiB br, "
-            f"frames={h.get('frameCount', 0)}, errors=0)"
+            f"  web: PASS ({web_data.get('totalMs', 0):.0f}ms, cold-boot {cb.get('brKib', 0):.1f}/{cb.get('budgetKib', 500):.0f}KiB br, "
+            f"frames={h.get('frameCount', 0)}{cal_s}, errors=0)"
         )
     _auto_trim_rss()
     return 0
@@ -2919,10 +2921,64 @@ def web_tree_dirty():
         return False
 
 
+def _ensure_engine_wasm():
+    """Build thin `#![no_std]` `engine.wasm` (`wrela-tape-jit`, +simd128) if missing or stale."""
+    wasm_path = os.path.join(
+        ROOT,
+        "toolchain",
+        "target",
+        "wasm32-unknown-unknown",
+        "release",
+        "wrela_tape_jit.wasm",
+    )
+    src_root = os.path.join(ROOT, "toolchain", "tape-jit")
+    stale = not os.path.isfile(wasm_path)
+    if not stale:
+        wasm_mtime = os.path.getmtime(wasm_path)
+        for dp, _, fns in os.walk(src_root):
+            for fn in fns:
+                if fn.endswith((".rs", ".toml")):
+                    if os.path.getmtime(os.path.join(dp, fn)) > wasm_mtime:
+                        stale = True
+                        break
+            if stale:
+                break
+    if stale:
+        r = subprocess.run(
+            [
+                "cargo",
+                "rustc",
+                "--release",
+                "--manifest-path",
+                os.path.join(ROOT, "toolchain", "Cargo.toml"),
+                "-p",
+                "wrela-tape-jit",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--crate-type",
+                "cdylib",
+                "--",
+                "-C",
+                "target-feature=+simd128",
+                "-C",
+                "opt-level=z",
+                "-C",
+                "panic=abort",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            sys.stderr.write(r.stdout + r.stderr)
+            raise RuntimeError("failed to build engine.wasm (wrela-tape-jit)")
+
+
 def _run_web_check(args):
     """Internal helper returning `(rc, data)` for `cmd_check` and `cmd_web`."""
     runner = os.path.join(TOOLS, "web_runner.mjs")
     ensure_binaries()
+    _ensure_engine_wasm()
     target = target_name()
     extra_sets = parse_set_args(getattr(args, "set", []))
     scene = getattr(args, "scene", 21)
@@ -2966,6 +3022,7 @@ def cmd_web(args):
 
     if getattr(args, "serve", False):
         ensure_binaries()
+        _ensure_engine_wasm()
         target = target_name()
         extra_sets = parse_set_args(getattr(args, "set", []))
         scene = getattr(args, "scene", 21)
@@ -3008,14 +3065,22 @@ def cmd_web(args):
         print(json.dumps(data, indent=2))
         return 0
 
-    b = data.get("bundle") or {}
+    cb = data.get("coldBoot") or {}
+    cal = data.get("calibration") or {}
     h = data.get("host") or {}
     compile_s = f", compile {h['coldCompileMs']:.0f}ms" if "coldCompileMs" in h else ""
     vram_s = f", vram {h['vramLiveMib']:.0f}/{h['vramPeakMib']:.0f}MiB" if "vramLiveMib" in h else ""
+    cal_s = (
+        f", cal={cal.get('tier')}/{cal.get('workgroupShape')}({cal.get('probeMs', 0)}ms)"
+        if cal
+        else ""
+    )
     shot_s = f" -> {out_png}" if out_png else ""
     print(
-        f"PASS web ({dt_ms:.0f} ms) | bundle {b.get('brMib', 0):.2f}/{b.get('budgetMib', 6):.1f}MiB br, "
-        f"COOP/COEP={data.get('crossOriginIsolated')}, errors=0{compile_s}{vram_s}{shot_s}"
+        f"PASS web ({dt_ms:.0f} ms) | cold-boot {cb.get('brKib', 0):.1f}KiB br / {cb.get('zstdKib', 0):.1f}KiB zstd "
+        f"(<= {cb.get('budgetKib', 500):.0f}KiB; engine.wasm {cb.get('engineWasmRawKib', 0):.1f}KiB, "
+        f"boot.wtape {cb.get('bootWtapeKib', 0):.1f}KiB), "
+        f"COOP/COEP={data.get('crossOriginIsolated')}{cal_s}, errors=0{compile_s}{vram_s}{shot_s}"
     )
     return 0
 

@@ -171,8 +171,8 @@ export function mountReplay(rootEl, { initialReplay, onPlayOffline, onShare }) {
       if (state.refine) state.paused = true;
       render();
     });
-    rootEl.querySelector("#rep-share")?.addEventListener("click", () => {
-      const url = onShare ? onShare(state) : encodeReplayUrl(state);
+    rootEl.querySelector("#rep-share")?.addEventListener("click", async () => {
+      const url = onShare ? await onShare(state) : encodeReplayUrl(state);
       history.replaceState(null, "", url);
       navigator.clipboard?.writeText?.(url).catch(() => {});
       const st = rootEl.querySelector("#rep-status");

@@ -1,18 +1,18 @@
-// Top-level HTML/CSS/SVG overlay coordinator connecting the WebGPU browser host,
-// controller-first focus router, 8-way radial SVG word wheel, grimoire workbench,
-// instant deterministic duel replay controls, and account/trade/guild shell.
+// Top-level HTML/CSS/SVG overlay coordinator connecting the WebGPU host, controller focus
+// router, 8-way radial SVG word wheel, lazy-loaded modal workbenches (dynamic import()),
+// dirty-only HUD slot updates (<= 0.05 ms/frame), and `engine.wasm` Spell Workbench.
 
 import { ControllerFocusRouter } from "./focus.js";
 import { createWordWheel } from "./wheel.js";
-import { mountGrimoire } from "./grimoire.js";
-import { mountReplay } from "./replay.js";
-import { mountShell } from "./shell.js";
+import { compileSpell, getSpellTree, inspectBootWtape } from "./engine-bridge.js";
 
 const PANELS = ["wheel", "grimoire", "replay", "shell"];
 
 export function mountOverlay({ host, replay, onReplayShare }) {
   let activePanel = replay ? "replay" : "wheel";
   let replayActive = Boolean(replay);
+  let currentIncoming = "burn air strike";
+  let canonicalTree = null;
 
   const wheelHost = document.getElementById("wheel-host");
   const grimoireEl = document.getElementById("panel-grimoire");
@@ -21,31 +21,70 @@ export function mountOverlay({ host, replay, onReplayShare }) {
   const sentenceEl = document.getElementById("sentence-text");
   const metricsEl = document.getElementById("hud-metrics");
 
+  let grimoireCtrl = null;
+  let replayCtrl = null;
+  let shellCtrl = null;
+  let lastSentence = "";
+  let lastMetricsText = "";
+
   const wheel = createWordWheel(wheelHost, {
-    onSpeak(words) {
-      if (sentenceEl) sentenceEl.textContent = words.join(" · ");
-      const isGlassParry = words[0] === "through" && words[1] === "sand";
-      wheel.updateParryTelegraph(
-        isGlassParry ? "PARRY LANDED: molten glass branch formed" : "burn · air · strike",
-        isGlassParry ? "SHATTERING GLASS — COOLING" : 'PARRY WINDOW: ANSWER "through · sand"',
-        !isGlassParry,
-      );
+    async onSpeak(words) {
+      const joined = words.join(" · ");
+      if (sentenceEl && joined !== lastSentence) {
+        lastSentence = joined;
+        sentenceEl.textContent = joined;
+      }
+      try {
+        const res = await compileSpell(words.join(" "), currentIncoming);
+        wheel.updateParryTelegraph(
+          res.incoming,
+          `${res.answer} (${res.opLen} ops · ${res.wireBytes} B · L=${res.lipschitz})`,
+          res.urgent,
+        );
+        window.__wrelaLastSpell = res;
+      } catch {
+        // Leave last valid engine state intact if WASM is still loading.
+      }
     },
   });
 
-  const grimoire = mountGrimoire(grimoireEl, { wheel });
-  const replayCtrl = mountReplay(replayEl, {
-    initialReplay: replay,
-    onShare: onReplayShare,
-    onPlayOffline: () => {
-      replayActive = false;
-      if (location.hash.includes("replay=")) {
-        history.replaceState(null, "", `${location.pathname}${location.search}`);
-      }
-      setPanel("wheel");
-    },
-  });
-  const shell = mountShell(shellEl);
+  // Hydrate canonical CCG tongue tree and inspect streamed `boot.wtape` directly from `engine.wasm`.
+  getSpellTree()
+    .then((tree) => {
+      canonicalTree = tree;
+      wheel.setTree(tree);
+      window.__wrelaSpellTree = tree;
+    })
+    .catch(() => {});
+  inspectBootWtape()
+    .then((info) => {
+      window.__wrelaBootWtape = info;
+    })
+    .catch(() => {});
+
+  async function ensurePanelMounted(name) {
+    if (name === "grimoire" && !grimoireCtrl && grimoireEl) {
+      const { mountGrimoire } = await import("./grimoire.js");
+      const baseTree = canonicalTree || (await getSpellTree().catch(() => wheel.getTree()));
+      grimoireCtrl = mountGrimoire(grimoireEl, { wheel, baseTree, compileSpell });
+    } else if (name === "replay" && !replayCtrl && replayEl) {
+      const { mountReplay } = await import("./replay.js");
+      replayCtrl = mountReplay(replayEl, {
+        initialReplay: replay,
+        onShare: onReplayShare,
+        onPlayOffline: () => {
+          replayActive = false;
+          if (location.hash.includes("replay=")) {
+            history.replaceState(null, "", `${location.pathname}${location.search}`);
+          }
+          setPanel("wheel");
+        },
+      });
+    } else if (name === "shell" && !shellCtrl && shellEl) {
+      const { mountShell } = await import("./shell.js");
+      shellCtrl = mountShell(shellEl);
+    }
+  }
 
   const focus = new ControllerFocusRouter({
     onPanelCycle(dir) {
@@ -63,11 +102,17 @@ export function mountOverlay({ host, replay, onReplayShare }) {
     if (activePanel === "replay") replayActive = true;
     for (const p of PANELS) {
       const el = document.getElementById(`panel-${p}`);
-      if (el) el.hidden = p !== activePanel;
+      const inactive = p !== activePanel;
+      if (el) {
+        el.hidden = inactive;
+        el.inert = inactive;
+      }
       const btn = document.querySelector(`.hud-btn[data-panel="${p}"]`);
-      if (btn) btn.setAttribute("aria-pressed", String(p === activePanel));
+      if (btn) btn.setAttribute("aria-pressed", String(!inactive));
     }
-    focus.setScope(document.getElementById(`panel-${activePanel}`));
+    ensurePanelMounted(activePanel).then(() => {
+      focus.setScope(document.getElementById(`panel-${activePanel}`));
+    });
   }
 
   document.querySelectorAll(".hud-btn[data-panel]").forEach((btn) => {
@@ -88,6 +133,7 @@ export function mountOverlay({ host, replay, onReplayShare }) {
   return {
     setPanel,
     getActivePanel: () => activePanel,
+    compileSpell: (utt, inc = currentIncoming) => compileSpell(utt, inc),
     onGamepadButton(_pad, button, pressed) {
       if (activePanel === "wheel" && button === 0 && pressed) {
         wheel.commitSelected();
@@ -103,7 +149,7 @@ export function mountOverlay({ host, replay, onReplayShare }) {
       focus.onGamepadAxis(axis, value);
     },
     getFrameTime(defaultTime) {
-      if (replayActive) {
+      if (replayActive && replayCtrl) {
         return replayCtrl.advanceTime(defaultTime);
       }
       return defaultTime;
@@ -111,7 +157,11 @@ export function mountOverlay({ host, replay, onReplayShare }) {
     isReplayActive: () => replayActive,
     onFrameTick({ fps, vramLiveMib, vramBudgetMib, wasmMib, epoch }) {
       if (!metricsEl) return;
-      metricsEl.textContent = `${fps.toFixed(0)} fps · VRAM ${vramLiveMib.toFixed(0)}/${vramBudgetMib} MiB · WASM ${wasmMib.toFixed(0)} MiB${epoch ? ` · E${epoch}` : ""}`;
+      const next = `${Math.round(fps)} fps · VRAM ${Math.round(vramLiveMib)}/${vramBudgetMib} MiB · WASM ${Math.round(wasmMib)} MiB${epoch ? ` · E${epoch}` : ""}`;
+      if (next !== lastMetricsText) {
+        lastMetricsText = next;
+        metricsEl.textContent = next;
+      }
     },
     handleHostService(service, body) {
       if (service === "ui/panel") {
@@ -121,14 +171,26 @@ export function mountOverlay({ host, replay, onReplayShare }) {
       if (service === "ui/telegraph") {
         try {
           const msg = JSON.parse(new TextDecoder().decode(body));
+          if (msg.incoming) currentIncoming = msg.incoming;
           wheel.updateParryTelegraph(msg.incoming, msg.answer, Boolean(msg.urgent));
         } catch {}
         return "ok";
       }
-      if (service === "replay/state") {
-        return JSON.stringify(replayCtrl.state);
+      if (service === "auth/status") {
+        return shellCtrl ? shellCtrl.handleService(service, body) : "unauthenticated";
       }
-      return shell.handleService(service, body);
+      if (service === "verify/status") {
+        return shellCtrl ? shellCtrl.handleService(service, body) : "unverified";
+      }
+      if (service === "spell/compile") {
+        const utt = new TextDecoder().decode(body);
+        return compileSpell(utt, currentIncoming).then((r) => JSON.stringify(r));
+      }
+      if (service === "replay/state") {
+        return ensurePanelMounted("replay").then(() => JSON.stringify(replayCtrl?.state || {}));
+      }
+      if (shellCtrl) return shellCtrl.handleService(service, body);
+      return ensurePanelMounted("shell").then(() => (shellCtrl ? shellCtrl.handleService(service, body) : "ok"));
     },
   };
 }

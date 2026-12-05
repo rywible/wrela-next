@@ -12,10 +12,27 @@ import { stripTypeScriptTypes } from "node:module";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const WEB_DIR = path.join(ROOT, "web");
+const ENGINE_WASM = path.join(
+  ROOT,
+  "toolchain/target/wasm32-unknown-unknown/release/wrela_tape_jit.wasm",
+);
 const WRELA_HOME = path.join(os.homedir(), ".wrela");
 const CHROME_STATE = path.join(WRELA_HOME, "web-chrome.json");
 const IDLE_MS = 15 * 60 * 1000;
-const BUNDLE_BUDGET_MIB = 6.0;
+const COLD_BOOT_BUDGET_KIB = 500.0;
+const ENGINE_WASM_BUDGET_KIB = 350.0;
+const BOOT_WTAPE_BUDGET_KIB = 150.0;
+const INDEX_HTML_BUDGET_KIB = 2.0;
+
+const COLD_BOOT_WEB_FILES = [
+  "index.html",
+  "styles.css",
+  "host.ts",
+  "ui/overlay.js",
+  "ui/wheel.js",
+  "ui/focus.js",
+  "ui/engine-bridge.js",
+];
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -25,6 +42,7 @@ const MIME = {
   ".ts": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".wasm": "application/wasm",
+  ".wtape": "application/octet-stream",
   ".wgsl": "text/plain; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
@@ -59,42 +77,115 @@ function parseArgs(argv) {
   return opts;
 }
 
-function measureBrotliBundle(buildDir) {
-  const files = [];
-  const walk = (dir, prefix) => {
-    if (!fs.existsSync(dir)) return;
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (ent.name !== "storage" && !ent.name.startsWith(".")) walk(full, `${prefix}${ent.name}/`);
-      } else if (ent.isFile()) {
-        if (ent.name.startsWith(".")) continue;
-        files.push({ label: `${prefix}${ent.name}`, full });
-      }
-    }
-  };
-  walk(WEB_DIR, "web/");
-  if (buildDir) walk(buildDir, "build/");
+function stripAndCompactHostTs(src) {
+  const stripped = stripTypeScriptTypes(src, { mode: "strip" });
+  return stripped
+    .replace(/^[ \t]*\/\/.*$/gm, "")
+    .replace(/\n\s*\n+/g, "\n")
+    .replace(/^[ \t]+/gm, "");
+}
 
+function compressBytes(buf) {
+  const br = zlib.brotliCompressSync(buf, {
+    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 },
+  });
+  const zstd =
+    typeof zlib.zstdCompressSync === "function" ? zlib.zstdCompressSync(buf) : br;
+  return { brBytes: br.length, zstdBytes: zstd.length };
+}
+
+function measureColdBootPayload(buildDir) {
+  const breakdown = {};
   let rawBytes = 0;
   let brBytes = 0;
-  for (const f of files) {
-    const buf = fs.readFileSync(f.full);
+  let zstdBytes = 0;
+
+  const addBuf = (label, buf) => {
+    const c = compressBytes(buf);
     rawBytes += buf.length;
-    const br = zlib.brotliCompressSync(buf, {
-      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 },
-    });
-    brBytes += br.length;
-  }
-  return {
-    fileCount: files.length,
-    rawMib: rawBytes / 1048576,
-    brMib: brBytes / 1048576,
+    brBytes += c.brBytes;
+    zstdBytes += c.zstdBytes;
+    breakdown[label] = {
+      rawBytes: buf.length,
+      brBytes: c.brBytes,
+      zstdBytes: c.zstdBytes,
+    };
   };
+
+  for (const rel of COLD_BOOT_WEB_FILES) {
+    const full = path.join(WEB_DIR, rel);
+    if (!fs.existsSync(full)) continue;
+    if (rel === "host.ts") {
+      const compact = stripAndCompactHostTs(fs.readFileSync(full, "utf8"));
+      addBuf("host.js", Buffer.from(compact, "utf8"));
+    } else {
+      addBuf(rel, fs.readFileSync(full));
+    }
+  }
+
+  let engineWasmRawBytes = 0;
+  if (fs.existsSync(ENGINE_WASM)) {
+    const buf = fs.readFileSync(ENGINE_WASM);
+    engineWasmRawBytes = buf.length;
+    addBuf("engine.wasm", buf);
+  }
+
+  let bootWtapeRawBytes = 0;
+  const bootWtapePath = buildDir ? path.join(buildDir, "boot.wtape") : "";
+  if (bootWtapePath && fs.existsSync(bootWtapePath)) {
+    const buf = fs.readFileSync(bootWtapePath);
+    bootWtapeRawBytes = buf.length;
+    addBuf("boot.wtape", buf);
+  }
+
+  const indexRawBytes = breakdown["index.html"]?.rawBytes || 0;
+  return {
+    fileCount: Object.keys(breakdown).length,
+    rawKib: rawBytes / 1024,
+    brKib: brBytes / 1024,
+    zstdKib: zstdBytes / 1024,
+    indexRawKib: indexRawBytes / 1024,
+    engineWasmRawKib: engineWasmRawBytes / 1024,
+    engineWasmBrKib: (breakdown["engine.wasm"]?.brBytes || 0) / 1024,
+    bootWtapeKib: bootWtapeRawBytes / 1024,
+    hasEngineWasm: engineWasmRawBytes > 0,
+    hasBootWtape: bootWtapeRawBytes > 0,
+    breakdown,
+  };
+}
+
+function sendCompressed(req, res, buf, ext) {
+  const ae = String(req.headers["accept-encoding"] || "");
+  const skipCompress = ext === ".wtape" || ext === ".png";
+  res.setHeader("Vary", "Accept-Encoding");
+  if (!skipCompress && ae.includes("zstd") && typeof zlib.zstdCompressSync === "function") {
+    const out = zlib.zstdCompressSync(buf);
+    res.setHeader("Content-Encoding", "zstd");
+    res.writeHead(200);
+    res.end(out);
+    return;
+  }
+  if (!skipCompress && ae.includes("br")) {
+    const out = zlib.brotliCompressSync(buf, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+    });
+    res.setHeader("Content-Encoding", "br");
+    res.writeHead(200);
+    res.end(out);
+    return;
+  }
+  res.writeHead(200);
+  res.end(buf);
 }
 
 function startCoopCoepServer(buildDir, port = 0) {
   const tsCache = new Map();
+  const earlyHintLinks = [
+    "</engine.wasm>; rel=preload; as=fetch; crossorigin",
+    "</build/boot.wtape>; rel=preload; as=fetch; crossorigin",
+    "</host.js>; rel=modulepreload; crossorigin",
+    "</styles.css>; rel=preload; as=style",
+  ];
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     let pathname;
@@ -115,7 +206,9 @@ function startCoopCoepServer(buildDir, port = 0) {
 
     let filePath = null;
     let stripTs = false;
-    if (pathname.startsWith("/build/")) {
+    if (pathname === "/engine.wasm") {
+      filePath = ENGINE_WASM;
+    } else if (pathname.startsWith("/build/")) {
       const rel = pathname.slice("/build/".length);
       if (!rel || rel.includes("..")) {
         res.writeHead(400);
@@ -144,25 +237,29 @@ function startCoopCoepServer(buildDir, port = 0) {
       return;
     }
 
+    if (pathname === "/index.html") {
+      // Emit standard Link preload headers (Cloudflare Edge converts `web/_headers` Link
+      // directives into HTTP/2+3 `103 Early Hints`; avoid raw HTTP/1.1 103 frames locally).
+      res.setHeader("Link", earlyHintLinks.join(", "));
+    }
+
     const ext = stripTs ? ".js" : path.extname(filePath);
     res.setHeader("Content-Type", MIME[ext] || "application/octet-stream");
     if (stripTs) {
       const st = fs.statSync(filePath);
       const cached = tsCache.get(filePath);
-      let js;
+      let jsBuf;
       if (cached && cached.mtimeMs === st.mtimeMs) {
-        js = cached.js;
+        jsBuf = cached.jsBuf;
       } else {
         const src = fs.readFileSync(filePath, "utf8");
-        js = stripTypeScriptTypes(src, { mode: "strip" });
-        tsCache.set(filePath, { mtimeMs: st.mtimeMs, js });
+        jsBuf = Buffer.from(stripAndCompactHostTs(src), "utf8");
+        tsCache.set(filePath, { mtimeMs: st.mtimeMs, jsBuf });
       }
-      res.writeHead(200);
-      res.end(js);
+      sendCompressed(req, res, jsBuf, ".js");
       return;
     }
-    res.writeHead(200);
-    fs.createReadStream(filePath).pipe(res);
+    sendCompressed(req, res, fs.readFileSync(filePath), ext);
   });
 
   return new Promise((resolve, reject) => {
@@ -357,11 +454,26 @@ class CdpClient {
     });
   }
 
-  async send(method, params = {}) {
+  async send(method, params = {}, timeoutMs = 15000) {
     await this.ready;
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -375,10 +487,31 @@ class CdpClient {
 
 async function runInBrowser(opts) {
   const t0 = performance.now();
-  const bundle = measureBrotliBundle(opts.buildDir);
-  if (bundle.brMib > BUNDLE_BUDGET_MIB) {
+  const payload = measureColdBootPayload(opts.buildDir);
+  if (!payload.hasEngineWasm) {
+    throw new Error(`Missing engine.wasm at ${ENGINE_WASM}`);
+  }
+  if (!payload.hasBootWtape) {
+    throw new Error(`Missing boot.wtape in ${opts.buildDir}`);
+  }
+  if (payload.indexRawKib > INDEX_HTML_BUDGET_KIB) {
     throw new Error(
-      `Compressed bundle ${bundle.brMib.toFixed(2)} MiB exceeds ${BUNDLE_BUDGET_MIB.toFixed(1)} MiB budget`,
+      `index.html ${payload.indexRawKib.toFixed(2)} KiB exceeds ${INDEX_HTML_BUDGET_KIB.toFixed(1)} KiB budget`,
+    );
+  }
+  if (payload.engineWasmRawKib > ENGINE_WASM_BUDGET_KIB) {
+    throw new Error(
+      `engine.wasm ${payload.engineWasmRawKib.toFixed(1)} KiB exceeds ${ENGINE_WASM_BUDGET_KIB.toFixed(1)} KiB budget`,
+    );
+  }
+  if (payload.bootWtapeKib > BOOT_WTAPE_BUDGET_KIB) {
+    throw new Error(
+      `boot.wtape ${payload.bootWtapeKib.toFixed(1)} KiB exceeds ${BOOT_WTAPE_BUDGET_KIB.toFixed(1)} KiB budget`,
+    );
+  }
+  if (payload.brKib > COLD_BOOT_BUDGET_KIB || payload.zstdKib > COLD_BOOT_BUDGET_KIB) {
+    throw new Error(
+      `Streamed cold-boot payload (${payload.brKib.toFixed(1)} KiB br / ${payload.zstdKib.toFixed(1)} KiB zstd) exceeds ${COLD_BOOT_BUDGET_KIB.toFixed(0)} KiB budget`,
     );
   }
 
@@ -437,18 +570,28 @@ async function runInBrowser(opts) {
       }
       await new Promise((r) => setTimeout(r, 100));
     }
-    // Wait for submitted GPU work to finish + drain async uncapturederror microtasks.
-    await cdp.send("Runtime.evaluate", {
-      expression: `(async () => {
-        const h = window.__wrelaHost;
-        if (h?.device?.queue?.onSubmittedWorkDone) {
-          await h.device.queue.onSubmittedWorkDone();
-        }
-        await new Promise((r) => setTimeout(r, 60));
-      })()`,
-      awaitPromise: true,
-      returnByValue: true,
-    });
+    // Pause further rAF submissions once 2 frames have rendered so software WebGPU
+    // (SwiftShader) can drain submitted work without an unbounded backlog, then flush
+    // async uncapturederror microtasks.
+    await cdp.send(
+      "Runtime.evaluate",
+      {
+        expression: `(async () => {
+          const h = window.__wrelaHost;
+          if (h) h.running = false;
+          if (h?.device?.queue?.onSubmittedWorkDone) {
+            await Promise.race([
+              h.device.queue.onSubmittedWorkDone(),
+              new Promise((r) => setTimeout(r, 10000)),
+            ]);
+          }
+          await new Promise((r) => setTimeout(r, 60));
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      20000,
+    );
     {
       const ev = await cdp.send("Runtime.evaluate", {
         expression: `({
@@ -457,6 +600,9 @@ async function runInBrowser(opts) {
           hasGpu: Boolean(navigator.gpu),
           bootError: window.__wrelaBootError || null,
           diag: window.__wrelaHost ? window.__wrelaHost.getDiagnostics() : null,
+          cal: window.__wrelaCal || null,
+          bootWtape: window.__wrelaBootWtape || null,
+          spellTreeCount: window.__wrelaSpellTree?.root?.length || 0,
           panelsOk: ["wheel","grimoire","replay","shell"].every(p => !!document.getElementById("panel-"+p)),
           wedges: document.querySelectorAll(".wheel-wedge").length,
         })`,
@@ -465,10 +611,25 @@ async function runInBrowser(opts) {
       diag = ev?.result?.value;
     }
 
-    // Exercise UI overlay interactions, XSS sanitization, Grimoire schema validation, offline shell
-    // guards, and instant replay URL codec right inside real Chrome.
+    // Exercise UI overlay interactions, wired `engine.wasm` Spell Workbench, XSS sanitization,
+    // Grimoire schema validation, zero backdrop-filter rules, offline shell guards, and replay codec.
     const uiCheck = await cdp.send("Runtime.evaluate", {
       expression: `(async () => {
+        const bridge = await import("/ui/engine-bridge.js");
+        const spellTree = await bridge.getSpellTree();
+        const parryRes = await bridge.compileSpell("through sand", "burn air strike");
+        const bootInfo = await bridge.inspectBootWtape();
+
+        // Verify zero backdrop-filter declarations exist in loaded stylesheets.
+        let backdropRules = 0;
+        for (const sheet of Array.from(document.styleSheets)) {
+          try {
+            for (const rule of Array.from(sheet.cssRules || [])) {
+              if (String(rule.cssText || "").includes("backdrop-filter")) backdropRules++;
+            }
+          } catch {}
+        }
+
         const repMod = await import("/ui/replay.js");
         const grimMod = await import("/ui/grimoire.js");
         const payload = repMod.encodeReplayPayload({ seasonSeed: "s01-test", scene: 16, t: 1.18, speed: 0.25, inputs: [[0,0,1],[1.18,1,0]] });
@@ -485,8 +646,11 @@ async function runInBrowser(opts) {
 
         const wasReplay = !document.getElementById("panel-replay")?.hidden;
         document.querySelector('.hud-btn[data-panel="grimoire"]')?.click();
+        await new Promise((r) => setTimeout(r, 40));
         const grimOpen = !document.getElementById("panel-grimoire")?.hidden;
+        const grimInertWheel = Boolean(document.getElementById("panel-wheel")?.inert);
         document.querySelector('.hud-btn[data-panel="replay"]')?.click();
+        await new Promise((r) => setTimeout(r, 40));
         const repOpen = !document.getElementById("panel-replay")?.hidden;
 
         // M14 Replay "Play Offline" must release replay time control back to live simulation.
@@ -504,6 +668,17 @@ async function runInBrowser(opts) {
           document.querySelector('.hud-btn[data-panel="replay"]')?.click();
         }
         return {
+          spellWorkbenchOk:
+            spellTree?.root?.length === 8 &&
+            parryRes?.parryLanded === true &&
+            parryRes?.opLen > 0 &&
+            parryRes?.wireBytes > 0 &&
+            parryRes?.wireBytes <= 1200,
+          spellParry: parryRes,
+          bootWtapeOk: Boolean(bootInfo?.ok && bootInfo?.coarseBytes > 0),
+          bootWtape: bootInfo,
+          zeroBackdropFilter: backdropRules === 0,
+          grimInertWheel,
           replayRoundTripOk: parsed && parsed.seasonSeed === "s01-test" && parsed.scene === 16 && Math.abs(parsed.t - 1.18) < 0.01,
           replayPayloadBytes: payload.length,
           xssSanitized,
@@ -539,6 +714,13 @@ async function runInBrowser(opts) {
     const totalMs = performance.now() - t0;
     const webgpuBooted = Boolean(diag?.diag?.frameCount >= 2 && !diag?.bootError);
     const ui = uiCheck?.result?.value || {};
+    const cal = diag?.cal || null;
+    const calOk = Boolean(
+      cal &&
+        ["low_ram", "balanced", "desktop"].includes(cal.tier) &&
+        ["8x8", "16x4"].includes(cal.workgroupShape) &&
+        Number(cal.vramBudgetMib) >= 48,
+    );
 
     return {
       ok:
@@ -548,6 +730,11 @@ async function runInBrowser(opts) {
         Boolean(diag?.crossOriginIsolated) &&
         Boolean(diag?.panelsOk) &&
         diag?.wedges === 8 &&
+        calOk &&
+        Boolean(ui.spellWorkbenchOk) &&
+        Boolean(ui.bootWtapeOk) &&
+        Boolean(ui.zeroBackdropFilter) &&
+        Boolean(ui.grimInertWheel) &&
         Boolean(ui.replayRoundTripOk) &&
         Boolean(ui.xssSanitized) &&
         Boolean(ui.invalidTreeRejected) &&
@@ -555,14 +742,21 @@ async function runInBrowser(opts) {
         Boolean(ui.repOpen) &&
         Boolean(ui.playOfflineReleased) &&
         Boolean(ui.shellHonest) &&
-        bundle.brMib <= BUNDLE_BUDGET_MIB,
+        payload.brKib <= COLD_BOOT_BUDGET_KIB &&
+        payload.zstdKib <= COLD_BOOT_BUDGET_KIB,
       totalMs: Number(totalMs.toFixed(1)),
-      bundle: {
-        files: bundle.fileCount,
-        rawMib: Number(bundle.rawMib.toFixed(3)),
-        brMib: Number(bundle.brMib.toFixed(3)),
-        budgetMib: BUNDLE_BUDGET_MIB,
+      coldBoot: {
+        files: payload.fileCount,
+        rawKib: Number(payload.rawKib.toFixed(1)),
+        brKib: Number(payload.brKib.toFixed(1)),
+        zstdKib: Number(payload.zstdKib.toFixed(1)),
+        budgetKib: COLD_BOOT_BUDGET_KIB,
+        indexRawKib: Number(payload.indexRawKib.toFixed(2)),
+        engineWasmRawKib: Number(payload.engineWasmRawKib.toFixed(1)),
+        engineWasmBrKib: Number(payload.engineWasmBrKib.toFixed(1)),
+        bootWtapeKib: Number(payload.bootWtapeKib.toFixed(1)),
       },
+      calibration: cal,
       crossOriginIsolated: Boolean(diag?.crossOriginIsolated),
       webgpuBooted,
       bootNote: diag?.bootError || null,
@@ -573,7 +767,25 @@ async function runInBrowser(opts) {
       shotPath,
     };
   } finally {
-    if (cdp) cdp.close();
+    if (cdp) {
+      await cdp
+        .send(
+          "Runtime.evaluate",
+          {
+            expression: `(() => {
+              const h = window.__wrelaHost;
+              if (h) {
+                h.running = false;
+                try { h.device?.destroy?.(); } catch {}
+              }
+            })()`,
+            returnByValue: true,
+          },
+          2000,
+        )
+        .catch(() => {});
+      cdp.close();
+    }
     if (targetId) {
       try {
         const st = JSON.parse(fs.readFileSync(CHROME_STATE, "utf8"));
@@ -581,6 +793,9 @@ async function runInBrowser(opts) {
       } catch {}
     }
     server.close();
+    // Stop headless SwiftShader Chromium immediately after one-shot check/shot so software
+    // WebGPU never keeps burning CPU cores in the background between turns.
+    stopWarmChrome();
   }
 }
 

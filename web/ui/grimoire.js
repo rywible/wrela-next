@@ -1,7 +1,6 @@
 // 8-page Grimoire manager, branching 8-way tongue-tree editor with preset import/export,
 // organic root+ending guessing desk (at rest), and private margin notes.
 
-import { DEFAULT_TONGUE_TREE } from "./wheel.js";
 import { escapeHtml } from "./escape.js";
 
 const ROOTS = ["burn", "bind", "split", "raise", "turn", "cool", "still", "through"];
@@ -43,9 +42,7 @@ export function isValidTongueTree(tree) {
 }
 
 function normalizeState(raw, fallbackTree) {
-  const defaultTree = isValidTongueTree(fallbackTree)
-    ? structuredClone(fallbackTree)
-    : structuredClone(DEFAULT_TONGUE_TREE);
+  const defaultTree = structuredClone(fallbackTree);
   const pages = Array.from({ length: 8 }, (_, i) => {
     const p = Array.isArray(raw?.pages) ? raw.pages[i] : null;
     const def = DEFAULT_PAGES[i];
@@ -72,7 +69,7 @@ function normalizeState(raw, fallbackTree) {
   return { activePage, pages, tree, selectedBranch, guessRoot, guessEnding, guessResult };
 }
 
-export function mountGrimoire(rootEl, { wheel }) {
+export function mountGrimoire(rootEl, { wheel, baseTree, compileSpell }) {
   const storageKey = "wrela-grimoire-v1";
   let parsed = null;
   try {
@@ -80,7 +77,8 @@ export function mountGrimoire(rootEl, { wheel }) {
   } catch {
     parsed = null;
   }
-  const state = normalizeState(parsed, wheel.getTree());
+  const canonicalTree = isValidTongueTree(baseTree) ? baseTree : wheel.getTree();
+  const state = normalizeState(parsed, canonicalTree);
   wheel.setTree(state.tree);
 
   function save() {
@@ -95,7 +93,7 @@ export function mountGrimoire(rootEl, { wheel }) {
 
   function render() {
     const page = state.pages[state.activePage] || DEFAULT_PAGES[0];
-    const branch = state.tree.root[state.selectedBranch] || DEFAULT_TONGUE_TREE.root[0];
+    const branch = state.tree.root[state.selectedBranch] || canonicalTree.root[0];
     rootEl.innerHTML = `
       <div class="panel-header">
         <h2>Grimoire &amp; Tongue-Tree Workbench</h2>
@@ -205,14 +203,12 @@ export function mountGrimoire(rootEl, { wheel }) {
     rootEl.querySelector("#guess-ending")?.addEventListener("change", (e) => {
       state.guessEnding = e.target.value;
     });
-    rootEl.querySelector("#guess-test")?.addEventListener("click", () => {
-      const form = `${state.guessRoot}${state.guessEnding.replace("-", "")}`;
-      const resonates = (state.guessRoot === "burn" && state.guessEnding === "-again")
-        || (state.guessRoot === "through" && state.guessEnding === "-glass")
-        || (state.guessRoot === "cool" && state.guessEnding === "-glass");
-      state.guessResult = resonates
-        ? `Resonant form "${form}": coherent field response — recorded in your margin notes.`
-        : `Partial form "${form}": sand warmed without fusing; timing modifier missing at contact.`;
+    rootEl.querySelector("#guess-test")?.addEventListener("click", async () => {
+      const utt = `${state.guessRoot} ${state.guessEnding.replace("-", "")}`;
+      const res = compileSpell ? await compileSpell(utt) : null;
+      state.guessResult = res
+        ? `${res.reaction} (${res.opLen} ops, ${res.peakRegs} regs, ${res.wireBytes} B, L=${res.lipschitz}, #${res.hash})`
+        : `Utterance "${utt}" queued for engine.wasm.`;
       const out = rootEl.querySelector("#guess-out");
       if (out) out.textContent = state.guessResult;
       save();
@@ -245,7 +241,7 @@ export function mountGrimoire(rootEl, { wheel }) {
       }
     });
     rootEl.querySelector("#grim-reset")?.addEventListener("click", () => {
-      state.tree = structuredClone(DEFAULT_TONGUE_TREE);
+      state.tree = structuredClone(canonicalTree);
       save();
       render();
     });
