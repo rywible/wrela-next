@@ -9,8 +9,9 @@
 use picture::look::{Look, Seen}
 use picture::screen::{cover, luma}
 use std::gpu::{
-    Address, Filter, FragCoord, LocalId, Rgba16Float, Sampler, Shared, Texels, Texture, barrier,
-    begin_pass, dispatch, draw, label, sampler, texture, writable_texture,
+    Address, Atomics, Filter, FragCoord, GpuBuffer, LocalId, Rgba16Float, Sampler, Shared, Texels,
+    Texture, barrier, begin_pass, buffer, dispatch, draw, label, sampler, texture,
+    writable_texture,
 }
 
 /// Soft quadratic luminance threshold (Jimenez 2014): smoothly ramps excess HDR radiance above
@@ -28,6 +29,46 @@ fn soft_threshold(c: vec3, threshold: f32, knee: f32) -> vec3 {
 /// (only triggers on > 1,500 K molten cores and lightning arcs, zero effect on normal sunlit stone).
 fn starburst_excess(c: vec3) -> vec3 {
     max(c - vec3(12.0), vec3(0.0))
+}
+
+/// Physical eye/iris temporal exposure adaptation step (Reinhard et al., SIGGRAPH 2002; Pettineo &
+/// Neubelt 2013): leaves normal daylight `[0.08, 2.50]` strictly neutral (`gain == 1.0`, honoring
+/// `Look::tone`), constricts quickly (`alpha = 0.28..0.35`) when a `30,000 K` flash or extreme HDR
+/// burst hits so incandescent cores resolve instead of flat-clipping, recovers smoothly afterward
+/// (`alpha = 0.07..0.09`), and gently lifts very dark scenes (`< 0.08`) up to `1.30x`.
+/// Layout of state `vec4`: `(adapted_luma, exposure_gain, adapted_flash, initialized)`.
+pub fn eye_exposure_step(prev: vec4, avg_luma: f32, flash_energy: f32) -> vec4 {
+    let cur_luma = clamp(avg_luma, 0.015, 64.0)
+    let cur_flash = max(flash_energy, 0.0)
+    let adapted_luma = if prev.w > 0.5 {
+        let a_l = if cur_luma > prev.x { 0.28 } else { 0.07 }
+        prev.x + (cur_luma - prev.x) * a_l
+    } else {
+        cur_luma
+    }
+    let adapted_flash = if prev.w > 0.5 {
+        let a_f = if cur_flash > prev.z { 0.35 } else { 0.09 }
+        prev.z + (cur_flash - prev.z) * a_f
+    } else {
+        cur_flash
+    }
+    let hi_gain = if adapted_luma > 2.50 {
+        pow(2.50 / adapted_luma, 0.45)
+    } else {
+        1.0
+    }
+    let fl_gain = if adapted_flash > 0.50 {
+        1.0 / (1.0 + 0.12 * (adapted_flash - 0.50))
+    } else {
+        1.0
+    }
+    let lo_gain = if adapted_luma < 0.08 {
+        min(pow(0.08 / max(adapted_luma, 0.015), 0.22), 1.30)
+    } else {
+        1.0
+    }
+    let gain = clamp(hi_gain * fl_gain * lo_gain, 0.42, 1.30)
+    vec4(adapted_luma, gain, adapted_flash, 1.0)
 }
 
 /// Bilinear lookup into a 2D slice `[base .. base + w*h)` stored in workgroup shared memory.
@@ -107,13 +148,24 @@ fn bloom_fs(
         let a2 = vec2(-0.5, 0.8660254 * aspect)
         for ax in 0..3 {
             let dir = if ax == 0 { a0 } else if ax == 1 { a1 } else { a2 }
+            // Fraunhofer diffraction angle scales with wavelength (theta ~ lambda / D): disperse
+            // R (1.12x), G (1.00x), and B (0.88x) radially along the 6 hexagonal aperture blades.
             let d1 = dir * 0.011
             let d2 = dir * 0.028
-            let s1 = starburst_excess(base.sample_level(smp, uv + d1, 0.0).xyz) +
-                starburst_excess(base.sample_level(smp, uv - d1, 0.0).xyz)
-            let s2 = starburst_excess(base.sample_level(smp, uv + d2, 0.0).xyz) +
-                starburst_excess(base.sample_level(smp, uv - d2, 0.0).xyz)
-            star += s1 * vec3(0.025, 0.022, 0.019) + s2 * vec3(0.007, 0.009, 0.011)
+            let s1_r = starburst_excess(base.sample_level(smp, uv + d1 * 1.12, 0.0).xyz).x +
+                starburst_excess(base.sample_level(smp, uv - d1 * 1.12, 0.0).xyz).x
+            let s1_g = starburst_excess(base.sample_level(smp, uv + d1, 0.0).xyz).y +
+                starburst_excess(base.sample_level(smp, uv - d1, 0.0).xyz).y
+            let s1_b = starburst_excess(base.sample_level(smp, uv + d1 * 0.88, 0.0).xyz).z +
+                starburst_excess(base.sample_level(smp, uv - d1 * 0.88, 0.0).xyz).z
+            let s2_r = starburst_excess(base.sample_level(smp, uv + d2 * 1.12, 0.0).xyz).x +
+                starburst_excess(base.sample_level(smp, uv - d2 * 1.12, 0.0).xyz).x
+            let s2_g = starburst_excess(base.sample_level(smp, uv + d2, 0.0).xyz).y +
+                starburst_excess(base.sample_level(smp, uv - d2, 0.0).xyz).y
+            let s2_b = starburst_excess(base.sample_level(smp, uv + d2 * 0.88, 0.0).xyz).z +
+                starburst_excess(base.sample_level(smp, uv - d2 * 0.88, 0.0).xyz).z
+            star += vec3(s1_r, s1_g, s1_b) * vec3(0.026, 0.022, 0.020) +
+                vec3(s2_r, s2_g, s2_b) * vec3(0.008, 0.009, 0.012)
         }
     }
     vec4(cur + up + star, 1.0)
@@ -125,6 +177,7 @@ fn bloom_fs(
 @compute(16, 16)
 fn bloom_tail_cs(
     d3: Texture<Rgba16Float>,
+    hdr: Texture<Rgba16Float>,
     smp: Sampler,
     w3: u32,
     h3: u32,
@@ -135,6 +188,7 @@ fn bloom_tail_cs(
     rad: f32,
     sh: mut Shared<vec4, 960>,
     u3_out: mut Texels<Rgba16Float>,
+    exp_buf: mut Atomics<u32>,
     lid: LocalId,
 ) {
     let ch = sh.chunk(lid)
@@ -228,10 +282,45 @@ fn bloom_tail_cs(
             u3_out.store_at(x, y, vec4(cur + up, 1.0))
         }
     }
+
+    // 5. Fold physical HDR log-luminance & flash metering into the same single-workgroup pass
+    // (zero extra GPU dispatches): sample `hdr` on a 16x16 stratified grid and update `exp_buf[0]`.
+    barrier(mut sh)
+    let huv = (vec2(f32(lid.x), f32(lid.y)) + vec2(0.5)) * (1.0 / 16.0)
+    let hc = max(hdr.sample_level(smp, huv, 0.0).xyz, vec3(0.0))
+    let log_l = log2(clamp(luma(hc), 0.015, 64.0))
+    let peak_l = max(hc.x, max(hc.y, hc.z))
+    sh.write(ch, 0, vec4(log_l, peak_l, max(peak_l - 24.0, 0.0), 0.0))
+    barrier(mut sh)
+    if tid == 0 {
+        var sum_log: f32 = 0.0
+        var max_peak: f32 = 0.0
+        var sum_excess: f32 = 0.0
+        for i in 0..256 {
+            let v = sh.get(i)
+            sum_log += v.x
+            max_peak = max(max_peak, v.y)
+            sum_excess += v.z
+        }
+        let avg_luma = exp2(sum_log * (1.0 / 256.0))
+        let flash_energy = sum_excess * (1.0 / 256.0) + 0.04 * max(max_peak - 28.0, 0.0)
+        let prev = vec4(
+            bitcast_f32(exp_buf.load(0)),
+            bitcast_f32(exp_buf.load(1)),
+            bitcast_f32(exp_buf.load(2)),
+            bitcast_f32(exp_buf.load(3)),
+        )
+        let next = eye_exposure_step(prev, avg_luma, flash_energy)
+        exp_buf.store(i: 0, value: bitcast_u32(next.x))
+        exp_buf.store(i: 1, value: bitcast_u32(next.y))
+        exp_buf.store(i: 2, value: bitcast_u32(next.z))
+        exp_buf.store(i: 3, value: bitcast_u32(next.w))
+    }
 }
 
-/// Final display-resolution tone-mapping pass: adds linear optical bloom + diffraction starbursts
-/// (pre-composited into `bloom`) and evaluates `Look::tone` into linear display colour.
+/// Final display-resolution tone-mapping pass: adds linear optical bloom + spectral diffraction
+/// starbursts (pre-composited into `bloom`), applies physical eye exposure adaptation from
+/// `exp_buf`, and evaluates `Look::tone` into linear display colour.
 @fragment
 fn post_tone<L: Look>(
     pixel: FragCoord,
@@ -241,6 +330,7 @@ fn post_tone<L: Look>(
     smp: Sampler,
     inv_size: vec2,
     strength: f32,
+    exp_buf: [u32],
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -249,6 +339,9 @@ fn post_tone<L: Look>(
         let uv = pixel.position.xy * inv_size
         let b = max(bloom.sample_level(smp, uv, 0.0).xyz, vec3(0.0))
         light += b * strength
+        if bitcast_f32(exp_buf[3]) > 0.5 {
+            light *= bitcast_f32(exp_buf[1])
+        }
     }
     vec4(look.tone(Seen { light }), 1.0)
 }
@@ -265,6 +358,7 @@ pub struct Post {
     u2: Texture<Rgba16Float>,
     u3: Texture<Rgba16Float>,
     pub out: Texture<Rgba16Float>,
+    exp_buf: GpuBuffer<u32>,
     smp: Sampler,
     bloom_w: u32,
     bloom_h: u32,
@@ -283,6 +377,7 @@ pub fn post() -> Post {
         u2: texture(width: 1, height: 1),
         u3: writable_texture(width: 1, height: 1),
         out: texture(width: 1, height: 1),
+        exp_buf: buffer(4),
         smp: sampler(filter: Filter::Linear, address: Address::Clamp),
         bloom_w: 0,
         bloom_h: 0,
@@ -353,7 +448,7 @@ impl Post {
         let w5 = max(w4 / 2, 1)
         let h5 = max(h4 / 2, 1)
         dispatch(
-            bloom_tail_cs.bind(d3: self.d3, smp: self.smp, w3: w3, h3: h3, w4: w4, h4: h4, w5: w5, h5: h5, rad: rad, u3_out: mut self.u3),
+            bloom_tail_cs.bind(d3: self.d3, hdr: hdr, smp: self.smp, w3: w3, h3: h3, w4: w4, h4: h4, w5: w5, h5: h5, rad: rad, u3_out: mut self.u3, exp_buf: mut self.exp_buf),
             groups: (1, 1, 1),
         )
 
@@ -380,7 +475,7 @@ impl Post {
         let inv = vec2(1.0 / f32(dst.width()), 1.0 / f32(dst.height()))
         let strength = if active { b.strength } else { 0.0 }
         let pass = begin_pass(mut dst, keep: false)
-        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, smp: self.smp, inv_size: inv, strength: strength), vertices: 3)
+        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, smp: self.smp, inv_size: inv, strength: strength, exp_buf: self.exp_buf.items()), vertices: 3)
         pass.end()
     }
 
@@ -402,7 +497,7 @@ impl Post {
         let inv = vec2(1.0 / f32(w), 1.0 / f32(h))
         let strength = if active { b.strength } else { 0.0 }
         let pass = begin_pass(mut self.out, keep: false)
-        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, smp: self.smp, inv_size: inv, strength: strength), vertices: 3)
+        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, smp: self.smp, inv_size: inv, strength: strength, exp_buf: self.exp_buf.items()), vertices: 3)
         pass.end()
     }
 
@@ -410,4 +505,29 @@ impl Post {
     pub fn shown(self) {
         picture::screen::show(self.out)
     }
+}
+
+@test
+fn physical_eye_exposure_adaptation_neutral_in_daylight_and_reacts_to_flashes() {
+    // Normal daylight sits in the neutral deadzone so `Look::tone` stays untouched (`gain == 1.0`).
+    let day = eye_exposure_step(vec4(0.0), 0.35, 0.0)
+    assert(abs(day.y - 1.0) < 1.0e-5, f"daylight exposure should be 1.0, got {day.y}")
+
+    // A sudden 30,000 K flash spike constricts exposure rapidly across a few frames.
+    var st = day
+    for _i in 0..4 {
+        st = eye_exposure_step(st, 4.8, 16.0)
+    }
+    assert(st.y < 0.72, f"flash should constrict exposure below 0.72, got {st.y}")
+
+    // Recovery back to daylight takes longer than constriction and monotonically returns toward 1.0.
+    let flash_gain = st.y
+    for _i in 0..24 {
+        st = eye_exposure_step(st, 0.35, 0.0)
+    }
+    assert(st.y > flash_gain + 0.12 && st.y <= 1.0, f"exposure should recover smoothly: {flash_gain} -> {st.y}")
+
+    // Very dark cave lifts gently without washing out shadows.
+    let dark = eye_exposure_step(vec4(0.0), 0.02, 0.0)
+    assert(dark.y > 1.15 && dark.y <= 1.30, f"dark adaptation out of range: {dark.y}")
 }

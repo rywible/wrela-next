@@ -89,8 +89,20 @@ fn rgb(y: vec3) -> vec3 {
     vec3(t + y.y, y.x + y.z, t - y.y)
 }
 
+/// Smooth physical shutter motion-blur blend weight: strictly `0.0` below `2.5 px/frame`
+/// (keeping static geometry and slow walks razor-sharp) and ramping smoothly to `1.0` at `6.0 px`.
+pub fn shutter_blur_weight(motion_len: f32) -> f32 {
+    clamp((motion_len - 2.5) * (1.0 / 3.5), 0.0, 1.0)
+}
+
+/// Physical 180-degree shutter half-span in display pixels (capped at `6.0 px`, `12 px` total).
+pub fn shutter_half_span(motion_len: f32) -> f32 {
+    min(motion_len * 0.25, 6.0)
+}
+
 /// Finishes one display pixel `(dx, dy)` using shared 3x3 neighbourhood moments `(mu, sigma, lo, hi)`
-/// and dilated motion metadata, blending with reprojected history into `(rgb, weight)`.
+/// and dilated motion metadata, blending with reprojected history into `(rgb, weight)` and applying
+/// exact-velocity 180-degree shutter motion blur on fast-moving surfaces (`motion_len > 1.25 px`).
 fn finish_pixel(
     dx: u32,
     dy: u32,
@@ -108,6 +120,7 @@ fn finish_pixel(
     mot: vec4,
     static_pixel: bool,
     valid: u32,
+    low: Texture<Rgba16Float>,
     history: Texture<Rgba16Float>,
     smp: Sampler,
     full: View,
@@ -182,7 +195,23 @@ fn finish_pixel(
     let out_y = (held * hw + now_y * weight) * (1.0 / max(total, 1.0e-6))
     let out_rgb = max(rgb(out_y), vec3(0.0))
     let inv_u = 1.0 / max(1.0 - 0.25 * out_y.x, 0.002)
-    vec4(min(out_rgb * inv_u, vec3(60000.0)), min(total, HISTORY_MOST))
+    var out_hdr = min(out_rgb * inv_u, vec3(60000.0))
+    if !static_pixel && motion_len > 2.5 {
+        let blur_k = shutter_blur_weight(motion_len)
+        let half_span = shutter_half_span(motion_len)
+        let inv_full = vec2(1.0) / max(full.size, vec2(1.0))
+        let vel = px_xy - was
+        let dir_uv = (vel / max(motion_len, 1.0e-4)) * (half_span * inv_full)
+        let base_uv = px_xy * inv_full
+        let c_m2 = clamp(low.sample_level(smp, clamp(base_uv - dir_uv, vec2(0.001), vec2(0.999)), 0.0).xyz, vec3(0.0), vec3(60000.0))
+        let c_m1 = clamp(low.sample_level(smp, clamp(base_uv - dir_uv * 0.5, vec2(0.001), vec2(0.999)), 0.0).xyz, vec3(0.0), vec3(60000.0))
+        let c_p1 = clamp(low.sample_level(smp, clamp(base_uv + dir_uv * 0.5, vec2(0.001), vec2(0.999)), 0.0).xyz, vec3(0.0), vec3(60000.0))
+        let c_p2 = clamp(low.sample_level(smp, clamp(base_uv + dir_uv, vec2(0.001), vec2(0.999)), 0.0).xyz, vec3(0.0), vec3(60000.0))
+        let w1 = 0.65 * blur_k
+        let w2 = 0.35 * blur_k
+        out_hdr = (out_hdr + (c_m1 + c_p1) * w1 + (c_m2 + c_p2) * w2) * (1.0 / (1.0 + 2.0 * (w1 + w2)))
+    }
+    vec4(out_hdr, min(total, HISTORY_MOST))
 }
 
 /// Compute temporal upscaler: when `scale_2x` is true (`SCALE=2`), each thread owns one internal
@@ -359,7 +388,7 @@ fn upscaled_cs(
                 } else {
                     w11
                 }
-                let c = finish_pixel(sx, sy, s_y * (1.0 / max(s_w, 1.0e-6)), s_w, mu, sigma, lo, hi, max_trans, max_luma, near_t, near_w, is_store, mot, static_pixel, valid, history, smp, full, last_v, moves, moves_n)
+                let c = finish_pixel(sx, sy, s_y * (1.0 / max(s_w, 1.0e-6)), s_w, mu, sigma, lo, hi, max_trans, max_luma, near_t, near_w, is_store, mot, static_pixel, valid, low, history, smp, full, last_v, moves, moves_n)
                 out.store_at(sx, sy, c)
             }
         }
@@ -451,7 +480,7 @@ fn upscaled_cs(
             }
         }
     }
-    let c = finish_pixel(dx, dy, sum * (1.0 / max(weight, 1.0e-6)), weight, mu, sigma, lo, hi, max_trans, max_luma, near_t, near_w, is_store, mot, static_pixel, valid, history, smp, full, last_v, moves, moves_n)
+    let c = finish_pixel(dx, dy, sum * (1.0 / max(weight, 1.0e-6)), weight, mu, sigma, lo, hi, max_trans, max_luma, near_t, near_w, is_store, mot, static_pixel, valid, low, history, smp, full, last_v, moves, moves_n)
     out.store_at(dx, dy, c)
 }
 
@@ -560,4 +589,15 @@ fn implicit_surface_velocity_temporal_reprojection_has_zero_ghosting() {
     }
     let mean_err = err_sum * (1.0 / 64.0)
     assert(mean_err < 1.0 / 255.0, f"temporal surface-velocity reprojection error too high: {mean_err}")
+}
+
+@test
+fn shutter_motion_blur_preserves_static_and_clamps_fast_streaks() {
+    assert(shutter_blur_weight(0.0) == 0.0, "static pixels must have zero shutter blur")
+    assert(shutter_blur_weight(2.2) == 0.0, "slow walk motion must stay razor-sharp")
+    let mid = shutter_blur_weight(4.25)
+    assert(mid > 0.45 && mid < 0.55, f"mid-velocity ramp unexpected: {mid}")
+    assert(shutter_blur_weight(8.0) == 1.0, "fast surfaces should reach full shutter weight")
+    assert(shutter_half_span(8.0) == 2.0, "180-degree shutter half-span should be 0.25x motion")
+    assert(shutter_half_span(100.0) == 6.0, "extreme velocity streaks must clamp to 6 px half-span")
 }
