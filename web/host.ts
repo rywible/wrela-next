@@ -8,7 +8,6 @@
 // automatic `device.lost` recovery, and `?calibrate=1` per-pass browser calibration.
 
 import { mountOverlay } from "./ui/overlay.js";
-import { parseReplayUrl, encodeReplayUrl } from "./ui/replay.js";
 
 // ---- WRCS v14 & ABI constants (matches toolchain/abi/src/{lib,stream,memory,input}.rs) ----------
 
@@ -722,14 +721,22 @@ export class WrelaBrowserHost {
     const params = new URLSearchParams(location.search);
     this.calibrateMode = params.get("calibrate") === "1";
 
-    // Parse instant URL-shareable deterministic replay (#replay=... or ?replay=...).
-    this.replayState = parseReplayUrl(location.href);
+    // Lazy-load replay codec only when URL contains a replay payload (#replay=... or ?replay=...).
+    if (location.href.includes("replay=")) {
+      const { parseReplayUrl } = await import("./ui/replay.js");
+      this.replayState = parseReplayUrl(location.href);
+    } else {
+      this.replayState = null;
+    }
 
     // Mount controller-first HTML/CSS/SVG UI overlay immediately so HUD & loading bar are responsive.
     this.overlay = mountOverlay({
       host: this,
       replay: this.replayState,
-      onReplayShare: (state: any) => encodeReplayUrl(state),
+      onReplayShare: async (state: any) => {
+        const { encodeReplayUrl } = await import("./ui/replay.js");
+        return encodeReplayUrl(state);
+      },
       onInputEvent: (kind: number, mods: number, a: number, b: number, c: number, d: number) =>
         this.pushInputEvent(kind, mods, a, b, c, d),
     });
@@ -866,17 +873,12 @@ export class WrelaBrowserHost {
       this.device.limits.minStorageBufferOffsetAlignment || 256,
     );
 
-    // Adaptive VRAM budget tier (matches Phase 4 desktop / 8 GiB laptop / 256 MiB fallback).
-    const envVram = Number(params.get("vram"));
-    if (Number.isFinite(envVram) && envVram >= 128) {
-      this.vramBudgetMib = Math.floor(envVram);
-    } else if (this.device.limits.maxBufferSize <= 256 * 1024 * 1024) {
-      this.vramBudgetMib = 256;
-    } else if (typeof (navigator as any).deviceMemory === "number" && (navigator as any).deviceMemory <= 8) {
-      this.vramBudgetMib = 512;
-    } else {
-      this.vramBudgetMib = 1024;
-    }
+    // Deterministic Startup Device Calibration (`t = 0 ms` capability tier + 1-shot <= 50 ms
+    // `onSubmittedWorkDone` workgroup/scale micro-probe cached per adapter signature; zero
+    // `timestamp-query` required, works identically on Chrome, Safari, and Firefox).
+    const cal = await this.runStartupCalibration(adapter, params);
+    this.vramBudgetMib = cal.vramBudgetMib;
+    (window as any).__wrelaCal = cal;
 
     this.supportsTransient = typeof (GPUTextureUsage as any).TRANSIENT_ATTACHMENT === "number";
 
@@ -921,6 +923,145 @@ export class WrelaBrowserHost {
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       });
     }
+  }
+
+  private async runStartupCalibration(
+    adapter: GPUAdapter,
+    params: URLSearchParams,
+  ): Promise<{
+    tier: "low_ram" | "balanced" | "desktop";
+    vramBudgetMib: number;
+    wasmBudgetMib: number;
+    workgroupShape: "8x8" | "16x4";
+    initialScale: number;
+    probeMs: number;
+    cached: boolean;
+    signature: string;
+  }> {
+    const devMem = typeof (navigator as any).deviceMemory === "number" ? (navigator as any).deviceMemory : 8;
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const hasF16 = this.device.features.has("shader-f16");
+    const hasSubgroups = this.device.features.has("subgroups");
+    const maxBuf = this.device.limits.maxBufferSize || 256 * 1024 * 1024;
+    const info: any = (adapter as any).info || {};
+    const signature = [
+      info.vendor || "gpu",
+      info.architecture || "arch",
+      info.device || "dev",
+      Math.round(maxBuf / (1024 * 1024)),
+      hasF16 ? "f16" : "f32",
+      hasSubgroups ? "sg" : "nosg",
+      devMem,
+      dpr.toFixed(1),
+    ].join("|");
+
+    let tier: "low_ram" | "balanced" | "desktop" = "desktop";
+    let vramBudgetMib = 180;
+    let wasmBudgetMib = 24;
+    if (maxBuf <= 256 * 1024 * 1024 || devMem <= 4) {
+      tier = "low_ram";
+      vramBudgetMib = 65;
+      wasmBudgetMib = 16;
+    } else if (devMem <= 8 || !hasF16) {
+      tier = "balanced";
+      vramBudgetMib = 110;
+      wasmBudgetMib = 20;
+    }
+    const envVram = Number(params.get("vram"));
+    if (Number.isFinite(envVram) && envVram >= 48) {
+      vramBudgetMib = Math.floor(envVram);
+    }
+
+    const cacheKey = `wrela_device_cal_v1:${signature}`;
+    if (params.get("recalibrate") !== "1") {
+      try {
+        const raw = localStorage.getItem(cacheKey);
+        if (raw) {
+          const saved = JSON.parse(raw);
+          if (saved && (saved.workgroupShape === "8x8" || saved.workgroupShape === "16x4")) {
+            return {
+              tier,
+              vramBudgetMib,
+              wasmBudgetMib,
+              workgroupShape: saved.workgroupShape,
+              initialScale: Number(saved.initialScale) || 1.0,
+              probeMs: 0,
+              cached: true,
+              signature,
+            };
+          }
+        }
+      } catch {
+        // Ignore storage errors in private browsing.
+      }
+    }
+
+    // 1-shot <= 50 ms micro-probe using queue.onSubmittedWorkDone() (no timestamp-query needed).
+    const t0 = performance.now();
+    let workgroupShape: "8x8" | "16x4" = "8x8";
+    let initialScale = tier === "low_ram" ? 0.75 : tier === "balanced" ? 0.85 : 1.0;
+    try {
+      const probeBuf = this.device.createBuffer({
+        size: 64 * 64 * 4,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      const mkShader = (wx: number, wy: number) =>
+        `@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+         @compute @workgroup_size(${wx}, ${wy}, 1)
+         fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+           if (id.x >= 64u || id.y >= 64u) { return; }
+           var x = f32(id.x) * 0.015625; var y = f32(id.y) * 0.015625;
+           for (var i = 0u; i < 24u; i = i + 1u) { x = sin(x + y) * 0.5 + x; y = cos(y - x) * 0.5 + y; }
+           out[id.y * 64u + id.x] = x + y;
+         }`;
+      const runProbe = async (wx: number, wy: number): Promise<number> => {
+        const mod = this.device.createShaderModule({ code: mkShader(wx, wy) });
+        const pipe = await this.device.createComputePipelineAsync({
+          layout: "auto",
+          compute: { module: mod, entryPoint: "main" },
+        });
+        const bg = this.device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: { buffer: probeBuf } }],
+        });
+        const tp0 = performance.now();
+        const enc = this.device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(64 / wx, 64 / wy, 1);
+        pass.end();
+        this.device.queue.submit([enc.finish()]);
+        await this.device.queue.onSubmittedWorkDone();
+        return performance.now() - tp0;
+      };
+      const ms8x8 = await runProbe(8, 8);
+      const ms16x4 = performance.now() - t0 < 35 ? await runProbe(16, 4) : ms8x8 + 1.0;
+      probeBuf.destroy();
+      workgroupShape = ms16x4 < ms8x8 ? "16x4" : "8x8";
+      const bestMs = Math.min(ms8x8, ms16x4);
+      if (bestMs > 12.0) initialScale = 0.75;
+      else if (bestMs > 5.0) initialScale = 0.85;
+      else initialScale = dpr > 1.5 && tier !== "desktop" ? 0.85 : 1.0;
+    } catch {
+      // Fall back cleanly to static capability defaults on software/restricted devices.
+    }
+    const probeMs = Math.round((performance.now() - t0) * 10) / 10;
+    try {
+      localStorage.setItem(cacheKey, JSON.stringify({ workgroupShape, initialScale }));
+    } catch {
+      // Ignore quota errors.
+    }
+    return {
+      tier,
+      vramBudgetMib,
+      wasmBudgetMib,
+      workgroupShape,
+      initialScale,
+      probeMs,
+      cached: false,
+      signature,
+    };
   }
 
   private ensureDebugFlagBuf(): void {
