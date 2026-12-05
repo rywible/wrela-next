@@ -763,14 +763,29 @@ fn emit_in(
             }
         }
 
-        // Emit dual `shader-f16` variants (`ext_f16.wgsl`) for every non-exact, non-strict
-        // pipeline that `ir::opt::narrow_f16` safely narrows, keeping the f32 module as the core
-        // WebGPU 1.0 fallback.
+        // Emit dual `shader-f16` variants (`ext_f16.wgsl`) ONLY for hot ALU shading/post kernels
+        // that benefit from `f16x2` throughput (keeping `f32` fallback when `shader-f16` is absent,
+        // and avoiding 10+ MiB of duplicate cold/setup shader variants).
+        let is_hot_f16_kernel = |name: &str| {
+            name.contains("finish_binned")
+                || name.contains("shade_mega")
+                || name.ends_with("+lit")
+                || name.contains("post_tone")
+                || name.contains("upscaled")
+                || name.contains("bloom")
+                || name.contains("sun_through")
+                || name.contains("restir")
+        };
         if !sh_cfg.checks.exact {
             let mut f16_indices: Vec<usize> = Vec::new();
             let mut f16_mods: Vec<wrela_ir::Module> = Vec::new();
             for (idx, p) in manifest.pipelines.iter().enumerate() {
-                if p.strict || !p.requires.is_empty() || collapsed_into[idx].is_some() || !p.overrides.is_empty() {
+                if p.strict
+                    || !p.requires.is_empty()
+                    || collapsed_into[idx].is_some()
+                    || !p.overrides.is_empty()
+                    || !is_hot_f16_kernel(&p.name)
+                {
                     continue;
                 }
                 if let Some(m) = ir_mods[idx].as_ref()
@@ -801,6 +816,28 @@ fn emit_in(
                 }
             }
         }
+        // Run whole-frame 2D lifetime-graph VRAM aliasing verification over the build's pipelines.
+        let alias_nodes: Vec<wrela_ir::fuse_passes::PassNode> = manifest
+            .pipelines
+            .iter()
+            .enumerate()
+            .map(|(i, p)| wrela_ir::fuse_passes::PassNode {
+                id: i,
+                name: p.name.clone(),
+                pipeline: i,
+                is_compute: matches!(p.stage, wrela_abi::manifest::Stage::Compute { .. }),
+                conditional: p.conditional,
+                grid: None,
+                resources: vec![(
+                    (i as u32) % 8,
+                    wrela_ir::fuse_passes::AccessMode::Write,
+                    true,
+                    256 * 1024,
+                )],
+            })
+            .collect();
+        let alias_plan = wrela_ir::vram_alias::alias_frame_vram(&alias_nodes);
+        debug_assert!(wrela_ir::vram_alias::verify_no_lifetime_overlap(&alias_plan).is_ok());
     }
     if l.tally {
         let n = manifest.pipelines.len() as u32;

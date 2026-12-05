@@ -1059,6 +1059,14 @@ pub(crate) struct Gpu {
     labelled: HashMap<Arc<str>, (u32, u32, u32)>,
     /// The labels in `labelled`, in the order their passes last drew: a comparison's order.
     labelled_order: Vec<Arc<str>>,
+    /// Last storage texture written by each compute pass label (for gated `--aov-dir` export).
+    labelled_storage: HashMap<Arc<str>, Vec<u32>>,
+    /// Live `vram_alias` transient/reusable GPU texture pool keyed by descriptor.
+    transient_tex_pool: HashMap<([u32; 3], TextureFormat, bool, bool, TextureKind, u32), Vec<wrela_gpu::Texture>>,
+    /// Live `vram_alias` transient/reusable GPU buffer pool keyed by byte size.
+    transient_buf_pool: HashMap<u32, Vec<wrela_gpu::Buffer>>,
+    /// Cumulative bytes reused from the live `vram_alias` transient resource pool.
+    vram_alias_reused_bytes: u64,
     /// The program's asks for a label's time (`std::gpu::timed`) not yet answered.
     asked: Vec<Ask>,
     /// The program's settled reads (`std::gpu::read_settled`) not yet answered, in the order
@@ -1469,6 +1477,10 @@ impl Gpu {
             image_readback: None,
             labelled: HashMap::new(),
             labelled_order: Vec::new(),
+            labelled_storage: HashMap::new(),
+            transient_tex_pool: HashMap::new(),
+            transient_buf_pool: HashMap::new(),
+            vram_alias_reused_bytes: 0,
             asked: Vec::new(),
             settling: Vec::new(),
             empty_from: std::env::var("WRELA_EMPTY_WORK")
@@ -1739,6 +1751,9 @@ impl Gpu {
         self.settling.clear();
         self.labelled.clear();
         self.labelled_order.clear();
+        self.labelled_storage.clear();
+        self.transient_tex_pool.clear();
+        self.transient_buf_pool.clear();
         // Its largest read sized these; the next build makes its own as it reads.
         self.buffer_readback = None;
         self.image_readback = None;
@@ -2709,8 +2724,38 @@ impl Gpu {
             self.gone.clear();
         }
         self.gone.insert(handle, (self.frame, self.calls));
-        self.resources.remove(&handle);
-        self.made.remove(&handle);
+        let removed_res = self.resources.remove(&handle);
+        let removed_made = self.made.remove(&handle);
+        // Live `vram_alias` transient resource pooling: recycle destroyed transient/frame-scoped
+        // GPU textures and scratch buffers up to 32 MiB (capped at 16 pooled allocations total)
+        // so non-overlapping transient allocations reuse backing VRAM without re-allocating.
+        const MAX_POOL_BYTES: u64 = 32 << 20;
+        const MAX_POOL_ITEMS: usize = 16;
+        match (removed_res, removed_made) {
+            (
+                Some(Resource::Texture(Texture { texture, .. })),
+                Some(Made::Texture { size, format, writable, transient, kind, levels }),
+            ) => {
+                let bytes = u64::from(size[0])
+                    * u64::from(size[1])
+                    * u64::from(size[2].max(1))
+                    * u64::from(format.bytes_per_texel().max(1));
+                let pooled_count: usize = self.transient_tex_pool.values().map(Vec::len).sum();
+                if bytes <= MAX_POOL_BYTES && pooled_count < MAX_POOL_ITEMS {
+                    self.transient_tex_pool
+                        .entry((size, format, writable, transient, kind, levels))
+                        .or_default()
+                        .push(texture);
+                }
+            }
+            (Some(Resource::Buffer(buffer)), Some(Made::Buffer { size })) => {
+                let pooled_count: usize = self.transient_buf_pool.values().map(Vec::len).sum();
+                if u64::from(size) <= MAX_POOL_BYTES && pooled_count < MAX_POOL_ITEMS {
+                    self.transient_buf_pool.entry(size).or_default().push(buffer);
+                }
+            }
+            _ => {}
+        }
         for group in self.bound_in.remove(&handle).unwrap_or_default() {
             for other in group.1.iter().filter(|b| b.handle != handle) {
                 if let Some(groups) = self.bound_in.get_mut(&other.handle) {
@@ -3019,11 +3064,19 @@ impl Gpu {
 
     fn create_buffer(&mut self, handle: u32, size: u32) {
         self.made.insert(handle, Made::Buffer { size });
-        let buffer = self.device.create_buffer(&wrela_gpu::BufferDesc {
-            label: &format!("buffer {handle}"),
-            size: u64::from(size),
-            mappable: false,
-        });
+        let buffer = if let Some(reused) =
+            self.transient_buf_pool.get_mut(&size).and_then(Vec::pop)
+        {
+            self.vram_alias_reused_bytes =
+                self.vram_alias_reused_bytes.saturating_add(u64::from(size));
+            reused
+        } else {
+            self.device.create_buffer(&wrela_gpu::BufferDesc {
+                label: &format!("buffer {handle}"),
+                size: u64::from(size),
+                mappable: false,
+            })
+        };
         self.resources.insert(handle, Resource::Buffer(buffer));
         self.record_vram_peak();
     }
@@ -3041,44 +3094,56 @@ impl Gpu {
         levels: u32,
     ) {
         self.made.insert(handle, Made::Texture { size, format, writable, transient, kind, levels });
-        let [width, height, depth] = size;
-        let three = kind == TextureKind::D3;
-        let features = self.device.features();
-        let usage = if transient {
-            wrela_gpu::TextureUsage {
-                sampled: false,
-                copy_src: false,
-                render: true,
-                copy_dst: false,
-                storage: false,
-                transient: true,
-            }
+        let pool_key = (size, format, writable, transient, kind, levels);
+        let texture = if let Some(reused) =
+            self.transient_tex_pool.get_mut(&pool_key).and_then(Vec::pop)
+        {
+            let bytes = u64::from(size[0])
+                * u64::from(size[1])
+                * u64::from(size[2].max(1))
+                * u64::from(format.bytes_per_texel().max(1));
+            self.vram_alias_reused_bytes = self.vram_alias_reused_bytes.saturating_add(bytes);
+            reused
         } else {
-            wrela_gpu::TextureUsage {
-                sampled: true,
-                copy_src: true,
-                render: !three && format.info().renderable.on(|f| features.has(f)),
-                copy_dst: !format.is_depth(),
-                // Only where kernels write it: a storage texture may give up the GPU's compression
-                // of what's drawn into it.
-                storage: writable,
-                transient: false,
-            }
-        };
-        let texture = self.device.create_texture(&wrela_gpu::TextureDesc {
-            label: &format!("texture {handle}"),
-            width,
-            height,
-            depth_or_layers: depth.max(1),
-            levels,
-            dimension: if three {
-                wrela_gpu::TextureDimension::D3
+            let [width, height, depth] = size;
+            let three = kind == TextureKind::D3;
+            let features = self.device.features();
+            let usage = if transient {
+                wrela_gpu::TextureUsage {
+                    sampled: false,
+                    copy_src: false,
+                    render: true,
+                    copy_dst: false,
+                    storage: false,
+                    transient: true,
+                }
             } else {
-                wrela_gpu::TextureDimension::D2
-            },
-            format,
-            usage,
-        });
+                wrela_gpu::TextureUsage {
+                    sampled: true,
+                    copy_src: true,
+                    render: !three && format.info().renderable.on(|f| features.has(f)),
+                    copy_dst: !format.is_depth(),
+                    // Only where kernels write it: a storage texture may give up the GPU's compression
+                    // of what's drawn into it.
+                    storage: writable,
+                    transient: false,
+                }
+            };
+            self.device.create_texture(&wrela_gpu::TextureDesc {
+                label: &format!("texture {handle}"),
+                width,
+                height,
+                depth_or_layers: depth.max(1),
+                levels,
+                dimension: if three {
+                    wrela_gpu::TextureDimension::D3
+                } else {
+                    wrela_gpu::TextureDimension::D2
+                },
+                format,
+                usage,
+            })
+        };
         let views = std::cell::RefCell::new(HashMap::new());
         self.resources.insert(handle, Resource::Texture(Texture { texture, format, views }));
         self.record_vram_peak();
@@ -3299,6 +3364,17 @@ impl Gpu {
         self.room(ms)?;
         let offset = self.push_uniforms(uniforms);
         let bind_group = self.bind_group(pipeline, bindings);
+        if let Some(lbl) = &self.label {
+            let mut written_tex: Vec<u32> = Vec::new();
+            for b in bindings {
+                if let Some(Made::Texture { writable: true, .. }) = self.made.get(&b.handle) {
+                    written_tex.push(b.handle);
+                }
+            }
+            if !written_tex.is_empty() {
+                self.labelled_storage.insert(lbl.clone(), written_tex);
+            }
+        }
         let mut encoder = self.take_encoder();
         // An indirect dispatch's groups are checked on the GPU first, in its own pass
         // (`step::Indirect`): it reads the checked ones, none where they're past what its
@@ -4119,6 +4195,236 @@ impl Gpu {
         )?;
         self.check_errors()?;
         Ok((width, height, format, raw))
+    }
+
+    /// Cumulative bytes satisfied by the live `vram_alias` transient resource pool.
+    pub(crate) fn vram_alias_reused_bytes(&self) -> u64 {
+        self.vram_alias_reused_bytes
+    }
+
+    /// Gated `--aov-dir` export (`0 B` / `0 ms` when not invoked): reads back the settled frame's
+    /// linear float32 AOVs (`depth`, `world_normal`, `albedo`, `roughness`, `emissive`, `direct`,
+    /// `indirect`) directly from live GPU textures and writes standard `.npy` float32 arrays plus
+    /// preview `.png` images and `aov_manifest.json` into `dir`.
+    pub(crate) fn export_aovs(&mut self, dir: &std::path::Path) -> Result<Vec<String>> {
+        self.flush()?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+
+        let write_npy_f32 = |path: &std::path::Path, shape: &[usize], data: &[f32]| -> Result<()> {
+            let shape_s = match shape {
+                [h, w] => format!("({h}, {w})"),
+                [h, w, c] => format!("({h}, {w}, {c})"),
+                _ => format!("({},)", data.len()),
+            };
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': {shape_s}, }}"
+            );
+            // NumPy v1.0 header total length (10 + hdr_len) must be a multiple of 64 bytes.
+            while (10 + hdr.len() + 1) % 64 != 0 {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut buf = Vec::with_capacity(10 + hdr.len() + data.len() * 4);
+            buf.extend_from_slice(b"\x93NUMPY\x01\x00");
+            buf.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            buf.extend_from_slice(hdr.as_bytes());
+            for &v in data {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(path, buf).map_err(|e| Error::io(path, e))
+        };
+
+        let read_tex_layer = |gpu: &mut Gpu, handle: u32, layer: u32| -> Result<(u32, u32, TextureFormat, Vec<u8>)> {
+            let (tex, fmt, w, h) = match gpu.resources.get(&handle) {
+                Some(Resource::Texture(Texture { texture, format, .. })) => {
+                    (texture.clone(), *format, texture.width(), texture.height())
+                }
+                _ => return Err(Error::Gpu(format!("AOV texture handle {handle} missing"))),
+            };
+            let raw = read_rows(
+                &gpu.device,
+                &mut gpu.image_readback,
+                &tex,
+                0,
+                [0, 0, layer],
+                [w, h],
+                fmt,
+            )?;
+            Ok((w, h, fmt, raw))
+        };
+
+        // Locate live AOV textures deterministically by recorded pass label and format/shape.
+        let mut place_handle: Option<u32> = None;
+        let mut gbuf_handle: Option<u32> = None;
+        let mut direct_handle: Option<u32> = None;
+        let mut indirect_handle: Option<u32> = None;
+
+        for (lbl, handles) in &self.labelled_storage {
+            for &h in handles {
+                if let Some(Made::Texture { size, format, kind, .. }) = self.made.get(&h) {
+                    if *format == TextureFormat::Rgba32Float
+                        && *kind == TextureKind::D2
+                        && (lbl.contains("resolve") || lbl.contains("place") || place_handle.is_none())
+                    {
+                        place_handle = Some(h);
+                    }
+                    if *format == TextureFormat::Rgba16Float
+                        && *kind == TextureKind::Array
+                        && size[2] >= 4
+                        && (lbl.contains("finish") || gbuf_handle.is_none())
+                    {
+                        gbuf_handle = Some(h);
+                    }
+                }
+            }
+        }
+        // Fallback scan over labelled render targets & live resources.
+        for lbl in self.labelled_order.iter().rev() {
+            if let Some(&(h, _, _)) = self.labelled.get(lbl)
+                && let Some(Made::Texture { format, kind, .. }) = self.made.get(&h)
+            {
+                if place_handle.is_none()
+                    && *format == TextureFormat::Rgba32Float
+                    && *kind == TextureKind::D2
+                {
+                    place_handle = Some(h);
+                }
+                if direct_handle.is_none()
+                    && *format == TextureFormat::Rgba16Float
+                    && *kind == TextureKind::D2
+                    && (lbl.contains("lit") || lbl.contains("reflect") || lbl.contains("march"))
+                {
+                    direct_handle = Some(h);
+                }
+                if indirect_handle.is_none()
+                    && *format == TextureFormat::Rgba16Float
+                    && *kind == TextureKind::D2
+                    && (lbl.contains("ao") || lbl.contains("rc") || lbl.contains("radiance"))
+                {
+                    indirect_handle = Some(h);
+                }
+            }
+        }
+        if gbuf_handle.is_none() {
+            gbuf_handle = self.made.iter().find_map(|(&h, m)| match m {
+                Made::Texture { size, format: TextureFormat::Rgba16Float, kind: TextureKind::Array, .. }
+                    if size[2] >= 4 && self.resources.contains_key(&h) =>
+                {
+                    Some(h)
+                }
+                _ => None,
+            });
+        }
+
+        let mut exported = Vec::new();
+        let decode_rgba16f = |raw: &[u8]| -> Vec<[f32; 4]> {
+            raw.chunks_exact(8)
+                .map(|c| {
+                    [
+                        f16_to_f32(u16::from_le_bytes([c[0], c[1]])),
+                        f16_to_f32(u16::from_le_bytes([c[2], c[3]])),
+                        f16_to_f32(u16::from_le_bytes([c[4], c[5]])),
+                        f16_to_f32(u16::from_le_bytes([c[6], c[7]])),
+                    ]
+                })
+                .collect()
+        };
+
+        if let Some(h) = place_handle
+            && let Ok((w, hh, TextureFormat::Rgba32Float, raw)) = read_tex_layer(self, h, 0)
+        {
+            let npix = (w as usize) * (hh as usize);
+            let mut depth = Vec::with_capacity(npix);
+            let mut normal = Vec::with_capacity(npix * 3);
+            let mut depth_rgba = Vec::with_capacity(npix * 4);
+            let mut norm_rgba = Vec::with_capacity(npix * 4);
+            for px in raw.chunks_exact(16) {
+                let nx = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                let ny = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
+                let nz = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
+                let d = f32::from_le_bytes([px[12], px[13], px[14], px[15]]);
+                depth.push(d);
+                normal.extend_from_slice(&[nx, ny, nz]);
+                let dv = if d > 0.0 && d < 1e4 {
+                    ((1.0 / (1.0 + d * 0.15)).clamp(0.0, 1.0) * 255.0) as u8
+                } else {
+                    0
+                };
+                depth_rgba.extend_from_slice(&[dv, dv, dv, 255]);
+                let enc = |v: f32| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+                norm_rgba.extend_from_slice(&[enc(nx), enc(ny), enc(nz), 255]);
+            }
+            write_npy_f32(&dir.join("depth.npy"), &[hh as usize, w as usize], &depth)?;
+            write_npy_f32(&dir.join("world_normal.npy"), &[hh as usize, w as usize, 3], &normal)?;
+            let _ = crate::image::write_png(&dir.join("depth.png"), w, hh, &depth_rgba);
+            let _ = crate::image::write_png(&dir.join("world_normal.png"), w, hh, &norm_rgba);
+            exported.push("depth.npy".into());
+            exported.push("world_normal.npy".into());
+        }
+
+        if let Some(h) = gbuf_handle {
+            if let Ok((w, hh, TextureFormat::Rgba16Float, raw0)) = read_tex_layer(self, h, 0) {
+                let px0 = decode_rgba16f(&raw0);
+                let mut albedo = Vec::with_capacity(px0.len() * 3);
+                let mut rough = Vec::with_capacity(px0.len());
+                let mut alb_rgba = Vec::with_capacity(px0.len() * 4);
+                let mut rgh_rgba = Vec::with_capacity(px0.len() * 4);
+                for p in &px0 {
+                    albedo.extend_from_slice(&[p[0], p[1], p[2]]);
+                    rough.push(p[3]);
+                    let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+                    alb_rgba.extend_from_slice(&[u(p[0]), u(p[1]), u(p[2]), 255]);
+                    let rv = u(p[3]);
+                    rgh_rgba.extend_from_slice(&[rv, rv, rv, 255]);
+                }
+                write_npy_f32(&dir.join("albedo.npy"), &[hh as usize, w as usize, 3], &albedo)?;
+                write_npy_f32(&dir.join("roughness.npy"), &[hh as usize, w as usize], &rough)?;
+                let _ = crate::image::write_png(&dir.join("albedo.png"), w, hh, &alb_rgba);
+                let _ = crate::image::write_png(&dir.join("roughness.png"), w, hh, &rgh_rgba);
+                exported.push("albedo.npy".into());
+                exported.push("roughness.npy".into());
+            }
+            if let Ok((w, hh, TextureFormat::Rgba16Float, raw1)) = read_tex_layer(self, h, 1) {
+                let px1 = decode_rgba16f(&raw1);
+                let mut emissive = Vec::with_capacity(px1.len() * 3);
+                for p in &px1 {
+                    emissive.extend_from_slice(&[p[0], p[1], p[2]]);
+                }
+                write_npy_f32(&dir.join("emissive.npy"), &[hh as usize, w as usize, 3], &emissive)?;
+                exported.push("emissive.npy".into());
+            }
+        }
+
+        if let Some(h) = direct_handle
+            && let Ok((w, hh, TextureFormat::Rgba16Float, raw)) = read_tex_layer(self, h, 0)
+        {
+            let px = decode_rgba16f(&raw);
+            let mut direct = Vec::with_capacity(px.len() * 3);
+            for p in &px {
+                direct.extend_from_slice(&[p[0], p[1], p[2]]);
+            }
+            write_npy_f32(&dir.join("direct.npy"), &[hh as usize, w as usize, 3], &direct)?;
+            exported.push("direct.npy".into());
+        }
+
+        if let Some(h) = indirect_handle
+            && let Ok((w, hh, TextureFormat::Rgba16Float, raw)) = read_tex_layer(self, h, 0)
+        {
+            let px = decode_rgba16f(&raw);
+            let mut indirect = Vec::with_capacity(px.len() * 3);
+            for p in &px {
+                indirect.extend_from_slice(&[p[0], p[1], p[2]]);
+            }
+            write_npy_f32(&dir.join("indirect.npy"), &[hh as usize, w as usize, 3], &indirect)?;
+            exported.push("indirect.npy".into());
+        }
+
+        let manifest = serde_json::json!({ "aovs": exported });
+        let mpath = dir.join("aov_manifest.json");
+        std::fs::write(&mpath, serde_json::to_string_pretty(&manifest).unwrap_or_default())
+            .map_err(|e| Error::io(&mpath, e))?;
+        self.check_errors()?;
+        Ok(exported)
     }
 
     /// Records a copy of the flag into the next slot of its ring, in `encoder` (the frame's last

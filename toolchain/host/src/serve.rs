@@ -781,6 +781,13 @@ fn handle_rpc(
         },
         None => None,
     };
+    let aov_dir = match req.get("aov_dir").and_then(|v| v.as_str()) {
+        Some(s) => match confine_path(Path::new(s), &cfg.allowed_roots) {
+            Ok(p) => Some(p),
+            Err(e) => return (400, serde_json::json!({"ok": false, "error": e})),
+        },
+        None => None,
+    };
     let mp4_out = match req.get("mp4_out").and_then(|v| v.as_str()) {
         Some(s) => match confine_path(Path::new(s), &cfg.allowed_roots) {
             Ok(p) => Some(p),
@@ -1293,7 +1300,21 @@ fn handle_rpc(
             })
         })
         .collect();
+    let mut aovs_written: Vec<String> = Vec::new();
+    if let Some(ref dir) = aov_dir {
+        match slot.host.export_aovs(dir) {
+            Ok(list) => aovs_written = list,
+            Err(e) => {
+                return (
+                    500,
+                    serde_json::json!({"ok": false, "error": format!("export_aovs: {e}")}),
+                );
+            }
+        }
+    }
+
     let vram = slot.host.vram_stats();
+    let vram_alias_reused = slot.host.vram_alias_reused_bytes();
     let vram_budget_mib = slot.host.vram_budget_mib();
     let wasm_linear_mib = slot.host.wasm_linear_bytes() as f64 / (1024.0 * 1024.0);
     let mib = |b: u64| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0;
@@ -1325,11 +1346,13 @@ fn handle_rpc(
             "vram_live_mib": mib(vram.live_bytes),
             "vram_peak_mib": mib(vram.peak_bytes),
             "vram_budget_mib": vram_budget_mib,
+            "vram_alias_reused_mib": mib(vram_alias_reused),
             "vram_by_tag": vram_by_tag,
             "wasm_linear_mib": (wasm_linear_mib * 10.0).round() / 10.0,
             "png_out": png_written,
             "png_base64": png_b64_out,
             "mp4_out": mp4_written,
+            "aovs": aovs_written,
         }),
     )
 }

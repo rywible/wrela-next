@@ -1436,6 +1436,17 @@ impl Host {
         self.p().executor().read_target(label)
     }
 
+    /// Exports linear float32 AOV buffers (`depth`, `world_normal`, `albedo`, `roughness`,
+    /// `emissive`, `direct`, `indirect`) to `dir`. Zero cost when not called.
+    pub fn export_aovs(&mut self, dir: &Path) -> Result<Vec<String>> {
+        self.p().executor().export_aovs(dir)
+    }
+
+    /// Cumulative VRAM bytes satisfied from the live `vram_alias` transient resource pool.
+    pub fn vram_alias_reused_bytes(&mut self) -> u64 {
+        self.p().executor().vram_alias_reused_bytes()
+    }
+
     /// Writes what two hosts' runs are compared by (`tools/hosts`) to `dir`: each labelled pass's
     /// target ([`Host::read_target`]) as its own texels (`target-K.raw`, rows top to bottom) and
     /// as RGBA8 (`target-K.png`, as `read_target` gives it), and every live buffer's bytes
