@@ -2627,9 +2627,9 @@ impl<'a> Ivx<'a> {
                 let hi = self.emit(out, bt, Expr::Const(Const::Bool(true)));
                 (lo, hi)
             }
-            B::Dpdx | B::Dpdy | B::Fwidth => {
+            B::Dpdx | B::Dpdy | B::Fwidth | B::Pack2x16Float | B::Unpack2x16Float | B::Pack4x8Unorm | B::Unpack4x8Unorm => {
                 return Err(Error::not_derivable(
-                    "an interval of a screen-space derivative isn't supported",
+                    "an interval of a screen-space derivative or bit-packing builtin isn't supported",
                 ));
             }
             // Their results are integers, which take the branch above.

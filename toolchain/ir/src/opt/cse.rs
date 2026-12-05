@@ -12,8 +12,114 @@ use std::hash::{Hash, Hasher};
 pub(crate) fn cse(f: &mut Function) {
     let mut rename: Vec<Option<ValueId>> = vec![None; f.values.len()];
     let mut body = std::mem::take(&mut f.body);
-    cse_block(&mut body, &mut rename, &mut HashMap::new());
+    cse_block(&mut body, None, &mut rename, &mut HashMap::new());
     f.body = body;
+}
+
+/// GPU-aware CSE: merges pure expressions globally and coalesces/CSEs repeated reads of the same
+/// immutable `StorageRead` slot within each straight-line segment (never extending live ranges
+/// across `If`/`Loop` control-flow boundaries or uniform/data reads).
+pub(crate) fn cse_gpu(m: &Module, f: &mut Function) {
+    coalesce_ro_vec_loads(m, f);
+    let mut rename: Vec<Option<ValueId>> = vec![None; f.values.len()];
+    let mut body = std::mem::take(&mut f.body);
+    cse_block(&mut body, Some(m), &mut rename, &mut HashMap::new());
+    f.body = body;
+}
+
+fn is_ro_storage_load(m: &Module, e: &Expr) -> bool {
+    let Expr::Load(p) = e else { return false };
+    matches!(
+        p.root,
+        PlaceRoot::Resource(r)
+            if matches!(m.resources[r.index()].kind, ResourceKind::StorageRead)
+    )
+}
+
+fn coalesce_ro_vec_loads(m: &Module, f: &mut Function) {
+    let mut body = std::mem::take(&mut f.body);
+    coalesce_block(m, f, &mut body);
+    f.body = body;
+}
+
+fn coalesce_block(m: &Module, f: &mut Function, b: &mut Block) {
+    // Partition `b` into straight-line segments separated by control flow (`If`/`Loop`) so
+    // coalesced `vec4` loads never extend live ranges across branches or loops.
+    let mut seg_start = 0usize;
+    let mut hoisted: HashMap<(usize, Place), (usize, ValueId)> = HashMap::new();
+    let flush_segment = |start: usize,
+                         end: usize,
+                         b: &[Stmt],
+                         f: &mut Function,
+                         hoisted: &mut HashMap<(usize, Place), (usize, ValueId)>| {
+        let mut counts: HashMap<Place, (usize, usize, u8)> = HashMap::new();
+        for (idx, s) in b.iter().enumerate().take(end).skip(start) {
+            if let Stmt::Let(_, Expr::Load(p)) = s
+                && matches!(
+                    p.root,
+                    PlaceRoot::Resource(r)
+                        if matches!(m.resources[r.index()].kind, ResourceKind::StorageRead)
+                )
+                && let Some(Proj::Comp(c)) = p.path.last()
+            {
+                let mut base = p.clone();
+                base.path.pop();
+                let entry = counts.entry(base).or_insert((idx, idx, 0));
+                entry.1 = idx;
+                entry.2 |= 1u8 << (*c & 3);
+            }
+        }
+        for (base, (first_idx, last_idx, mask)) in counts {
+            if mask.count_ones() >= 2
+                && last_idx.saturating_sub(first_idx) <= 32
+                && let Some(vty) = m.place_ty(f, &base)
+                && matches!(m.types.get(vty), TypeDef::Vector(..))
+            {
+                let vec_val = f.new_value(vty);
+                hoisted.insert((start, base), (first_idx, vec_val));
+            }
+        }
+    };
+    let mut seg_of_stmt = vec![0usize; b.len()];
+    for (idx, s) in b.iter().enumerate() {
+        seg_of_stmt[idx] = seg_start;
+        if matches!(s, Stmt::If { .. } | Stmt::Loop { .. }) {
+            flush_segment(seg_start, idx, b, f, &mut hoisted);
+            seg_start = idx + 1;
+        }
+    }
+    flush_segment(seg_start, b.len(), b, f, &mut hoisted);
+    if !hoisted.is_empty() {
+        let mut insert_at: HashMap<usize, Vec<(ValueId, Place)>> = HashMap::new();
+        for ((_, base), &(idx, val)) in &hoisted {
+            insert_at.entry(idx).or_default().push((val, base.clone()));
+        }
+        let old = std::mem::take(b);
+        let mut out = Vec::with_capacity(old.len() + hoisted.len());
+        for (idx, mut s) in old.into_iter().enumerate() {
+            if let Some(items) = insert_at.remove(&idx) {
+                for (vec_val, base) in items {
+                    out.push(Stmt::Let(vec_val, Expr::Load(base)));
+                }
+            }
+            if let Stmt::Let(v, Expr::Load(ref p)) = s
+                && let Some(Proj::Comp(c)) = p.path.last()
+            {
+                let mut base = p.clone();
+                base.path.pop();
+                if let Some(&(_, vec_val)) = hoisted.get(&(seg_of_stmt[idx], base)) {
+                    s = Stmt::Let(v, Expr::Extract(vec_val, u32::from(*c)));
+                }
+            }
+            out.push(s);
+        }
+        *b = out;
+    }
+    for s in b.iter_mut() {
+        for inner in s.blocks_mut() {
+            coalesce_block(m, f, inner);
+        }
+    }
 }
 
 /// An expression as `cse` tells them apart: as `==` does, but with float constants the same bit
@@ -56,6 +162,7 @@ impl Hash for CseKey {
             Expr::Splat(x, n) => (x, n).hash(h),
             Expr::Swizzle(x, cs) => (x, cs).hash(h),
             Expr::Convert(x, s) | Expr::Bitcast(x, s) => (x, s).hash(h),
+            Expr::Load(p) => p.hash(h),
             e => e.for_each_value(&mut |v| v.hash(h)),
         }
     }
@@ -63,8 +170,14 @@ impl Hash for CseKey {
 
 /// `seen`: the expressions computed in `b` and in the blocks around it, which its statements can
 /// use. What `b` adds goes again when it ends.
-fn cse_block(b: &mut Block, rename: &mut [Option<ValueId>], seen: &mut HashMap<CseKey, ValueId>) {
+fn cse_block(
+    b: &mut Block,
+    m: Option<&Module>,
+    rename: &mut [Option<ValueId>],
+    seen: &mut HashMap<CseKey, ValueId>,
+) {
     let mut added = Vec::new();
+    let mut seg_loads: HashMap<CseKey, ValueId> = HashMap::new();
     let old = std::mem::take(b);
     for mut s in old {
         s.for_each_value_mut(&mut |x| {
@@ -76,17 +189,29 @@ fn cse_block(b: &mut Block, rename: &mut [Option<ValueId>], seen: &mut HashMap<C
             Stmt::Let(v, Expr::Select { if_true, if_false, .. }) if if_true == if_false => {
                 rename[v.index()] = Some(if_true);
             }
-            Stmt::Let(v, ref e) if e.only_computes() => match seen.entry(CseKey(e.clone())) {
-                Entry::Occupied(o) => rename[v.index()] = Some(*o.get()),
-                Entry::Vacant(slot) => {
-                    added.push(CseKey(e.clone()));
-                    slot.insert(v);
-                    b.push(s);
+            Stmt::Let(v, ref e) if e.only_computes() => {
+                match seen.entry(CseKey(e.clone())) {
+                    Entry::Occupied(o) => rename[v.index()] = Some(*o.get()),
+                    Entry::Vacant(slot) => {
+                        added.push(CseKey(e.clone()));
+                        slot.insert(v);
+                        b.push(s);
+                    }
                 }
-            },
+            }
+            Stmt::Let(v, ref e) if m.is_some_and(|mm| is_ro_storage_load(mm, e)) => {
+                match seg_loads.entry(CseKey(e.clone())) {
+                    Entry::Occupied(o) => rename[v.index()] = Some(*o.get()),
+                    Entry::Vacant(slot) => {
+                        slot.insert(v);
+                        b.push(s);
+                    }
+                }
+            }
             Stmt::If { cond, mut then, mut else_, results } => {
-                cse_block(&mut then, rename, seen);
-                cse_block(&mut else_, rename, seen);
+                seg_loads.clear();
+                cse_block(&mut then, m, rename, seen);
+                cse_block(&mut else_, m, rename, seen);
                 if !results.is_empty()
                     && let (Some(Stmt::Yield(ty)), Some(Stmt::Yield(ey))) =
                         (then.last(), else_.last())
@@ -127,10 +252,11 @@ fn cse_block(b: &mut Block, rename: &mut [Option<ValueId>], seen: &mut HashMap<C
                 }
             }
             Stmt::Loop { iter_args, mut body, mut continuing, results } => {
-                cse_block(&mut body, rename, seen);
+                seg_loads.clear();
+                cse_block(&mut body, m, rename, seen);
                 // `continuing` sees the body's top-level values, which the body's own merging
                 // already renamed: what it adds isn't known here, so it starts from the outside.
-                cse_block(&mut continuing, rename, seen);
+                cse_block(&mut continuing, m, rename, seen);
                 b.push(Stmt::Loop { iter_args, body, continuing, results });
             }
             other => b.push(other),

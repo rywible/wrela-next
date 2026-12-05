@@ -28,7 +28,7 @@ mod inline;
 mod locals;
 mod range_simplify;
 
-pub(crate) use cse::cse;
+pub(crate) use cse::{cse, cse_gpu};
 pub use dce::KEEP_BYTES;
 pub(crate) use dce::dce;
 pub(crate) use inline::{callee_order, size_of};
@@ -121,7 +121,7 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
             dce(&mut f);
         }
         collapse_rebuilds(&mut f);
-        cse(&mut f);
+        cse_gpu(m, &mut f);
         dce(&mut f);
         if_convert(m, &mut f);
         if simplify_select_cmp(&mut f) {
@@ -129,7 +129,7 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
                 folded_branch = true;
             }
         }
-        cse(&mut f);
+        cse_gpu(m, &mut f);
         dce(&mut f);
         // Again, for what the passes since made of locals and copies (`narrow_loads`); a part
         // read whole into a local (an array a method indexes) is read where it lies too.
@@ -159,7 +159,7 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
             || eg_stats.blocks_rewritten > 0
             || erased_guards > 0
         {
-            cse(&mut f);
+            cse_gpu(m, &mut f);
             dce(&mut f);
         }
         // Occupancy-aware live-range rematerialization guided by live `.wprof` + `wrela-sim` oracle.

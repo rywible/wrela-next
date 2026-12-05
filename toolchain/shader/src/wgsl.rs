@@ -13,11 +13,14 @@
 //!   `Checks::exact` materializes float arithmetic operations into separate `let` bindings to
 //!   inhibit expression-level FMA contraction.
 
-use crate::{Checks, analysis};
+use crate::analysis::{
+    self, entry_name, is_sized, named, nesting, scalar_name, storage_format_name, vector_name,
+    vector_name_opt, wgsl_helper_suffix, widened,
+};
+use crate::Checks;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use wrela_abi::manifest::Pipeline;
-use wrela_abi::stream::TextureFormat;
 use wrela_ir as ir;
 
 type R<T> = Result<T, String>;
@@ -80,121 +83,9 @@ pub fn strip_naga30_subgroups_enable(wgsl: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Safe whitespace compaction for WGSL emitted by [`Writer`] in minified mode: removes blank lines
-/// and whitespace around punctuation/operators that cannot alter WGSL tokenization.
-fn compact_wgsl(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let compacted = t
-            .replace(", ", ",")
-            .replace(": ", ":")
-            .replace(" = ", "=")
-            .replace(" + ", "+")
-            .replace(" * ", "*")
-            .replace(" == ", "==")
-            .replace(" != ", "!=")
-            .replace(" <= ", "<=")
-            .replace(" >= ", ">=")
-            .replace(" && ", "&&")
-            .replace(" || ", "||")
-            .replace(" {", "{")
-            .replace("; ", ";");
-        out.push_str(&compacted);
-        out.push('\n');
-    }
-    out
-}
-
 // ---- names ---------------------------------------------------------------------------------------
 
-fn entry_name(name: &str) -> String {
-    format!("{}_e", ir::ident(name))
-}
-
-fn short_ident(name: &str) -> String {
-    let mut s = ir::ident(name);
-    if s.len() > 32 {
-        s.truncate(32);
-    }
-    s
-}
-
-fn named(prefix: &str, name: &str, k: usize) -> String {
-    format!("{prefix}{k}_{}", short_ident(name))
-}
-
 const MOST_NESTING: usize = 64;
-
-fn nesting(text: &str) -> usize {
-    let (mut depth, mut most) = (0usize, 0usize);
-    for b in text.bytes() {
-        match b {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                most = most.max(depth);
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    most
-}
-
-fn scalar_name(s: ir::Scalar) -> R<&'static str> {
-    Ok(match s {
-        ir::Scalar::Bool => "bool",
-        ir::Scalar::I32 => "i32",
-        ir::Scalar::U32 => "u32",
-        ir::Scalar::F32 => "f32",
-        ir::Scalar::F16 => "f16",
-        other => return Err(format!("internal: `{}` in GPU code", other.name())),
-    })
-}
-
-fn vector_name(s: ir::Scalar, n: u8) -> R<String> {
-    vector_name_opt(s, n, false)
-}
-
-fn vector_name_opt(s: ir::Scalar, n: u8, minify: bool) -> R<String> {
-    if minify {
-        Ok(match s {
-            ir::Scalar::F32 => format!("vec{n}f"),
-            ir::Scalar::F16 => format!("vec{n}h"),
-            ir::Scalar::U32 => format!("vec{n}u"),
-            ir::Scalar::I32 => format!("vec{n}i"),
-            _ => format!("vec{n}<{}>", scalar_name(s)?),
-        })
-    } else {
-        Ok(format!("vec{n}<{}>", scalar_name(s)?))
-    }
-}
-
-fn storage_format_name(f: TextureFormat) -> R<&'static str> {
-    Ok(match f {
-        TextureFormat::Rgba8 => "rgba8unorm",
-        TextureFormat::Rgba16Float => "rgba16float",
-        TextureFormat::Rgba32Float => "rgba32float",
-        TextureFormat::R32Float => "r32float",
-        TextureFormat::R16Float => "r16float",
-        TextureFormat::R32Uint => "r32uint",
-        TextureFormat::Rg32Uint => "rg32uint",
-        other => return Err(format!("internal: `{other:?}` cannot be a WGSL storage texture")),
-    })
-}
-
-fn is_sized(r: &ir::Resource) -> bool {
-    matches!(r.kind, ir::ResourceKind::StorageRead | ir::ResourceKind::StorageReadWrite)
-}
-
-fn wgsl_helper_suffix(ty: &str) -> String {
-    ty.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
-}
 
 // ---- helpers -------------------------------------------------------------------------------------
 
@@ -691,7 +582,7 @@ impl<'m> Writer<'m> {
         if self.functions.contains("_w_f32b(") { out.push_str("fn _w_f32b(u: u32) -> f32 { return bitcast<f32>(u); }\n"); }
         if self.functions.contains("_w_f16b(") { out.push_str("fn _w_f16b(u: u32) -> f16 { return bitcast<vec2<f16>>(u).x; }\n"); }
         out.push_str(&self.functions);
-        if self.minify { compact_wgsl(&out) } else { out }
+        if self.minify { analysis::compact_wgsl(&out) } else { out }
     }
 }
 
@@ -794,6 +685,10 @@ struct FunctionWriter<'a, 'm> {
     yield_targets: Vec<Vec<String>>,
     /// Active SSA loop targets: `(iter_arg var names, result var names, has_continuing)`.
     loop_targets: Vec<(Vec<String>, Vec<String>, bool)>,
+    defs: Vec<Option<&'m ir::Expr>>,
+    hoisted_len_limits: BTreeSet<usize>,
+    in_top_block: bool,
+    dirty_locals: Vec<bool>,
 }
 
 impl<'a, 'm> FunctionWriter<'a, 'm> {
@@ -840,6 +735,10 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             consts: ir::counted::constants(f),
             yield_targets: Vec::new(),
             loop_targets: Vec::new(),
+            defs: analysis::value_defs(f),
+            hoisted_len_limits: BTreeSet::new(),
+            in_top_block: true,
+            dirty_locals: vec![false; f.locals.len()],
         })
     }
 
@@ -865,6 +764,9 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             self.return_zero(&mut text)?;
         }
         let mut out = header;
+        for &r in &self.hoisted_len_limits {
+            let _ = writeln!(out, "let _bl{r}: u32 = arrayLength(&{}) - 1u;", self.w.resource_names[r]);
+        }
         out.push_str(&text);
         out.push_str("}\n");
         Ok(out)
@@ -1101,6 +1003,16 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             },
             ir::Stmt::Store(p, v) => {
                 self.flow.record_store(&self.w.m.types, self.f, p, *v);
+                if let ir::PlaceRoot::Local(l) = p.root {
+                    let redundant_zero = self.in_top_block
+                        && p.path.is_empty()
+                        && !self.dirty_locals[l.index()]
+                        && matches!(self.defs[v.index()], Some(ir::Expr::Zero(_)));
+                    self.dirty_locals[l.index()] = true;
+                    if redundant_zero {
+                        return Ok(());
+                    }
+                }
                 let (place, atomic, bool_tag) = self.place(p)?;
                 let value = self.arg(*v)?;
                 if atomic {
@@ -1112,6 +1024,29 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 }
             }
             ir::Stmt::If { cond, then, else_, results } => {
+                self.in_top_block = false;
+                if let Some(sw) = analysis::match_switch(
+                    &self.w.m.types, self.f, &self.defs, &self.consts, &self.uses,
+                    *cond, then, else_, results,
+                ) {
+                    let scrut = self.arg(sw.scrutinee)?;
+                    let saved = self.flow.clone();
+                    let _ = writeln!(out, "switch ({scrut}) {{");
+                    for (keys, arm) in &sw.arms {
+                        let _ = writeln!(out, "case {}: {{", analysis::switch_case_labels(keys, sw.scalar));
+                        self.flow = saved.clone();
+                        self.block(arm, out)?;
+                        out.push_str("}\n");
+                    }
+                    out.push_str("default: {\n");
+                    self.flow = saved.clone();
+                    self.block(sw.default, out)?;
+                    out.push_str("}\n}\n");
+                    self.flow = saved;
+                    self.flow.havoc_written(self.w.m, then);
+                    self.flow.havoc_written(self.w.m, else_);
+                    return Ok(());
+                }
                 let c = self.arg(*cond)?;
                 let saved = self.flow.clone();
                 let mut res_vars = Vec::with_capacity(results.len());
@@ -1153,6 +1088,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 }
             }
             ir::Stmt::Loop { iter_args, body, continuing, results } => {
+                self.in_top_block = false;
                 let mut iter_vars = Vec::with_capacity(iter_args.len());
                 for &(init, param) in iter_args {
                     let iname = self.fresh("ia");
@@ -1692,7 +1628,10 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         }
         let limit = match (len, sized_buf) {
             (Some(n), _) => format!("{}u", n - 1),
-            (None, Some(r)) => format!("(arrayLength(&{}) - 1u)", self.w.resource_names[r]),
+            (None, Some(r)) => {
+                self.hoisted_len_limits.insert(r);
+                format!("_bl{r}")
+            }
             (None, None) => return Err("internal: an index with no length".into()),
         };
         Ok(format!("min(u32({text}), {limit})"))
@@ -2163,6 +2102,24 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 _ => {}
             }
         }
+        if op == B::BitAnd
+            && let Some((x, k, n)) = analysis::match_extract_bits(
+                &m.types, self.f, &self.defs, &self.consts, &self.uses, a, b, t,
+            )
+        {
+            return Ok(atom(format!("extractBits({}, {k}u, {n}u)", self.arg(x)?)));
+        }
+        if !self.w.checks.exact
+            && matches!(op, B::Add | B::Sub)
+            && let Some((mv, fa, fb, fc, neg_a, neg_c)) =
+                analysis::match_fma(&m.types, self.f, &self.defs, &self.uses, op, a, b, t)
+            && !self.val(mv)?.atom
+        {
+            let sa = if neg_a { format!("-({})", self.arg(fa)?) } else { self.arg(fa)? };
+            let sb = self.arg(fb)?;
+            let sc = if neg_c { format!("-({})", self.arg(fc)?) } else { self.arg(fc)? };
+            return Ok(atom(format!("fma({sa}, {sb}, {sc})")));
+        }
         let sym = match op {
             B::Add | B::WrappingAdd => "+",
             B::Sub | B::WrappingSub => "-",
@@ -2256,6 +2213,10 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             B::Dot => call("dot"),
             B::Cross => call("cross"),
             B::Normalize => call("normalize"),
+            B::Pack2x16Float => call("pack2x16float"),
+            B::Unpack2x16Float => call("unpack2x16float"),
+            B::Pack4x8Unorm => call("pack4x8unorm"),
+            B::Unpack4x8Unorm => call("unpack4x8unorm"),
         })
     }
 
@@ -2492,30 +2453,4 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         }
         Ok(())
     }
-}
-
-fn widened(part: &str, c: &ir::FragmentColour) -> R<String> {
-    if c.components == 4 {
-        return Ok(part.to_string());
-    }
-    let four = vector_name(c.scalar, 4)?;
-    let mut parts = Vec::new();
-    if c.components == 1 {
-        parts.push(part.to_string());
-    } else {
-        for k in 0..usize::from(c.components) {
-            parts.push(format!("{part}.{}", ["x", "y", "z", "w"][k]));
-        }
-    }
-    for k in c.components..4 {
-        parts.push(
-            match (c.scalar, k) {
-                (ir::Scalar::U32, _) => "0u",
-                (_, 3) => "1.0f",
-                _ => "0.0f",
-            }
-            .to_string(),
-        );
-    }
-    Ok(format!("{four}({})", parts.join(", ")))
 }

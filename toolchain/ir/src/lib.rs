@@ -221,6 +221,11 @@ pub enum Builtin {
     CountOnes,
     LeadingZeros,
     TrailingZeros,
+    /// Core WebGPU packing builtins (`pack2x16float`, `unpack2x16float`, `pack4x8unorm`, `unpack4x8unorm`).
+    Pack2x16Float,
+    Unpack2x16Float,
+    Pack4x8Unorm,
+    Unpack4x8Unorm,
 }
 
 impl Builtin {
@@ -246,6 +251,10 @@ impl Builtin {
                 | Builtin::Cross
                 | Builtin::Normalize
                 | Builtin::AllEqual
+                | Builtin::Pack2x16Float
+                | Builtin::Unpack2x16Float
+                | Builtin::Pack4x8Unorm
+                | Builtin::Unpack4x8Unorm
         )
     }
 }

@@ -869,6 +869,10 @@ fn builtin_tag(b: Builtin) -> u8 {
         Builtin::Dpdx => 40,
         Builtin::Dpdy => 41,
         Builtin::Fwidth => 42,
+        Builtin::Pack2x16Float => 43,
+        Builtin::Unpack2x16Float => 44,
+        Builtin::Pack4x8Unorm => 45,
+        Builtin::Unpack4x8Unorm => 46,
     }
 }
 
@@ -917,6 +921,10 @@ fn builtin_from(t: u8) -> Option<Builtin> {
         40 => Builtin::Dpdx,
         41 => Builtin::Dpdy,
         42 => Builtin::Fwidth,
+        43 => Builtin::Pack2x16Float,
+        44 => Builtin::Unpack2x16Float,
+        45 => Builtin::Pack4x8Unorm,
+        46 => Builtin::Unpack4x8Unorm,
         _ => return None,
     })
 }

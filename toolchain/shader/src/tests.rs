@@ -850,3 +850,83 @@ fn structured_ssa_if_and_loop_parallel_swap_validate_offline() {
         offline::check(tool, wgsl.as_bytes()).expect("Structured SSA WGSL must validate");
     }
 }
+
+#[test]
+fn core_webgpu_pack_extract_fma_switch_and_hoisted_bounds_validate() {
+    let mut b = Builder::new();
+    let u = b.scalar(Scalar::U32);
+    let fl = b.scalar(Scalar::F32);
+    let bool_t = b.scalar(Scalar::Bool);
+    let v2 = b.m.types.vector_of(Scalar::F32, 2);
+    let v4 = b.m.types.vector_of(Scalar::F32, 4);
+    let out = b.storage("out", 0, u, true);
+    let mut f = ir::Function::new("core_intrinsics", Vec::new(), None);
+    let mut body = Vec::new();
+    let i0 = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(0)));
+    let i1 = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(1)));
+    let w = f.let_(&mut body, u, ir::Expr::Load(Builder::element(out, i0)));
+    // extractBits(w, 8u, 6u)
+    let k8 = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(8)));
+    let mask6 = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(0x3F)));
+    let sh = f.let_(&mut body, u, ir::Expr::Binary(BinOp::Shr, w, k8));
+    let bits = f.let_(&mut body, u, ir::Expr::Binary(BinOp::BitAnd, sh, mask6));
+    // pack2x16float / unpack2x16float / pack4x8unorm / unpack4x8unorm + fma
+    let uv2 = f.let_(&mut body, v2, ir::Expr::Builtin(ir::Builtin::Unpack2x16Float, vec![w]));
+    let ux = f.let_(&mut body, fl, ir::Expr::Extract(uv2, 0));
+    let uy = f.let_(&mut body, fl, ir::Expr::Extract(uv2, 1));
+    let mul = f.let_(&mut body, fl, ir::Expr::Binary(BinOp::Mul, ux, uy));
+    let sum = f.let_(&mut body, fl, ir::Expr::Binary(BinOp::Add, mul, ux));
+    let pair = f.let_(&mut body, v2, ir::Expr::Construct(v2, vec![sum, uy]));
+    let pk2 = f.let_(&mut body, u, ir::Expr::Builtin(ir::Builtin::Pack2x16Float, vec![pair]));
+    let uv4 = f.let_(&mut body, v4, ir::Expr::Builtin(ir::Builtin::Unpack4x8Unorm, vec![pk2]));
+    let pk4 = f.let_(&mut body, u, ir::Expr::Builtin(ir::Builtin::Pack4x8Unorm, vec![uv4]));
+    // 3-arm equality chain -> WGSL `switch`
+    let c0 = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(0)));
+    let eq0 = f.let_(&mut body, bool_t, ir::Expr::Binary(BinOp::Eq, bits, c0));
+    let mut e1 = Vec::new();
+    let c1 = f.let_(&mut e1, u, ir::Expr::Const(ir::Const::U32(1)));
+    let eq1 = f.let_(&mut e1, bool_t, ir::Expr::Binary(BinOp::Eq, bits, c1));
+    let mut e2 = Vec::new();
+    let c2 = f.let_(&mut e2, u, ir::Expr::Const(ir::Const::U32(2)));
+    let eq2 = f.let_(&mut e2, bool_t, ir::Expr::Binary(BinOp::Eq, bits, c2));
+    e2.push(ir::Stmt::If {
+        cond: eq2,
+        then: vec![ir::Stmt::Store(Builder::element(out, i1), pk4)],
+        else_: vec![ir::Stmt::Store(Builder::element(out, i0), pk2)],
+        results: Vec::new(),
+    });
+    e1.push(ir::Stmt::If {
+        cond: eq1,
+        then: vec![ir::Stmt::Store(Builder::element(out, i1), pk2)],
+        else_: e2,
+        results: Vec::new(),
+    });
+    body.push(ir::Stmt::If {
+        cond: eq0,
+        then: vec![ir::Stmt::Store(Builder::element(out, i0), pk4)],
+        else_: e1,
+        results: Vec::new(),
+    });
+    f.body = body;
+    let fid = b.m.add_function(f);
+    b.m.entry_points.push(ir::EntryPoint {
+        name: "core_intrinsics".into(),
+        stage: ir::Stage::Compute { workgroup_size: [1, 1, 1] },
+        function: fid,
+        inputs: Vec::new(),
+    });
+    ir::verify(&b.m).expect("valid IR");
+    let (wgsl, _) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(wgsl.contains("extractBits("), "{wgsl}");
+    assert!(wgsl.contains("pack2x16float(") && wgsl.contains("unpack2x16float("), "{wgsl}");
+    assert!(wgsl.contains("pack4x8unorm(") && wgsl.contains("unpack4x8unorm("), "{wgsl}");
+    assert!(wgsl.contains("fma("), "{wgsl}");
+    assert!(wgsl.contains("switch ("), "{wgsl}");
+    assert!(wgsl.contains("let _bl0: u32 = arrayLength(&"), "{wgsl}");
+    let (exact_wgsl, _) =
+        written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks { exact: true, ..Checks::CHECKED });
+    assert!(!exact_wgsl.contains("fma("), "exact mode must not emit fma: {exact_wgsl}");
+    for tool in [offline::Tool::Naga, offline::Tool::Tint] {
+        offline::check(tool, wgsl.as_bytes()).expect("Core WebGPU WGSL must validate");
+    }
+}

@@ -75,7 +75,7 @@ pub(crate) struct Fl<'c, 'a> {
     pub subst: Subst,
     pub locals: Vec<Repr>,
     /// The block being emitted is the last; enclosing ones before it.
-    blocks: Vec<Open>,
+    pub(crate) blocks: Vec<Open>,
     /// The open block each value was defined in, by [`Open::id`].
     defined: HashMap<ir::ValueId, u32>,
     /// The values known at lowering: constants, and what's computed from them (`folded`). An
@@ -113,8 +113,8 @@ fn rebound(code: &mir::FnBody) -> std::collections::HashSet<Local> {
 }
 
 /// A block being emitted.
-struct Open {
-    stmts: ir::Block,
+pub(crate) struct Open {
+    pub(crate) stmts: ir::Block,
     /// It ended (a `return`, `break`, `continue` or trap): what follows is dead.
     term: bool,
     id: u32,
@@ -1101,6 +1101,26 @@ impl<'c, 'a> Fl<'c, 'a> {
             ) && !matches!(r, Rvalue::Call(c) if c.ret_mode != RetMode::Owned);
             if !through_alias {
                 let ty = self.local_ty(l);
+                if !matches!(kind, LocalKind::Temp | LocalKind::TempProjection { .. })
+                    && let Rvalue::ArrayRepeat(x, _) = r
+                {
+                    let ct = self.concrete(ty);
+                    if let TyKind::Array(_, n) = *self.types().kind(ct)
+                        && let Some(ir_ty) = self.ty(ct, span)
+                    {
+                        let var = match self.locals[l.index()] {
+                            Repr::Var(var) => var,
+                            _ => {
+                                let name = self.mir.local(l).name.clone();
+                                let var = self.new_local(&name, ir_ty);
+                                self.locals[l.index()] = Repr::Var(var);
+                                var
+                            }
+                        };
+                        crate::gpu::lower_array_repeat(self, x, n, ct, Some(var), span);
+                        return;
+                    }
+                }
                 let v = self.rvalue(r, Some(ty), span);
                 match kind {
                     LocalKind::Temp if !self.job => {
@@ -2073,7 +2093,7 @@ impl<'c, 'a> Fl<'c, 'a> {
 
     /// The index of the lifted literal an operand is, in a lifted build (§23): an `f32`
     /// literal written in a lifted package.
-    fn lifted_index(&self, o: &mir::Operand) -> Option<u32> {
+    pub(crate) fn lifted_index(&self, o: &mir::Operand) -> Option<u32> {
         let lift = self.cx.lift?;
         let OperandKind::Const(_) = o.kind else { return None };
         let f32_ty = self.cx.checked.program.types.f32;
@@ -2392,34 +2412,7 @@ impl<'c, 'a> Fl<'c, 'a> {
         ty: TyId,
         span: Span,
     ) -> Option<ir::ValueId> {
-        let Some(t) = self.ty(ty, span) else {
-            let _ = self.operand(x);
-            return None;
-        };
-        let zero = self.lifted_index(x).is_none()
-            && match &x.kind {
-                OperandKind::Const(Lit::Int(0) | Lit::Bool(false)) => true,
-                OperandKind::Const(Lit::Float(f, _)) => *f == 0.0 && f.is_sign_positive(),
-                _ => false,
-            };
-        if zero {
-            return Some(self.value(t, ir::Expr::Zero(t)));
-        }
-        let v = self.operand(x)?;
-        if n <= 64 {
-            return Some(self.value(t, ir::Expr::Construct(t, vec![v; n as usize])));
-        }
-        // A long repeat: fill a local in a loop, zeroed first, so its padding (a `vec3`'s
-        // fourth float) is zeros, not what the stack held (§11: a value's bytes are a function
-        // of its fields).
-        let l = self.new_local("repeat", t);
-        let z = self.value(t, ir::Expr::Zero(t));
-        self.emit(ir::Stmt::Store(ir::Place::local(l), z));
-        let n = self.u32c(n);
-        self.counted_loop(n, |fl, i| {
-            fl.emit(ir::Stmt::Store(ir::Place::local(l).with(ir::Proj::Index(i)), v))
-        });
-        Some(self.load(ir::Place::local(l), t))
+        crate::gpu::lower_array_repeat(self, x, n, ty, None, span)
     }
 
     /// `for i in 0..n` (`n` a `u32`), for internal loops.
@@ -2704,6 +2697,9 @@ impl<'c, 'a> Fl<'c, 'a> {
         args: &[mir::Arg],
         span: Span,
     ) -> Option<ir::ValueId> {
+        if let Some(res) = crate::gpu::try_gpu_encoding_call(self, func, args, span) {
+            return res;
+        }
         let program = &self.cx.checked.program;
         let def = program.func(func);
         let generics = program.fn_all_generics(func);

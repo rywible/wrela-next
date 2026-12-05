@@ -424,9 +424,13 @@ impl Verifier<'_> {
                 // reduction's scalar; `AllEqual`'s `bool`.
                 let t = self.ty(args[0]);
                 let result = match b {
-                    Builtin::CountOnes | Builtin::LeadingZeros | Builtin::TrailingZeros => {
-                        types.lookup(&TypeDef::Scalar(Scalar::U32))
-                    }
+                    Builtin::CountOnes
+                    | Builtin::LeadingZeros
+                    | Builtin::TrailingZeros
+                    | Builtin::Pack2x16Float
+                    | Builtin::Pack4x8Unorm => types.lookup(&TypeDef::Scalar(Scalar::U32)),
+                    Builtin::Unpack2x16Float => types.lookup(&TypeDef::Vector(Scalar::F32, 2)),
+                    Builtin::Unpack4x8Unorm => types.lookup(&TypeDef::Vector(Scalar::F32, 4)),
                     Builtin::Length | Builtin::Distance | Builtin::Dot => match self.def(t) {
                         TypeDef::Vector(s, _) | TypeDef::Scalar(s) => {
                             types.lookup(&TypeDef::Scalar(*s))

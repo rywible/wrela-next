@@ -669,6 +669,43 @@ impl EvalCtx<'_> {
                 let out = xs.iter().map(|x| Ok(EvalValue::F32(self.norm_f32(x.as_f32()? * inv)))).collect::<Result<Vec<_>>>()?;
                 return Ok(EvalValue::Vec(out));
             }
+            Builtin::Pack2x16Float => {
+                let EvalValue::Vec(xs) = &args[0] else {
+                    return Err(Error::internal("eval: pack2x16float expects vec2<f32>"));
+                };
+                let lo = u32::from(f16_bits_from_f32(xs[0].as_f32()?));
+                let hi = u32::from(f16_bits_from_f32(xs[1].as_f32()?));
+                return Ok(EvalValue::U32(lo | (hi << 16)));
+            }
+            Builtin::Unpack2x16Float => {
+                let bits = args[0].as_u32()?;
+                let x = f32_from_f16_bits((bits & 0xFFFF) as u16);
+                let y = f32_from_f16_bits((bits >> 16) as u16);
+                return Ok(EvalValue::Vec(vec![
+                    EvalValue::F32(self.norm_f32(x)),
+                    EvalValue::F32(self.norm_f32(y)),
+                ]));
+            }
+            Builtin::Pack4x8Unorm => {
+                let EvalValue::Vec(xs) = &args[0] else {
+                    return Err(Error::internal("eval: pack4x8unorm expects vec4<f32>"));
+                };
+                let mut packed = 0u32;
+                for (i, x) in xs.iter().take(4).enumerate() {
+                    let q = (x.as_f32()?.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u32;
+                    packed |= (q & 0xFF) << (i * 8);
+                }
+                return Ok(EvalValue::U32(packed));
+            }
+            Builtin::Unpack4x8Unorm => {
+                let bits = args[0].as_u32()?;
+                let mut out = Vec::with_capacity(4);
+                for i in 0..4 {
+                    let lane = ((bits >> (i * 8)) & 0xFF) as f32 / 255.0;
+                    out.push(EvalValue::F32(self.norm_f32(lane)));
+                }
+                return Ok(EvalValue::Vec(out));
+            }
             _ => {}
         }
 

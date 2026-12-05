@@ -1753,6 +1753,10 @@ impl Ad<'_> {
                 let num = self.bin(out, BinOp::Sub, dx, proj, ty);
                 self.div(out, num, len, ty)
             }),
+            B::Pack2x16Float
+            | B::Unpack2x16Float
+            | B::Pack4x8Unorm
+            | B::Unpack4x8Unorm => None,
         })
     }
 }

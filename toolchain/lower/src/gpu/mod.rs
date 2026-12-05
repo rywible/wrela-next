@@ -16,7 +16,10 @@ pub(crate) use interface::{
     Interface, add_standins, group_field_names, group_fields, interface, is_resource_ty,
     match_standin,
 };
-pub(crate) use intrinsics::{check_derivative, intrinsic, slot_index, with_call_chain};
+pub(crate) use intrinsics::{
+    check_derivative, intrinsic, lower_array_repeat, slot_index, try_gpu_encoding_call,
+    with_call_chain,
+};
 pub(crate) use pipeline::{
     PipelineState, cache_eligible, from_cached, pipeline_stage1, pipeline_stage3_strict,
     pipeline_stage5_finish, prepare_pipeline,

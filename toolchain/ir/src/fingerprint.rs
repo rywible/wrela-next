@@ -647,6 +647,10 @@ fn feed_builtin<F: FnMut(&[u8])>(w: &mut Sink<'_, F>, b: Builtin) {
         Builtin::CountOnes => 40,
         Builtin::LeadingZeros => 41,
         Builtin::TrailingZeros => 42,
+        Builtin::Pack2x16Float => 43,
+        Builtin::Unpack2x16Float => 44,
+        Builtin::Pack4x8Unorm => 45,
+        Builtin::Unpack4x8Unorm => 46,
     });
 }
 

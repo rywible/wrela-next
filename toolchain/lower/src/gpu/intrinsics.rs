@@ -11,8 +11,9 @@ use wrela_abi::stream::Opcode;
 use wrela_diag::{Diagnostic, Span, codes};
 use wrela_ir as ir;
 use wrela_ir::uniformity::{Collective, NonUniform};
-use wrela_sema::defs::{Entry, Lang};
+use wrela_sema::defs::{Entry, FnOwner, Lang};
 use wrela_sema::mir;
+use wrela_sema::thir::Lit;
 use wrela_sema::ty::*;
 
 /// `std::gpu`'s and `std::derive`'s intrinsics.
@@ -1242,4 +1243,161 @@ pub(crate) fn slot_index(fl: &mut Fl, idv: ir::ValueId) -> Option<ir::ValueId> {
     let plane = fl.value(u, ir::Expr::Binary(ir::BinOp::Mul, z, wh));
     let a = fl.value(u, ir::Expr::Binary(ir::BinOp::Add, x, row));
     Some(fl.value(u, ir::Expr::Binary(ir::BinOp::Add, a, plane)))
+}
+
+/// Lowers `std::gpu::Half2::{encode, decode}` and `std::gpu::Unorm8x4::{encode, decode}` directly
+/// to Core WebGPU `pack2x16float` / `unpack2x16float` / `pack4x8unorm` / `unpack4x8unorm` builtins
+/// on non-strict GPU modules while preserving exact software IEEE-754 rounding on CPU and `@strict`.
+pub(crate) fn try_gpu_encoding_call(
+    fl: &mut Fl,
+    func: FnId,
+    args: &[mir::Arg],
+    span: Span,
+) -> Option<Option<ir::ValueId>> {
+    if !fl.is_gpu() || fl.mb.m.strict {
+        return None;
+    }
+    let program = &fl.cx.checked.program;
+    let def = program.func(func);
+    let FnOwner::Impl(imp) = def.owner else {
+        return None;
+    };
+    let imp_def = program.impl_(imp);
+    if imp_def.trait_ref.is_some()
+        || program.module(def.module).path.first().map(String::as_str) != Some("std")
+    {
+        return None;
+    }
+    let TyKind::Adt(sid, _) = *program.types.kind(imp_def.self_ty) else {
+        return None;
+    };
+    let sname = program.adt(sid).name.as_str();
+    let fname = def.name.as_str();
+    let ret_src_ty = def.ret;
+    match (sname, fname) {
+        ("Half2", "encode") if args.len() == 1 => {
+            let Some(v) = fl.arg_value(&args[0]) else { return Some(None) };
+            let u = fl.mb.m.types.u32();
+            let bits = fl.value(u, ir::Expr::Builtin(ir::Builtin::Pack2x16Float, vec![v]));
+            let Some(rt) = fl.ty(ret_src_ty, span) else { return Some(None) };
+            Some(Some(fl.value(rt, ir::Expr::Construct(rt, vec![bits]))))
+        }
+        ("Half2", "decode") if args.len() == 1 => {
+            let Some(s) = fl.arg_value(&args[0]) else { return Some(None) };
+            let u = fl.mb.m.types.u32();
+            let bits = fl.value(u, ir::Expr::Extract(s, 0));
+            let v2 = fl.mb.m.types.vector_of(ir::Scalar::F32, 2);
+            Some(Some(fl.value(v2, ir::Expr::Builtin(ir::Builtin::Unpack2x16Float, vec![bits]))))
+        }
+        ("Unorm8x4", "encode") if args.len() == 1 => {
+            let Some(v) = fl.arg_value(&args[0]) else { return Some(None) };
+            let u = fl.mb.m.types.u32();
+            let bits = fl.value(u, ir::Expr::Builtin(ir::Builtin::Pack4x8Unorm, vec![v]));
+            let Some(rt) = fl.ty(ret_src_ty, span) else { return Some(None) };
+            Some(Some(fl.value(rt, ir::Expr::Construct(rt, vec![bits]))))
+        }
+        ("Unorm8x4", "decode") if args.len() == 1 => {
+            let Some(s) = fl.arg_value(&args[0]) else { return Some(None) };
+            let u = fl.mb.m.types.u32();
+            let bits = fl.value(u, ir::Expr::Extract(s, 0));
+            let v4 = fl.mb.m.types.vector_of(ir::Scalar::F32, 4);
+            Some(Some(fl.value(v4, ir::Expr::Builtin(ir::Builtin::Unpack4x8Unorm, vec![bits]))))
+        }
+        _ => None,
+    }
+}
+
+fn is_zero_ir_val(fl: &Fl, v: ir::ValueId, depth: u32) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    for blk in fl.blocks.iter().rev() {
+        for s in blk.stmts.iter().rev() {
+            if let ir::Stmt::Let(id, e) = s
+                && *id == v
+            {
+                return match e {
+                    ir::Expr::Zero(_) => true,
+                    ir::Expr::Const(c) => match *c {
+                        ir::Const::Bool(false)
+                        | ir::Const::I32(0)
+                        | ir::Const::U32(0)
+                        | ir::Const::I64(0)
+                        | ir::Const::U64(0)
+                        | ir::Const::Small(_, 0) => true,
+                        ir::Const::F32(f) | ir::Const::F16(f) => f == 0.0 && f.is_sign_positive(),
+                        ir::Const::F64(f) => f == 0.0 && f.is_sign_positive(),
+                        _ => false,
+                    },
+                    ir::Expr::Splat(inner, _) => is_zero_ir_val(fl, *inner, depth + 1),
+                    ir::Expr::Construct(_, parts) => {
+                        parts.iter().all(|&p| is_zero_ir_val(fl, p, depth + 1))
+                    }
+                    _ => false,
+                };
+            }
+        }
+    }
+    false
+}
+
+/// Lowers `[x; n]` without duplicate temporary array locals:
+/// - Any all-zero element (`0.0`, `vec2(0.0)`, `vec4(0.0)`, zero structs) emits `Expr::Zero(t)`.
+/// - When `target_var` is `Some(dst)` for a non-zero `n > 64` repeat, fills `dst` in-place
+///   instead of allocating a second `"repeat"` local and copying it.
+pub(crate) fn lower_array_repeat(
+    fl: &mut Fl,
+    x: &mir::Operand,
+    n: u32,
+    ty: TyId,
+    target_var: Option<ir::LocalId>,
+    span: Span,
+) -> Option<ir::ValueId> {
+    let Some(t) = fl.ty(ty, span) else {
+        let _ = fl.operand(x);
+        return None;
+    };
+    let lit_zero = fl.lifted_index(x).is_none()
+        && match &x.kind {
+            mir::OperandKind::Const(Lit::Int(0) | Lit::Bool(false)) => true,
+            mir::OperandKind::Const(Lit::Float(f, _)) => *f == 0.0 && f.is_sign_positive(),
+            _ => false,
+        };
+    if lit_zero {
+        let z = fl.value(t, ir::Expr::Zero(t));
+        if let Some(dst) = target_var {
+            fl.emit(ir::Stmt::Store(ir::Place::local(dst), z));
+            return None;
+        }
+        return Some(z);
+    }
+    let v = fl.operand(x)?;
+    if is_zero_ir_val(fl, v, 0) {
+        let z = fl.value(t, ir::Expr::Zero(t));
+        if let Some(dst) = target_var {
+            fl.emit(ir::Stmt::Store(ir::Place::local(dst), z));
+            return None;
+        }
+        return Some(z);
+    }
+    if n <= 64 {
+        let c = fl.value(t, ir::Expr::Construct(t, vec![v; n as usize]));
+        if let Some(dst) = target_var {
+            fl.emit(ir::Stmt::Store(ir::Place::local(dst), c));
+            return None;
+        }
+        return Some(c);
+    }
+    let l = target_var.unwrap_or_else(|| fl.new_local("repeat", t));
+    let z = fl.value(t, ir::Expr::Zero(t));
+    fl.emit(ir::Stmt::Store(ir::Place::local(l), z));
+    let nv = fl.u32c(n);
+    fl.counted_loop(nv, |fl, i| {
+        fl.emit(ir::Stmt::Store(ir::Place::local(l).with(ir::Proj::Index(i)), v))
+    });
+    if target_var.is_some() {
+        None
+    } else {
+        Some(fl.load(ir::Place::local(l), t))
+    }
 }

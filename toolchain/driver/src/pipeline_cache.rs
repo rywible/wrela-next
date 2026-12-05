@@ -1360,6 +1360,10 @@ fn builtin_tag(b: ir::Builtin) -> u8 {
         ir::Builtin::CountOnes => 40,
         ir::Builtin::LeadingZeros => 41,
         ir::Builtin::TrailingZeros => 42,
+        ir::Builtin::Pack2x16Float => 43,
+        ir::Builtin::Unpack2x16Float => 44,
+        ir::Builtin::Pack4x8Unorm => 45,
+        ir::Builtin::Unpack4x8Unorm => 46,
     }
 }
 
@@ -1408,6 +1412,10 @@ fn builtin_from(t: u8) -> Option<ir::Builtin> {
         40 => ir::Builtin::CountOnes,
         41 => ir::Builtin::LeadingZeros,
         42 => ir::Builtin::TrailingZeros,
+        43 => ir::Builtin::Pack2x16Float,
+        44 => ir::Builtin::Unpack2x16Float,
+        45 => ir::Builtin::Pack4x8Unorm,
+        46 => ir::Builtin::Unpack4x8Unorm,
         _ => return None,
     })
 }

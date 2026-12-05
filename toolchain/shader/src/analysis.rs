@@ -4,7 +4,119 @@
 
 use crate::Checks;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use wrela_abi::stream::TextureFormat;
 use wrela_ir as ir;
+
+type R<T> = Result<T, String>;
+
+pub(crate) fn entry_name(name: &str) -> String {
+    format!("{}_e", ir::ident(name))
+}
+
+pub(crate) fn short_ident(name: &str) -> String {
+    let mut s = ir::ident(name);
+    if s.len() > 32 {
+        s.truncate(32);
+    }
+    s
+}
+
+pub(crate) fn named(prefix: &str, name: &str, k: usize) -> String {
+    format!("{prefix}{k}_{}", short_ident(name))
+}
+
+pub(crate) fn nesting(text: &str) -> usize {
+    let (mut depth, mut most) = (0usize, 0usize);
+    for b in text.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                most = most.max(depth);
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    most
+}
+
+pub(crate) fn scalar_name(s: ir::Scalar) -> R<&'static str> {
+    Ok(match s {
+        ir::Scalar::Bool => "bool",
+        ir::Scalar::I32 => "i32",
+        ir::Scalar::U32 => "u32",
+        ir::Scalar::F32 => "f32",
+        ir::Scalar::F16 => "f16",
+        other => return Err(format!("internal: `{}` in GPU code", other.name())),
+    })
+}
+
+pub(crate) fn vector_name(s: ir::Scalar, n: u8) -> R<String> {
+    vector_name_opt(s, n, false)
+}
+
+pub(crate) fn vector_name_opt(s: ir::Scalar, n: u8, minify: bool) -> R<String> {
+    if minify {
+        Ok(match s {
+            ir::Scalar::F32 => format!("vec{n}f"),
+            ir::Scalar::F16 => format!("vec{n}h"),
+            ir::Scalar::U32 => format!("vec{n}u"),
+            ir::Scalar::I32 => format!("vec{n}i"),
+            _ => format!("vec{n}<{}>", scalar_name(s)?),
+        })
+    } else {
+        Ok(format!("vec{n}<{}>", scalar_name(s)?))
+    }
+}
+
+pub(crate) fn storage_format_name(f: TextureFormat) -> R<&'static str> {
+    Ok(match f {
+        TextureFormat::Rgba8 => "rgba8unorm",
+        TextureFormat::Rgba16Float => "rgba16float",
+        TextureFormat::Rgba32Float => "rgba32float",
+        TextureFormat::R32Float => "r32float",
+        TextureFormat::R16Float => "r16float",
+        TextureFormat::R32Uint => "r32uint",
+        TextureFormat::Rg32Uint => "rg32uint",
+        other => return Err(format!("internal: `{other:?}` cannot be a WGSL storage texture")),
+    })
+}
+
+pub(crate) fn is_sized(r: &ir::Resource) -> bool {
+    matches!(r.kind, ir::ResourceKind::StorageRead | ir::ResourceKind::StorageReadWrite)
+}
+
+pub(crate) fn wgsl_helper_suffix(ty: &str) -> String {
+    ty.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+pub(crate) fn widened(part: &str, c: &ir::FragmentColour) -> R<String> {
+    if c.components == 4 {
+        return Ok(part.to_string());
+    }
+    let four = vector_name(c.scalar, 4)?;
+    let mut parts = Vec::new();
+    if c.components == 1 {
+        parts.push(part.to_string());
+    } else {
+        for k in 0..usize::from(c.components) {
+            parts.push(format!("{part}.{}", ["x", "y", "z", "w"][k]));
+        }
+    }
+    for k in c.components..4 {
+        parts.push(
+            match (c.scalar, k) {
+                (ir::Scalar::U32, _) => "0u",
+                (_, 3) => "1.0f",
+                _ => "0.0f",
+            }
+            .to_string(),
+        );
+    }
+    Ok(format!("{four}({})", parts.join(", ")))
+}
 
 /// The resources each function uses, directly or through its calls.
 pub(crate) fn resource_uses(m: &ir::Module) -> Vec<BTreeSet<usize>> {
@@ -120,4 +232,316 @@ pub(crate) fn unit_enum(types: &ir::Types, t: ir::TypeId) -> Option<UnitEnum> {
 /// any in: the ones it makes unneeded are left out.
 pub(crate) fn proofs(m: &ir::Module, checks: Checks) -> ir::work::Proofs {
     if checks.unchecked() { ir::work::Proofs::default() } else { ir::work::proofs(m) }
+}
+
+/// Maps each `ValueId` in `f` to its defining `Stmt::Let` expression, if any.
+pub(crate) fn value_defs<'m>(f: &'m ir::Function) -> Vec<Option<&'m ir::Expr>> {
+    let mut defs = vec![None; f.values.len()];
+    ir::visit::walk(&f.body, &mut |s| {
+        if let ir::Stmt::Let(v, e) = s {
+            defs[v.index()] = Some(e);
+        }
+    });
+    defs
+}
+
+/// Matches unsigned `(x >> k) & mask` where `k in 1..32`, `mask == (1 << n) - 1`, and `k + n <= 32`
+/// into Core WebGPU `extractBits(x, k, n)`.
+pub(crate) fn match_extract_bits(
+    types: &ir::Types,
+    f: &ir::Function,
+    defs: &[Option<&ir::Expr>],
+    consts: &HashMap<ir::ValueId, ir::Const>,
+    uses: &[u32],
+    a: ir::ValueId,
+    b: ir::ValueId,
+    t: ir::TypeId,
+) -> Option<(ir::ValueId, u32, u32)> {
+    if types.as_scalar(t) != Some(ir::Scalar::U32) {
+        return None;
+    }
+    let check = |shift_v: ir::ValueId, mask_v: ir::ValueId| -> Option<(ir::ValueId, u32, u32)> {
+        if uses[shift_v.index()] != 1 {
+            return None;
+        }
+        let mask = match consts.get(&mask_v)? {
+            ir::Const::U32(m) => *m,
+            _ => return None,
+        };
+        if mask == 0 || (mask & mask.wrapping_add(1)) != 0 {
+            return None;
+        }
+        let n = mask.trailing_ones();
+        let Some(ir::Expr::Binary(ir::BinOp::Shr, x, k_v)) = defs[shift_v.index()] else {
+            return None;
+        };
+        if types.as_scalar(f.value_ty(*x)) != Some(ir::Scalar::U32) {
+            return None;
+        }
+        let k = u32::try_from(const_int(consts, *k_v)?).ok()?;
+        if k == 0 || n == 0 || k + n > 32 {
+            return None;
+        }
+        Some((*x, k, n))
+    };
+    check(a, b).or_else(|| check(b, a))
+}
+
+/// Matches non-exact float `Add`/`Sub` with a single-use `Mul` operand into `fma(a, b, c)`
+/// returning `(mul_v, a, b, c, neg_a, neg_c)`.
+pub(crate) fn match_fma(
+    types: &ir::Types,
+    f: &ir::Function,
+    defs: &[Option<&ir::Expr>],
+    uses: &[u32],
+    op: ir::BinOp,
+    a: ir::ValueId,
+    b: ir::ValueId,
+    t: ir::TypeId,
+) -> Option<(ir::ValueId, ir::ValueId, ir::ValueId, ir::ValueId, bool, bool)> {
+    let scalar = types.element_scalar(t)?;
+    if !scalar.is_float() {
+        return None;
+    }
+    let is_mul = |v: ir::ValueId| -> Option<(ir::ValueId, ir::ValueId)> {
+        if uses[v.index()] != 1 {
+            return None;
+        }
+        let Some(ir::Expr::Binary(ir::BinOp::Mul, x, y)) = defs[v.index()] else {
+            return None;
+        };
+        if f.value_ty(*x) == t && f.value_ty(*y) == t {
+            Some((*x, *y))
+        } else {
+            None
+        }
+    };
+    match op {
+        ir::BinOp::Add => {
+            if let Some((x, y)) = is_mul(a)
+                && f.value_ty(b) == t
+            {
+                return Some((a, x, y, b, false, false));
+            }
+            if let Some((x, y)) = is_mul(b)
+                && f.value_ty(a) == t
+            {
+                return Some((b, x, y, a, false, false));
+            }
+            None
+        }
+        ir::BinOp::Sub => {
+            if let Some((x, y)) = is_mul(a)
+                && f.value_ty(b) == t
+            {
+                return Some((a, x, y, b, false, true));
+            }
+            if let Some((x, y)) = is_mul(b)
+                && f.value_ty(a) == t
+            {
+                return Some((b, x, y, a, true, false));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Plan for emitting an `if / else if` equality chain as a WGSL `switch` statement.
+pub(crate) struct SwitchPlan<'m> {
+    pub(crate) scrutinee: ir::ValueId,
+    pub(crate) scalar: ir::Scalar,
+    pub(crate) arms: Vec<(Vec<i64>, &'m [ir::Stmt])>,
+    pub(crate) default: &'m [ir::Stmt],
+}
+
+fn contains_unscoped_break(stmts: &[ir::Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            ir::Stmt::Break(..) => return true,
+            ir::Stmt::If { then, else_, .. } => {
+                if contains_unscoped_break(then) || contains_unscoped_break(else_) {
+                    return true;
+                }
+            }
+            ir::Stmt::Loop { .. } => {}
+            _ => {}
+        }
+    }
+    false
+}
+
+fn extract_eq_cases(
+    defs: &[Option<&ir::Expr>],
+    consts: &HashMap<ir::ValueId, ir::Const>,
+    cond: ir::ValueId,
+    out_scrut: &mut Option<ir::ValueId>,
+    out_keys: &mut Vec<i64>,
+    cond_uses: &mut HashMap<ir::ValueId, u32>,
+) -> bool {
+    *cond_uses.entry(cond).or_insert(0) += 1;
+    match defs.get(cond.index()).copied().flatten() {
+        Some(ir::Expr::Binary(ir::BinOp::Eq, a, b)) => {
+            let pair = if let Some(k) = const_int(consts, *b) {
+                *cond_uses.entry(*b).or_insert(0) += 1;
+                Some((*a, k))
+            } else if let Some(k) = const_int(consts, *a) {
+                *cond_uses.entry(*a).or_insert(0) += 1;
+                Some((*b, k))
+            } else {
+                None
+            };
+            let Some((scrut, k)) = pair else { return false };
+            match *out_scrut {
+                None => *out_scrut = Some(scrut),
+                Some(prev) if prev != scrut => return false,
+                Some(_) => {}
+            }
+            out_keys.push(k);
+            true
+        }
+        Some(ir::Expr::Binary(ir::BinOp::Or, a, b)) => {
+            extract_eq_cases(defs, consts, *a, out_scrut, out_keys, cond_uses)
+                && extract_eq_cases(defs, consts, *b, out_scrut, out_keys, cond_uses)
+        }
+        _ => false,
+    }
+}
+
+/// Formats the comma-separated WGSL `case` selector literals for a `SwitchPlan` arm.
+pub(crate) fn switch_case_labels(keys: &[i64], scalar: ir::Scalar) -> String {
+    keys.iter()
+        .map(|&k| match scalar {
+            ir::Scalar::U32 => format!("{}u", k as u32),
+            _ => format!("{}i", k as i32),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Safe whitespace compaction for WGSL emitted in minified mode: removes blank lines
+/// and whitespace around punctuation/operators that cannot alter WGSL tokenization.
+pub(crate) fn compact_wgsl(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let compacted = t
+            .replace(", ", ",")
+            .replace(": ", ":")
+            .replace(" = ", "=")
+            .replace(" + ", "+")
+            .replace(" * ", "*")
+            .replace(" == ", "==")
+            .replace(" != ", "!=")
+            .replace(" <= ", "<=")
+            .replace(" >= ", ">=")
+            .replace(" && ", "&&")
+            .replace(" || ", "||")
+            .replace(" {", "{")
+            .replace("; ", ";");
+        out.push_str(&compacted);
+        out.push('\n');
+    }
+    out
+}
+
+/// Recognizes a `>= 3`-arm `if (s == K0) { ... } else if (s == K1) { ... } ...` chain on a scalar
+/// `u32`/`i32` scrutinee with distinct case constants and no unscoped `break` statements.
+pub(crate) fn match_switch<'m>(
+    types: &ir::Types,
+    f: &ir::Function,
+    defs: &[Option<&'m ir::Expr>],
+    consts: &HashMap<ir::ValueId, ir::Const>,
+    uses: &[u32],
+    cond: ir::ValueId,
+    then: &'m [ir::Stmt],
+    else_: &'m [ir::Stmt],
+    results: &[ir::ValueId],
+) -> Option<SwitchPlan<'m>> {
+    if !results.is_empty() || contains_unscoped_break(then) {
+        return None;
+    }
+    let mut scrut = None;
+    let mut keys0 = Vec::new();
+    let mut dummy_uses = HashMap::new();
+    if !extract_eq_cases(defs, consts, cond, &mut scrut, &mut keys0, &mut dummy_uses) {
+        return None;
+    }
+    let scrutinee = scrut?;
+    let scalar = types.as_scalar(f.value_ty(scrutinee))?;
+    if !matches!(scalar, ir::Scalar::U32 | ir::Scalar::I32) {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    for &k in &keys0 {
+        if !seen.insert(k) {
+            return None;
+        }
+    }
+    let mut arms: Vec<(Vec<i64>, &'m [ir::Stmt])> = vec![(keys0, then)];
+    let mut tail = else_;
+    loop {
+        let Some((last, prefix)) = tail.split_last() else {
+            break;
+        };
+        let ir::Stmt::If {
+            cond: nc,
+            then: nt,
+            else_: ne,
+            results: nr,
+        } = last
+        else {
+            break;
+        };
+        if !nr.is_empty() || contains_unscoped_break(nt) {
+            break;
+        }
+        let mut prefix_vals = Vec::with_capacity(prefix.len());
+        let mut ok_prefix = true;
+        for ps in prefix {
+            match ps {
+                ir::Stmt::Let(pv, pe)
+                    if matches!(
+                        pe,
+                        ir::Expr::Const(_)
+                            | ir::Expr::Binary(ir::BinOp::Eq | ir::BinOp::Or, ..)
+                    ) =>
+                {
+                    prefix_vals.push(*pv);
+                }
+                _ => {
+                    ok_prefix = false;
+                    break;
+                }
+            }
+        }
+        if !ok_prefix {
+            break;
+        }
+        let mut arm_keys = Vec::new();
+        let mut cond_uses = HashMap::new();
+        let mut arm_scrut = Some(scrutinee);
+        if !extract_eq_cases(defs, consts, *nc, &mut arm_scrut, &mut arm_keys, &mut cond_uses) {
+            break;
+        }
+        // Every prefix `let` inside `else_` must be consumed solely by this condition.
+        if !prefix_vals
+            .iter()
+            .all(|pv| cond_uses.get(pv).copied().unwrap_or(0) == uses[pv.index()])
+        {
+            break;
+        }
+        if arm_keys.iter().any(|k| !seen.insert(*k)) {
+            break;
+        }
+        arms.push((arm_keys, nt));
+        tail = ne;
+    }
+    if arms.len() < 3 || contains_unscoped_break(tail) {
+        return None;
+    }
+    Some(SwitchPlan { scrutinee, scalar, arms, default: tail })
 }
