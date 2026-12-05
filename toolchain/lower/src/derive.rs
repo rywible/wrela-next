@@ -164,14 +164,16 @@ fn tape_v3_helpers(
         let f = cx.checked.program.lang_fn(l)?;
         Some(cx.instance(mb, InstanceKey::plain(f, Vec::new()), at))
     };
-    // Instantiate dummy `Building<1, 1>` (`Taped<1, 1>`) solely as a type/method handle for
-    // `derive::tape::derive` — zero `Building` instances are ever allocated in WASM!
+    // Instantiate dummy `Building<1, 4096>` (`Taped<1, 4096>`) solely as a type/method handle for
+    // `derive::tape::derive` — zero `Building` instances are ever allocated in WASM, and `K = 4096`
+    // matches the 12-bit `LOAD`/`LERP_LOAD` constant-table index space so LUT writes never clamp!
     let c1 = cx.checked.program.types.intern(wrela_sema::ty::TyKind::ConstU32(1));
+    let c4096 = cx.checked.program.types.intern(wrela_sema::ty::TyKind::ConstU32(4096));
     let taped_adt = cx.checked.program.lang_adt(Lang::Building)?;
     let _ = taped_adt;
     let taped_ty = cx.checked.program.types.adt(
         cx.checked.program.adts.iter().position(|a| a.name == "Taped").map(|i| wrela_sema::ty::AdtId(i as u32))?,
-        vec![c1, c1],
+        vec![c1, c4096],
     );
     let building_fns = tape_fns(cx, mb, id, taped_ty)?;
     Some(ir::derive::tape_v3::TapeV3Helpers {
