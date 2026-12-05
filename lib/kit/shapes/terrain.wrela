@@ -1,0 +1,209 @@
+// Landscape & Coast craft vocabulary (`lib/kit/shapes/terrain.wrela`):
+// Composes geological formations with physical craft detail and grounded contact transitions:
+//   - `WindSandBank`: wind-rippled aeolian quartz sand drift with lee/windward asymmetric ripples,
+//     optional spell-harvest slump crater, and physically grounded warm ochre albedo `[0.28, 0.56]`
+//   - `BasaltStrata`: beveled hexagonal basalt strata bench with talus scree apron contact blend
+//     and cavity lichen/moisture weathering.
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use materials::{BASALT, SAND}
+use nature::geology::{hex_basalt_cell, hex_basalt_step_height}
+use std::cmp::Eq
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, material_into, smin, value_noise}
+use std::hash::StateHash
+
+/// Aeolian wind-rippled quartz sand drift bank with optional spell-harvest slump crater.
+/// Physical dry-sand dielectric albedo (`[0.28, 0.56]`) avoids white-on-white daylight blowout.
+pub struct WindSandBank: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub radius: f32,
+    pub scale: vec3,
+    pub harvest_depth: f32,
+}
+
+pub fn wind_sand_bank(
+    center: vec3 = vec3(1.65, -0.18, -1.25),
+    radius: f32 = 1.05,
+    scale: vec3 = vec3(0.52, 1.85, 0.62),
+    harvest_depth: f32 = 0.0,
+) -> WindSandBank {
+    WindSandBank {
+        center,
+        radius: max(radius, 0.35),
+        scale: max(scale, vec3(0.2)),
+        harvest_depth: clamp(harvest_depth, 0.0, 1.0),
+    }
+}
+
+/// Evaluates physically grounded wind-rippled quartz sand substance at world point `p`.
+pub fn aeolian_sand_substance(p: vec3) -> Substance {
+    // Organic fine wind ripples (`wavelength ~0.18 m`) domain-warped by multi-scale drift noise.
+    let warp = value_noise(p * 1.8) * 2.2 + value_noise(p * 4.5 + vec3(2.3)) * 0.8
+    let phase = p.x * 24.0 + p.z * 11.0 + warp
+    let ripple = sin(phase) + 0.24 * sin(2.0 * phase + 0.5)
+    let crest = smoothstep(-0.75, 0.85, ripple)
+    let drift = clamp(0.5 + 0.5 * value_noise(p * 2.1 + vec3(3.7, 0.0, -1.9)), 0.0, 1.0)
+    let grit = clamp(0.5 + 0.5 * value_noise(p * 38.0), 0.0, 1.0)
+    let speckle = clamp(0.5 + 0.5 * value_noise(p * 82.0 + vec3(7.1)), 0.0, 1.0)
+    // Physically calibrated dry ochre-tan quartz sand with matte roughness (`0.84..0.96`).
+    let trough_c = vec3(0.24, 0.19, 0.13)
+    let crest_c = vec3(0.46, 0.37, 0.26)
+    let col = mix(trough_c, crest_c, clamp(0.45 * crest + 0.55 * drift, 0.0, 1.0)) * (0.86 + 0.20 * grit + 0.08 * speckle)
+    let rough = clamp(0.92 - 0.06 * crest + 0.05 * (0.5 - grit), 0.82, 0.96)
+    Substance {
+        albedo: clamp(col, vec3(0.08), vec3(0.54)),
+        roughness: rough,
+        ior: 1.52,
+        subsurface: 0.02,
+        micro: 0.55,
+        bump: 0.0028 * ripple + 0.0014 * (grit - 0.5) + 0.0006 * (speckle - 0.5),
+        ..lambert(clamp(col, vec3(0.08), vec3(0.54)))
+    }
+}
+
+impl Surface for WindSandBank {
+    @budget(work: 128)
+    fn distance(self, p: vec3) -> f32 {
+        let q = (p - self.center) * self.scale
+        let inv_s = 1.0 / max(self.scale.x, max(self.scale.y, self.scale.z))
+        let drift_h = 0.028 * value_noise(p * 1.6 + vec3(1.2, 0.0, -0.8))
+        let ripple_h = 0.0035 * sin(p.x * 22.0 + p.z * 10.5 + 1.8 * value_noise(p * 2.0))
+        var d = (length(q) - self.radius) * inv_s + drift_h + ripple_h
+        if self.harvest_depth > 0.01 {
+            let crater_c = self.center + vec3(-0.20, 0.40, 0.15)
+            let d_carve = length(p - crater_c) - (0.42 + 0.42 * self.harvest_depth)
+            d = max(d, -d_carve)
+        }
+        d
+    }
+
+    fn bound(self) -> Bound {
+        let max_r = self.radius / min(self.scale.x, min(self.scale.y, self.scale.z)) + 0.25
+        Bound::round(self.center, max_r, 0.3)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.25
+    }
+}
+
+impl Physical for WindSandBank {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, SAND)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        SAND.density
+    }
+}
+
+impl Field<Substance> for WindSandBank {
+    fn channels(self, p: vec3) -> Substance {
+        aeolian_sand_substance(p)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        WIND_SAND_FACTS
+    }
+}
+
+const WIND_SAND_FACTS: FieldFacts = prove_field_facts(wind_sand_bank())
+
+/// Bevelled hexagonal basalt strata bench with grounded talus scree apron and damp cavity moss.
+pub struct BasaltStrata: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub radius: f32,
+    pub height: f32,
+    pub col_width: f32,
+    pub wetness: f32,
+    pub _pad0: f32,
+}
+
+pub fn basalt_strata(
+    center: vec3 = vec3(0.0, 0.0, 0.0),
+    radius: f32 = 3.2,
+    height: f32 = 1.4,
+    col_width: f32 = 0.68,
+    wetness: f32 = 0.45,
+) -> BasaltStrata {
+    BasaltStrata {
+        center,
+        radius: max(radius, 0.8),
+        height: max(height, 0.3),
+        col_width: max(col_width, 0.25),
+        wetness: clamp(wetness, 0.0, 1.0),
+        _pad0: 0.0,
+    }
+}
+
+impl Surface for BasaltStrata {
+    @budget(work: 128)
+    fn distance(self, p: vec3) -> f32 {
+        let q = p - self.center
+        let r = length(q.xz)
+        let step_h = hex_basalt_step_height(q.xz, self.col_width, self.height * 0.24)
+        let falloff = 1.0 - smoothstep(self.radius * 0.45, self.radius, r)
+        let top_y = (self.height * 0.55 + step_h) * falloff
+        let d_strata = max((q.y - top_y) * 0.42, -0.45 - q.y)
+        // Talus scree contact apron smoothly grounding the ledge into the floor plane.
+        let d_talus = length(vec2(max(r - self.radius * 0.88, 0.0), max(abs(q.y) - 0.15, 0.0))) - 0.34
+        smin(max(d_strata, r - self.radius * 1.05), d_talus, 0.18)
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(self.center + vec3(0.0, self.height * 0.3, 0.0), self.radius * 1.35 + 0.75, 0.38)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.60
+    }
+}
+
+impl Physical for BasaltStrata {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, BASALT)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        BASALT.density
+    }
+}
+
+impl Field<Substance> for BasaltStrata {
+    fn channels(self, p: vec3) -> Substance {
+        let q = p - self.center
+        let (d_hex, h_cell) = hex_basalt_cell(q.xz, self.col_width)
+        let joint = smoothstep(-0.08, 0.01, d_hex)
+        let rock_n = clamp(0.5 + 0.30 * value_noise(q * 3.8) + 0.20 * value_noise(q * 11.5), 0.0, 1.0)
+        let strata = clamp(0.5 + 0.5 * value_noise(vec3(q.x * 1.4, q.y * 6.5, q.z * 1.4)), 0.0, 1.0)
+        // Weathered sunlit coastal basalt & volcanic tuff (`0.14..0.34`, never crushing to pure black).
+        let base_c = mix(vec3(0.14, 0.135, 0.13), vec3(0.32, 0.29, 0.25), clamp(0.45 * h_cell + 0.35 * rock_n + 0.20 * strata, 0.0, 1.0))
+        var col = base_c * (1.0 - 0.38 * joint)
+        let moss_m = smoothstep(0.15, 0.65, value_noise(q * 2.1 + vec3(6.4))) * (0.25 + 0.75 * joint) * 0.55
+        col = mix(col, vec3(0.15, 0.22, 0.11), moss_m)
+        let wet = self.wetness * (1.0 - smoothstep(0.0, 0.45, q.y))
+        col = col * mix(1.0, 0.72, wet)
+        Substance {
+            albedo: clamp(col, vec3(0.08), vec3(0.42)),
+            roughness: clamp(mix(0.84 - 0.12 * rock_n, 0.32, wet), 0.24, 0.95),
+            ior: 1.52,
+            coat: 0.42 * wet,
+            micro: 0.38,
+            bump: -0.007 * joint + 0.0028 * (rock_n - 0.5) + 0.0014 * (strata - 0.5),
+            ..lambert(clamp(col, vec3(0.08), vec3(0.42)))
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        BASALT_STRATA_FACTS
+    }
+}
+
+const BASALT_STRATA_FACTS: FieldFacts = prove_field_facts(basalt_strata())
+
+@test
+fn terrain_fields_are_sound() {
+    verify_field_soundness(wind_sand_bank(), "kit_wind_sand_bank")
+    verify_field_soundness(basalt_strata(), "kit_basalt_strata")
+}

@@ -12,16 +12,14 @@ use engine::matter::discharge::{DielectricGraph, dielectric_breakdown, dielectri
 use engine::matter::medium::{Medium, MediumSample, medium_thermal_emits}
 use engine::matter::substance::{Substance, lambert}
 use engine::matter::swarm::{GrainSeed, Swarm}
-use engine::matter::thermal::glow
 use engine::matter::verify::{prove_field_facts, verify_field_soundness}
-use kit::materials::{MARBLE, SAND, SILICA_GLASS}
+use kit::materials::{LIMESTONE, SAND, SILICA_GLASS}
+use kit::shapes::energy::{dielectric_filament_substance, fulgurite_substance}
 use kit::shapes::glyphs::{ChladniPlate, ThinFilmDome, chladni_plate, thin_film_dome}
-use kit::substances::pbr::{glass, glazed, sand, stone}
+use kit::shapes::masonry::{FlagstonePaving, flagstone_paving}
+use kit::shapes::terrain::{WindSandBank, aeolian_sand_substance, wind_sand_bank}
 use std::cmp::Eq
-use std::field::{
-    Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, cylinder_distance,
-    hash_u32, material_into, smin,
-}
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, hash_u32, material_into, smin, value_noise}
 use std::hash::StateHash
 
 fn court_rand01(x: u32) -> f32 {
@@ -33,104 +31,72 @@ fn court_rand01(x: u32) -> f32 {
 // =================================================================================================
 
 pub struct DuelCourt: Copy + GpuData + Eq + StateHash {
+    pub paving: FlagstonePaving,
+    pub sand_bank: WindSandBank,
     pub harvest_depth: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+    pub _pad2: f32,
 }
 
 pub fn duel_court(harvest_depth: f32 = 0.0) -> DuelCourt {
-    DuelCourt { harvest_depth: clamp(harvest_depth, 0.0, 1.0) }
+    let hd = clamp(harvest_depth, 0.0, 1.0)
+    DuelCourt {
+        paving: flagstone_paving(
+            radius: 6.4,
+            slab_size: 1.15,
+            ring_inner: 2.35,
+            ring_outer: 4.45,
+            albedo: vec3(0.37, 0.33, 0.27),
+            moss: 0.22,
+        ),
+        sand_bank: wind_sand_bank(
+            center: vec3(-1.35, -0.34, -2.65),
+            radius: 0.92,
+            scale: vec3(0.50, 2.35, 0.58),
+            harvest_depth: 0.0,
+        ),
+        harvest_depth: hd,
+        _pad0: 0.0,
+        _pad1: 0.0,
+        _pad2: 0.0,
+    }
 }
 
 impl Surface for DuelCourt {
-    @budget(work: 192)
+    @budget(work: 224)
     fn distance(self, p: vec3) -> f32 {
-        // Stepped sunlit travertine marble courtyard disc (`r = 6.5 m`, `y = 0`).
-        let d_top = cylinder_distance(p, vec2(0.0, 0.0), y_lo: -0.35, y_hi: 0.0, r: 6.4)
-        let d_step = cylinder_distance(p, vec2(0.0, 0.0), y_lo: -0.85, y_hi: -0.28, r: 7.4)
-        var d = min(d_top, d_step)
-
-        // Perimeter ruined travertine colonnade (5 fluted columns framing the back & sides,
-        // leaving the front camera arc open — 100% continuous with zero polar sector seams).
-        for ci in 0..5 {
-            let c_ang = -2.85 + f32(ci) * 0.675
-            let cx = cos(c_ang) * 5.65
-            let cz = sin(c_ang) * 5.65
-            let h_top = 3.1 + 0.55 * sin(f32(ci) * 1.9 + 0.3)
-            let rel = p - vec3(cx, 0.0, cz)
-            let rr = length(rel.xz)
-            let d_col = max(rr - 0.36, max(rel.y - h_top, -0.35 - rel.y))
-            let d_plinth = box_distance(rel, centre: vec3(0.0, 0.16, 0.0), half: vec3(0.52, 0.20, 0.52)) - 0.02
-            d = min(d, min(d_col, d_plinth))
-        }
-
-        // Drifted quartz sand banks along the right flank of the court (visible arena fuel!).
-        // When `harvest_depth > 0`, a smooth crater/slump carves visibly out of the bank.
-        let bank_c = vec3(1.65, -0.18, -1.25)
-        let q_b = (p - bank_c) * vec3(0.52, 1.85, 0.62)
-        var d_bank = (length(q_b) - 1.05) * 0.54
-        if self.harvest_depth > 0.01 {
-            let d_carve = length(p - vec3(1.45, 0.22, -1.10)) - (0.45 + 0.45 * self.harvest_depth)
-            d_bank = max(d_bank, -d_carve)
-        }
-        smin(d, d_bank, 0.12)
+        let d_pave = self.paving.distance(p)
+        let d_bank = self.sand_bank.distance(p)
+        smin(d_pave, d_bank, 0.14)
     }
 
     fn bound(self) -> Bound {
-        Bound::round(vec3(0.0, 1.4, 0.0), 8.2, 0.45)
+        Bound::round(vec3(0.0, -0.1, 0.0), 9.4, 0.25)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
-        1.15
+        1.25
     }
 }
 
 impl Physical for DuelCourt {
     fn materials(self, out: mut std::collections::Vec<Material>) {
-        material_into(mut out, MARBLE)
+        material_into(mut out, LIMESTONE)
         material_into(mut out, SAND)
     }
 
     fn density_near(self, p: vec3) -> f32 {
-        if p.x > 0.4 && p.y > 0.02 && p.y < 0.75 && p.z < 0.4 { SAND.density } else { MARBLE.density }
+        if self.sand_bank.distance(p) < self.paving.distance(p) { SAND.density } else { LIMESTONE.density }
     }
 }
 
 impl Field<Substance> for DuelCourt {
     fn channels(self, p: vec3) -> Substance {
-        // Quartz sand drift banks have crystalline microfacet glint (`SAND` material).
-        let bank_d = length((p - vec3(1.65, -0.18, -1.25)) * vec3(0.52, 1.85, 0.62)) - 1.08
-        if bank_d < 0.06 && p.y > -0.02 {
-            let ripple = 0.008 * sin(p.x * 16.0 + p.z * 7.0)
-            let s = sand(vec3(0.84, 0.72, 0.50))
-            return Substance { micro: 0.48, bump: ripple, ..s }
+        if self.sand_bank.distance(p) < self.paving.distance(p) + 0.02 && p.y > -0.02 {
+            return aeolian_sand_substance(p)
         }
-        // Sunlit warm travertine marble flagstones with recessed brass/gold duel circle inlays.
-        let r = length(p.xz)
-        let ring_in = abs(r - 2.35)
-        let ring_out = abs(r - 4.45)
-        let inlay = if abs(p.y) < 0.06 {
-            max(1.0 - smoothstep(0.035, 0.085, ring_in), 1.0 - smoothstep(0.04, 0.095, ring_out))
-        } else {
-            0.0
-        }
-        if inlay > 0.15 {
-            return Substance {
-                albedo: vec3(0.86, 0.68, 0.28),
-                roughness: 0.24,
-                metallic: 0.92,
-                ior: 1.5,
-                ..lambert(vec3(0.86, 0.68, 0.28))
-            }
-        }
-        if p.y > 0.05 {
-            // Warm sunlit travertine columns.
-            return stone(vec3(0.76, 0.70, 0.60), roughness: 0.62)
-        }
-        // Polished warm marble court floor with subtle veining, joint grooves, and clearcoat sheen for caustics!
-        let tile = min(abs(fract(p.x * 0.75) - 0.5), abs(fract(p.z * 0.75) - 0.5))
-        let seam = 1.0 - smoothstep(0.0, 0.025, tile)
-        let vein = 0.5 + 0.5 * sin(p.x * 3.1 + p.z * 2.3 + 0.8 * sin(p.x * 1.4 - p.z * 1.9))
-        let base_col = mix(vec3(0.79, 0.75, 0.69), vec3(0.62, 0.57, 0.51), smoothstep(0.72, 0.96, vein))
-        glazed(base_col * (1.0 - 0.28 * seam), mix(0.32, 0.72, seam), 0.25 * (1.0 - seam), micro: 0.12)
+        self.paving.channels(p)
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -138,7 +104,7 @@ impl Field<Substance> for DuelCourt {
     }
 }
 
-const DUEL_COURT_FACTS: FieldFacts = prove_field_facts(DuelCourt { harvest_depth: 0.45 })
+const DUEL_COURT_FACTS: FieldFacts = prove_field_facts(duel_court(0.45))
 
 // =================================================================================================
 // 2. Live 3D Dielectric Breakdown + Hanging 2,001 K Vitrified Fulgurite Glass Crown (moving)
@@ -167,11 +133,11 @@ pub fn duel_glass_crown(
     let g = dielectric_breakdown(
         origin,
         goal,
-        vec3(-1.4, 1.3, 0.55),
-        0.55,
+        vec3(0.0, -10.0, 0.0),
+        0.0,
         cloud_c,
-        cloud_r,
-        spread,
+        min(cloud_r, 0.75),
+        min(spread, 0.78),
         peak_k,
         seed,
     )
@@ -185,12 +151,12 @@ pub fn duel_glass_crown(
 }
 
 impl Surface for DuelGlassCrown {
-    @budget(work: 1024)
+    @budget(work: 1280)
     fn distance(self, p: vec3) -> f32 {
         if self.bolt_alpha <= 0.01 && self.glass_alpha <= 0.01 {
             return 100.0
         }
-        let inflate = 0.004 + 0.018 * self.glass_alpha
+        let inflate = 0.001 + 0.004 * self.glass_alpha
         dielectric_sdf(self.graph, p, inflate)
     }
 
@@ -216,27 +182,21 @@ impl Physical for DuelGlassCrown {
 impl Field<Substance> for DuelGlassCrown {
     fn channels(self, p: vec3) -> Substance {
         if self.glass_alpha > 0.25 {
-            // Vitrified glowing 2,001 K fulgurite silica glass branch with refractive Sellmeier
-            // dispersion, Biot thermal core glow, and Airy cooling iridescence!
-            let tk = min(joule_temp_at(self.graph, p, 340.0, self.cool_s), 1820.0)
-            let g = glass(vec3(0.92, 0.96, 0.99), roughness: 0.05, ior: 1.52)
+            // Smoked dark obsidian fulgurite crust threaded with selective incandescent amber veins.
+            let tk = min(joule_temp_at(self.graph, p, 340.0, self.cool_s), 1950.0)
+            let s = fulgurite_substance(p, tk, self.cool_s)
+            let v_n = 0.5 + 0.5 * value_noise(p * 26.0 + vec3(1.7, -3.1, 2.3))
+            let vein = smoothstep(0.54, 0.88, v_n)
+            let hot_core = vec3(5.8, 2.6, 0.55) * (vein * self.bolt_alpha)
             return Substance {
-                kelvin: tk,
-                core_kelvin: min(tk + 260.0 * exp(-0.35 * self.cool_s), 2050.0),
-                emissivity: 0.72,
-                film_nm: 380.0 * clamp(1.0 - self.cool_s * 0.18, 0.0, 1.0),
-                ..g
+                emits: min(s.emits * 0.45 + hot_core, vec3(6.5)),
+                kelvin: max(s.kelvin, 1280.0 + 480.0 * vein),
+                emissivity: max(s.emissivity, 0.25 + 0.45 * vein),
+                ..s
             }
         }
-        // Active 30,000 K dielectric breakdown plasma bolt.
-        let rad = glow(max(self.peak_k, 24000.0)) * (0.42 * self.bolt_alpha)
-        Substance {
-            albedo: vec3(0.92, 0.96, 1.0),
-            roughness: 0.08,
-            ior: 1.04,
-            emits: rad,
-            ..lambert(vec3(0.92, 0.96, 1.0))
-        }
+        // Tapered multi-scale dielectric breakdown filament (narrow bright core + ionized corona).
+        dielectric_filament_substance(p, max(self.peak_k, 16000.0), 0.35 * self.bolt_alpha)
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -279,7 +239,7 @@ impl Swarm for DuelSandCloud {
     const CONTINUUM: bool = true
 
     fn count(self) -> u32 {
-        4096
+        768
     }
 
     fn epoch(self) -> u32 {
@@ -350,14 +310,15 @@ impl Swarm for DuelSandCloud {
     fn substance_at(self, pos: vec3, _vel: vec3, _age: f32, h: f32) -> Substance {
         if h < self.hot_share {
             return Substance {
-                albedo: vec3(0.95, 0.74, 0.38),
-                roughness: 0.14,
+                albedo: vec3(0.62, 0.44, 0.24),
+                roughness: 0.18,
                 ior: 1.52,
-                ..lambert(vec3(0.95, 0.74, 0.38))
+                kelvin: 1680.0,
+                emissivity: 0.55,
+                ..lambert(vec3(0.62, 0.44, 0.24))
             }
         }
-        let s = sand(vec3(0.86, 0.73, 0.50))
-        Substance { micro: 0.45, ..s }
+        aeolian_sand_substance(pos)
     }
 }
 

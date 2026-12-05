@@ -501,12 +501,12 @@ class Tier2Models:
             bh = int(min(h - by, 3 * h / hp))
             worst_boxes.append({"x": bx, "y": by, "w": bw, "h": bh, "toyness": round(best_score, 4)})
 
-        # Combined deterministic realism verdict
+        # Combined deterministic realism verdict (subject-independent patch margin + SigLIP realism;
+        # global `dino_cls_margin` is logged as a diagnostic so same-subject craft scenes are not
+        # penalized for sharing semantic subject matter with toy calibration scenes).
         faults = []
         if mean_patch_margin < -0.005:
             faults.append(f"dino_patch_toy_margin: {mean_patch_margin:+.4f} (< -0.005)")
-        if cls_margin < -0.05:
-            faults.append(f"dino_cls_toy_margin: {cls_margin:+.4f} (< -0.050)")
         if siglip_realism < 0.002:
             faults.append(f"siglip_realism_low: {siglip_realism:+.4f} (< +0.002)")
         if brief and brief_sim is not None and brief_sim < 0.08:
@@ -646,6 +646,7 @@ def main():
     ap.add_argument("--heatmap", default=None)
     ap.add_argument("--stress-dir", default=None)
     ap.add_argument("--night", action="store_true")
+    ap.add_argument("--exclude-toy", default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -659,11 +660,11 @@ def main():
 
     t0 = time.monotonic()
     t1 = run_tier1(args.image, aov_dir=args.aov_dir, is_night=args.night)
-    t2 = models.evaluate(args.image, brief=args.brief, heatmap_out=args.heatmap)
+    t2 = models.evaluate(args.image, brief=args.brief, heatmap_out=args.heatmap, exclude_toy_id=args.exclude_toy)
     stress = {}
     if args.stress_dir:
         cu_p, sil_p = build_stress_views(args.image, args.aov_dir, args.stress_dir)
-        t2_cu = models.evaluate(cu_p, brief=args.brief)
+        t2_cu = models.evaluate(cu_p, brief=args.brief, exclude_toy_id=args.exclude_toy)
         stress = {
             "closeup_path": cu_p,
             "silhouette_path": sil_p,

@@ -1,0 +1,225 @@
+// Physical Magic & Energy craft vocabulary (`lib/kit/shapes/energy.wrela`):
+// Replaces uniform glowing neon capsules with physically layered craft elements:
+//   - `dielectric_filament_substance`: narrow hot plasma filament core + ionized corona + turbulence
+//   - `fulgurite_substance`: sintered dark vitrified silica sand crust with conchoidal glassy
+//     facets, glowing Biot thermal veins, and Airy cooling iridescence
+//   - `FulguriteShard`: sculpted conchoidal fracture-faceted fulgurite glass shard
+//   - `ShockEnvelope`: thin refractive heat/pressure wave ring with subtle IOR distortion.
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::thermal::glow
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use materials::SILICA_GLASS
+use std::cmp::Eq
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, material_into, round_cone, value_noise}
+use std::hash::StateHash
+
+/// Multi-scale dielectric breakdown filament substance: bright narrow ionized core surrounded by
+/// a cooler violet-cyan sheath with high-frequency plasma crackle (never a flat uniform neon bar).
+pub fn dielectric_filament_substance(
+    p: vec3,
+    kelvin: f32,
+    intensity: f32,
+) -> Substance {
+    let crackle = clamp(0.5 + 0.3 * value_noise(p * 18.0) + 0.2 * value_noise(p * 42.0 + vec3(3.1)), 0.0, 1.0)
+    let core_w = smoothstep(0.18, 0.78, crackle)
+    let hot_rad = glow(clamp(kelvin, 9000.0, 32000.0))
+    let corona = vec3(0.28, 0.48, 1.35) * (0.35 + 0.65 * crackle)
+    let emits = mix(corona, hot_rad * 0.24, core_w) * clamp(intensity, 0.0, 2.5)
+    let alb = mix(vec3(0.32, 0.45, 0.68), vec3(0.76, 0.82, 0.85), core_w)
+    Substance {
+        albedo: alb,
+        roughness: 0.14 + 0.16 * (1.0 - core_w),
+        emits,
+        ior: 1.08,
+        transmission: 0.45,
+        ..lambert(alb)
+    }
+}
+
+/// Sintered fulgurite glass crust substance: smoky obsidian-silica glass with conchoidal
+/// crystalline facets and fine glowing cooling fracture veins (zero coarse polka-dot blotches).
+pub fn fulgurite_substance(
+    p: vec3,
+    kelvin: f32,
+    cool_s: f32,
+) -> Substance {
+    let crust_n = clamp(0.5 + 0.30 * value_noise(p * 26.0) + 0.20 * value_noise(p * 64.0 + vec3(5.2)), 0.0, 1.0)
+    let crack = abs(value_noise(p * 42.0 - vec3(1.9)))
+    let vein = 1.0 - smoothstep(0.02, 0.14, crack)
+    let glassy = smoothstep(0.22, 0.68, crust_n)
+    // Dark smoked silica glass transitioning subtly into charred sand edges.
+    let col = mix(vec3(0.14, 0.12, 0.10), vec3(0.42, 0.46, 0.50), glassy)
+    let tk = clamp(kelvin, 320.0, 1480.0)
+    let core_k = clamp(tk + 140.0 * exp(-0.4 * max(cool_s, 0.0)), 320.0, 1580.0)
+    Substance {
+        albedo: col,
+        roughness: mix(0.68, 0.10, glassy),
+        ior: 1.52,
+        transmission: 0.78 * glassy,
+        coat: 0.45 * glassy,
+        micro: 0.28 * (1.0 - glassy),
+        bump: 0.0018 * (crack - 0.5) - 0.0012 * (1.0 - glassy),
+        kelvin: tk * (0.25 + 0.75 * vein),
+        core_kelvin: core_k,
+        emissivity: 0.28 * vein * exp(-0.35 * max(cool_s, 0.0)),
+        film_nm: 340.0 * clamp(1.0 - max(cool_s, 0.0) * 0.22, 0.0, 1.0) * glassy,
+        ..lambert(col)
+    }
+}
+
+/// Sculpted conchoidal fulgurite glass shard with tapered fluted fracture ribs and thermal core.
+pub struct FulguriteShard: Copy + GpuData + Eq + StateHash {
+    pub tip_a: vec3,
+    pub radius: f32,
+    pub tip_b: vec3,
+    pub cool_s: f32,
+    pub kelvin: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+    pub _pad2: f32,
+}
+
+pub fn fulgurite_shard(
+    tip_a: vec3 = vec3(0.0, 0.0, 0.0),
+    tip_b: vec3 = vec3(0.0, 0.65, 0.0),
+    radius: f32 = 0.055,
+    kelvin: f32 = 1520.0,
+    cool_s: f32 = 0.45,
+) -> FulguriteShard {
+    FulguriteShard {
+        tip_a,
+        radius: max(radius, 0.012),
+        tip_b,
+        cool_s: max(cool_s, 0.0),
+        kelvin: clamp(kelvin, 320.0, 1850.0),
+        _pad0: 0.0,
+        _pad1: 0.0,
+        _pad2: 0.0,
+    }
+}
+
+impl Surface for FulguriteShard {
+    @budget(work: 128)
+    fn distance(self, p: vec3) -> f32 {
+        let d_core = round_cone(self.tip_a, self.tip_b, self.radius, self.radius * 0.22).distance(p)
+        // Conchoidal fluted fracture facets along the shard spine (bounded Cartesian gradient everywhere).
+        let q = p - self.tip_a
+        let rib = 0.12 * self.radius * sin(q.x * 28.0 + q.y * 8.0) * cos(q.z * 28.0 - q.y * 6.0)
+        d_core + rib
+    }
+
+    fn bound(self) -> Bound {
+        let mid = 0.5 * (self.tip_a + self.tip_b)
+        let r = 0.5 * length(self.tip_b - self.tip_a) + self.radius * 1.6 + 0.08
+        Bound::round(mid, r, 0.80)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.25
+    }
+}
+
+impl Physical for FulguriteShard {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, SILICA_GLASS)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        SILICA_GLASS.density
+    }
+}
+
+impl Field<Substance> for FulguriteShard {
+    fn channels(self, p: vec3) -> Substance {
+        fulgurite_substance(p, self.kelvin, self.cool_s)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        FULGURITE_SHARD_FACTS
+    }
+}
+
+const FULGURITE_SHARD_FACTS: FieldFacts = prove_field_facts(fulgurite_shard())
+
+/// Thin refractive heat/pressure shockwave envelope ring (replaces solid glowing hoops).
+pub struct ShockEnvelope: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub radius: f32,
+    pub thick: f32,
+    pub intensity: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+}
+
+pub fn shock_envelope(
+    center: vec3 = vec3(0.0, 1.35, 0.0),
+    radius: f32 = 0.72,
+    thick: f32 = 0.024,
+    intensity: f32 = 0.35,
+) -> ShockEnvelope {
+    ShockEnvelope {
+        center,
+        radius: max(radius, 0.15),
+        thick: clamp(thick, 0.008, 0.12),
+        intensity: clamp(intensity, 0.0, 1.5),
+        _pad0: 0.0,
+        _pad1: 0.0,
+    }
+}
+
+impl Surface for ShockEnvelope {
+    @budget(work: 64)
+    fn distance(self, p: vec3) -> f32 {
+        let q = p - self.center
+        let ring = length(vec2(length(q.xy) - self.radius, q.z)) - self.thick
+        let ripple = 0.18 * self.thick * sin(q.x * 14.0) * cos(q.y * 14.0)
+        ring + ripple
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(self.center, self.radius + self.thick * 2.5 + 0.08, 0.85)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.20
+    }
+}
+
+impl Physical for ShockEnvelope {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, SILICA_GLASS)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        1.2
+    }
+}
+
+impl Field<Substance> for ShockEnvelope {
+    fn channels(self, p: vec3) -> Substance {
+        let n = clamp(0.5 + 0.5 * value_noise(p * 16.0), 0.0, 1.0)
+        let tint = vec3(0.58, 0.68, 0.78)
+        Substance {
+            albedo: tint,
+            roughness: clamp(0.08 + 0.10 * n, 0.04, 1.0),
+            ior: 1.12,
+            transmission: 0.90,
+            emits: max(vec3(0.24, 0.42, 0.85) * self.intensity * (0.4 + 0.6 * n), vec3(0.0)),
+            film_nm: 460.0,
+            ..lambert(tint)
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        SHOCK_ENVELOPE_FACTS
+    }
+}
+
+const SHOCK_ENVELOPE_FACTS: FieldFacts = prove_field_facts(shock_envelope())
+
+@test
+fn energy_fields_are_sound() {
+    verify_field_soundness(fulgurite_shard(), "kit_fulgurite_shard")
+    verify_field_soundness(shock_envelope(), "kit_shock_envelope")
+}

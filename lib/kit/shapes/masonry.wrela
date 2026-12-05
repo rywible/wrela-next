@@ -1,0 +1,470 @@
+// Masonry & Ruins craft vocabulary (`lib/kit/shapes/masonry.wrela`):
+// Reusable weathered limestone/travertine craft elements matching the bar of `table.wrela`:
+//   - `StoneWeather` (`Finish`): 3-octave mineral bedding, iron staining, chipped-edge rub,
+//     recessed mortar/dust/lichen, and physical dielectric albedo `[0.06, 0.62]`.
+//   - `fluted_column(...)`: turned Attic base (plinth, torus, scotia), entasis shaft with real
+//     carved flutes via `Craft::fluted`, echinus/abacus capital, and shallow chisel wear.
+//   - `flagstone_paving(...)`: coursed beveled limestone flagstones with recessed mortar joints,
+//     per-slab settle, optional recessed antique bronze circle inlays, and stone weathering.
+//   - `ashlar_arch(...)`: coursed ashlar wall pier with radial voussoir arch opening, proud
+//     keystone, and weathered ruin top profile.
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use materials::LIMESTONE
+use shapes::made::{Finish, Story}
+use std::cmp::Eq
+use std::field::{
+    Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, cylinder_distance,
+    hash_u32, material_into, value_noise,
+}
+use std::hash::StateHash
+use std::math::PI
+
+fn hash01_2(ix: i32, iz: i32, seed: u32) -> f32 {
+    let a = u32(ix + 1048576).wrapping_mul(747796405)
+    let b = u32(iz + 1048576).wrapping_mul(2891336453)
+    f32(hash_u32(a ^ b ^ seed.wrapping_mul(1597334677)) >> 8) * (1.0 / 16777216.0)
+}
+
+/// Weathered limestone / travertine finish (`Finish`) driven by `Story` exposure and depth.
+/// Keeps dielectric albedo strictly inside physical `[0.06, 0.62]` with rich local roughness and
+/// mineral color variation so stone never reads as flat plastic or blown-out white.
+pub struct StoneWeather: Copy + GpuData + Eq + StateHash {
+    pub albedo: vec3,
+    pub wear: f32,
+    pub moss: f32,
+    pub seed: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+}
+
+pub fn stone_weather(
+    albedo: vec3 = vec3(0.42, 0.37, 0.30),
+    wear: f32 = 0.65,
+    moss: f32 = 0.18,
+    seed: f32 = 1.0,
+) -> StoneWeather {
+    StoneWeather {
+        albedo: clamp(albedo, vec3(0.08), vec3(0.58)),
+        wear: clamp(wear, 0.0, 1.0),
+        moss: clamp(moss, 0.0, 1.0),
+        seed,
+        _pad0: 0.0,
+        _pad1: 0.0,
+    }
+}
+
+/// Evaluates weathered limestone/travertine substance at world/local point `p` with cavity factor
+/// `cavity` (`0` = proud arris, `1` = deep mortar/flute recess) and block tint hash `slab_h`.
+pub fn weathered_stone_at(
+    p: vec3,
+    base: vec3,
+    cavity: f32,
+    slab_h: f32,
+    moss: f32,
+    seed: f32,
+) -> Substance {
+    let q = p + vec3(seed * 3.7, seed * 1.3, -seed * 2.1)
+    let bed = value_noise(vec3(q.x * 1.6, q.y * 5.2, q.z * 1.6))
+    let stain = value_noise(q * 0.85 + vec3(4.1, -1.7, 2.9))
+    let pit = value_noise(q * 11.0) * 0.65 + value_noise(q * 26.0 + vec3(7.3)) * 0.35
+    let fine = value_noise(q * 48.0 - vec3(2.4))
+    let warm_tint = mix(vec3(0.80, 0.74, 0.66), vec3(1.16, 1.05, 0.89), slab_h)
+    let ochre = mix(vec3(1.0), vec3(0.80, 0.66, 0.48), smoothstep(0.12, 0.78, stain) * 0.65)
+    let mineral = 0.78 + 0.24 * bed + 0.18 * pit
+    var col = base * warm_tint * ochre * mineral
+    // Darken mortar joints, flutes, and pitted crevices with realistic dust/grime occlusion.
+    let occ = clamp(cavity, 0.0, 1.0)
+    col = mix(col, base * vec3(0.24, 0.22, 0.19), occ * 0.82)
+    // Subtle lichen / dry crevice moss in shadowed hollows.
+    if moss > 0.01 {
+        let m_noise = smoothstep(0.15, 0.65, value_noise(q * 2.4 + vec3(9.1)))
+        let m_amt = clamp(moss * m_noise * (0.28 + 0.72 * occ), 0.0, 0.62)
+        col = mix(col, vec3(0.13, 0.18, 0.10), m_amt)
+    }
+    let rough = clamp(0.76 + 0.18 * occ + 0.14 * (0.5 - pit) + 0.06 * fine, 0.52, 0.97)
+    let bump = -0.022 * occ + 0.012 * pit + 0.005 * fine
+    Substance {
+        albedo: clamp(col, vec3(0.05), vec3(0.62)),
+        roughness: rough,
+        ior: 1.50,
+        micro: 0.65,
+        bump,
+        ..lambert(clamp(col, vec3(0.05), vec3(0.62)))
+    }
+}
+
+impl Finish for StoneWeather {
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    fn may_micro(self) -> bool {
+        true
+    }
+
+    fn at(self, p: vec3, story: Story) -> Substance {
+        let cavity = clamp(-story.exposure * 0.85 + clamp(story.depth * 40.0, 0.0, 0.6), 0.0, 1.0)
+        let rubbed = max(story.exposure, 0.0) * self.wear
+        let slab_h = fract(f32(story.piece) * 0.618034 + 0.37)
+        let s = weathered_stone_at(p, self.albedo, cavity, slab_h, self.moss, self.seed)
+        let col = clamp(s.albedo * (1.0 + 0.10 * rubbed), vec3(0.05), vec3(0.64))
+        Substance { albedo: col, roughness: clamp(s.roughness - 0.10 * rubbed, 0.42, 0.96), ..s }
+    }
+}
+
+/// Classical fluted limestone column with Attic plinth/torus/scotia base, entasis shaft with 16
+/// carved vertical flutes, echinus/abacus capital (or broken ruin crown), and weathered limestone
+/// finish (`StoneWeather`).
+pub struct FlutedColumn: Copy + GpuData + Eq + StateHash {
+    pub albedo: vec3,
+    pub radius: f32,
+    pub height: f32,
+    pub broken: f32,
+    pub moss: f32,
+    pub seed: f32,
+}
+
+pub fn fluted_column(
+    radius: f32 = 0.34,
+    height: f32 = 3.2,
+    broken: bool = false,
+    albedo: vec3 = vec3(0.41, 0.36, 0.30),
+    moss: f32 = 0.22,
+    seed: f32 = 1.0,
+) -> FlutedColumn {
+    FlutedColumn {
+        albedo: clamp(albedo, vec3(0.08), vec3(0.58)),
+        radius: max(radius, 0.16),
+        height: max(height, 1.2),
+        broken: if broken { 1.0 } else { 0.0 },
+        moss: clamp(moss, 0.0, 1.0),
+        seed,
+    }
+}
+
+/// Evaluates classical fluted column `(distance, flute_cavity, exposure)` at local `p`.
+fn column_eval(c: FlutedColumn, p: vec3) -> (f32, f32, f32) {
+    let r = c.radius
+    let h = c.height
+    let base_h = min(0.40, h * 0.16)
+    let cap_h = mix(min(0.34, h * 0.14), 0.08, c.broken)
+    let y = p.y
+    let r_xz = length(p.xz)
+
+    // 1. Square lower plinth (`y in [0, base_h * 0.48]`).
+    let d_plinth = box_distance(
+        p,
+        centre: vec3(0.0, base_h * 0.24, 0.0),
+        half: vec3(r * 1.38, base_h * 0.24, r * 1.38),
+    ) - 0.015
+
+    // 2. Attic base mouldings (lower torus, scotia cove, upper astragal) + entasis shaft + capital.
+    let u_shaft = clamp((y - base_h) / max(h - base_h - cap_h, 0.2), 0.0, 1.0)
+    // Classical entasis swell at 1/3 height tapering gently toward the neck.
+    let entasis = 1.0 + 0.035 * sin(u_shaft * PI) - 0.12 * u_shaft
+    var prof_r = r * entasis
+    // Attic torus + scotia flare near base (`y in [base_h * 0.40, base_h]`).
+    let b_t = clamp((y - base_h * 0.40) / max(base_h * 0.60, 0.05), 0.0, 1.0)
+    let base_flare = (1.0 - b_t) * (0.30 + 0.08 * sin(b_t * 3.0 * PI)) * (1.0 - smoothstep(base_h * 0.95, base_h * 1.05, y))
+    prof_r = prof_r + r * base_flare
+    // Capital echinus flare (`y in [h - cap_h, h]`) when unbroken.
+    let c_t = clamp((y - (h - cap_h)) / max(cap_h, 0.05), 0.0, 1.0)
+    let cap_flare = smoothstep(0.0, 0.72, c_t) * 0.34 * (1.0 - c.broken)
+    prof_r = prof_r + r * cap_flare
+
+    // 16 classical concave vertical flutes smoothly damped near axis & shaft ends (`||grad||` bounded).
+    let flute_band = smoothstep(base_h + 0.04, base_h + 0.16, y) * (1.0 - smoothstep(h - cap_h - 0.16, h - cap_h - 0.04, y))
+    let axis_ok = smoothstep(r * 0.35, r * 0.72, r_xz)
+    let ang = atan2(p.z, p.x)
+    let flute_wave = 0.5 + 0.5 * cos(ang * 16.0)
+    // Concave channel profile with crisp arris ridges (`flute_cav == 1` deep inside flute).
+    let flute_cav = flute_wave * flute_wave * flute_band
+    let flute_cut = r * 0.048 * flute_cav * axis_ok
+
+    // Ruin fracture slant at top when broken.
+    let break_cut = c.broken * (0.14 * sin(p.x * 3.8 + c.seed) + 0.10 * cos(p.z * 3.2 - c.seed)) * smoothstep(h - 0.35, h, y)
+    let d_shaft = max((r_xz - (prof_r - flute_cut)) * 0.76, max(-y, y - (h - break_cut)))
+
+    // Optional square abacus cap slab when unbroken.
+    let d_abacus = if c.broken < 0.5 {
+        box_distance(p, centre: vec3(0.0, h - cap_h * 0.18, 0.0), half: vec3(r * 1.32, cap_h * 0.18, r * 1.32)) - 0.015
+    } else {
+        1.0e6
+    }
+
+    let d = min(min(d_plinth, d_shaft), d_abacus)
+    let cavity = clamp(flute_cav * 0.85 + 0.35 * (1.0 - smoothstep(0.0, 0.06, abs(y - base_h * 0.48))), 0.0, 1.0)
+    let exp_v = clamp((1.0 - flute_wave) * flute_band * 0.7, 0.0, 1.0)
+    (d, cavity, exp_v)
+}
+
+impl Surface for FlutedColumn {
+    @budget(work: 160)
+    fn distance(self, p: vec3) -> f32 {
+        column_eval(self, p).0
+    }
+
+    fn bound(self) -> Bound {
+        let half_h = self.height * 0.5 + 0.25
+        let rad = length(vec2(self.radius * 1.55 + 0.15, half_h))
+        Bound::round(vec3(0.0, self.height * 0.5, 0.0), rad, 0.55)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.55
+    }
+}
+
+impl Physical for FlutedColumn {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, LIMESTONE)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        LIMESTONE.density
+    }
+}
+
+impl Field<Substance> for FlutedColumn {
+    fn channels(self, p: vec3) -> Substance {
+        let (_, cavity, exp_v) = column_eval(self, p)
+        // Subtle ashlar drum joint rings every ~0.85 m up the shaft.
+        let drum_j = 1.0 - smoothstep(0.0, 0.018, abs(fract(p.y / 0.85) - 0.5) * 0.85)
+        let cav = clamp(max(cavity, drum_j * 0.85), 0.0, 1.0)
+        let drum_h = fract(floor(p.y / 0.85) * 0.618034 + self.seed * 0.31)
+        let s = weathered_stone_at(p, self.albedo, cav, drum_h, self.moss, self.seed)
+        let col = clamp(s.albedo * (1.0 + 0.10 * exp_v), vec3(0.05), vec3(0.64))
+        Substance { albedo: col, roughness: clamp(s.roughness - 0.08 * exp_v, 0.42, 0.96), ..s }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        FLUTED_COLUMN_FACTS
+    }
+}
+
+const FLUTED_COLUMN_FACTS: FieldFacts = prove_field_facts(fluted_column())
+
+/// Coursed beveled limestone flagstone courtyard disc (`radius`, stepped apron, recessed mortar
+/// joints, slight per-slab vertical settle, and optional tarnished bronze duel ring inlays).
+pub struct FlagstonePaving: Copy + GpuData + Eq + StateHash {
+    pub albedo: vec3,
+    pub radius: f32,
+    pub slab_size: f32,
+    pub ring_inner: f32,
+    pub ring_outer: f32,
+    pub moss: f32,
+}
+
+pub fn flagstone_paving(
+    radius: f32 = 6.4,
+    slab_size: f32 = 1.15,
+    ring_inner: f32 = 2.35,
+    ring_outer: f32 = 4.45,
+    albedo: vec3 = vec3(0.36, 0.32, 0.27),
+    moss: f32 = 0.20,
+) -> FlagstonePaving {
+    FlagstonePaving {
+        albedo: clamp(albedo, vec3(0.10), vec3(0.55)),
+        radius: max(radius, 1.5),
+        slab_size: max(slab_size, 0.35),
+        ring_inner,
+        ring_outer,
+        moss: clamp(moss, 0.0, 1.0),
+    }
+}
+
+/// Returns `(joint_recess_m, slab_settle_m, slab_hash)` for coursed running-bond flagstones.
+fn flagstone_grid(xz: vec2, slab_size: f32) -> (f32, f32, f32) {
+    let row = floor(xz.y / slab_size)
+    let stagger = (row - 2.0 * floor(row * 0.5)) * 0.5
+    let u = xz.x / slab_size + stagger
+    let v = xz.y / slab_size
+    let ix = i32(floor(u))
+    let iz = i32(row)
+    let fx = abs(fract(u) - 0.5)
+    let fz = abs(fract(v) - 0.5)
+    let edge = max(fx, fz)
+    // Smooth 3.5 cm beveled stone chamfer dropping into an 8 mm recessed mortar joint.
+    let joint = smoothstep(0.445, 0.495, edge)
+    let h = hash01_2(ix, iz, 17)
+    // Slight per-tile settle (`±3.5 mm`), damped smoothly at joints so Lipschitz stays <= 1.08.
+    let settle = (h - 0.5) * 0.007 * (1.0 - joint)
+    (joint * 0.0085, settle, h)
+}
+
+impl Surface for FlagstonePaving {
+    @budget(work: 128)
+    fn distance(self, p: vec3) -> f32 {
+        let d_top = cylinder_distance(p, vec2(0.0, 0.0), y_lo: -0.36, y_hi: 0.0, r: self.radius)
+        let d_step = cylinder_distance(p, vec2(0.0, 0.0), y_lo: -0.88, y_hi: -0.26, r: self.radius + 1.05)
+        let d_base = min(d_top, d_step)
+        let near_top = smoothstep(0.28, 0.02, abs(p.y)) * smoothstep(self.radius + 0.15, self.radius - 0.25, length(p.xz))
+        let (recess, settle, _) = flagstone_grid(p.xz, self.slab_size)
+        d_base + (recess - settle) * near_top
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(vec3(0.0, -0.44, 0.0), self.radius + 1.45, 0.5)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.12
+    }
+}
+
+impl Physical for FlagstonePaving {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, LIMESTONE)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        LIMESTONE.density
+    }
+}
+
+impl Field<Substance> for FlagstonePaving {
+    fn channels(self, p: vec3) -> Substance {
+        let (recess, _, slab_h) = flagstone_grid(p.xz, self.slab_size)
+        let joint = clamp(recess / 0.0085, 0.0, 1.0)
+        // Recessed antique tarnished bronze duel circle inlays (never garish neon gold).
+        let r = length(p.xz)
+        let in_r = if self.ring_inner > 0.1 { 1.0 - smoothstep(0.028, 0.052, abs(r - self.ring_inner)) } else { 0.0 }
+        let out_r = if self.ring_outer > 0.1 { 1.0 - smoothstep(0.032, 0.060, abs(r - self.ring_outer)) } else { 0.0 }
+        let inlay = max(in_r, out_r) * (1.0 - smoothstep(0.02, 0.06, abs(p.y)))
+        if inlay > 0.25 {
+            let patina = value_noise(p * 14.0)
+            let bronze = mix(vec3(0.42, 0.31, 0.15), vec3(0.24, 0.28, 0.22), smoothstep(0.25, 0.78, patina) * 0.45)
+            return Substance {
+                albedo: bronze,
+                roughness: clamp(0.32 + 0.26 * patina, 0.24, 0.68),
+                metallic: 0.85,
+                ior: 1.5,
+                bump: -0.002 * (1.0 - inlay),
+                ..lambert(bronze)
+            }
+        }
+        weathered_stone_at(p, self.albedo, joint, slab_h, self.moss, 3.1)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        FLAGSTONE_FACTS
+    }
+}
+
+const FLAGSTONE_FACTS: FieldFacts = prove_field_facts(flagstone_paving())
+
+/// Coursed ashlar limestone wall bay with radial voussoir arch opening and weathered ruin crest.
+pub struct AshlarArch: Copy + GpuData + Eq + StateHash {
+    pub albedo: vec3,
+    pub span: f32,
+    pub height: f32,
+    pub thick: f32,
+    pub moss: f32,
+    pub _pad0: f32,
+}
+
+pub fn ashlar_arch(
+    span: f32 = 2.6,
+    height: f32 = 3.6,
+    thick: f32 = 0.56,
+    albedo: vec3 = vec3(0.39, 0.35, 0.29),
+    moss: f32 = 0.24,
+) -> AshlarArch {
+    AshlarArch {
+        albedo: clamp(albedo, vec3(0.10), vec3(0.55)),
+        span: max(span, 1.2),
+        height: max(height, 2.0),
+        thick: max(thick, 0.28),
+        moss: clamp(moss, 0.0, 1.0),
+        _pad0: 0.0,
+    }
+}
+
+impl Surface for AshlarArch {
+    @budget(work: 160)
+    fn distance(self, p: vec3) -> f32 {
+        let half_w = self.span * 0.78
+        let ruin_dip = 0.14 * sin(p.x * 1.9 + 0.4) * smoothstep(self.height - 0.65, self.height, p.y)
+        let d_wall = box_distance(
+            p,
+            centre: vec3(0.0, self.height * 0.5, 0.0),
+            half: vec3(half_w, self.height * 0.5, self.thick * 0.5),
+        ) - 0.025 + ruin_dip
+        // Semicircular arch opening with proud impost ledge & keystone ring.
+        let open_r = self.span * 0.38
+        let spring_y = self.height * 0.54
+        let d_rect = box_distance(
+            p,
+            centre: vec3(0.0, spring_y * 0.5, 0.0),
+            half: vec3(open_r, spring_y * 0.5, self.thick),
+        )
+        let d_semi = max(length(vec2(p.x, p.y - spring_y)) - open_r, abs(p.z) - self.thick)
+        let d_open = min(d_rect, d_semi)
+        // Moulded voussoir archivolts framing the opening.
+        let r_arch = length(vec2(p.x, p.y - spring_y))
+        let d_vous = max(
+            abs(r_arch - (open_r + 0.14)) - 0.14,
+            max(abs(p.z) - (self.thick * 0.5 + 0.045), spring_y - p.y),
+        ) - 0.015
+        // Ashlar block joint grooves along horizontal courses.
+        let cy = floor(p.y * 2.1)
+        let cx_off = (cy - 2.0 * floor(cy * 0.5)) * 0.5
+        let jx = abs(fract(p.x * 1.15 + cx_off) - 0.5)
+        let jy = abs(fract(p.y * 2.1) - 0.5)
+        let joint = smoothstep(0.45, 0.495, max(jx, jy)) * 0.006
+        min(max(d_wall, -d_open) + joint, d_vous)
+    }
+
+    fn bound(self) -> Bound {
+        let half_w = self.span * 0.78 + 0.25
+        let half_h = self.height * 0.5 + 0.25
+        let half_z = self.thick * 0.5 + 0.20
+        Bound::round(
+            vec3(0.0, self.height * 0.5, 0.0),
+            length(vec3(half_w, half_h, half_z)) + 0.20,
+            0.55,
+        )
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.55
+    }
+}
+
+impl Physical for AshlarArch {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, LIMESTONE)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        LIMESTONE.density
+    }
+}
+
+impl Field<Substance> for AshlarArch {
+    fn channels(self, p: vec3) -> Substance {
+        let cy = i32(floor(p.y * 2.1))
+        let stagger = f32(cy & 1) * 0.5
+        let cx = i32(floor(p.x * 1.15 + stagger))
+        let jx = abs(fract(p.x * 1.15 + stagger) - 0.5)
+        let jy = abs(fract(p.y * 2.1) - 0.5)
+        let joint = smoothstep(0.44, 0.495, max(jx, jy))
+        let h = hash01_2(cx, cy, 41)
+        weathered_stone_at(p, self.albedo, joint, h, self.moss, 7.3)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        ASHLAR_ARCH_FACTS
+    }
+}
+
+const ASHLAR_ARCH_FACTS: FieldFacts = prove_field_facts(ashlar_arch())
+
+@test
+fn masonry_fields_are_sound() {
+    verify_field_soundness(flagstone_paving(), "kit_flagstone_paving")
+    verify_field_soundness(ashlar_arch(), "kit_ashlar_arch")
+    verify_field_soundness(fluted_column(radius: 0.30, height: 2.4), "kit_fluted_column")
+}
