@@ -322,8 +322,8 @@ fn samples_level(world: [u32], wl: WorldLayout, pl: Placing, q: vec3, l: f32, t_
     (true, curv_want(l, t_pix, node_plane_of(world, wl, cell_node(w)), fine))
 }
 
-/// Unified brick-ask kernel (`op == 0`: `store_seen` surface + neighbor brick asks;
-/// `op == 1`: `store_outline` silhouette grazed-ray asks).
+/// Unified brick-ask kernel (`op == 0`: `store_seen` 2x2 scan; `op == 2`: staggered 4x4 amortized
+/// `store_seen`; `op == 1`: full `store_outline`; `op == 3`: staggered 2x2 amortized `store_outline`).
 @compute(8, 8)
 pub(package) fn store_ask_cs(
     op: u32,
@@ -345,9 +345,9 @@ pub(package) fn store_ask_cs(
     queues: mut Atomics<u32>,
     id: GlobalId,
 ) {
-    if op == 0 {
-        let x = id.x * 2
-        let y = id.y * 2
+    if op == 0 || op == 2 {
+        let x = if op == 2 { id.x * 4 + ((frame & 1) << 1) } else { id.x * 2 }
+        let y = if op == 2 { id.y * 4 + (((frame >> 1) & 1) << 1) } else { id.y * 2 }
         if f32(x) >= v.size.x || f32(y) >= v.size.y {
             return
         }
@@ -411,8 +411,8 @@ pub(package) fn store_ask_cs(
         }
         return
     }
-    let px = id.x
-    let py = id.y
+    let px = if op == 3 { id.x * 2 + (frame & 1) } else { id.x }
+    let py = if op == 3 { id.y * 2 + ((frame >> 1) & 1) } else { id.y }
     if f32(px) >= v.size.x || f32(py) >= v.size.y {
         return
     }

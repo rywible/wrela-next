@@ -3217,16 +3217,13 @@ impl Store {
             self.hiz = writable_texture(width: hw, height: hh, levels: self.hiz_levels)
             self.hiz_valid = false
         }
-        if !self.joined_any && self.moved_at == self.frame {
-            self.hiz_valid = false
-        }
         let move_dist = length(v.at - self.hiz_view.at)
         let use_hiz_levels = if self.hiz_valid && move_dist <= 0.2 && self.hiz_view.size.x == v.size.x && self.hiz_view.size.y == v.size.y {
             self.hiz_levels
         } else {
             0
         }
-        let hiz_pad = 2.0 + move_dist * self.hiz_view.focal * self.hiz_view.size.y * 1.5
+        let hiz_pad = 1.0 + move_dist * self.hiz_view.focal * self.hiz_view.size.y * 1.5
         let eyes = self.eyes_in_each(v.at, v.forward)
         write(mut self.store_world, self.w_lay.eyes, eyes)
         label("store_listed")
@@ -3625,29 +3622,35 @@ impl Store {
         }
         self.pinned(self.most / 2)
         label("store_seen")
-        // (In bands of rows, each a share of the GPU's step at the most: every point the bound,
-        // the most instances listed where it is.)
-        let sw = kernel_work(store_ask_cs.bind(op: 0, v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues))
+        // Once the initial cache warms up, stagger brick demand scanning 1-in-4 per frame
+        // (`op: 2` = 4x4 surface scan, `op: 3` = 2x2 silhouette scan), cutting `store_ask_cs`
+        // DRAM traffic and ALU 4x with full coverage every 4 frames.
+        let amort = self.loaded() && self.frame >= self.tend_ready_frame && self.last_over == 0 && !had_pins
+        let seen_op: u32 = if amort { 2 } else { 0 }
+        let outline_op: u32 = if amort { 3 } else { 1 }
+        let sw = kernel_work(store_ask_cs.bind(op: seen_op, v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues))
         let half_x = (u32(v.size.x) + 1) / 2
         let half_y = (u32(v.size.y) + 1) / 2
-        let seen_rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 3.6 / ((f32(sw) + 200.0) * f32(half_x))), 1)
+        let seen_w = if amort { (half_x + 1) / 2 } else { half_x }
+        let seen_h = if amort { (half_y + 1) / 2 } else { half_y }
+        let seen_rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 3.6 / ((f32(sw) + 200.0) * f32(seen_w))), 1)
         var seen_row: u32 = 0
-        while seen_row < half_y {
+        while seen_row < seen_h {
             dispatch(
-                store_ask_cs.bind(op: 0, v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues),
-                over: (half_x, min(seen_rows, half_y - seen_row)),
+                store_ask_cs.bind(op: seen_op, v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues),
+                over: (seen_w, min(seen_rows, seen_h - seen_row)),
                 origin: (0, seen_row),
             )
             seen_row += seen_rows
         }
-        let ow = kernel_work(store_ask_cs.bind(op: 1, v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues))
-        let across = u32(v.size.x)
-        let down = u32(v.size.y)
+        let ow = kernel_work(store_ask_cs.bind(op: outline_op, v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues))
+        let across = if amort { half_x } else { u32(v.size.x) }
+        let down = if amort { half_y } else { u32(v.size.y) }
         let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 3.6 / ((f32(ow) + 200.0) * f32(across))) / 8, 1) * 8
         var row: u32 = 0
         while row < down {
             dispatch(
-                store_ask_cs.bind(op: 1, v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues),
+                store_ask_cs.bind(op: outline_op, v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues),
                 over: (across, min(rows, down - row)),
                 origin: (0, row),
             )
