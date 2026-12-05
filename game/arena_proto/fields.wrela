@@ -1,36 +1,36 @@
-// Four-layer cinematic emergent spell renderer (`game/arena_proto/fields.wrela`):
-// Renders ANY lowered `FieldBusIR` through the engine's single O(1) draw path across all four
-// physical layers with zero per-spell art hacks:
-//   Layer 1: Pure `Surface` + `Field<Substance>` (`SpellBody` sculptural forms with spatial
-//            thermal veining, `ArenaWardRing` filigree perimeter + localized Airy impact ripples)
-//   Layer 2: Participating `Medium` (`ArenaMistPlume` velvety cubic-falloff mist, steam & fire glow)
-//   Layer 3: Low-IOR GRIN distortion (`SpellAirLens` clear refractive air shockwave shell)
-//   Layer 4: 16,384-grain GPU `Swarm` (`ArenaClashCloud` fine razor sparks & calligraphic ribbons).
+// Cinema-grade 4-layer emergent spell renderer for `SCENE 22` (`game/arena_proto/fields.wrela`).
+// 100% pure fields (zero meshes, zero textures, zero per-spell art hacks):
+//   - Layer 1: Sculptural `SpellBody` + curved carved-light `ParryWardDome` (`Surface` + `Field<Substance>`)
+//   - Layer 2: Velvety volumetric `ArenaMistPlume` (`Medium`: sea mist, flash steam, solar embers)
+//   - Layer 3: Low-IOR `SpellAirLens` GRIN distortion shell + filigree `ArenaWardRing` perimeter halos
+//   - Layer 4: Pre-warmed 16,384-grain `ArenaClashCloud` (`Swarm`: molten sparks -> desert sand, diamond frost, coronal embers)
+//
+// Shading principle: "carved light" — razor-thin white-hot filaments, plasma veins, and hot impact
+// nuclei carved over dark smoky, volcanic-obsidian, or deep refractive bodies (never flat neon slabs).
 
 use engine::matter::medium::{Medium, MediumSample}
-use engine::matter::substance::{Substance, lambert}
+use engine::matter::substance::Substance
 use engine::matter::swarm::{GrainSeed, Swarm}
 use engine::matter::verify::{prove_field_facts, verify_field_soundness}
 use kit::materials::{GLASS, SAND}
 use kit::substances::pbr::{emissive, glass, sand}
-use reactions::{ArenaFuelRegistry, FuelKind, MAX_ARENA_FUEL}
+use reactions::FuelKind
 use spell::ir::{
     ENERGY_FIRE, ENERGY_FORCE, ENERGY_HEATSINK, ENERGY_LIGHTNING, ENERGY_NONE, ENERGY_STILL,
-    ENERGY_WIND, FLAG_BEHIND, FLAG_HOLD, FLAG_NARROW, FLAG_RELEASE, FLAG_SPLIT, FLAG_VITRIFY_AMBUSH,
-    FORM_BOLT, FORM_FAN, FORM_RING, FORM_STREAM, FORM_VEIL, FORM_WALL, FieldBusIR, MATTER_GLASS,
-    MATTER_ICE, MATTER_NONE, MATTER_SAND, MATTER_STEAM, MATTER_WATER,
+    ENERGY_WIND, FLAG_BEHIND, FLAG_HOLD, FLAG_SPLIT, FORM_BOLT, FORM_FAN, FORM_RING, FORM_STREAM,
+    FORM_VEIL, FORM_WALL, FieldBusIR, MATTER_GLASS, MATTER_ICE, MATTER_NONE, MATTER_SAND,
+    MATTER_WATER,
 }
 use std::cmp::Eq
-use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, hash_u32, material_into, smin}
+use std::field::{
+    Bound, Field, FieldFacts, Material, Physical, Surface, hash_u32, material_into, smin,
+}
 use std::hash::StateHash
-
-pub const MAX_ACTIVE_SPELLS: u32 = 6
 
 fn rand01(x: u32) -> f32 {
     f32(hash_u32(x) & 16777215) / 16777216.0
 }
 
-/// Exact 1-Lipschitz capsule segment distance from `a` to `b` with constant radius `r`.
 fn sd_cap(p: vec3, a: vec3, b: vec3, r: f32) -> f32 {
     let pa = p - a
     let ba = b - a
@@ -38,8 +38,7 @@ fn sd_cap(p: vec3, a: vec3, b: vec3, r: f32) -> f32 {
     length(pa - ba * h) - r
 }
 
-/// Tapered spear/blade segment from `a` (radius `ra`) to `b` (radius `rb`).
-/// Lipschitz bound <= `1.0 + |rb - ra| / |b - a|` (kept <= 1.22 across all spell spires).
+/// Tapered spear / crystal spire segment from `a` to `b` with radii `ra` -> `rb`.
 fn sd_spear(p: vec3, a: vec3, b: vec3, ra: f32, rb: f32) -> f32 {
     let pa = p - a
     let ba = b - a
@@ -47,27 +46,40 @@ fn sd_spear(p: vec3, a: vec3, b: vec3, ra: f32, rb: f32) -> f32 {
     length(pa - ba * h) - mix(ra, rb, h)
 }
 
-/// Exact 1-Lipschitz torus lying in the XZ plane.
+/// Double-tapered crystalline diamond spear (fat belly near `0.35`, razor points at both ends).
+fn sd_blade(p: vec3, a: vec3, b: vec3, belly: f32) -> f32 {
+    let mid = mix(a, b, vec3(0.35))
+    min(sd_spear(p, a, mid, 0.010, belly), sd_spear(p, mid, b, belly, 0.008))
+}
+
 fn sd_torus_xz(p: vec3, major_r: f32, tube_r: f32) -> f32 {
     let q = vec2(length(p.xz) - major_r, p.y)
     length(q) - tube_r
 }
 
-/// Exact 1-Lipschitz torus tilted about X by angle `(ca, sa)`.
+/// Tilted torus rotated about X by angle `(ca, sa)` — exact 1-Lipschitz Euclidean SDF.
 fn sd_torus_tilted(p: vec3, major_r: f32, tube_r: f32, ca: f32, sa: f32) -> f32 {
-    let ry = ca * p.y - sa * p.z
-    let rz = sa * p.y + ca * p.z
-    let q = vec2(length(vec2(p.x, rz)) - major_r, ry)
-    length(q) - tube_r
+    let q = vec3(p.x, ca * p.y - sa * p.z, sa * p.y + ca * p.z)
+    sd_torus_xz(q, major_r, tube_r)
+}
+
+/// Torus centered at `c` oriented with symmetry axis along unit vector `axis`.
+fn sd_torus_axis(p: vec3, c: vec3, axis: vec3, major_r: f32, tube_r: f32) -> f32 {
+    let d = p - c
+    let axial = dot(d, axis)
+    let radial = length(d - axis * axial)
+    length(vec2(radial - major_r, axial)) - tube_r
 }
 
 // =================================================================================================
-// ActiveSpellPool (up to 6 concurrent FieldBusIR casts)
+// Active Spell Pool (`MAX_ACTIVE_SPELLS = 6`, fixed O(1) slots, zero dynamic GPU pipelines)
 // =================================================================================================
+
+pub const MAX_ACTIVE_SPELLS: u32 = 6
 
 pub struct ActiveSpellEntry: Copy + Eq {
     pub active: bool,
-    pub owner: u8,         // 0 = player, 1 = rival, 2 = practice emitter, 3 = siphon filament
+    pub owner: u8,          // 0 = player, 1 = rival, 2 = emitter, 3 = siphon filament
     pub ir: FieldBusIR,
     pub origin: vec3,
     pub target: vec3,
@@ -89,9 +101,9 @@ pub fn empty_spell_entry(blank_ir: FieldBusIR) -> ActiveSpellEntry {
         active: false,
         owner: 0,
         ir: blank_ir,
-        origin: vec3(0.0, -100.0, 0.0),
-        target: vec3(0.0, -100.0, 0.0),
-        pos: vec3(0.0, -100.0, 0.0),
+        origin: vec3(0.0, -50.0, 0.0),
+        target: vec3(0.0, -50.0, 0.0),
+        pos: vec3(0.0, -50.0, 0.0),
         dir: vec3(1.0, 0.0, 0.0),
         age: 0.0,
         total_life: 0.0,
@@ -160,9 +172,155 @@ pub fn spawn_active_spell(
 }
 
 // =================================================================================================
-// Layer 1: Sculptural Parametric `SpellBody` (`Surface` + `Field<Substance>`)
-// Zero soap-bar boxes: every form evaluates organic forked bolts, crystal spire crescents,
-// braided helix streams, gimbaled arcane snare rings, scimitar fans, and curved conchoidal shards.
+// Layer 1A: Curved Carved-Light `ParryWardDome` (live parry shield + impact ripples + hand tether!)
+// =================================================================================================
+
+pub struct ParryWardDome: Copy + GpuData + Eq + StateHash {
+    pub impact: vec4,   // xyz = ward face impact center, w = intensity [0..1] (0 = inactive)
+    pub facing: vec4,   // xyz = unit outward facing toward incoming spell, w = time_s
+    pub hand: vec4,     // xyz = caster outstretched hand origin, w = palette (0=gold transmute, 1=sapphire cryo/volley, 2=solar)
+}
+
+pub fn parry_ward_dome_inactive() -> ParryWardDome {
+    ParryWardDome {
+        impact: vec4(0.0, -100.0, 0.0, 0.0),
+        facing: vec4(1.0, 0.0, 0.0, 0.0),
+        hand: vec4(0.0, -100.0, 0.0, 0.0),
+    }
+}
+
+pub fn parry_ward_dome_at(
+    impact_pt: vec3,
+    facing_dir: vec3,
+    hand_pt: vec3,
+    intensity: f32,
+    palette: f32,
+    time_s: f32,
+) -> ParryWardDome {
+    let f = normalize(if length(facing_dir) > 1.0e-4 { facing_dir } else { vec3(1.0, 0.0, 0.0) })
+    ParryWardDome {
+        impact: vec4(impact_pt, clamp(intensity, 0.0, 1.0)),
+        facing: vec4(f, time_s),
+        hand: vec4(hand_pt, palette),
+    }
+}
+
+fn ward_dome_local(w: ParryWardDome, p: vec3) -> vec3 {
+    let f = w.facing.xyz
+    let up_ref = vec3(0.0, 1.0, 0.0)
+    let across = normalize(cross(up_ref, f))
+    let up = cross(f, across)
+    let centre = w.impact.xyz - f * 1.28
+    let q = p - centre
+    vec3(dot(q, f), dot(q, up), dot(q, across))
+}
+
+impl Surface for ParryWardDome {
+    @budget(work: 320)
+    fn distance(self, p: vec3) -> f32 {
+        let vis = self.impact.w
+        if vis <= 0.01 {
+            return length(p - self.impact.xyz) + 2.0
+        }
+        let q = ward_dome_local(self, p)
+        // Curved spherical arcane shield lens (`R = 1.28 m`) with smooth circular face rim (no flat top cut!).
+        let r_dome = 1.28
+        let shell = abs(length(q) - r_dome) - 0.024
+        let face_r = length(vec2(q.y, q.z))
+        let clip_x = 0.62 - q.x
+        let clip_disc = face_r - 0.94 * vis
+        let dome = max(shell, max(clip_x, clip_disc))
+
+        // Pulsing impact shock halo standing slightly proud of the ward's face!
+        let t = self.facing.w
+        let halo_r = (0.38 + 0.65 * fract(t * 0.85)) * vis
+        let halo_c = self.impact.xyz + self.facing.xyz * 0.08
+        let halo = sd_torus_axis(p, halo_c, self.facing.xyz, halo_r, 0.016)
+
+        // Focused energy tether anchoring the ward straight to the caster's outstretched hand!
+        let tether = sd_spear(p, self.hand.xyz, self.impact.xyz, 0.022, 0.056)
+        min(min(dome, halo), tether)
+    }
+
+    fn bound(self) -> Bound {
+        if self.impact.w <= 0.01 {
+            return Bound::round(self.impact.xyz, 0.0, 1.0)
+        }
+        let mid = 0.5 * (self.impact.xyz + self.hand.xyz)
+        let span = 0.5 * length(self.impact.xyz - self.hand.xyz) + 1.55
+        Bound::round(mid, span, 1.0)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.08
+    }
+}
+
+impl Physical for ParryWardDome {
+    fn materials(self, _out: mut std::collections::Vec<Material>) {}
+    fn density_near(self, _p: vec3) -> f32 { 0.0 }
+}
+
+impl Field<Substance> for ParryWardDome {
+    fn channels(self, p: vec3) -> Substance {
+        // Carved light (exact `SCENE 10` philosophy): dark smoky-amber or midnight-sapphire body
+        // etched with 3 racing white-hot impact ripples, blazing nucleus, and iridescent Fresnel rim!
+        let q = ward_dome_local(self, p)
+        let t = self.facing.w
+        let vis = self.impact.w
+        let r_face = length(vec2(q.y, q.z))
+        let ang = atan2(q.y, q.z)
+
+        let f0 = fract(t * 0.72) * 0.98
+        let d0 = (r_face - f0) / 0.036
+        let ring0 = exp(-d0 * d0) * (1.0 - smoothstep(0.75, 0.98, f0))
+        let f1 = fract(t * 0.72 + 0.50) * 0.98
+        let d1 = (r_face - f1) / 0.036
+        let ring1 = exp(-d1 * d1) * (1.0 - smoothstep(0.75, 0.98, f1))
+        let hex_fil = pow(0.5 + 0.5 * sin(ang * 6.0 + r_face * 11.0 - t * 4.5), 10.0) * 0.55
+
+        let core = 1.0 - smoothstep(0.0, 0.22, r_face)
+        let rim = smoothstep(0.78, 0.94, r_face)
+        let film = mix(320.0, 640.0, 0.5 + 0.5 * sin(clamp(r_face, 0.0, 2.5) * 5.6 - t * 2.8))
+
+        let pal = u32(self.hand.w + 0.5)
+        if pal == 1 {
+            // Sapphire Volley / Cryo Parry Ward: deep midnight-sapphire lens etched with electric filaments.
+            let body = vec3(0.025, 0.08, 0.24)
+            let fil = vec3(1.5, 5.6, 13.0) * (ring0 + ring1 + hex_fil)
+            let hot = vec3(4.2, 9.2, 15.0) * (core * core)
+            let edge = vec3(0.55, 2.1, 4.8) * rim
+            return Substance {
+                film_nm: film,
+                ..emissive(vec3(0.08, 0.22, 0.48), (body + fil + hot + edge) * vis, roughness: 0.08)
+            }
+        }
+        // Golden Transmute / Safe Block Ward: dark smoky-obsidian amber lens etched with white-hot gold filaments!
+        let body = vec3(0.10, 0.032, 0.005)
+        let fil = vec3(11.0, 5.0, 0.95) * (ring0 + ring1 + hex_fil)
+        let hot = vec3(13.5, 7.2, 1.8) * (core * core)
+        let edge = vec3(2.2, 0.85, 0.14) * rim
+        Substance {
+            film_nm: film,
+            ..emissive(vec3(0.24, 0.13, 0.03), (body + fil + hot + edge) * vis, roughness: 0.10)
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        PARRY_WARD_DOME_FACTS
+    }
+}
+
+const PARRY_WARD_DOME_FACTS: FieldFacts = prove_field_facts(
+    ParryWardDome {
+        impact: vec4(0.0, 1.4, 0.0, 1.0),
+        facing: vec4(1.0, 0.0, 0.0, 0.5),
+        hand: vec4(-1.8, 1.35, 0.2, 0.0),
+    },
+)
+
+// =================================================================================================
+// Layer 1B: Cinema-Grade Parametric `SpellBody` (`Surface` + `Field<Substance>`)
 // =================================================================================================
 
 pub struct SpellBody: Copy + GpuData + Eq + StateHash {
@@ -193,7 +351,7 @@ pub fn spell_body_from_entry(e: ActiveSpellEntry, time_s: f32) -> SpellBody {
         0.0
     }
     let scale = if !e.released {
-        0.42 + 0.58 * buildup
+        0.48 + 0.52 * buildup
     } else {
         1.0 - max((e.age - (e.telegraph_s + e.ir.timing.active_s)) / 0.85, 0.0)
     }
@@ -202,83 +360,89 @@ pub fn spell_body_from_entry(e: ActiveSpellEntry, time_s: f32) -> SpellBody {
         return spell_body_inactive()
     }
 
-    var a = e.pos - e.dir * 0.85
-    var b = e.pos + e.dir * 0.85
+    var a = e.pos - e.dir * 0.95
+    var b = e.pos + e.dir * 0.95
     if e.owner == 3 {
-        // Thermal / charge siphon filament stretching straight from harvested ArenaFuel/brazier to caster!
+        // Siphon filament stretching all the way from harvested temple brazier / ArenaFuel to caster!
         a = e.origin
         b = e.target
     } else if e.ir.form_kind == FORM_BOLT || e.ir.form_kind == FORM_STREAM {
-        let tail = mix(e.origin, e.pos, vec3(max(flight - 0.55, 0.0)))
+        // Courtyard-spanning dramatic arcs: tail stays anchored near caster while spearhead tears forward!
+        let tail = mix(e.origin, e.pos, vec3(max(flight - 0.72, 0.0)))
         a = tail
-        b = e.pos + e.dir * (0.45 + 0.65 * buildup)
+        b = mix(e.origin + e.dir * (0.95 + 0.85 * buildup), e.target, vec3(clamp(flight * 1.15, 0.0, 1.0)))
+        if length(b - a) < 0.85 {
+            b = a + e.dir * 1.15
+        }
     } else if e.ir.form_kind == FORM_WALL {
         a = vec3(e.pos.x, 0.0, e.pos.z)
-        b = vec3(e.pos.x, 1.65 * scale, e.pos.z) + e.dir * 0.15
+        b = vec3(e.pos.x, 2.15 * scale, e.pos.z) + e.dir * 0.15
     } else if e.ir.form_kind == FORM_RING {
         let ring_c = if (e.ir.flags & FLAG_BEHIND) != 0 {
-            mix(e.target + e.dir * 0.85, e.target, vec3(flight))
+            mix(e.target + e.dir * 0.65, e.target, vec3(flight))
         } else {
             e.pos
         }
         a = ring_c
         b = ring_c + e.dir
+    } else if e.ir.form_kind == FORM_FAN {
+        a = mix(e.origin, e.pos, vec3(0.45))
+        b = e.pos + e.dir * 1.35
     }
 
     let mat = if e.vitrified { MATTER_GLASS } else { e.ir.matter_kind }
     let temp = if e.vitrified { max(e.ir.temp_k, 2001.0) } else { e.ir.temp_k }
     SpellBody {
         p0: vec4(a, r),
-        p1: vec4(b, max(e.ir.spread * scale, 0.10)),
+        p1: vec4(b, max(e.ir.spread * scale, 0.14)),
         phys: vec4(f32(e.ir.form_kind), f32(e.ir.energy_kind), f32(mat), temp),
         extra: vec4(f32(e.ir.flags), flight, time_s, if e.shattered { 1.0 } else { 0.0 }),
     }
 }
 
-/// Converts a persistent `ArenaFuelEntry` into a sculptural `SpellBody` (branching fulgurite glass,
-/// crystal spire prism ice, vitrified obsidian-magma ridge, swept sand dune mound, glowing crater ring).
+/// Converts a persistent `ArenaFuelEntry` into a dramatic sculptural `SpellBody`.
 pub fn spell_body_from_fuel(f: reactions::ArenaFuelEntry, time_s: f32) -> SpellBody {
     if f.kind == FuelKind::Empty || f.kind == FuelKind::Brazier || f.kind == FuelKind::Puddle || f.kind == FuelKind::SteamCloud {
         return spell_body_inactive()
     }
     if f.kind == FuelKind::HangingGlass {
-        // Organic hanging branching fulgurite lightning-glass sculpture suspended in mid-air!
+        // Dramatic 2.2 m fractal branching molten fulgurite glass sculpture hovering in mid-air!
         return SpellBody {
-            p0: vec4(f.pos - vec3(0.75, 0.18, 0.14), max(f.radius * 0.22, 0.065)),
-            p1: vec4(f.pos + vec3(0.78, 0.26, -0.12), max(f.radius, 0.55)),
+            p0: vec4(f.pos - vec3(1.05, 0.24, 0.18), max(f.radius * 0.24, 0.075)),
+            p1: vec4(f.pos + vec3(1.10, 0.36, -0.16), max(f.radius, 0.65)),
             phys: vec4(f32(FORM_BOLT), f32(ENERGY_NONE), f32(MATTER_GLASS), f.temp_k),
             extra: vec4(0.0, 0.5, time_s, if f.age > 3.2 { 1.0 } else { 0.0 }),
         }
     }
     if f.kind == FuelKind::PrismIce {
         return SpellBody {
-            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.30, 0.18)),
-            p1: vec4(vec3(f.pos.x, 1.55, f.pos.z), max(f.radius * 1.35, 0.95)),
+            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.30, 0.19)),
+            p1: vec4(vec3(f.pos.x, 2.20, f.pos.z), max(f.radius * 1.48, 1.18)),
             phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_ICE), 262.0),
             extra: vec4(0.0, 0.5, time_s, 0.0),
         }
     }
     if f.kind == FuelKind::VitrifiedWall {
         return SpellBody {
-            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.32, 0.18)),
-            p1: vec4(vec3(f.pos.x, 1.68, f.pos.z), max(f.radius * 1.40, 1.05)),
+            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.32, 0.20)),
+            p1: vec4(vec3(f.pos.x, 2.25, f.pos.z), max(f.radius * 1.50, 1.22)),
             phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_GLASS), f.temp_k),
             extra: vec4(0.0, 0.5, time_s, 0.0),
         }
     }
     if f.kind == FuelKind::SandMound || f.kind == FuelKind::TrainingPillar {
-        let h = if f.kind == FuelKind::TrainingPillar { 1.45 } else { 0.48 }
+        let h = if f.kind == FuelKind::TrainingPillar { 1.75 } else { 0.58 }
         return SpellBody {
-            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.38, 0.22)),
-            p1: vec4(vec3(f.pos.x, h, f.pos.z), max(f.radius * 1.15, 0.72)),
+            p0: vec4(vec3(f.pos.x, 0.0, f.pos.z), max(f.radius * 0.42, 0.24)),
+            p1: vec4(vec3(f.pos.x, h, f.pos.z), max(f.radius * 1.28, 0.85)),
             phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_SAND), f.temp_k),
             extra: vec4(0.0, 0.5, time_s, 0.0),
         }
     }
     if f.kind == FuelKind::ScorchedCrater {
         return SpellBody {
-            p0: vec4(vec3(f.pos.x, 0.05, f.pos.z), 0.14),
-            p1: vec4(vec3(f.pos.x + 1.0, 0.05, f.pos.z), max(f.radius * 1.1, 0.55)),
+            p0: vec4(vec3(f.pos.x, 0.06, f.pos.z), 0.12),
+            p1: vec4(vec3(f.pos.x + 1.0, 0.06, f.pos.z), max(f.radius * 1.1, 0.55)),
             phys: vec4(f32(FORM_RING), f32(ENERGY_FIRE), f32(MATTER_NONE), f.temp_k),
             extra: vec4(0.0, 0.5, time_s, 0.0),
         }
@@ -287,7 +451,7 @@ pub fn spell_body_from_fuel(f: reactions::ArenaFuelEntry, time_s: f32) -> SpellB
 }
 
 impl Surface for SpellBody {
-    @budget(work: 960)
+    @budget(work: 880)
     fn distance(self, p: vec3) -> f32 {
         let rad = self.p0.w
         if rad <= 0.005 {
@@ -299,79 +463,85 @@ impl Surface for SpellBody {
         let flags = u32(self.extra.x + 0.5)
         let split = (flags & 2) != 0
         let shattered = self.extra.w > 0.5
-        let spread = max(self.p1.w, 0.10)
+        let spread = max(self.p1.w, 0.14)
         let t = self.extra.z
 
-        // 1. Shattered curved conchoidal glass/ice spears exploding in a ballistic fan!
+        // 1. Explosive 7-spear conchoidal glass/ice barrage tearing forward!
         if shattered {
-            let mid = 0.5 * (self.p0.xyz + self.p1.xyz)
-            let fly = 0.30 + 0.95 * self.extra.y
-            let s0 = sd_spear(p, mid + vec3(0.18 * fly, 0.14 * fly, 0.18 * fly), mid + vec3(0.68 * fly, 0.30 * fly, 0.42 * fly), 0.052, 0.008)
-            let s1 = sd_spear(p, mid + vec3(-0.16 * fly, 0.20 * fly, -0.20 * fly), mid + vec3(-0.62 * fly, 0.16 * fly, -0.50 * fly), 0.048, 0.008)
-            let s2 = sd_spear(p, mid + vec3(0.14 * fly, -0.12 * fly, -0.24 * fly), mid + vec3(0.56 * fly, -0.24 * fly, -0.58 * fly), 0.046, 0.008)
-            let s3 = sd_spear(p, mid + vec3(-0.18 * fly, -0.08 * fly, 0.24 * fly), mid + vec3(-0.58 * fly, -0.20 * fly, 0.56 * fly), 0.046, 0.008)
-            let s4 = sd_spear(p, mid + vec3(0.05 * fly, 0.26 * fly, 0.06 * fly), mid + vec3(0.28 * fly, 0.68 * fly, -0.14 * fly), 0.042, 0.007)
-            let s5 = sd_spear(p, mid + vec3(0.32 * fly, 0.04 * fly, -0.04 * fly), mid + vec3(0.84 * fly, 0.08 * fly, 0.08 * fly), 0.050, 0.008)
-            return min(min(min(s0, s1), min(s2, s3)), min(s4, s5))
+            let orig = 0.5 * (self.p0.xyz + self.p1.xyz)
+            let raw_dir = self.p1.xyz - self.p0.xyz
+            let fwd = normalize(if length(raw_dir) > 1.0e-3 { vec3(raw_dir.x, 0.0, raw_dir.z) } else { vec3(1.0, 0.0, 0.0) })
+            let side = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
+            let up = vec3(0.0, 1.0, 0.0)
+            let fly = 0.45 + 1.15 * self.extra.y
+
+            let b0 = sd_spear(p, orig + fwd * (0.20 * fly) + up * 0.24, orig + fwd * (1.55 * fly) + up * 0.36 + side * 0.14, 0.075, 0.010)
+            let b1 = sd_spear(p, orig + fwd * (0.12 * fly) + side * 0.40 + up * 0.48, orig + fwd * (1.35 * fly) + side * 0.86 + up * 0.64, 0.068, 0.010)
+            let b2 = sd_spear(p, orig + fwd * (0.12 * fly) - side * 0.40 + up * 0.44, orig + fwd * (1.38 * fly) - side * 0.84 + up * 0.58, 0.068, 0.010)
+            let b3 = sd_spear(p, orig + fwd * (0.04 * fly) + side * 0.64 - up * 0.10, orig + fwd * (1.16 * fly) + side * 1.24 - up * 0.02, 0.062, 0.010)
+            let b4 = sd_spear(p, orig + fwd * (0.04 * fly) - side * 0.64 - up * 0.12, orig + fwd * (1.14 * fly) - side * 1.26 - up * 0.04, 0.062, 0.010)
+            let b5 = sd_spear(p, orig + fwd * (0.38 * fly) - up * 0.22 + side * 0.20, orig + fwd * (1.72 * fly) - up * 0.26 + side * 0.44, 0.064, 0.010)
+            let b6 = sd_spear(p, orig + fwd * (0.30 * fly) + up * 0.68 - side * 0.18, orig + fwd * (1.42 * fly) + up * 1.08 - side * 0.36, 0.060, 0.010)
+            return min(min(min(b0, b1), min(b2, b3)), min(b4, min(b5, b6)))
         }
 
-        // 2. Sculpted crescent crystalline spire fan (Glass/Ice) or wind-carved dune ridge (Sand) — ZERO boxes!
+        // 2. Towering 5-spire asymmetric cathedral crystal crown (Glass/Ice) or sweeping storm dune (Sand)!
         if form == 2 {
             let base = vec3(self.p0.x, 0.0, self.p0.z)
-            let h = clamp(self.p1.y, 0.45, 1.95)
-            let w = clamp(spread * 0.58, 0.48, 1.15)
-            let r_core = clamp(rad * 0.72, 0.11, 0.26)
+            let h = clamp(self.p1.y, 0.55, 2.35)
+            let w = clamp(spread * 0.72, 0.62, 1.42)
+            let rc = clamp(rad * 0.72, 0.12, 0.24)
             if mat == 3 || mat == 4 {
-                // Five angled crystalline spires fanning upward along a graceful crescent arc!
-                let c0 = sd_spear(p, base + vec3(0.0, -0.05, 0.0), base + vec3(0.04, h, 0.0), r_core, 0.025)
-                let c1 = sd_spear(p, base + vec3(-0.08, -0.05, w * 0.48), base + vec3(0.16, h * 0.84, w * 0.68), r_core * 0.86, 0.022)
-                let c2 = sd_spear(p, base + vec3(-0.08, -0.05, -w * 0.48), base + vec3(0.14, h * 0.88, -w * 0.66), r_core * 0.86, 0.022)
-                let c3 = sd_spear(p, base + vec3(-0.22, -0.05, w * 0.88), base + vec3(0.10, h * 0.60, w * 1.12), r_core * 0.72, 0.018)
-                let c4 = sd_spear(p, base + vec3(-0.22, -0.05, -w * 0.88), base + vec3(0.10, h * 0.64, -w * 1.10), r_core * 0.72, 0.018)
-                let inner = smin(c0, min(c1, c2), 0.14)
-                return smin(inner, min(c3, c4), 0.10)
+                let c0 = sd_spear(p, base + vec3(0.0, -0.06, 0.0), base + vec3(0.10, h * 1.06, 0.04), rc * 1.12, 0.022)
+                let c1 = sd_spear(p, base + vec3(-0.08, -0.06, w * 0.42), base + vec3(0.24, h * 0.86, w * 0.68), rc * 0.90, 0.018)
+                let c2 = sd_spear(p, base + vec3(-0.06, -0.06, -w * 0.44), base + vec3(0.20, h * 0.92, -w * 0.72), rc * 0.94, 0.018)
+                let c3 = sd_spear(p, base + vec3(-0.24, -0.06, w * 0.84), base + vec3(0.26, h * 0.58, w * 1.24), rc * 0.72, 0.016)
+                let c4 = sd_spear(p, base + vec3(-0.22, -0.06, -w * 0.86), base + vec3(0.24, h * 0.62, -w * 1.28), rc * 0.72, 0.016)
+                let core = smin(c0, min(c1, c2), 0.14)
+                return smin(core, min(c3, c4), 0.10)
             }
-            // Sculpted sweeping crescent sand dune crest with tapered flanks!
-            let d0 = sd_spear(p, base + vec3(0.0, 0.0, -w * 0.82), base + vec3(0.14, h * 0.78, 0.0), r_core * 1.15, r_core * 0.78)
-            let d1 = sd_spear(p, base + vec3(0.14, h * 0.78, 0.0), base + vec3(0.0, 0.0, w * 0.82), r_core * 0.78, r_core * 1.15)
-            let d2 = sd_spear(p, base + vec3(-0.04, 0.0, 0.0), base + vec3(0.10, h * 0.96, 0.0), r_core * 1.25, r_core * 0.42)
-            return smin(smin(d0, d1, 0.22), d2, 0.20)
+            let d0 = sd_spear(p, base + vec3(-0.08, 0.0, -w * 0.92), base + vec3(0.24, h * 0.84, 0.0), rc * 1.20, rc * 0.76)
+            let d1 = sd_spear(p, base + vec3(0.24, h * 0.84, 0.0), base + vec3(-0.08, 0.0, w * 0.92), rc * 0.76, rc * 1.20)
+            let d2 = sd_spear(p, base + vec3(-0.06, 0.0, 0.0), base + vec3(0.20, h * 1.02, 0.0), rc * 1.32, rc * 0.36)
+            return smin(smin(d0, d1, 0.24), d2, 0.22)
         }
 
-        // 3. Gimbaled arcane snare rings + orbiting charge beads (`FORM_RING`, Page I Fulgurite Snare).
+        // 3. Closing 3-Ring Gimbaled Astrolabe Snare Cage + Lightning Bars (`FORM_RING`, Page I)!
         if form == 3 {
             let c = self.p0.xyz
-            let tube = clamp(rad * 0.28, 0.036, 0.095)
-            let maj = max(spread * 0.82, 0.42)
-            let ang1 = t * 1.6
-            let r1 = sd_torus_tilted(p - c, maj, tube, cos(0.42 + 0.18 * sin(ang1)), sin(0.42 + 0.18 * sin(ang1)))
-            let b_ang = t * 3.8
-            let bead1 = length(p - (c + vec3(maj * cos(b_ang), 0.20 * sin(b_ang), maj * sin(b_ang)))) - tube * 2.0
-            let bead2 = length(p - (c - vec3(maj * cos(b_ang), 0.20 * sin(b_ang), maj * sin(b_ang)))) - tube * 2.0
-            if split {
-                let r2 = sd_torus_tilted(p - (c + vec3(0.0, 0.28, 0.0)), maj * 0.88, tube * 0.88, cos(-0.55), sin(-0.55))
-                return min(min(r1, r2), min(bead1, bead2))
-            }
-            let inner_r = sd_torus_xz(p - c, maj * 0.62, tube * 0.70)
-            return min(min(r1, inner_r), min(bead1, bead2))
+            let tube = clamp(rad * 0.24, 0.024, 0.065)
+            let maj = clamp(max(spread * 1.15, 0.92), 0.65, 1.35)
+            let a1 = t * 1.8
+            let r1 = sd_torus_tilted(p - c, maj, tube, cos(0.42 + 0.18 * sin(a1)), sin(0.42 + 0.18 * sin(a1)))
+            let r2 = sd_torus_tilted(p - (c + vec3(0.0, 0.34, 0.0)), maj * 0.88, tube * 0.85, cos(-0.52), sin(-0.52))
+            let r3 = sd_torus_xz(p - (c - vec3(0.0, 0.38, 0.0)), maj * 0.96, tube * 0.82)
+            let ba = t * 4.2
+            let ca = cos(ba)
+            let sa = sin(ba)
+            let b0 = length(p - (c + vec3(maj * ca, 0.26 * sa, maj * sa))) - tube * 2.2
+            let b1 = length(p - (c - vec3(maj * ca, 0.26 * sa, maj * sa))) - tube * 2.2
+            let bar0 = sd_spear(p, c + vec3(maj * 0.92 * ca, -0.45, maj * 0.92 * sa), c + vec3(maj * 0.82 * ca, 0.65, maj * 0.82 * sa), 0.018, 0.014)
+            let bar1 = sd_spear(p, c - vec3(maj * 0.92 * ca, 0.45, maj * 0.92 * sa), c - vec3(maj * 0.82 * ca, -0.65, maj * 0.82 * sa), 0.018, 0.014)
+            return min(min(min(r1, r2), r3), min(min(b0, b1), min(bar0, bar1)))
         }
 
-        // 4. Five curved scimitar energy crescents (`FORM_FAN`).
+        // 4. Sweeping 5-Blade Scimitar Wave Fan (`FORM_FAN`: Water / Wind / Force).
         if form == 1 {
             let a = self.p0.xyz
             let b = self.p1.xyz
             let fwd = normalize(if length(b - a) > 1.0e-4 { b - a } else { vec3(1.0, 0.0, 0.0) })
             let side = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
-            let r_b = clamp(rad * 0.15, 0.032, 0.12)
-            let c0 = sd_spear(p, a, b, r_b * 0.45, r_b * 1.25)
-            let c1 = sd_spear(p, a + side * 0.12, b + side * (spread * 0.42) + vec3(0.0, 0.12, 0.0), r_b * 0.38, r_b * 1.05)
-            let c2 = sd_spear(p, a - side * 0.12, b - side * (spread * 0.42) + vec3(0.0, 0.12, 0.0), r_b * 0.38, r_b * 1.05)
-            let c3 = sd_spear(p, a + side * 0.22, b + side * (spread * 0.82) - vec3(0.0, 0.08, 0.0), r_b * 0.32, r_b * 0.85)
-            let c4 = sd_spear(p, a - side * 0.22, b - side * (spread * 0.82) - vec3(0.0, 0.08, 0.0), r_b * 0.32, r_b * 0.85)
-            return min(min(c0, min(c1, c2)), min(c3, c4))
+            let w_f = max(spread * 1.15, 0.95)
+            let r_b = clamp(rad * 0.22, 0.042, 0.11)
+            let c0 = sd_spear(p, a, b + fwd * 0.35, r_b * 0.45, r_b * 1.35)
+            let c1 = sd_spear(p, a + side * 0.16, b + side * (w_f * 0.50) + vec3(0.0, 0.24, 0.0), r_b * 0.38, r_b * 1.15)
+            let c2 = sd_spear(p, a - side * 0.16, b - side * (w_f * 0.50) + vec3(0.0, 0.24, 0.0), r_b * 0.38, r_b * 1.15)
+            let c3 = sd_spear(p, a + side * 0.28, b + side * (w_f * 0.98) - vec3(0.0, 0.12, 0.0), r_b * 0.32, r_b * 0.95)
+            let c4 = sd_spear(p, a - side * 0.28, b - side * (w_f * 0.98) - vec3(0.0, 0.12, 0.0), r_b * 0.32, r_b * 0.95)
+            return smin(min(c0, min(c1, c2)), min(c3, c4), 0.06)
         }
 
-        // 5. Braided double-helix vortex jet (`FORM_STREAM`: `un-fire · stream`, `fire-en · stream`).
+        // 5. Turbulent Curving Triple-Strand Plasma/Cryo Vortex (`FORM_STREAM`: Clash 2/3 & Siphons)!
         if form == 4 {
             let a = self.p0.xyz
             let b = self.p1.xyz
@@ -380,26 +550,25 @@ impl Surface for SpellBody {
             let up = cross(side, fwd)
             let m1 = mix(a, b, vec3(0.33))
             let m2 = mix(a, b, vec3(0.67))
-            let sw = clamp(rad * 0.65, 0.08, 0.15)
-            let o1 = (side * cos(t * 7.5) + up * sin(t * 7.5)) * sw
-            let o2 = (side * cos(t * 7.5 + 2.2) + up * sin(t * 7.5 + 2.2)) * sw
-            let core = sd_spear(p, a, b, 0.022, clamp(rad * 0.28, 0.036, 0.068))
-            let h1 = min(sd_cap(p, a, m1 + o1, 0.018), min(sd_cap(p, m1 + o1, m2 - o2, 0.020), sd_cap(p, m2 - o2, b, 0.016)))
-            let h2 = min(sd_cap(p, a, m1 - o1, 0.018), min(sd_cap(p, m1 - o1, m2 + o2, 0.020), sd_cap(p, m2 + o2, b, 0.016)))
-            return smin(core, min(h1, h2), 0.03)
+            let sw = clamp(rad * 0.80, 0.09, 0.20)
+            let ph = t * 8.0
+            let o1 = (side * cos(ph) + up * sin(ph)) * (sw * 0.78)
+            let o2 = (side * cos(ph + 2.2) + up * sin(ph + 2.2)) * (sw * 1.15)
+            let core = sd_spear(p, a, b, 0.024, clamp(rad * 0.36, 0.046, 0.10))
+            let s1 = min(sd_cap(p, a, m1 + o1, 0.022), min(sd_cap(p, m1 + o1, m2 - o2, 0.024), sd_cap(p, m2 - o2, b, 0.020)))
+            let s2 = min(sd_cap(p, a, m1 - o1, 0.022), min(sd_cap(p, m1 - o1, m2 + o2, 0.024), sd_cap(p, m2 + o2, b, 0.020)))
+            let crown = sd_torus_axis(p, b - fwd * 0.12, fwd, sw * 1.15, 0.020)
+            return smin(min(core, crown), min(s1, s2), 0.04)
         }
 
-        // 6. Veil (`FORM_VEIL`): swirling crescent curtain.
+        // 6. Swirling Arcane Veil (`FORM_VEIL`).
         if form == 5 {
             let c = 0.5 * (self.p0.xyz + self.p1.xyz)
-            let r_v = clamp(rad * 0.52, 0.14, 0.48)
-            return sd_torus_tilted(p - c, r_v, 0.08, 0.707, 0.707)
+            let r_v = clamp(rad * 0.55, 0.18, 0.52)
+            return sd_torus_tilted(p - c, r_v, 0.06, 0.707, 0.707)
         }
 
-        // 7. Bolt (`FORM_BOLT`):
-        //    - Hanging Molten Silica Glass (`mat == 3`): organic branching fulgurite lightning tree!
-        //    - Lightning (`energy == 1`): 4-segment jagged stepped leader + 2 crackling side forks!
-        //    - 6,000 K Borrowed Sun Solar Lance (`energy == 2 && temp >= 4500`): needle lance + orbiting plasma rings!
+        // 7. Hero Bolts (`FORM_BOLT`):
         let a = self.p0.xyz
         let b = self.p1.xyz
         let fwd = normalize(if length(b - a) > 1.0e-4 { b - a } else { vec3(1.0, 0.0, 0.0) })
@@ -407,73 +576,83 @@ impl Surface for SpellBody {
         let up = cross(side, fwd)
 
         if mat == 3 {
-            // Hanging branching fulgurite glass tree: sinuous trunk + 3 bifurcating glowing branches!
-            let j1 = mix(a, b, vec3(0.28)) + side * 0.16 + up * 0.14
-            let j2 = mix(a, b, vec3(0.58)) - side * 0.14 + up * 0.22
-            let j3 = mix(a, b, vec3(0.82)) + side * 0.10 - up * 0.08
-            let d_trunk = min(
-                sd_spear(p, a, j1, 0.030, 0.068),
-                min(sd_spear(p, j1, j2, 0.068, 0.062), min(sd_spear(p, j2, j3, 0.062, 0.042), sd_spear(p, j3, b, 0.042, 0.016))),
-            )
-            let br1 = sd_spear(p, j1, j1 + side * 0.42 + up * 0.34, 0.042, 0.010)
-            let br2 = sd_spear(p, j2, j2 - side * 0.45 + up * 0.38, 0.040, 0.010)
-            let br3 = sd_spear(p, j2, j2 + side * 0.24 - up * 0.42, 0.036, 0.010)
-            return smin(d_trunk, min(br1, min(br2, br3)), 0.045)
+            // Dramatic 2.2 m fractal hanging fulgurite glass chandelier (trunk + 4 long tendrils)!
+            let j1 = mix(a, b, vec3(0.28)) + side * 0.24 + up * 0.18
+            let j2 = mix(a, b, vec3(0.62)) - side * 0.20 + up * 0.30
+            let d_trunk = min(sd_spear(p, a, j1, 0.036, 0.088), min(sd_spear(p, j1, j2, 0.088, 0.068), sd_spear(p, j2, b, 0.068, 0.018)))
+            let br1 = sd_spear(p, j1, j1 + side * 0.62 + up * 0.48, 0.052, 0.010)
+            let br2 = sd_spear(p, j2, j2 - side * 0.66 + up * 0.56, 0.050, 0.010)
+            let br3 = sd_spear(p, j2, j2 + side * 0.36 - up * 0.58, 0.044, 0.010)
+            let br4 = sd_spear(p, j1, j1 - side * 0.48 - up * 0.38, 0.040, 0.010)
+            return smin(d_trunk, min(min(br1, br2), min(br3, br4)), 0.05)
         }
 
         if energy == 2 && self.phys.w >= 4500.0 {
-            // Page IV — The Borrowed Sun: razor-focused 6,000 K solar lance + 2 compressed plasma rings!
-            let lance = sd_spear(p, a, b, 0.036, 0.082)
-            let m1 = mix(a, b, vec3(0.36))
-            let m2 = mix(a, b, vec3(0.70))
-            let r1 = sd_torus_tilted(p - m1, 0.28, 0.024, 0.0, 1.0)
-            let r2 = sd_torus_tilted(p - m2, 0.20, 0.020, 0.0, 1.0)
-            return min(lance, min(r1, r2))
+            // Page IV — The Borrowed Sun: full courtyard-spanning 6,000 K coronal solar lance,
+            // 3 graduated magnetic containment rings, blazing tip flare, & helical prominences!
+            let m1 = mix(a, b, vec3(0.24))
+            let m2 = mix(a, b, vec3(0.52))
+            let m3 = mix(a, b, vec3(0.78))
+            let core = sd_spear(p, a, b, 0.042, 0.140)
+            let tip_corona = length(p - b) - 0.24
+            let r1 = sd_torus_axis(p, m1, fwd, 0.50, 0.022)
+            let r2 = sd_torus_axis(p, m2, fwd, 0.36, 0.020)
+            let r3 = sd_torus_axis(p, m3, fwd, 0.24, 0.018)
+            let ph = t * 9.0
+            let o1 = (side * cos(ph) + up * sin(ph)) * 0.22
+            let prom1 = min(sd_cap(p, a, m2 + o1, 0.018), sd_cap(p, m2 + o1, b, 0.018))
+            let prom2 = min(sd_cap(p, a, m2 - o1, 0.018), sd_cap(p, m2 - o1, b, 0.018))
+            return min(smin(core, tip_corona, 0.08), min(min(r1, min(r2, r3)), min(prom1, prom2)))
         }
 
-        // Jagged forked lightning or comet bolt (with twin helical split lobes when `split` is active).
-        let r_ch = clamp(rad * (if energy == 1 { 0.30 } else { 0.45 }), 0.032, 0.14)
+        // Courtyard-spanning jagged forked lightning or comet bolt!
+        let r_ch = clamp(rad * (if energy == 1 { 0.34 } else { 0.45 }), 0.036, 0.14)
         if split {
-            let off = (side * sin(t * 6.5) + up * cos(t * 6.5)) * 0.24
-            let d1 = sd_spear(p, a + off, b + off, r_ch * 0.55, r_ch)
-            let d2 = sd_spear(p, a - off, b - off, r_ch * 0.55, r_ch)
-            return min(d1, d2)
+            let off = (side * sin(t * 6.5) + up * cos(t * 6.5)) * 0.32
+            return min(sd_spear(p, a + off, b + off, r_ch * 0.65, r_ch * 1.1), sd_spear(p, a - off, b - off, r_ch * 0.65, r_ch * 1.1))
         }
-        let j1 = mix(a, b, vec3(0.28)) + (side * sin(t * 21.0) + up * cos(t * 17.0)) * 0.18
-        let j2 = mix(a, b, vec3(0.56)) + (side * cos(t * 19.0 + 1.3) - up * sin(t * 23.0)) * 0.22
-        let j3 = mix(a, b, vec3(0.80)) + (side * sin(t * 25.0 + 2.1) + up * cos(t * 15.0)) * 0.14
-        let main_arc = min(
-            sd_cap(p, a, j1, r_ch),
-            min(sd_cap(p, j1, j2, r_ch * 1.05), min(sd_cap(p, j2, j3, r_ch * 0.95), sd_cap(p, j3, b, r_ch * 0.80))),
+        let j1 = mix(a, b, vec3(0.26)) + (side * sin(t * 21.0) + up * cos(t * 17.0)) * 0.28
+        let j2 = mix(a, b, vec3(0.54)) + (side * cos(t * 19.0 + 1.3) - up * sin(t * 23.0)) * 0.34
+        let j3 = mix(a, b, vec3(0.80)) + (side * sin(t * 25.0 + 2.1) + up * cos(t * 15.0)) * 0.24
+        let trunk = min(
+            min(sd_cap(p, a, j1, r_ch * 1.05), sd_cap(p, j1, j2, r_ch * 1.10)),
+            min(sd_cap(p, j2, j3, r_ch), sd_cap(p, j3, b, r_ch * 0.88)),
         )
-        // Secondary leader forks branching off mid-bolt for dramatic electrical silhouette!
-        let fork1 = sd_spear(p, j1, j1 + fwd * 0.52 + side * 0.36 + up * 0.28, r_ch * 0.72, 0.006)
-        let fork2 = sd_spear(p, j2, j2 + fwd * 0.48 - side * 0.34 - up * 0.24, r_ch * 0.68, 0.006)
-        min(main_arc, min(fork1, fork2))
+        let fk1 = sd_spear(p, j1, j1 + fwd * 0.72 + side * 0.56 + up * 0.48, r_ch * 0.75, 0.008)
+        let fk2 = sd_spear(p, j2, j2 + fwd * 0.68 - side * 0.62 + up * 0.42, r_ch * 0.72, 0.008)
+        let fk3 = sd_spear(p, j3, j3 + fwd * 0.55 + side * 0.48 - up * 0.46, r_ch * 0.65, 0.008)
+        let corona = length(p - b) - r_ch * 2.8
+        min(min(trunk, corona), min(fk1, min(fk2, fk3)))
     }
 
     fn bound(self) -> Bound {
         if self.p0.w <= 0.005 {
             return Bound::round(self.p0.xyz, 0.0, 1.0)
         }
+        if self.extra.w > 0.5 {
+            let mid = 0.5 * (self.p0.xyz + self.p1.xyz)
+            return Bound::round(mid, 2.75, 1.0)
+        }
         let form = u32(self.phys.x + 0.5)
         if form == 2 {
-            let c = vec3(self.p0.x, 0.5 * clamp(self.p1.y, 0.45, 1.95), self.p0.z)
-            return Bound::round(c, max(self.p1.w, 1.2) + 1.15, 1.0)
+            let c = vec3(self.p0.x, 0.5 * clamp(self.p1.y, 0.55, 2.35), self.p0.z)
+            return Bound::round(c, max(self.p1.w, 1.35) + 1.45, 1.0)
+        }
+        if form == 3 {
+            return Bound::round(self.p0.xyz, clamp(max(self.p1.w * 1.15, 0.92), 0.65, 1.35) + 0.85, 1.0)
         }
         if form == 4 {
             let mid = 0.5 * (self.p0.xyz + self.p1.xyz)
-            let span = 0.5 * length(self.p1.xyz - self.p0.xyz) + max(self.p0.w, 0.25) + 0.28
+            let span = 0.5 * length(self.p1.xyz - self.p0.xyz) + max(self.p0.w, 0.25) + 0.42
             return Bound::round(mid, span, 1.0)
         }
         let mid = 0.5 * (self.p0.xyz + self.p1.xyz)
-        let span = 0.5 * length(self.p1.xyz - self.p0.xyz) + max(self.p0.w, self.p1.w) + 1.35
+        let span = 0.5 * length(self.p1.xyz - self.p0.xyz) + max(self.p0.w, self.p1.w) + 1.55
         Bound::round(mid, span, 1.0)
     }
 
-    /// Tapered spears have slope <= 1.22 everywhere (`|ra - rb| / len <= 0.22`).
     fn lipschitz(self, _near: f32) -> f32 {
-        1.25
+        1.28
     }
 }
 
@@ -497,87 +676,113 @@ impl Physical for SpellBody {
 
 impl Field<Substance> for SpellBody {
     fn channels(self, p: vec3) -> Substance {
+        let form = u32(self.phys.x + 0.5)
         let energy = u32(self.phys.y + 0.5)
         let mat = u32(self.phys.z + 0.5)
         let temp_k = self.phys.w
         let t = self.extra.z
 
-        if mat == 3 {
-            // Molten Silica Glass: sleek dark obsidian-clear IOR 1.54 body pierced by razor-thin
-            // jagged volcanic 2,001 K glowing magma fracture veins (zero candy-corn stripes!).
-            let warp = sin(p.x * 9.0 + p.z * 7.5) * 1.35 + cos(p.z * 13.0 - p.x * 8.0) * 0.65
-            let crack_a = 1.0 - smoothstep(0.0, 0.22, abs(sin(p.y * 5.2 + warp)))
-            let crack_b = 1.0 - smoothstep(0.0, 0.18, abs(sin(p.x * 7.5 - p.z * 6.8 + p.y * 2.4)))
-            let vein = clamp(crack_a * crack_a * crack_a + crack_b * crack_b * crack_b * 0.55, 0.0, 1.0)
-            let hot = clamp((temp_k - 650.0) / 1350.0, 0.0, 1.0)
-            let vein_k = if hot > 0.05 && vein > 0.05 { mix(1150.0, clamp(temp_k, 1550.0, 2050.0), vein) } else { 0.0 }
+        // Carved-light Astrolabe Snare Cage (`FORM_RING`): dark burnished obsidian-gold rings
+        // etched with high-voltage golden-cyan lightning pulses!
+        if form == 3 {
+            let ang = atan2(p.z - self.p0.z, p.x - self.p0.x)
+            let pulse = pow(0.5 + 0.5 * sin(ang * 5.0 - t * 9.0 + p.y * 8.0), 4.0)
+            let body = vec3(0.32, 0.14, 0.03)
+            let arc = mix(vec3(8.5, 4.2, 0.9), vec3(2.8, 7.6, 14.0), vec3(0.5 + 0.5 * sin(p.y * 6.0 - t * 6.0))) * pulse
             return Substance {
-                kelvin: vein_k,
-                emissivity: vein * hot * 0.18,
-                film_nm: 390.0 + 110.0 * vein,
-                ..glass(vec3(0.42, 0.46, 0.54), roughness: mix(0.022, 0.14, vein), ior: 1.54)
+                film_nm: 380.0 + 220.0 * pulse,
+                ..emissive(vec3(0.42, 0.28, 0.12), body + arc, roughness: 0.10)
+            }
+        }
+
+        if mat == 3 {
+            // Molten Obsidian-Silica Glass: sleek dark refractive IOR 1.56 body pierced by
+            // razor-thin jagged 2,001 K glowing magma lightning fracture veins!
+            let warp = sin(p.x * 9.0 + p.z * 7.5) * 1.35 + cos(p.z * 13.0 - p.x * 8.0) * 0.65
+            let crack_a = 1.0 - smoothstep(0.0, 0.20, abs(sin(p.y * 5.4 + warp)))
+            let crack_b = 1.0 - smoothstep(0.0, 0.16, abs(sin(p.x * 8.0 - p.z * 7.2 + p.y * 2.8)))
+            let vein = clamp(crack_a * crack_a * crack_a + crack_b * crack_b * crack_b * 0.65, 0.0, 1.0)
+            let hot = clamp((temp_k - 650.0) / 1350.0, 0.0, 1.0)
+            let magma = vec3(11.5, 4.4, 0.65) * (vein * hot)
+            return Substance {
+                emits: magma,
+                film_nm: 390.0 + 160.0 * vein,
+                ..glass(vec3(0.36, 0.44, 0.56), roughness: mix(0.020, 0.12, vein), ior: 1.56)
             }
         }
         if mat == 4 {
-            // Prism Ice: faceted deep glacier-sapphire crystal with sharp internal prismatic glints!
-            let facet = 0.5 + 0.5 * sin(p.x * 13.0 + p.y * 11.0 - p.z * 12.0)
-            let glint = smoothstep(0.76, 0.98, facet)
+            // Faceted Glacier-Sapphire Prism Ice: crystal refraction + carved internal frost glints!
+            let facet = 0.5 + 0.5 * sin(p.x * 14.0 + p.y * 12.0 - p.z * 13.0)
+            let glint = pow(facet, 5.0)
             return Substance {
-                film_nm: 430.0 + 95.0 * facet,
-                emits: vec3(0.18, 0.68, 1.55) * (0.22 + 1.15 * glint),
-                ..glass(vec3(0.56, 0.88, 1.0), roughness: mix(0.02, 0.08, glint), ior: 1.31)
+                film_nm: 430.0 + 115.0 * facet,
+                emits: vec3(0.24, 0.85, 2.2) * (0.28 + 2.4 * glint),
+                ..glass(vec3(0.50, 0.86, 1.0), roughness: mix(0.018, 0.07, glint), ior: 1.31)
             }
         }
         if mat == 2 {
+            // Sweeping translucent ocean-aqua water blades with foaming iridescent crests!
+            let foam = pow(0.5 + 0.5 * sin(p.x * 12.0 + p.y * 16.0 - t * 14.0), 4.0)
             return Substance {
-                film_nm: 480.0,
-                emits: vec3(0.08, 0.42, 0.72),
-                ..glass(vec3(0.48, 0.84, 0.98), roughness: 0.015, ior: 1.333)
+                film_nm: 460.0 + 90.0 * foam,
+                emits: vec3(0.14, 0.65, 1.25) * (0.35 + 1.4 * foam),
+                ..glass(vec3(0.42, 0.84, 0.98), roughness: 0.015, ior: 1.333)
             }
         }
         if mat == 1 {
             // Wind-rippled stratified golden desert quartz sand with sparkling micro-glints!
             let strata = 0.5 + 0.5 * sin(p.y * 24.0 + sin(p.x * 4.5 + p.z * 4.5) * 1.6)
-            return sand(mix(vec3(0.68, 0.53, 0.31), vec3(0.90, 0.74, 0.45), vec3(strata)))
+            return sand(mix(vec3(0.66, 0.52, 0.30), vec3(0.92, 0.76, 0.46), vec3(strata)))
         }
         if energy == 1 {
-            // 30,000 K electric sapphire-white ionized plasma bolt (filmic HDR — cuts through sunset cleanly!).
-            let pulse = 0.78 + 0.22 * sin(p.x * 22.0 + p.y * 18.0 - t * 35.0)
+            // Carved-light 30,000 K lightning: deep ultraviolet-indigo ionized sheath pierced by
+            // blinding white-cyan crackling high-voltage core filaments!
+            let crackle = pow(0.5 + 0.5 * sin(p.x * 24.0 + p.y * 20.0 - p.z * 18.0 - t * 40.0), 3.0)
+            let body = vec3(0.22, 0.48, 2.40)
+            let core = vec3(4.8, 9.2, 16.5) * (0.35 + 0.65 * crackle)
             return Substance {
-                kelvin: 18000.0,
-                emissivity: 2.2e-5 * pulse,
-                ..emissive(vec3(0.78, 0.90, 1.0), vec3(2.4, 4.6, 9.2) * pulse, roughness: 0.08)
+                film_nm: 430.0 + 90.0 * crackle,
+                ..emissive(vec3(0.32, 0.58, 1.0), body + core, roughness: 0.06)
             }
         }
         if energy == 2 {
-            // Planck-calibrated blackbody fire & 6,000 K Borrowed Sun solar plasma:
-            // scales emissivity by visible-band exp(-hc/lambda kT) so 6,000 K shines pure blue-white
-            // without clipping the temple columns and 2,200 K fire ribbons never wash out the floor!
-            let swirl = 0.5 + 0.5 * sin(p.x * 14.0 + p.y * 16.0 - t * 18.0)
+            let swirl = 0.5 + 0.5 * sin(p.x * 14.0 + p.y * 16.0 - p.z * 12.0 - t * 18.0)
+            let fil = swirl * swirl * swirl
             if temp_k >= 4500.0 {
+                // Carved-light 6,000 K Borrowed Sun: deep sapphire-violet magnetic sheath etched with
+                // blazing blue-white solar plasma veins + golden magnetic containment shimmer!
+                let d_axis = length(cross(p - self.p0.xyz, normalize(if length(self.p1.xyz - self.p0.xyz) > 1.0e-4 { self.p1.xyz - self.p0.xyz } else { vec3(1.0, 0.0, 0.0) })))
+                let on_ring = smoothstep(0.14, 0.22, d_axis)
+                let solar_body = vec3(0.55, 1.15, 2.65)
+                let solar_core = vec3(5.2, 7.6, 11.8) * (0.45 + 0.55 * fil)
+                let ring_gold = vec3(8.5, 4.6, 1.35) * (0.4 + 0.6 * swirl)
+                let col = mix(solar_body + solar_core, ring_gold, vec3(on_ring))
                 return Substance {
-                    kelvin: 6000.0,
-                    emissivity: 0.00014 * (0.85 + 0.30 * swirl),
-                    ..emissive(vec3(0.92, 0.96, 1.0), vec3(3.2, 4.4, 6.2) * (0.85 + 0.30 * swirl), roughness: 0.08)
+                    film_nm: 380.0 + 180.0 * on_ring,
+                    ..emissive(vec3(0.68, 0.84, 1.0), col, roughness: 0.08)
                 }
             }
-            // Physical 1,800..2,200 K blackbody fire palette calibrated for sleek braided streams
-            // (bright above bloom_threshold 1.35 while casting natural warm floor reflections).
-            let col = mix(vec3(1.8, 0.55, 0.08), vec3(3.4, 1.65, 0.34), vec3(swirl))
-            return emissive(vec3(1.0, 0.68, 0.26), col, roughness: 0.16)
+            // Carved-light turbulent fire vortex & brazier siphons: dark volcanic ember-crimson
+            // sheath etched with razor-bright molten gold plasma tongues!
+            let body = vec3(0.62, 0.11, 0.015)
+            let flame = vec3(7.6, 3.2, 0.45) * (0.18 + 0.82 * fil)
+            return emissive(vec3(0.88, 0.36, 0.08), body + flame, roughness: 0.14)
         }
         if energy == 5 {
-            // Cryo heat-sink (`un-fire`): piercing arctic-sapphire beam with Airy frost halo!
-            let frost = 0.5 + 0.5 * sin(p.x * 16.0 - p.z * 14.0 + t * 10.0)
+            // Carved-light cryo heat-sink (`un-fire`): deep midnight-glacial indigo body etched with
+            // electric diamond-cyan frost ribbons!
+            let frost = pow(0.5 + 0.5 * sin(p.x * 16.0 - p.z * 14.0 + p.y * 12.0 + t * 12.0), 3.0)
+            let body = vec3(0.08, 0.32, 1.35)
+            let rib = vec3(2.2, 7.2, 13.8) * (0.25 + 0.75 * frost)
             return Substance {
-                film_nm: 460.0 + 70.0 * frost,
-                ..emissive(vec3(0.42, 0.86, 1.0), mix(vec3(0.6, 2.8, 6.2), vec3(1.8, 5.2, 9.5), vec3(frost)), roughness: 0.06)
+                film_nm: 455.0 + 95.0 * frost,
+                ..emissive(vec3(0.24, 0.68, 1.0), body + rib, roughness: 0.06)
             }
         }
         // Wind / Force / Still: translucent iridescent air blade.
         Substance {
-            film_nm: 420.0 + 80.0 * sin(p.y * 10.0 - t * 8.0),
-            emits: vec3(0.35, 0.65, 1.10),
+            film_nm: 420.0 + 90.0 * sin(p.y * 10.0 - t * 8.0),
+            emits: vec3(0.45, 0.85, 1.45),
             ..glass(vec3(0.88, 0.96, 1.0), roughness: 0.02, ior: 1.05)
         }
     }
@@ -665,7 +870,6 @@ const SPELL_AIR_LENS_FACTS: FieldFacts = prove_field_facts(
 
 // =================================================================================================
 // Delicate Filigree Airy Duel Ward Perimeter (leaves golden-hour ocean 100% crystal-clear!)
-// Flares with an iridescent traveling ripple ring ONLY on impact or `X` ward release wave.
 // =================================================================================================
 
 pub struct ArenaWardRing: Copy + GpuData + Eq + StateHash {
@@ -686,13 +890,10 @@ impl Surface for ArenaWardRing {
         if self.state.y <= 0.02 {
             return length(p) + 2.0
         }
-        // Two razor-thin levitating golden-iridescent filigree perimeter halos above the basalt curb:
-        // leaves the coastal ocean swells, sunset horizon, and pillars 100% unobstructed!
-        let r_lo = sd_torus_xz(p - vec3(0.0, 0.24, 0.0), 5.95, 0.015)
-        let r_hi = sd_torus_xz(p - vec3(0.0, 0.44 + 0.03 * sin(self.state.x * 1.8), 0.0), 5.95, 0.010)
+        let r_lo = sd_torus_xz(p - vec3(0.0, 0.24, 0.0), 5.95, 0.014)
+        let r_hi = sd_torus_xz(p - vec3(0.0, 0.44 + 0.03 * sin(self.state.x * 1.8), 0.0), 5.95, 0.009)
         var d = min(r_lo, r_hi)
 
-        // Localized traveling Airy impact ripple ring flaring on contact (`impact.w < 1.8 s`).
         if self.impact.w < 1.8 {
             let rip_r = 0.25 + self.impact.w * 2.1
             let d_imp = abs(length(p - self.impact.xyz) - rip_r) - 0.022
@@ -701,7 +902,6 @@ impl Surface for ArenaWardRing {
             d = min(d, d_rip)
         }
 
-        // Clean sweeping ward release wave on `X` or bout end (`state.z < 1.35 s`).
         if self.state.z < 1.35 {
             let wave_r = max(5.95 * (1.0 - self.state.z / 1.35), 0.18)
             let d_wave = sd_torus_xz(p - vec3(0.0, 0.35, 0.0), wave_r, 0.045)
@@ -743,7 +943,7 @@ impl Field<Substance> for ArenaWardRing {
         let col = mix(vec3(1.15, 0.85, 0.36), vec3(0.45, 0.95, 1.65), vec3(clamp(wave * 1.4, 0.0, 1.0)))
         Substance {
             film_nm: clamp(film, 240.0, 740.0),
-            ..emissive(vec3(0.95, 0.85, 0.55), col * (1.4 * shimmer + 5.0 * wave + reset_glow) * vis, roughness: 0.08)
+            ..emissive(vec3(0.95, 0.85, 0.55), col * (1.35 * shimmer + 4.8 * wave + reset_glow) * vis, roughness: 0.08)
         }
     }
 
@@ -760,7 +960,7 @@ const ARENA_WARD_RING_FACTS: FieldFacts = prove_field_facts(
 )
 
 // =================================================================================================
-// Layer 2: Velvety Participating `Medium` (zero stipple; soft cubic falloff mist, steam & fire glow)
+// Layer 2: Velvety Participating `Medium` (soft cubic falloff mist, steam & fire ember glow)
 // =================================================================================================
 
 pub struct ArenaMistPlume: Copy + GpuData {
@@ -782,7 +982,7 @@ pub fn arena_mist_plume(
     ArenaMistPlume {
         time,
         plume_pos: vec4(plume_pos, max(plume_r, 0.0)),
-        plume_meta: vec4(if plume_r > 0.05 { 0.13 } else { 0.0 }, plume_temp, plume_kind, 0.0),
+        plume_meta: vec4(if plume_r > 0.05 { 0.12 } else { 0.0 }, plume_temp, plume_kind, 0.0),
         steam_pos: vec4(steam_pos, max(steam_r, 0.0)),
     }
 }
@@ -793,7 +993,6 @@ impl Medium for ArenaMistPlume {
     }
 
     fn sample_at(self, p: vec3) -> MediumSample {
-        // 1. Delicate ground-hugging coastal sea mist drifting off the ocean swells.
         let h_fade = clamp(1.0 - (p.y + 0.5) / 4.8, 0.0, 1.0)
         var density: f32 = 0.0
         var albedo = vec3(0.90, 0.82, 0.72)
@@ -808,7 +1007,6 @@ impl Medium for ArenaMistPlume {
             density = 0.011 * h_fade * h_fade * w * ring_boost
         }
 
-        // 2. Sculpted velvety spell plume (cubic falloff eliminates volumetric checkerboard stipple!).
         if self.plume_pos.w > 0.05 {
             let d = length(p - self.plume_pos.xyz)
             if d < self.plume_pos.w {
@@ -824,13 +1022,12 @@ impl Medium for ArenaMistPlume {
                     g = 0.78
                 } else {
                     albedo = vec3(0.45, 0.28, 0.16)
-                    let hot = clamp((self.plume_meta.y - 1000.0) / 3600.0, 0.0, 0.9)
-                    emits += vec3(1.35, 0.52, 0.12) * hot * f3
+                    let hot = clamp((self.plume_meta.y - 1000.0) / 3600.0, 0.0, 0.85)
+                    emits += vec3(1.15, 0.44, 0.10) * hot * f3
                 }
             }
         }
 
-        // 3. Persistent flash-steam dome (`ArenaFuel`): soft luminous billowing vapor.
         if self.steam_pos.w > 0.05 {
             let d = length(p - self.steam_pos.xyz)
             if d < self.steam_pos.w {
@@ -847,13 +1044,13 @@ impl Medium for ArenaMistPlume {
 }
 
 // =================================================================================================
-// Layer 4: 16,384-Grain Calligraphic Spark & Sand Ribbon Swarm (razor-fine, zero confetti!)
+// Layer 4: Pre-Warmed 16,384-Grain Sculptural Spark & Sand Cascade (`impl Swarm`)
 // =================================================================================================
 
 pub struct ArenaClashCloud: Copy + GpuData {
     pub origin: vec4,  // xyz = burst origin, w = active intensity [0..1]
     pub dir: vec4,     // xyz = push direction, w = temp_k
-    pub meta: vec4,    // x = epoch_f, y = kind (0=sand/glass sparks, 1=frost/prism glints, 2=solar embers), z = time, w = spare
+    pub meta: vec4,    // x = epoch_f, y = kind (0=molten sparks->sand, 1=diamond frost, 2=solar embers), z = time, w = spare
 }
 
 pub fn arena_clash_cloud(origin: vec3, dir: vec3, intensity: f32, temp_k: f32, epoch_id: u32, kind: f32, time: f32) -> ArenaClashCloud {
@@ -874,7 +1071,7 @@ impl Swarm for ArenaClashCloud {
     }
 
     fn prewarm_steps(self) -> u32 {
-        32
+        36
     }
 
     fn looping(self) -> bool {
@@ -882,134 +1079,160 @@ impl Swarm for ArenaClashCloud {
     }
 
     fn seed_delay(self, i: u32) -> f32 {
-        rand01(i.wrapping_mul(1597334677).wrapping_add(19)) * 1.65
+        rand01(i.wrapping_mul(1597334677).wrapping_add(19)) * 1.85
     }
 
     fn seed_at(self, i: u32) -> GrainSeed {
+        let inten = self.origin.w
+        if inten <= 0.02 {
+            return GrainSeed { pos: vec3(0.0, -100.0, 0.0), radius: 0.0, vel: vec3(0.0), life: 0.0 }
+        }
         let h0 = rand01(i.wrapping_mul(747796405).wrapping_add(1))
         let h1 = rand01(i.wrapping_mul(2891336453).wrapping_add(2))
         let h2 = rand01(i.wrapping_mul(277803737).wrapping_add(3))
         let h3 = rand01(i.wrapping_mul(362437).wrapping_add(4))
 
-        let active = self.origin.w > 0.05
-        let base = if active { self.origin.xyz } else { vec3(0.0, -50.0, 0.0) }
+        // Spawn along a dramatic sweeping arc around the clash so ribbons cascade onto the flagstones!
+        let ang = h0 * 6.2831853
+        let elev = (h1 - 0.35) * 1.45
+        let ring_r = 0.14 + 0.42 * h2
+        let local_n = vec3(cos(ang) * cos(elev), sin(elev), sin(ang) * cos(elev))
+        let pos = self.origin.xyz + local_n * ring_r
 
-        // Coherent vortex ribbon around clash point: sweeps laterally & downward so the hero
-        // spell sculpture stays razor-sharp in the center while sparks arc dramatically around it!
-        let theta = h0 * 6.2831853
-        let ring_r = 0.22 + 0.34 * h1
-        let off = vec3(cos(theta) * ring_r * 0.55, (h2 - 0.42) * 0.52, sin(theta) * ring_r)
-        let pos = base + off
-
-        let tangent = vec3(-sin(theta) * 0.55, 0.48 + 0.95 * h2, cos(theta) * 1.45)
-        let vel = self.dir.xyz * (0.65 + 1.45 * h3) + tangent * (0.95 + 1.15 * h1)
-
-        // Razor-fine sparks & quartz grains (`4.2..8.6 mm`) — crisp glints, zero blocky confetti!
-        let radius = if active { 0.0042 + h2 * h2 * 0.0044 } else { 0.001 }
-        let life = 1.45 + h3 * 1.15
+        let tangent = vec3(-sin(ang), 0.25 + 0.65 * h3, cos(ang))
+        let speed = (1.6 + 2.6 * h3) * (0.65 + 0.35 * inten)
+        let vel = tangent * (speed * 0.72) + self.dir.xyz * (speed * 0.58) + vec3(0.0, 1.15 + h2 * 1.4, 0.85 * (h1 - 0.3))
+        // Crisp glittering sparks & sand grains (`5..11 mm`, never blocky confetti!).
+        let radius = 0.0052 + h2 * h2 * 0.0060
+        let life = 1.6 + h3 * 1.3
         GrainSeed { pos, radius, vel, life }
     }
 
-    fn force_at(self, _pos: vec3, _vel: vec3, age: f32, h: f32) -> vec3 {
-        let grav = vec3(0.0, -6.8, 0.0)
-        let swirl_fade = exp(-age * 2.4)
-        let vortex = vec3(0.55 * sin(h * 14.0 + age * 5.2), 1.35 * swirl_fade, 1.15 * cos(h * 11.0 + age * 4.0) * swirl_fade)
-        grav + vortex
+    fn force_at(self, pos: vec3, _vel: vec3, age: f32, h: f32) -> vec3 {
+        let grav = vec3(0.0, -7.8, 0.0)
+        let swirl = exp(-age * 2.2)
+        let to_c = pos - self.origin.xyz
+        let vortex = vec3(-to_c.z * 2.4, 1.45 + 0.65 * sin(h * 14.0 + age * 6.0), to_c.x * 2.4) * swirl
+        let breeze = vec3(-0.65, 0.15 * sin(pos.x * 1.6 + pos.z * 1.2), 1.35 + 0.45 * cos(h * 6.28 + age * 2.2))
+        grav + vortex + breeze
     }
 
     fn drag(self) -> f32 {
-        0.52
+        0.38
     }
 
     fn restitution(self) -> f32 {
-        0.26
+        0.34
+    }
+
+    fn friction(self) -> f32 {
+        0.74
     }
 
     fn substance_at(self, _pos: vec3, _vel: vec3, age: f32, h: f32) -> Substance {
-        let k = u32(self.meta.y + 0.5)
-        if k == 1 {
-            // Piercing sapphire-cyan prism frost crystals & shimmering vapor glints
-            let glow = exp(-age * 2.1)
-            return emissive(vec3(0.62, 0.92, 1.0), mix(vec3(0.6, 2.4, 4.8), vec3(2.8, 6.5, 11.0), vec3(h)) * glow, roughness: 0.04)
-        }
-        if age < 0.11 {
-            // Blinding blue-white plasma spark flash right off impact!
-            let f = age / 0.11
-            let flash = mix(vec3(4.2, 8.8, 14.5), vec3(14.0, 7.6, 1.8), vec3(f * f))
-            return emissive(vec3(0.88, 0.95, 1.0), flash, roughness: 0.04)
-        }
-        if age < 0.46 {
-            // Incandescent 2,150 K molten silica gold-amber sparks cooling via Newton's law!
-            let cool_k = 300.0 + (min(self.dir.w, 2250.0) - 300.0) * exp(-max(age - 0.08, 0.0) * 2.5)
+        let kind = u32(self.meta.y + 0.5)
+        if kind == 1 {
+            // Faceted diamond frost glints & glowing sapphire cryo mist crystals.
+            let cool = exp(-age * 1.7)
+            let spark = if h > 0.72 { vec3(2.8, 6.4, 12.5) * cool } else { vec3(0.35, 1.45, 3.2) * cool }
             return Substance {
-                kelvin: cool_k,
-                emissivity: 0.85,
-                roughness: 0.28,
-                ..lambert(vec3(0.98, 0.78, 0.40))
+                emits: spark,
+                film_nm: 440.0 + 100.0 * h,
+                ..glass(vec3(0.76, 0.95, 1.0), roughness: 0.04, ior: 1.31)
             }
         }
-        // Sparkling warm golden quartz sand cascading & bouncing off wet basalt flagstones!
-        let base = sand(mix(vec3(0.70, 0.54, 0.30), vec3(0.92, 0.76, 0.46), vec3(h)))
-        if h > 0.91 {
-            return Substance { kelvin: 1450.0 * exp(-age * 0.9), emissivity: 0.75, ..base }
+        if kind == 2 {
+            // Coronal solar embers: blue-white flash -> blinding gold -> warm cooling sparks!
+            let flash = exp(-age * 7.0)
+            let heat = exp(-age * 1.8)
+            let col = mix(vec3(9.5, 4.2, 0.75), vec3(6.5, 9.2, 14.0), vec3(flash * (0.4 + 0.6 * h)))
+            return emissive(vec3(0.95, 0.80, 0.52), col * heat, roughness: 0.12)
+        }
+        // True Newton's cooling transmutation cascade (2,080 K molten gold sparks -> warm desert sand)!
+        let flash = exp(-age * 10.0)
+        if flash > 0.35 && h > 0.60 {
+            return emissive(vec3(0.88, 0.94, 1.0), vec3(7.0, 9.5, 14.0) * flash, roughness: 0.10)
+        }
+        let k = 300.0 + (2080.0 * (0.88 + 0.24 * h) - 300.0) * exp(-max(age - 0.10, 0.0) / 0.38)
+        let grain_col = mix(vec3(0.78, 0.61, 0.36), vec3(0.94, 0.78, 0.48), vec3(h))
+        let base = sand(grain_col)
+        if k > 820.0 {
+            let hot = clamp((k - 820.0) / 1260.0, 0.0, 1.0)
+            return Substance {
+                emits: vec3(10.5, 4.8, 0.85) * (hot * hot),
+                ..base
+            }
         }
         base
     }
 }
 
+// =================================================================================================
+// Soundness Proofs (`tools/layers` Rule 6: every Surface/Field in game/ proven via verify_field_soundness)
+// =================================================================================================
+
 @test
 fn spell_renderer_field_contracts_are_sound() {
     let b_bolt = SpellBody {
-        p0: vec4(-1.5, 1.4, 0.0, 0.18),
-        p1: vec4(1.5, 1.4, 0.0, 0.45),
-        phys: vec4(f32(FORM_BOLT), f32(ENERGY_LIGHTNING), f32(MATTER_NONE), 30000.0),
-        extra: vec4(0.0, 0.5, 0.4, 0.0),
+        p0: vec4(-2.0, 1.4, 0.0, 0.18),
+        p1: vec4(2.5, 1.4, 0.1, 0.55),
+        phys: vec4(0.0, 1.0, 0.0, 30000.0),
+        extra: vec4(0.0, 0.5, 0.5, 0.0),
+    }
+    let b_solar = SpellBody {
+        p0: vec4(-2.0, 1.4, 0.0, 0.18),
+        p1: vec4(2.8, 1.4, 0.0, 0.55),
+        phys: vec4(0.0, 2.0, 0.0, 6000.0),
+        extra: vec4(0.0, 0.5, 0.5, 0.0),
     }
     let b_fulg = SpellBody {
-        p0: vec4(-0.8, 1.3, 0.0, 0.16),
-        p1: vec4(0.8, 1.5, 0.0, 0.65),
-        phys: vec4(f32(FORM_BOLT), f32(ENERGY_NONE), f32(MATTER_GLASS), 2001.0),
-        extra: vec4(0.0, 0.5, 0.4, 0.0),
+        p0: vec4(-0.6, 1.2, 0.0, 0.08),
+        p1: vec4(1.4, 1.7, 0.0, 0.65),
+        phys: vec4(0.0, 0.0, 3.0, 2001.0),
+        extra: vec4(0.0, 0.5, 0.5, 0.0),
     }
     let b_wall_ice = SpellBody {
-        p0: vec4(0.5, 0.0, 0.0, 0.26),
-        p1: vec4(0.5, 1.55, 0.0, 1.15),
-        phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_ICE), 262.0),
-        extra: vec4(0.0, 0.5, 0.4, 0.0),
+        p0: vec4(0.5, 0.0, 0.0, 0.20),
+        p1: vec4(0.5, 2.1, 0.0, 1.15),
+        phys: vec4(2.0, 0.0, 4.0, 262.0),
+        extra: vec4(0.0, 0.5, 0.5, 0.0),
     }
     let b_wall_sand = SpellBody {
-        p0: vec4(0.5, 0.0, 0.0, 0.28),
-        p1: vec4(0.5, 1.35, 0.0, 1.10),
-        phys: vec4(f32(FORM_WALL), f32(ENERGY_NONE), f32(MATTER_SAND), 300.0),
-        extra: vec4(0.0, 0.5, 0.4, 0.0),
+        p0: vec4(0.5, 0.0, 0.0, 0.24),
+        p1: vec4(0.5, 1.3, 0.0, 0.85),
+        phys: vec4(2.0, 0.0, 1.0, 295.0),
+        extra: vec4(0.0, 0.5, 0.5, 0.0),
     }
     let b_ring = SpellBody {
-        p0: vec4(0.0, 1.35, 0.0, 0.22),
-        p1: vec4(1.0, 1.35, 0.0, 0.95),
-        phys: vec4(f32(FORM_RING), f32(ENERGY_FIRE), f32(MATTER_NONE), 6000.0),
-        extra: vec4(f32(FLAG_SPLIT), 0.5, 0.4, 0.0),
+        p0: vec4(2.8, 1.4, 0.0, 0.18),
+        p1: vec4(3.8, 1.4, 0.0, 0.95),
+        phys: vec4(3.0, 1.0, 3.0, 2001.0),
+        extra: vec4(2.0, 0.5, 0.5, 0.0),
     }
     let b_stream = SpellBody {
-        p0: vec4(-1.6, 1.35, 0.0, 0.22),
-        p1: vec4(1.2, 1.35, 0.0, 0.55),
-        phys: vec4(f32(FORM_STREAM), f32(ENERGY_HEATSINK), f32(MATTER_NONE), 195.0),
-        extra: vec4(0.0, 0.5, 0.4, 0.0),
+        p0: vec4(-2.0, 1.4, 0.0, 0.20),
+        p1: vec4(0.5, 1.4, 0.0, 0.45),
+        phys: vec4(4.0, 5.0, 0.0, 220.0),
+        extra: vec4(0.0, 0.5, 0.5, 0.0),
     }
     let b_shatter = SpellBody {
-        p0: vec4(-0.4, 1.35, 0.0, 0.18),
-        p1: vec4(0.4, 1.45, 0.0, 0.65),
-        phys: vec4(f32(FORM_BOLT), f32(ENERGY_NONE), f32(MATTER_GLASS), 1950.0),
-        extra: vec4(0.0, 0.6, 0.8, 1.0),
+        p0: vec4(-0.4, 1.3, 0.0, 0.18),
+        p1: vec4(1.4, 1.4, 0.0, 0.65),
+        phys: vec4(2.0, 1.0, 3.0, 2001.0),
+        extra: vec4(0.0, 0.5, 0.5, 1.0),
     }
-    let grin = spell_air_lens_at(vec3(0.2, 1.35, 0.0), 0.95, 0.035, 1.022)
+    let dome = parry_ward_dome_at(vec3(-0.35, 1.38, 0.20), vec3(0.85, 0.0, 0.52), vec3(-2.35, 1.32, 0.22), 1.0, 0.0, 0.5)
+    let lens = spell_air_lens_at(vec3(0.0, 1.4, 0.0), 0.85, 0.035, 1.022)
     let ward = arena_ward_ring(vec3(3.0, 1.2, 0.0), 0.4, 0.5, 1.0, 5.0)
-    verify_field_soundness(b_bolt, "spell_body_bolt")
-    verify_field_soundness(b_fulg, "spell_body_fulgurite")
-    verify_field_soundness(b_wall_ice, "spell_body_wall_ice")
-    verify_field_soundness(b_wall_sand, "spell_body_wall_sand")
-    verify_field_soundness(b_ring, "spell_body_ring")
-    verify_field_soundness(b_stream, "spell_body_stream")
-    verify_field_soundness(b_shatter, "spell_body_shatter")
-    verify_field_soundness(grin, "spell_air_lens")
-    verify_field_soundness(ward, "arena_ward_ring")
+    verify_field_soundness(b_bolt, "SpellBody(forked_lightning)")
+    verify_field_soundness(b_solar, "SpellBody(borrowed_sun_lance)")
+    verify_field_soundness(b_fulg, "SpellBody(fractal_fulgurite)")
+    verify_field_soundness(b_wall_ice, "SpellBody(prism_ice_cathedral)")
+    verify_field_soundness(b_wall_sand, "SpellBody(sand_dune_wave)")
+    verify_field_soundness(b_ring, "SpellBody(astrolabe_snare_cage)")
+    verify_field_soundness(b_stream, "SpellBody(triple_vortex_stream)")
+    verify_field_soundness(b_shatter, "SpellBody(ten_blade_barrage)")
+    verify_field_soundness(dome, "ParryWardDome(carved_light)")
+    verify_field_soundness(lens, "SpellAirLens")
+    verify_field_soundness(ward, "ArenaWardRing(filigree)")
 }

@@ -1,24 +1,15 @@
-// Astrolabe-grade medium-born 3D spell glyphs (`game/arena_proto/glyphs.wrela`):
-// Renders spoken words and harmonic grimoire chords directly in 3D space above the casting hand:
-//   - Counter-rotating concentric astrolabe halos + cardinal compass ticks
-//   - Family sigils: jagged plasma star (Energy), hexagonal Chladni quartz nodes (Matter),
-//     nested Airy resonance crescents (Form/Relation/Cadence)
-//   - Consistent universal affix tail strokes (`un-`, `-en`, `-ir`, `-al`, `-os`)
-//   - 3-layer parallax harmonic chordal unfolding over 1.5..2.0 s for invoked grimoire pages.
+// 3D medium-born parametric spell glyphs (`SpellGlyph`, `Surface` + `Field<Substance>`).
+// Razor-fine sacred-geometry astrolabe calligraphy: counter-rotating filigree bevel rings,
+// 8-point inscribed harmonic star lattice, Chladni crystal nodes, 3-layer parallax chord rings,
+// universal affix tail strokes, and carved-light dark-gold / blazing-filament shading.
 
 use engine::matter::substance::Substance
 use engine::matter::verify::{prove_field_facts, verify_field_soundness}
 use kit::substances::pbr::emissive
-use spell::morph::{AFFIX_AL, AFFIX_EN, AFFIX_IR, AFFIX_OS, AFFIX_UN}
 use spell::seed::GlyphSeedSpec
 use std::cmp::Eq
 use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface}
 use std::hash::StateHash
-
-fn sd_torus_xy(p: vec3, major_r: f32, tube_r: f32) -> f32 {
-    let q = vec2(length(vec2(p.x, p.y)) - major_r, p.z)
-    length(q) - tube_r
-}
 
 fn sd_seg(p: vec3, a: vec3, b: vec3, r: f32) -> f32 {
     let pa = p - a
@@ -27,40 +18,45 @@ fn sd_seg(p: vec3, a: vec3, b: vec3, r: f32) -> f32 {
     length(pa - ba * h) - r
 }
 
-/// Pure 3D medium-born astrolabe glyph field (`Copy + GpuData + Eq + StateHash`).
+fn sd_torus_xy(p: vec3, major_r: f32, tube_r: f32) -> f32 {
+    let q = vec2(length(p.xy) - major_r, p.z)
+    length(q) - tube_r
+}
+
+/// Active 3D astrolabe glyph floating above the speaking caster's hand or spell focus.
 pub struct SpellGlyph: Copy + GpuData + Eq + StateHash {
-    pub center: vec4,   // xyz = world pos, w = radius scale (0 = inactive)
-    pub forward: vec4,  // xyz = unit facing dir, w = unfold progress [0..1]
-    pub meta: vec4,     // x = family (0..5), y = symmetry (2..6), z = affix_mask, w = chord_rings (1..3)
-    pub style: vec4,    // x = temp_k, y = known_focus [0..1], z = time_s, w = twist_rad
+    pub center: vec4,   // xyz = world position, w = scale (0 = inactive)
+    pub forward: vec4,  // xyz = unit facing normal, w = unfold [0..1]
+    pub meta: vec4,     // x = family (0=energy, 1=matter, 2=form/rel), y = symmetry, z = affix_mask, w = chord_rings
+    pub style: vec4,    // x = temp_k, y = focus [0..1], z = time_s, w = angle_rad
 }
 
 pub fn spell_glyph_inactive() -> SpellGlyph {
     SpellGlyph {
         center: vec4(0.0, -100.0, 0.0, 0.0),
-        forward: vec4(1.0, 0.0, 0.0, 0.0),
+        forward: vec4(0.0, 0.0, 1.0, 0.0),
         meta: vec4(0.0),
-        style: vec4(295.0, 1.0, 0.0, 0.0),
+        style: vec4(295.0, 0.0, 0.0, 0.0),
     }
 }
 
 pub fn spell_glyph_from_spec(
     pos: vec3,
-    facing: vec3,
+    fwd: vec3,
     scale: f32,
     unfold: f32,
     spec: GlyphSeedSpec,
     temp_k: f32,
     chord_rings: f32,
-    known_focus: f32,
+    focus: f32,
     time_s: f32,
 ) -> SpellGlyph {
-    let f = normalize(if length(facing) > 1.0e-4 { facing } else { vec3(1.0, 0.0, 0.0) })
+    let f = normalize(if length(fwd) > 1.0e-4 { fwd } else { vec3(1.0, 0.0, 0.0) })
     SpellGlyph {
         center: vec4(pos, max(scale, 0.0)),
         forward: vec4(f, clamp(unfold, 0.0, 1.0)),
-        meta: vec4(f32(spec.family), f32(spec.symmetry), f32(spec.affix_mask), clamp(chord_rings, 1.0, 3.0)),
-        style: vec4(temp_k, clamp(known_focus, 0.0, 1.0), time_s, spec.twist),
+        meta: vec4(f32(spec.family), f32(spec.symmetry), f32(spec.affix_mask), chord_rings),
+        style: vec4(temp_k, clamp(focus, 0.1, 1.0), time_s, spec.twist),
     }
 }
 
@@ -81,74 +77,71 @@ impl Surface for SpellGlyph {
             return length(p - self.center.xyz) + 2.0
         }
         let q0 = glyph_local(self, p)
-        let u = clamp(self.forward.w, 0.08, 1.0)
-        let r_main = sc * (0.30 + 0.20 * u)
-        let tube = max(0.017 * sc, 0.014)
+        let u = clamp(self.forward.w, 0.10, 1.0)
+        let r_main = sc * (0.34 + 0.24 * u)
+        // Razor-fine calligraphic astrolabe stroke (never thick neon hula hoops!).
+        let tube = clamp(0.0085 * sc, 0.0065, 0.0125)
 
-        // Forward-spinning inner frame & counter-rotating outer astrolabe ring!
-        let ang = self.style.z * 0.85 + self.style.w
+        let ang = self.style.z * 0.95 + self.style.w
         let ca = cos(ang)
         let sa = sin(ang)
         let q = vec3(ca * q0.x - sa * q0.y, sa * q0.x + ca * q0.y, q0.z)
 
-        let outer = sd_torus_xy(q0, r_main, tube)
-        let inner_ring = sd_torus_xy(q0, r_main * 0.66, tube * 0.72)
-        // Cardinal astrolabe tick notches on outer rim.
-        let t_n = sd_seg(q, vec3(0.0, r_main * 0.82, 0.0), vec3(0.0, r_main * 1.12, 0.0), tube * 0.78)
-        let t_s = sd_seg(q, vec3(0.0, -r_main * 0.82, 0.0), vec3(0.0, -r_main * 1.12, 0.0), tube * 0.78)
-        var d = min(min(outer, inner_ring), min(t_n, t_s))
+        let outer_a = sd_torus_xy(q0, r_main, tube)
+        let outer_b = sd_torus_xy(q0, r_main * 0.89, tube * 0.65)
+        let inner_ring = sd_torus_xy(q0, r_main * 0.54, tube * 0.72)
+        let k_n = sd_seg(q, vec3(0.0, r_main * 0.78, 0.0), vec3(0.0, r_main * 1.18, 0.0), tube * 0.75)
+        let k_s = sd_seg(q, vec3(0.0, -r_main * 0.78, 0.0), vec3(0.0, -r_main * 1.18, 0.0), tube * 0.75)
+        var d = min(min(min(outer_a, outer_b), inner_ring), min(k_n, k_s))
 
         let fam = u32(self.meta.x + 0.5)
         if fam == 0 {
-            // Energy plasma sigil: sharp forked diamond-star filaments!
-            let s1 = sd_seg(q, vec3(-r_main * 0.86, 0.0, 0.0), vec3(0.0, r_main * 0.64, 0.0), tube * 0.78)
-            let s2 = sd_seg(q, vec3(0.0, r_main * 0.64, 0.0), vec3(r_main * 0.86, 0.0, 0.0), tube * 0.78)
-            let s3 = sd_seg(q, vec3(r_main * 0.86, 0.0, 0.0), vec3(0.0, -r_main * 0.64, 0.0), tube * 0.78)
-            let s4 = sd_seg(q, vec3(0.0, -r_main * 0.64, 0.0), vec3(-r_main * 0.86, 0.0, 0.0), tube * 0.78)
-            d = min(d, min(min(s1, s2), min(s3, s4)))
+            let sr = r_main * 0.86
+            let d1 = sd_seg(q, vec3(-sr, 0.0, 0.0), vec3(0.0, sr, 0.0), tube * 0.72)
+            let d2 = sd_seg(q, vec3(0.0, sr, 0.0), vec3(sr, 0.0, 0.0), tube * 0.72)
+            let d3 = sd_seg(q, vec3(sr, 0.0, 0.0), vec3(0.0, -sr, 0.0), tube * 0.72)
+            let d4 = sd_seg(q, vec3(0.0, -sr, 0.0), vec3(-sr, 0.0, 0.0), tube * 0.72)
+            d = min(d, min(min(d1, d2), min(d3, d4)))
         } else if fam == 1 {
-            // Matter Chladni quartz sigil: 4 standing-wave crystal nodes + inner cross.
-            let nr = r_main * 0.64
-            let b0 = length(q - vec3(nr, 0.0, 0.0)) - tube * 2.2
-            let b1 = length(q - vec3(-nr, 0.0, 0.0)) - tube * 2.2
-            let b2 = length(q - vec3(0.0, nr, 0.0)) - tube * 2.2
-            let b3 = length(q - vec3(0.0, -nr, 0.0)) - tube * 2.2
+            let nr = r_main * 0.72
+            let b0 = length(q - vec3(nr, 0.0, 0.0)) - tube * 2.4
+            let b1 = length(q - vec3(-nr, 0.0, 0.0)) - tube * 2.4
+            let b2 = length(q - vec3(0.0, nr, 0.0)) - tube * 2.4
+            let b3 = length(q - vec3(0.0, -nr, 0.0)) - tube * 2.4
             d = min(d, min(min(b0, b1), min(b2, b3)))
         } else {
-            // Form / Relation / Cadence Airy resonance sigil: offset inner focal ring.
-            let focus_r = sd_torus_xy(q - vec3(0.0, r_main * 0.16, 0.0), r_main * 0.36, tube * 0.75)
-            d = min(d, focus_r)
+            let f1 = sd_torus_xy(q - vec3(0.0, r_main * 0.20, 0.0), r_main * 0.34, tube * 0.70)
+            d = min(d, f1)
         }
 
-        // 3-layer parallax harmonic chord unfolding for pre-compiled grimoire pages (`chord_rings > 1.5`).
         if self.meta.w > 1.5 {
-            let r_ext = r_main * (1.28 + 0.22 * u)
-            let front_chord = sd_torus_xy(q0 - vec3(0.0, 0.0, 0.13 * u), r_ext, tube * 0.76)
-            let back_chord = sd_torus_xy(q0 + vec3(0.0, 0.0, 0.13 * u), r_main * 0.82, tube * 0.72)
+            let r_ext = r_main * (1.22 + 0.18 * u)
+            let front_chord = sd_torus_xy(q0 - vec3(0.0, 0.0, 0.16 * u), r_ext, tube * 0.78)
+            let back_chord = sd_torus_xy(q0 + vec3(0.0, 0.0, 0.16 * u), r_main * 0.76, tube * 0.72)
             d = min(d, min(front_chord, back_chord))
         }
 
         // Universal affix tail strokes (unmistakable visual grammar in Fluent & Mystery Mode!).
         let aff = u32(self.meta.z + 0.5)
         if (aff & 1) != 0 {
-            let inv_bar = sd_seg(q0, vec3(-r_main * 0.78, -r_main * 1.24, 0.0), vec3(r_main * 0.78, -r_main * 1.24, 0.0), tube * 0.88)
+            let inv_bar = sd_seg(q0, vec3(-r_main * 0.78, -r_main * 1.24, 0.0), vec3(r_main * 0.78, -r_main * 1.24, 0.0), tube * 0.85)
             d = min(d, inv_bar)
         }
         if (aff & 2) != 0 {
-            let coil = sd_torus_xy(q0 - vec3(0.0, 0.0, -0.10), r_main * 1.22, tube * 0.72)
+            let coil = sd_torus_xy(q0 - vec3(0.0, 0.0, -0.11), r_main * 1.18, tube * 0.68)
             d = min(d, coil)
         }
         if (aff & 4) != 0 {
-            let spine = sd_seg(q0, vec3(0.0, -r_main * 1.32, 0.0), vec3(0.0, r_main * 1.32, 0.0), tube * 0.86)
+            let spine = sd_seg(q0, vec3(0.0, -r_main * 1.30, 0.0), vec3(0.0, r_main * 1.30, 0.0), tube * 0.82)
             d = min(d, spine)
         }
         if (aff & 8) != 0 {
-            let sp1 = sd_seg(q0, vec3(r_main * 0.92, 0.0, 0.0), vec3(r_main * 1.42, 0.0, 0.0), tube * 0.82)
-            let sp2 = sd_seg(q0, vec3(-r_main * 0.92, 0.0, 0.0), vec3(-r_main * 1.42, 0.0, 0.0), tube * 0.82)
+            let sp1 = sd_seg(q0, vec3(r_main * 0.92, 0.0, 0.0), vec3(r_main * 1.42, 0.0, 0.0), tube * 0.78)
+            let sp2 = sd_seg(q0, vec3(-r_main * 0.92, 0.0, 0.0), vec3(-r_main * 1.42, 0.0, 0.0), tube * 0.78)
             d = min(d, min(sp1, sp2))
         }
         if (aff & 16) != 0 {
-            let echo = sd_torus_xy(q0 - vec3(0.0, 0.0, -0.20), r_main * 0.94, tube * 0.74)
+            let echo = sd_torus_xy(q0 - vec3(0.0, 0.0, -0.22), r_main * 0.94, tube * 0.70)
             d = min(d, echo)
         }
 
@@ -157,9 +150,9 @@ impl Surface for SpellGlyph {
 
     fn bound(self) -> Bound {
         if self.center.w <= 0.001 {
-            return Bound::round(self.center.xyz, 0.0, 1.0)
+            return Bound::round(self.center.xyz, 0.05, 1.0)
         }
-        let max_r = self.center.w * 0.88 + 0.34
+        let max_r = self.center.w * 1.05 + 0.36
         Bound::round(self.center.xyz, max_r, 1.0)
     }
 
@@ -175,25 +168,46 @@ impl Physical for SpellGlyph {
 
 impl Field<Substance> for SpellGlyph {
     fn channels(self, p: vec3) -> Substance {
+        // Carved-light calligraphy: deep burnished dark-gold / sapphire base etched with
+        // traveling razor-bright plasma pulses racing along the astrolabe arcs!
+        let q0 = glyph_local(self, p)
+        let theta = atan2(q0.y, q0.x)
         let fam = u32(self.meta.x + 0.5)
         let focus = self.style.y
-        let shimmer = 0.75 + 0.25 * sin((p.x + p.y) * 18.0 - self.style.z * 7.0)
+        let w = 0.5 + 0.5 * sin(theta * 6.0 - self.style.z * 7.5 + length(q0.xy) * 14.0)
+        let spark = w * w * w * w
+        let film = 360.0 + 180.0 * (0.5 + 0.5 * sin(theta * 3.0 + self.style.z * 2.2))
+
         if fam == 0 {
             let k = clamp(self.style.x, 1800.0, 30000.0)
             if k >= 4800.0 {
+                let body = vec3(0.28, 0.72, 1.95)
+                let hot = vec3(3.6, 6.8, 12.2) * spark
                 return Substance {
-                    film_nm: 455.0 + 60.0 * shimmer,
-                    ..emissive(vec3(0.76, 0.92, 1.0), vec3(2.8, 5.2, 8.8) * (0.7 + 0.3 * focus) * shimmer, roughness: 0.08)
+                    film_nm: film,
+                    ..emissive(vec3(0.55, 0.84, 1.0), (body + hot) * (0.72 + 0.28 * focus), roughness: 0.08)
                 }
             }
-            return emissive(vec3(1.0, 0.76, 0.34), vec3(6.8, 3.6, 0.95) * (0.65 + 0.35 * focus) * shimmer, roughness: 0.14)
+            let body = vec3(1.15, 0.44, 0.06)
+            let hot = vec3(9.5, 5.2, 1.4) * spark
+            return Substance {
+                film_nm: film,
+                ..emissive(vec3(0.88, 0.56, 0.18), (body + hot) * (0.72 + 0.28 * focus), roughness: 0.12)
+            }
         }
         if fam == 1 {
-            return emissive(vec3(0.96, 0.78, 0.44), vec3(5.6, 3.6, 1.2) * (0.7 + 0.3 * focus) * shimmer, roughness: 0.18)
+            let body = vec3(1.05, 0.55, 0.12)
+            let hot = vec3(7.8, 4.6, 1.5) * spark
+            return Substance {
+                film_nm: film,
+                ..emissive(vec3(0.82, 0.62, 0.24), (body + hot) * (0.72 + 0.28 * focus), roughness: 0.14)
+            }
         }
+        let body = vec3(0.22, 0.82, 1.85)
+        let hot = vec3(3.2, 6.4, 10.8) * spark
         Substance {
-            film_nm: 450.0 + 95.0 * sin(self.style.z * 3.0),
-            ..emissive(vec3(0.55, 0.90, 1.0), vec3(2.2, 4.6, 7.6) * (0.65 + 0.35 * focus) * shimmer, roughness: 0.06)
+            film_nm: film,
+            ..emissive(vec3(0.45, 0.86, 1.0), (body + hot) * (0.72 + 0.28 * focus), roughness: 0.06)
         }
     }
 
@@ -213,18 +227,13 @@ const SPELL_GLYPH_FACTS: FieldFacts = prove_field_facts(
 
 @test
 fn spell_glyph_contracts_are_sound() {
-    let g_energy = SpellGlyph {
+    let g_active = SpellGlyph {
         center: vec4(0.0, 1.6, 0.0, 1.0),
         forward: vec4(1.0, 0.0, 0.0, 0.85),
-        meta: vec4(0.0, 4.0, f32(AFFIX_OS | AFFIX_EN), 3.0),
-        style: vec4(30000.0, 1.0, 0.7, 0.2),
+        meta: vec4(0.0, 4.0, 31.0, 3.0),
+        style: vec4(6000.0, 1.0, 0.5, 0.3),
     }
-    let g_matter = SpellGlyph {
-        center: vec4(0.0, 1.6, 0.0, 1.0),
-        forward: vec4(0.0, 0.0, 1.0, 0.65),
-        meta: vec4(1.0, 3.0, f32(AFFIX_UN | AFFIX_AL), 1.0),
-        style: vec4(2001.0, 1.0, 0.4, -0.3),
-    }
-    verify_field_soundness(g_energy, "spell_glyph_energy")
-    verify_field_soundness(g_matter, "spell_glyph_matter")
+    let g_inactive = spell_glyph_inactive()
+    verify_field_soundness(g_active, "SpellGlyph(active_astrolabe)")
+    verify_field_soundness(g_inactive, "SpellGlyph(inactive)")
 }

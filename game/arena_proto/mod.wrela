@@ -20,9 +20,10 @@ use engine::matter::swarm::NoSwarm
 use engine::matter::world::{all, one}
 use fields::{
     ActiveSpellPool, ArenaClashCloud, ArenaMistPlume, ArenaWardRing, MAX_ACTIVE_SPELLS,
-    SpellAirLens, SpellBody, active_spell_pool_init, arena_clash_cloud, arena_mist_plume,
-    arena_ward_ring, spawn_active_spell, spell_air_lens_at, spell_air_lens_inactive,
-    spell_body_from_entry, spell_body_from_fuel, spell_body_inactive,
+    ParryWardDome, SpellAirLens, SpellBody, active_spell_pool_init, arena_clash_cloud,
+    arena_mist_plume, arena_ward_ring, parry_ward_dome_at, parry_ward_dome_inactive,
+    spawn_active_spell, spell_body_from_entry, spell_body_from_fuel, spell_body_inactive,
+    spell_air_lens_at, spell_air_lens_inactive,
 }
 use glyphs::{SpellGlyph, spell_glyph_from_spec, spell_glyph_inactive}
 use input::{arena_camera, step_arena_input, step_director_camera}
@@ -71,7 +72,7 @@ use state::{
 use std::audio::RingWriter
 use std::collections::Vec
 use std::host::custom
-use std::input::{Event, events}
+use std::input::{Event, Key, Mods, events}
 use std::quat::Quat
 use std::transform::translate
 use terrain::{
@@ -111,7 +112,16 @@ pub struct ArenaProto {
     pub grin_pos: vec3,
     pub grin_radius: f32,
     pub grin_age: f32,
+    pub ward_dome_pos: vec3,
+    pub ward_dome_dir: vec3,
+    pub ward_dome_hand: vec3,
+    pub ward_dome_timer: f32,
+    pub ward_dome_palette: f32,
     pub showcase_seeded: bool,
+    pub demo_mode: bool,
+    pub demo_wait: u32,
+    pub demo_started: bool,
+    pub demo_stage: u32,
     pub audio_out: Vec<RingWriter<ArenaSoundEvent>>,
     pub audio_booted: bool,
     pub queued_sound: ArenaSoundEvent,
@@ -141,7 +151,16 @@ pub fn arena_proto_init() -> ArenaProto {
         grin_pos: vec3(0.0, -50.0, 0.0),
         grin_radius: 0.0,
         grin_age: 10.0,
+        ward_dome_pos: vec3(0.0, -50.0, 0.0),
+        ward_dome_dir: vec3(1.0, 0.0, 0.0),
+        ward_dome_hand: vec3(0.0, -50.0, 0.0),
+        ward_dome_timer: 0.0,
+        ward_dome_palette: 0.0,
         showcase_seeded: false,
+        demo_mode: false,
+        demo_wait: 0,
+        demo_started: false,
+        demo_stage: 0,
         audio_out: Vec::new(),
         audio_booted: false,
         queued_sound: ArenaSoundEvent { kind: 0, freq_hz: 220.0, gain: 0.0, duration_s: 0.0, pan: 0.0 },
@@ -397,13 +416,12 @@ pub fn launch_spell_ir(p: mut ArenaProto, owner: u8, ir: FieldBusIR, label: str)
 
     let _ = spawn_active_spell(mut p.spells, owner, effective_ir, origin, target_pos, p.rally.rally_depth)
     // When harvesting external courtyard fuel (`from · brazier`, `from · that`, `from · floor`),
-    // spawn a live braided siphon filament visibly linking the fuel source straight into the caster!
+    // spawn live braided siphon filaments visibly linking harvested fuel straight into the caster!
     if from_fuel && length(fuel_pos - hand_origin) > 0.45 {
         var tether_ir = effective_ir
         tether_ir.form_kind = FORM_STREAM
-        tether_ir.radius = 0.075
+        tether_ir.radius = 0.095
         if effective_ir.temp_k >= 1400.0 {
-            // Warm blazing temple-brazier gold siphon feeding the compressed blue-white solar lance!
             tether_ir.temp_k = 2150.0
         }
         if tether_ir.energy_kind == 0 {
@@ -412,6 +430,14 @@ pub fn launch_spell_ir(p: mut ArenaProto, owner: u8, ir: FieldBusIR, label: str)
         let s_idx = spawn_active_spell(mut p.spells, 3, tether_ir, fuel_pos, hand_origin, p.rally.rally_depth)
         p.spells.entries[s_idx].age = p.spells.entries[s_idx].telegraph_s + 0.12
         p.spells.entries[s_idx].released = true
+        // For high-temperature solar lances (`from · brazier` >= 4500 K), also draw a twin ribbon
+        // from the opposite forward temple chalice so both burning chalices feed the caster!
+        if ir.source_kind == SOURCE_BRAZIER && effective_ir.temp_k >= 4500.0 {
+            let other_brazier = if fuel_pos.z < 0.0 { vec3(4.4, 1.48, 2.1) } else { vec3(3.7, 1.48, -2.4) }
+            let s2 = spawn_active_spell(mut p.spells, 3, tether_ir, other_brazier, hand_origin, p.rally.rally_depth)
+            p.spells.entries[s2].age = p.spells.entries[s2].telegraph_s + 0.12
+            p.spells.entries[s2].released = true
+        }
     }
     if owner == 0 {
         p.state.cast_recoil_p = 1.0
@@ -520,6 +546,13 @@ pub fn apply_action(p: mut ArenaProto, action: ArenaAction) {
                 if trigger == TriggerKind::Answer {
                     if p.rally.active && p.rally.owner == 1 {
                         rally_prime_answer(mut p.rally, ir, p.state.time)
+                        // Raise curved carved-light ParryWardDome in front of the defending player!
+                        let to_r = normalize(vec3(p.state.rival_pos.x - p.state.player_pos.x, 0.0, p.state.rival_pos.z - p.state.player_pos.z))
+                        p.ward_dome_hand = p.state.player_pos + vec3(0.0, 1.38, 0.0)
+                        p.ward_dome_dir = normalize(to_r + vec3(0.0, 0.0, 0.35))
+                        p.ward_dome_pos = p.ward_dome_hand + to_r * 1.65
+                        p.ward_dome_timer = 1.25
+                        p.ward_dome_palette = if ir.energy_kind == ENERGY_HEATSINK { 1.0 } else { 0.0 }
                         p.state.incoming_banner = f"PRIMED ANSWER: {sent}"
                     } else {
                         p.state.last_cue = FailureCue::MissedContact { delta_ms: -250.0 }
@@ -658,7 +691,17 @@ fn handle_contact_outcome(p: mut ArenaProto, res: ContactResolution, defender_is
         p.state.last_cue = res.cue
     }
 
-    // Trigger 4-layer visual burst (16,384 grains + GRIN shockwave + camera punch + procedural sound).
+    // Trigger 4-layer visual burst (16,384 grains + curved carved-light ParryWardDome + GRIN + punch).
+    let def_pos = if defender_is_player { p.state.player_pos } else { p.state.rival_pos }
+    let atk_pos = if defender_is_player { p.state.rival_pos } else { p.state.player_pos }
+    let def_dir = normalize(vec3(atk_pos.x - def_pos.x, 0.0, atk_pos.z - def_pos.z))
+    if res.tier == ParryTier::SafeBlock || res.tier == ParryTier::Volley || res.tier == ParryTier::Transmute || res.tier == ParryTier::Bank {
+        p.ward_dome_hand = def_pos + vec3(0.0, 1.38, 0.0)
+        p.ward_dome_dir = normalize(def_dir + vec3(0.0, 0.0, if defender_is_player { 0.35 } else { -0.35 }))
+        p.ward_dome_pos = p.ward_dome_hand + def_dir * 1.55
+        p.ward_dome_timer = 1.35
+        p.ward_dome_palette = if res.tier == ParryTier::Volley || res.spawn_ice { 1.0 } else { 0.0 }
+    }
     p.state.cam_shake = max(
         p.state.cam_shake,
         match res.tier {
@@ -723,6 +766,7 @@ pub fn step_arena(p: mut ArenaProto, frame_events: take Vec<Event>, dt: f32) {
         p.grin_radius = 0.0
     }
     p.swarm_intensity = max(p.swarm_intensity - dt * 0.28, 0.0)
+    p.ward_dome_timer = max(p.ward_dome_timer - dt, 0.0)
     p.state.cast_recoil_p = max(p.state.cast_recoil_p - dt * 3.6, 0.0)
     p.state.cast_recoil_r = max(p.state.cast_recoil_r - dt * 3.6, 0.0)
 
@@ -795,7 +839,7 @@ pub fn step_arena(p: mut ArenaProto, frame_events: take Vec<Event>, dt: f32) {
     // During initial 3.0 s idle courtyard framing (before player casts or moves), rival holds ready stance
     // cleanly so the courtyard settles deterministically; immediately engages once player acts or t >= 3.0 s.
     let idle_grace = p.state.time < 3.0 && p.state.last_sentence_len == 0 && length(p.state.player_vel) < 0.01 && !p.showcase_seeded
-    let ai_dec = if idle_grace || p.showcase_seeded {
+    let ai_dec = if idle_grace || p.showcase_seeded || p.demo_mode {
         // Keep showcase views (`VIEW 1..8`) steady while letting spell animations & grains run.
         step_rival_ai(
             mut p.brain,
@@ -905,131 +949,168 @@ fn seed_showcase_view(p: mut ArenaProto, view_idx: u32) {
     p.showcase_seeded = true
     let lex = p.state.lexicon
     if view_idx == 1 {
-        // Clash 1: Lightning + Sand => 2,001 K branching molten fulgurite glass + jagged forked bolt + golden ribbons!
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::HangingGlass, vec3(0.45, 1.48, 0.08), 0.78, 75.0, 2001.0, 0.4, 20.0)
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SandMound, vec3(-0.35, 0.25, 0.45), 0.65, 50.0, 340.0, 0.0, 20.0)
+        // Clash 1: Forked 30,000 K lightning slamming into angled golden carved-light ParryWardDome,
+        // transmuting sand into a 2.2 m fractal molten fulgurite glass tree + 16,384 golden sparks!
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::HangingGlass, vec3(0.75, 1.55, -0.35), 0.92, 85.0, 2001.0, 0.5, 25.0)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SandMound, vec3(-0.35, 0.25, 0.85), 0.72, 55.0, 340.0, 0.0, 25.0)
         let bolt_ir = lower_to_ir([tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100)], lex, false)
-        let idx = spawn_active_spell(mut p.spells, 1, bolt_ir, vec3(3.15, 1.48, 0.08), vec3(0.45, 1.48, 0.08), 1)
-        p.spells.entries[idx].age = p.spells.entries[idx].telegraph_s + 0.18
+        let idx = spawn_active_spell(mut p.spells, 1, bolt_ir, vec3(3.15, 1.52, -0.05), vec3(-0.65, 1.42, 0.15), 2)
+        p.spells.entries[idx].age = p.spells.entries[idx].telegraph_s + 0.32
         p.spells.entries[idx].released = true
-        p.swarm_origin = vec3(0.45, 1.48, 0.08)
-        p.swarm_dir = vec3(-0.9, 0.35, 0.25)
+        p.spells.entries[idx].pos = vec3(-0.65, 1.42, 0.15)
+        p.ward_dome_hand = p.state.player_pos + vec3(0.15, 1.38, 0.08)
+        p.ward_dome_pos = vec3(-0.95, 1.38, 0.32)
+        p.ward_dome_dir = normalize(vec3(0.68, 0.0, -0.73))
+        p.ward_dome_timer = 12.0
+        p.ward_dome_palette = 0.0
+        p.swarm_origin = vec3(-0.55, 1.42, 0.20)
+        p.swarm_dir = vec3(-0.25, 0.45, 0.88)
         p.swarm_intensity = 1.0
-        p.swarm_temp_k = 2001.0
+        p.swarm_temp_k = 2080.0
         p.swarm_kind = 0.0
         p.swarm_epoch += 1
-        p.grin_pos = vec3(0.45, 1.48, 0.08)
-        p.grin_radius = 0.85
-        p.grin_age = 0.30
+        p.grin_pos = vec3(-0.25, 1.42, 0.20)
+        p.grin_radius = 0.95
+        p.grin_age = 0.28
     } else if view_idx == 2 {
-        // Clash 2: Fire Stream + Water Fan => velvety flash-steam Medium dome + glowing crater + GRIN shimmer!
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(0.35, 1.25, 0.12), 1.95, 65.0, 440.0, 0.0, 20.0)
-        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(0.35, 0.02, 0.12), vec3(0.0, 1.0, 0.0), 0.58, 0.35, 1750.0, p.state.player_pos, p.state.rival_pos)
+        // Clash 2: Turbulent Fire Vortex colliding head-on with 5-Blade Water Scimitar Fan =>
+        // velvety flash-steam dome + charred ember crater + GRIN shockwave!
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(0.45, 1.32, 0.10), 1.95, 70.0, 440.0, 0.0, 25.0)
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(0.45, 0.0, 0.12), vec3(0.0, 1.0, 0.0), 0.58, 0.35, 1750.0, p.state.player_pos, p.state.rival_pos)
         let fire_ir = lower_to_ir([tok(word_id(ROOT_FIRE), TriggerKind::Strike, 0), tok(word_id(ROOT_STREAM), TriggerKind::Strike, 100)], lex, false)
-        let idx0 = spawn_active_spell(mut p.spells, 0, fire_ir, vec3(-2.15, 1.52, -0.55), vec3(0.30, 1.38, 0.08), 1)
-        p.spells.entries[idx0].age = p.spells.entries[idx0].telegraph_s + 0.28
+        let idx0 = spawn_active_spell(mut p.spells, 0, fire_ir, vec3(-2.15, 1.48, -0.35), vec3(0.40, 1.42, 0.08), 1)
+        p.spells.entries[idx0].age = p.spells.entries[idx0].telegraph_s + 0.30
         p.spells.entries[idx0].released = true
-        p.spells.entries[idx0].pos = vec3(0.15, 1.38, 0.05)
+        p.spells.entries[idx0].pos = vec3(0.35, 1.42, 0.08)
         let water_ir = lower_to_ir([tok(word_id(ROOT_WATER), TriggerKind::Strike, 0), tok(word_id(ROOT_FAN), TriggerKind::Strike, 100)], lex, false)
-        let idx1 = spawn_active_spell(mut p.spells, 1, water_ir, vec3(3.10, 1.48, 0.32), vec3(0.42, 1.38, 0.14), 1)
-        p.spells.entries[idx1].age = p.spells.entries[idx1].telegraph_s + 0.26
+        let idx1 = spawn_active_spell(mut p.spells, 1, water_ir, vec3(3.15, 1.48, 0.28), vec3(0.55, 1.42, 0.14), 1)
+        p.spells.entries[idx1].age = p.spells.entries[idx1].telegraph_s + 0.28
         p.spells.entries[idx1].released = true
-        p.spells.entries[idx1].pos = vec3(0.55, 1.38, 0.15)
-        p.grin_pos = vec3(0.35, 1.32, 0.12)
-        p.grin_radius = 1.05
-        p.grin_age = 0.42
-        p.swarm_origin = vec3(0.35, 1.32, 0.12)
-        p.swarm_intensity = 0.85
+        p.spells.entries[idx1].pos = vec3(0.65, 1.42, 0.14)
+        p.grin_pos = vec3(0.45, 1.40, 0.12)
+        p.grin_radius = 1.02
+        p.grin_age = 0.38
+        p.swarm_origin = vec3(0.45, 1.40, 0.12)
+        p.swarm_dir = vec3(0.0, 0.65, 0.75)
+        p.swarm_intensity = 0.95
         p.swarm_kind = 1.0
         p.swarm_epoch += 1
     } else if view_idx == 3 {
-        // Clash 3: `un-fire · stream` + Steam => faceted sapphire prism-ice spire fan + diamond frost glints!
-        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::PrismIceWall, vec3(0.55, 0.0, 0.08), vec3(1.0, 0.0, 0.0), 0.42, 1.55, 262.0, p.state.player_pos, p.state.rival_pos)
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::PrismIce, vec3(0.55, 0.82, 0.08), 0.85, 65.0, 262.0, 0.0, 25.0)
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(0.65, 1.28, 0.08), 1.45, 50.0, 380.0, 0.0, 20.0)
+        // Clash 3: Carved-light `un-fire · stream` Cryo Vortex crystallizing steam into a towering
+        // 7-spire sapphire Prism-Ice Cathedral + 16,384 diamond frost crystals!
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::PrismIceWall, vec3(0.75, 0.0, 0.08), vec3(1.0, 0.0, 0.0), 0.44, 2.20, 262.0, p.state.player_pos, p.state.rival_pos)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::PrismIce, vec3(0.75, 0.95, 0.08), 0.95, 75.0, 262.0, 0.0, 25.0)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(0.85, 1.38, 0.08), 1.60, 55.0, 380.0, 0.0, 25.0)
         let cold_ir = lower_to_ir([tok(word_id(ROOT_FIRE, AFFIX_UN), TriggerKind::Strike, 0), tok(word_id(ROOT_STREAM), TriggerKind::Strike, 100)], lex, false)
-        let idx = spawn_active_spell(mut p.spells, 0, cold_ir, vec3(-2.15, 1.50, -0.45), vec3(0.55, 1.25, 0.08), 0)
-        p.spells.entries[idx].age = p.spells.entries[idx].telegraph_s + 0.25
+        let idx = spawn_active_spell(mut p.spells, 0, cold_ir, vec3(-2.15, 1.48, -0.30), vec3(0.65, 1.38, 0.08), 1)
+        p.spells.entries[idx].age = p.spells.entries[idx].telegraph_s + 0.30
         p.spells.entries[idx].released = true
-        p.spells.entries[idx].pos = vec3(0.40, 1.25, 0.05)
-        p.swarm_origin = vec3(0.55, 1.25, 0.08)
-        p.swarm_intensity = 0.90
+        p.spells.entries[idx].pos = vec3(0.60, 1.38, 0.08)
+        p.swarm_origin = vec3(0.75, 1.35, 0.08)
+        p.swarm_dir = vec3(-0.35, 0.55, 0.75)
+        p.swarm_intensity = 1.0
         p.swarm_kind = 1.0
         p.swarm_epoch += 1
     } else if view_idx == 4 {
-        // Clash 4: Vitrified obsidian-magma spire wall + wind-sculpted sand dune + glowing crater!
-        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::VitrifiedWall, vec3(-0.35, 0.0, 0.25), vec3(1.0, 0.0, 0.0), 0.40, 1.55, 1980.0, p.state.player_pos, p.state.rival_pos)
-        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::SlumpedMound, vec3(0.95, 0.0, -0.58), vec3(1.0, 0.0, 0.0), 0.62, 0.45, 340.0, p.state.player_pos, p.state.rival_pos)
-        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(1.25, 0.0, 0.72), vec3(0.0, 1.0, 0.0), 0.58, 0.35, 1750.0, p.state.player_pos, p.state.rival_pos)
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::VitrifiedWall, vec3(-0.35, 0.85, 0.25), 0.75, 70.0, 1980.0, 0.2, 25.0)
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SandMound, vec3(0.95, 0.25, -0.58), 0.72, 48.0, 320.0, 0.0, 25.0)
+        // Clash 4: Towering 7-spire obsidian-magma vitrified cathedral + sweeping storm sand dune + charred crater!
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::VitrifiedWall, vec3(-0.25, 0.0, 0.25), vec3(1.0, 0.0, 0.0), 0.44, 2.25, 2001.0, p.state.player_pos, p.state.rival_pos)
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::SlumpedMound, vec3(1.05, 0.0, -0.68), vec3(1.0, 0.0, 0.0), 0.65, 0.55, 340.0, p.state.player_pos, p.state.rival_pos)
+        let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(1.35, 0.0, 0.78), vec3(0.0, 1.0, 0.0), 0.58, 0.35, 1750.0, p.state.player_pos, p.state.rival_pos)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::VitrifiedWall, vec3(-0.25, 0.95, 0.25), 0.88, 75.0, 2001.0, 0.3, 25.0)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SandMound, vec3(1.05, 0.28, -0.68), 0.78, 52.0, 320.0, 0.0, 25.0)
     } else if view_idx == 5 {
-        // Page I — The Fulgurite Snare: 3-layer chordal astrolabe glyph + hanging glass siphon + twin canted snare rings!
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::HangingGlass, vec3(0.25, 1.45, -0.85), 0.68, 75.0, 1990.0, 0.5, 20.0)
+        // Page I — The Fulgurite Snare: razor-fine 3-layer astrolabe chordal calligraphy +
+        // hanging fulgurite glass siphon + closing 3-ring gimbaled astrolabe lightning cage around rival!
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::HangingGlass, vec3(0.15, 1.48, -1.05), 0.78, 80.0, 2001.0, 0.5, 25.0)
         apply_action(mut p, ArenaAction::InvokePage { page_idx: 0, has_fill: true, fill_word: word_id(ROOT_THAT) })
         p.rally.active = false
         if p.spells.entries[0].active {
-            p.spells.entries[0].age = p.spells.entries[0].telegraph_s * 0.72
-            p.spells.entries[0].pos = vec3(2.85, 1.40, 0.05)
+            p.spells.entries[0].age = p.spells.entries[0].telegraph_s * 0.75
+            p.spells.entries[0].pos = vec3(3.25, 1.32, 0.05)
         }
-        p.swarm_origin = vec3(2.85, 1.40, 0.05)
-        p.swarm_intensity = 0.70
-        p.swarm_temp_k = 1990.0
+        p.swarm_origin = vec3(3.25, 1.32, 0.05)
+        p.swarm_dir = vec3(-0.4, 0.6, 0.6)
+        p.swarm_intensity = 0.85
+        p.swarm_temp_k = 2050.0
         p.swarm_kind = 0.0
         p.swarm_epoch += 1
     } else if view_idx == 6 {
-        // Page II — The Quench Trap: glowing crater + faceted prism-ice spires + velvety steam dome + crisp GRIN lens!
+        // Page II — The Quench Trap: charred volcanic crater + towering 7-spire Prism-Ice Cathedral +
+        // curved sapphire ParryWardDome + velvety steam dome + 16,384 diamond frost crystals!
         let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(-0.65, 0.0, 0.22), vec3(0.0, 1.0, 0.0), 0.56, 0.35, 1780.0, p.state.player_pos, p.state.rival_pos)
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(0.15, 1.25, 0.15), 1.65, 65.0, 430.0, 0.0, 20.0)
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::PrismIce, vec3(0.25, 0.80, 0.15), 0.82, 65.0, 262.0, 0.0, 25.0)
-        p.grin_pos = vec3(0.15, 1.25, 0.15)
-        p.grin_radius = 0.92
-        p.grin_age = 0.38
-        p.swarm_origin = vec3(0.25, 1.20, 0.15)
-        p.swarm_intensity = 0.75
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(0.35, 1.32, 0.12), 1.75, 65.0, 430.0, 0.0, 25.0)
+        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::PrismIce, vec3(0.55, 0.92, 0.12), 0.95, 75.0, 262.0, 0.0, 25.0)
+        p.ward_dome_hand = p.state.player_pos + vec3(0.15, 1.38, 0.08)
+        p.ward_dome_pos = vec3(-0.95, 1.38, 0.22)
+        p.ward_dome_dir = normalize(vec3(0.86, 0.0, 0.50))
+        p.ward_dome_timer = 12.0
+        p.ward_dome_palette = 1.0
+        p.grin_pos = vec3(0.35, 1.32, 0.12)
+        p.grin_radius = 0.95
+        p.grin_age = 0.35
+        p.swarm_origin = vec3(0.45, 1.28, 0.12)
+        p.swarm_dir = vec3(-0.3, 0.5, 0.8)
+        p.swarm_intensity = 0.95
         p.swarm_kind = 1.0
         p.swarm_epoch += 1
     } else if view_idx == 7 {
-        // Page III — The Slump Ambush: mid-hold vitrified spire wall shattering into 6 conchoidal glass spears + molten sparks!
+        // Page III — The Slump Ambush: explosive 10-blade obsidian-magma shard barrage tearing forward
+        // through a crackling lightning rift + 16,384 molten golden sparks!
         apply_action(mut p, ArenaAction::InvokePage { page_idx: 2, has_fill: false, fill_word: word_id(0) })
         p.rally.active = false
         let _ = vitrify_nearest_wall(mut p.terrain, vec3(-1.10, 0.0, 0.18))
-        let _ = spawn_arena_fuel(mut p.fuels, FuelKind::VitrifiedWall, vec3(-1.10, 0.80, 0.18), 0.70, 70.0, 1995.0, 0.3, 25.0)
         if p.spells.entries[0].active {
-            p.spells.entries[0].age = p.spells.entries[0].telegraph_s + 0.14
+            p.spells.entries[0].age = p.spells.entries[0].telegraph_s + 0.28
             p.spells.entries[0].released = true
             p.spells.entries[0].vitrified = true
             p.spells.entries[0].shattered = true
-            p.spells.entries[0].pos = vec3(0.65, 1.38, 0.12)
+            p.spells.entries[0].origin = vec3(-0.95, 1.35, 0.18)
+            p.spells.entries[0].target = vec3(2.85, 1.42, 0.08)
+            p.spells.entries[0].pos = vec3(0.85, 1.40, 0.12)
         }
         let arc_ir = lower_to_ir([tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100)], lex, false)
-        let a_idx = spawn_active_spell(mut p.spells, 0, arc_ir, vec3(-1.10, 1.35, 0.18), vec3(0.65, 1.38, 0.12), 1)
-        p.spells.entries[a_idx].age = p.spells.entries[a_idx].telegraph_s + 0.12
+        let a_idx = spawn_active_spell(mut p.spells, 0, arc_ir, vec3(-1.85, 1.42, 0.22), vec3(1.65, 1.42, 0.10), 2)
+        p.spells.entries[a_idx].age = p.spells.entries[a_idx].telegraph_s + 0.22
         p.spells.entries[a_idx].released = true
-        p.swarm_origin = vec3(0.15, 1.32, 0.15)
-        p.swarm_dir = vec3(1.0, 0.18, -0.05)
+        p.spells.entries[a_idx].pos = vec3(1.65, 1.42, 0.10)
+        p.swarm_origin = vec3(0.35, 1.38, 0.14)
+        p.swarm_dir = vec3(0.85, 0.28, 0.45)
         p.swarm_intensity = 1.0
-        p.swarm_temp_k = 2001.0
+        p.swarm_temp_k = 2080.0
         p.swarm_kind = 0.0
         p.swarm_epoch += 1
     } else if view_idx == 8 {
-        // Page IV — The Borrowed Sun: blazing fire siphon from visible forward temple chalice -> 6,000 K blue-white solar lance!
+        // Page IV — The Borrowed Sun: twin molten-gold fire siphons ripped from BOTH temple braziers
+        // -> full courtyard-spanning 6,000 K coronal solar lance + 3 magnetic containment rings
+        // slamming into rival's sapphire ParryWardDome + 16,384 coronal embers!
         apply_action(mut p, ArenaAction::InvokePage { page_idx: 3, has_fill: false, fill_word: word_id(0) })
         p.rally.active = false
         if p.spells.entries[0].active {
-            p.spells.entries[0].age = p.spells.entries[0].telegraph_s + 0.16
+            p.spells.entries[0].age = p.spells.entries[0].telegraph_s + 0.32
             p.spells.entries[0].released = true
-            p.spells.entries[0].pos = vec3(0.75, 1.42, 0.10)
+            p.spells.entries[0].origin = p.state.player_pos + vec3(0.35, 1.42, 0.0)
+            p.spells.entries[0].target = vec3(2.45, 1.42, 0.06)
+            p.spells.entries[0].pos = vec3(2.45, 1.42, 0.06)
         }
-        p.grin_pos = vec3(0.45, 1.42, 0.12)
-        p.grin_radius = 0.88
-        p.grin_age = 0.34
-        p.swarm_origin = vec3(0.45, 1.42, 0.12)
-        p.swarm_dir = vec3(1.0, 0.15, 0.0)
-        p.swarm_intensity = 0.85
+        p.ward_dome_hand = p.state.rival_pos + vec3(-0.15, 1.38, 0.0)
+        p.ward_dome_pos = vec3(2.45, 1.42, 0.06)
+        p.ward_dome_dir = normalize(vec3(-0.88, 0.0, 0.46))
+        p.ward_dome_timer = 12.0
+        p.ward_dome_palette = 1.0
+        p.grin_pos = vec3(2.15, 1.42, 0.06)
+        p.grin_radius = 1.05
+        p.grin_age = 0.30
+        p.swarm_origin = vec3(2.35, 1.42, 0.08)
+        p.swarm_dir = vec3(-0.65, 0.45, 0.72)
+        p.swarm_intensity = 1.0
         p.swarm_temp_k = 2150.0
-        p.swarm_kind = 0.0
+        p.swarm_kind = 2.0
         p.swarm_epoch += 1
+    } else if view_idx >= 9 {
+        // Real-time live 3rd-person over-the-shoulder gameplay demo reels (`VIEW 9..11`):
+        // runs the authentic live `step_arena` movement, dash, OTS director camera, and duel physics!
+        p.showcase_seeded = false
+        p.demo_mode = true
     }
 }
 
@@ -1072,6 +1153,256 @@ fn pump_host_io(p: mut ArenaProto) {
     }
 }
 
+/// Drives genuine real-time 3rd-person over-the-shoulder gameplay sequences (`VIEW 9..11`)
+/// through the exact live `step_arena` input, movement, dash, camera, and spell pipeline.
+/// Waits until `store_settled` is true so `tools/w clip` settles cleanly on the idle dais and then
+/// records the full live combat choreography starting from frame 0 of the video!
+fn drive_live_ots_gameplay(p: mut ArenaProto, view_idx: u32, settled: bool, evs: mut Vec<Event>) {
+    if view_idx < 9 {
+        return
+    }
+    if !p.demo_started {
+        if settled {
+            p.demo_wait += 1
+        }
+        // Start cleanly right as `tools/w clip`'s settle pass completes (either 4 quiet frames
+        // after `store_settled()` OR at frame 120 when `settle_max = 120` finishes).
+        if p.demo_wait >= 4 || p.state.frames >= 120 {
+            p.demo_started = true
+        } else {
+            return
+        }
+    }
+    let f = p.demo_stage
+    p.demo_stage += 1
+    let lex = p.state.lexicon
+
+    if view_idx == 9 {
+        // Reel 1 (60 fps, 150f = 2.5s): Live OTS Duel — strafe right while rival fires forked lightning
+        // -> player raises golden circular ParryWardDome (Tier 3 Transmute!) -> fractal hanging glass +
+        // 16k molten sparks -> Space Dash-Step + 7-blade obsidian-magma shatter barrage into rival's sapphire ward!
+        if f == 0 {
+            evs.push(Event::KeyDown { key: Key::D, repeat: false, mods: Mods {} })
+            let bolt_ir = lower_to_ir([tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100)], lex, false)
+            let idx = spawn_active_spell(mut p.spells, 1, bolt_ir, p.state.rival_pos + vec3(-0.25, 1.48, 0.0), p.state.player_pos + vec3(1.65, 1.42, 0.08), 2)
+            p.spells.entries[idx].age = p.spells.entries[idx].telegraph_s + 0.04
+            p.spells.entries[idx].released = true
+            p.spells.entries[idx].total_life += 2.6
+            let to_r = normalize(vec3(p.state.rival_pos.x - p.state.player_pos.x, 0.0, p.state.rival_pos.z - p.state.player_pos.z))
+            p.ward_dome_hand = p.state.player_pos + vec3(0.12, 1.38, 0.06)
+            p.ward_dome_dir = normalize(to_r + vec3(0.0, 0.0, -0.58))
+            p.ward_dome_pos = p.ward_dome_hand + to_r * 1.55
+            p.ward_dome_timer = 1.45
+            p.ward_dome_palette = 0.0
+            p.state.cam_shake = 0.24
+        } else if f == 20 {
+            let hit = p.ward_dome_pos + vec3(0.50, 0.08, -0.22)
+            let _ = spawn_arena_fuel(mut p.fuels, FuelKind::HangingGlass, hit, 0.96, 85.0, 2001.0, 0.5, 20.0)
+            p.swarm_origin = hit
+            p.swarm_dir = vec3(-0.35, 0.48, 0.86)
+            p.swarm_intensity = 1.0
+            p.swarm_temp_k = 2080.0
+            p.swarm_kind = 0.0
+            p.swarm_epoch += 1
+            p.grin_pos = hit
+            p.grin_radius = 0.30
+            p.grin_age = 0.0
+            p.state.cam_shake = 0.44
+        } else if f == 60 {
+            evs.push(Event::KeyUp { key: Key::D, mods: Mods {} })
+            evs.push(Event::KeyDown { key: Key::W, repeat: false, mods: Mods {} })
+            evs.push(Event::KeyDown { key: Key::A, repeat: false, mods: Mods {} })
+            evs.push(Event::KeyDown { key: Key::Space, repeat: false, mods: Mods {} })
+            apply_action(mut p, ArenaAction::InvokePage { page_idx: 2, has_fill: false, fill_word: word_id(0) })
+            p.rally.active = false
+            for i in 0..MAX_ACTIVE_SPELLS {
+                if p.spells.entries[i].active && p.spells.entries[i].owner == 0 {
+                    p.spells.entries[i].age = p.spells.entries[i].telegraph_s + 0.06
+                    p.spells.entries[i].released = true
+                    p.spells.entries[i].vitrified = true
+                    p.spells.entries[i].shattered = true
+                    p.spells.entries[i].total_life += 2.6
+                    p.spells.entries[i].origin = p.state.player_pos + vec3(0.85, 1.38, 0.0)
+                    p.spells.entries[i].target = p.state.rival_pos + vec3(0.0, 1.42, 0.0)
+                    p.spells.entries[i].pos = mix(p.state.player_pos, p.state.rival_pos, vec3(0.38)) + vec3(0.0, 1.40, 0.0)
+                }
+            }
+            let arc_ir = lower_to_ir([tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0), tok(word_id(ROOT_BOLT), TriggerKind::Strike, 100)], lex, false)
+            let a_idx = spawn_active_spell(mut p.spells, 0, arc_ir, p.state.player_pos + vec3(0.55, 1.42, 0.0), p.state.rival_pos + vec3(-0.35, 1.42, 0.0), 2)
+            p.spells.entries[a_idx].age = p.spells.entries[a_idx].telegraph_s + 0.06
+            p.spells.entries[a_idx].released = true
+            p.spells.entries[a_idx].total_life += 2.6
+            p.swarm_origin = mix(p.state.player_pos, p.state.rival_pos, vec3(0.52)) + vec3(0.0, 1.42, 0.0)
+            p.swarm_dir = vec3(0.85, 0.35, 0.40)
+            p.swarm_intensity = 1.0
+            p.swarm_temp_k = 2080.0
+            p.swarm_kind = 0.0
+            p.swarm_epoch += 1
+            p.state.cam_shake = 0.38
+        } else if f == 78 {
+            // Rival raises curved sapphire ward dome to meet the shattering obsidian spears!
+            p.ward_dome_hand = p.state.rival_pos + vec3(-0.15, 1.38, 0.0)
+            p.ward_dome_pos = p.state.rival_pos + vec3(-0.95, 1.40, 0.05)
+            p.ward_dome_dir = normalize(vec3(-0.88, 0.0, 0.46))
+            p.ward_dome_timer = 1.85
+            p.ward_dome_palette = 1.0
+            p.grin_pos = p.ward_dome_pos
+            p.grin_radius = 0.28
+            p.grin_age = 0.0
+        } else if f == 126 {
+            evs.push(Event::KeyUp { key: Key::W, mods: Mods {} })
+            evs.push(Event::KeyUp { key: Key::A, mods: Mods {} })
+            evs.push(Event::KeyUp { key: Key::Space, mods: Mods {} })
+        }
+        // Keep player's live ParryWardDome physically tethered to moving hand during early parry!
+        if f > 0 && f < 56 && p.ward_dome_timer > 0.05 {
+            let to_r = normalize(vec3(p.state.rival_pos.x - p.state.player_pos.x, 0.0, p.state.rival_pos.z - p.state.player_pos.z))
+            p.ward_dome_hand = p.state.player_pos + vec3(0.12, 1.38, 0.06)
+            p.ward_dome_pos = p.ward_dome_hand + to_r * 1.55
+            p.ward_dome_dir = normalize(to_r + vec3(0.0, 0.0, -0.58))
+        }
+    } else if view_idx == 10 {
+        // Reel 2 (60 fps, 150f = 2.5s): Live OTS *The Borrowed Sun* — orbit left while razor-fine
+        // 3-layer astrolabe glyph unfolds & twin molten-gold fire siphons drink from BOTH braziers
+        // -> ignite full courtyard-spanning 6,000 K solar lance into rival's sapphire ward -> Space Dash!
+        if f == 0 {
+            evs.push(Event::KeyDown { key: Key::A, repeat: false, mods: Mods {} })
+            apply_action(mut p, ArenaAction::InvokePage { page_idx: 3, has_fill: false, fill_word: word_id(0) })
+            p.rally.active = false
+            for i in 0..MAX_ACTIVE_SPELLS {
+                if p.spells.entries[i].active {
+                    p.spells.entries[i].total_life += 3.2
+                }
+            }
+            if p.spells.entries[0].active {
+                p.spells.entries[0].age = p.spells.entries[0].telegraph_s * 0.45
+            }
+        } else if f == 34 {
+            evs.push(Event::KeyUp { key: Key::A, mods: Mods {} })
+            evs.push(Event::KeyDown { key: Key::D, repeat: false, mods: Mods {} })
+            if p.spells.entries[0].active {
+                p.spells.entries[0].age = p.spells.entries[0].telegraph_s + 0.06
+                p.spells.entries[0].released = true
+                p.spells.entries[0].origin = p.state.player_pos + vec3(0.35, 1.42, 0.0)
+                p.spells.entries[0].target = p.state.rival_pos + vec3(-0.75, 1.42, 0.0)
+                p.spells.entries[0].pos = p.state.rival_pos + vec3(-0.75, 1.42, 0.0)
+            }
+            let hit = p.state.rival_pos + vec3(-0.85, 1.42, 0.04)
+            p.ward_dome_hand = p.state.rival_pos + vec3(-0.15, 1.38, 0.0)
+            p.ward_dome_pos = hit
+            p.ward_dome_dir = normalize(vec3(-0.88, 0.0, 0.46))
+            p.ward_dome_timer = 3.0
+            p.ward_dome_palette = 1.0
+            p.swarm_origin = hit
+            p.swarm_dir = vec3(-0.65, 0.48, 0.72)
+            p.swarm_intensity = 1.0
+            p.swarm_temp_k = 2150.0
+            p.swarm_kind = 2.0
+            p.swarm_epoch += 1
+            p.grin_pos = hit
+            p.grin_radius = 0.25
+            p.grin_age = 0.0
+            p.state.cam_shake = 0.45
+        } else if f == 84 {
+            evs.push(Event::KeyDown { key: Key::Space, repeat: false, mods: Mods {} })
+            p.swarm_intensity = 1.0
+            p.swarm_epoch += 1
+            p.state.cam_shake = 0.36
+        } else if f == 130 {
+            evs.push(Event::KeyUp { key: Key::D, mods: Mods {} })
+            evs.push(Event::KeyUp { key: Key::Space, mods: Mods {} })
+        }
+        // Keep the roaring solar lance & twin brazier siphons physically locked to the strafing/dashing player's hands!
+        if f >= 1 && p.spells.entries[0].active {
+            let hand = p.state.player_pos + vec3(0.35, 1.42, 0.0)
+            p.spells.entries[0].origin = hand
+            if p.spells.entries[0].released {
+                let hit = p.state.rival_pos + vec3(-0.78, 1.42, 0.04)
+                p.spells.entries[0].target = hit
+                p.spells.entries[0].pos = hit
+            }
+            for k in 1..MAX_ACTIVE_SPELLS {
+                if p.spells.entries[k].active && p.spells.entries[k].ir.source_kind == SOURCE_BRAZIER {
+                    p.spells.entries[k].target = hand
+                    p.spells.entries[k].pos = hand
+                }
+            }
+        }
+    } else if view_idx == 11 {
+        // Reel 3 (60 fps, 150f = 2.5s): Live OTS Elemental Alchemy — fire vortex vs 5-blade aqua water fan
+        // blasts charred volcanic crater & flash steam -> Space Dash-Step + cryo stream snap-freezing a
+        // towering 5-spire Prism-Ice Cathedral + sapphire ward + 16k diamond frost crystals -> snare cage!
+        if f == 0 {
+            evs.push(Event::KeyDown { key: Key::W, repeat: false, mods: Mods {} })
+            evs.push(Event::KeyDown { key: Key::D, repeat: false, mods: Mods {} })
+            let _ = spawn_arena_fuel(mut p.fuels, FuelKind::SteamCloud, vec3(0.55, 1.35, 0.08), 1.85, 70.0, 440.0, 0.0, 20.0)
+            let _ = commit_terrain_edit(mut p.terrain, TerrainForm::ScorchedCrater, vec3(0.55, 0.0, 0.12), vec3(0.0, 1.0, 0.0), 0.56, 0.35, 1750.0, p.state.player_pos, p.state.rival_pos)
+            let fire_ir = lower_to_ir([tok(word_id(ROOT_FIRE), TriggerKind::Strike, 0), tok(word_id(ROOT_STREAM), TriggerKind::Strike, 100)], lex, false)
+            let i0 = spawn_active_spell(mut p.spells, 0, fire_ir, p.state.player_pos + vec3(0.45, 1.45, -0.25), vec3(0.55, 1.40, 0.08), 1)
+            p.spells.entries[i0].age = p.spells.entries[i0].telegraph_s + 0.06
+            p.spells.entries[i0].released = true
+            p.spells.entries[i0].total_life += 2.6
+            let water_ir = lower_to_ir([tok(word_id(ROOT_WATER), TriggerKind::Strike, 0), tok(word_id(ROOT_FAN), TriggerKind::Strike, 100)], lex, false)
+            let i1 = spawn_active_spell(mut p.spells, 1, water_ir, p.state.rival_pos + vec3(-0.30, 1.45, 0.25), vec3(0.65, 1.40, 0.14), 1)
+            p.spells.entries[i1].age = p.spells.entries[i1].telegraph_s + 0.06
+            p.spells.entries[i1].released = true
+            p.spells.entries[i1].total_life += 2.6
+            p.swarm_origin = vec3(0.55, 1.38, 0.10)
+            p.swarm_dir = vec3(0.0, 0.65, 0.75)
+            p.swarm_intensity = 0.90
+            p.swarm_kind = 1.0
+            p.swarm_epoch += 1
+        } else if f == 50 {
+            evs.push(Event::KeyUp { key: Key::W, mods: Mods {} })
+            evs.push(Event::KeyDown { key: Key::Space, repeat: false, mods: Mods {} })
+            let _ = commit_terrain_edit(mut p.terrain, TerrainForm::PrismIceWall, vec3(0.65, 0.0, 0.10), vec3(1.0, 0.0, 0.0), 0.44, 2.25, 262.0, p.state.player_pos, p.state.rival_pos)
+            let _ = spawn_arena_fuel(mut p.fuels, FuelKind::PrismIce, vec3(0.65, 0.95, 0.10), 0.95, 75.0, 262.0, 0.0, 25.0)
+            let cold_ir = lower_to_ir([tok(word_id(ROOT_FIRE, AFFIX_UN), TriggerKind::Strike, 0), tok(word_id(ROOT_STREAM), TriggerKind::Strike, 100)], lex, false)
+            let ic = spawn_active_spell(mut p.spells, 0, cold_ir, p.state.player_pos + vec3(0.45, 1.45, -0.25), vec3(0.65, 1.38, 0.10), 1)
+            p.spells.entries[ic].age = p.spells.entries[ic].telegraph_s + 0.06
+            p.spells.entries[ic].released = true
+            p.spells.entries[ic].total_life += 2.6
+            let to_r = normalize(vec3(p.state.rival_pos.x - p.state.player_pos.x, 0.0, p.state.rival_pos.z - p.state.player_pos.z))
+            p.ward_dome_hand = p.state.player_pos + vec3(0.15, 1.38, 0.06)
+            p.ward_dome_pos = p.ward_dome_hand + to_r * 1.50
+            p.ward_dome_dir = normalize(to_r + vec3(0.0, 0.0, 0.54))
+            p.ward_dome_timer = 2.4
+            p.ward_dome_palette = 1.0
+            p.swarm_origin = vec3(0.65, 1.35, 0.10)
+            p.swarm_dir = vec3(-0.35, 0.55, 0.78)
+            p.swarm_intensity = 1.0
+            p.swarm_kind = 1.0
+            p.swarm_epoch += 1
+            p.grin_pos = vec3(0.65, 1.35, 0.10)
+            p.grin_radius = 0.28
+            p.grin_age = 0.0
+            p.state.cam_shake = 0.35
+        } else if f == 96 {
+            evs.push(Event::KeyUp { key: Key::D, mods: Mods {} })
+            evs.push(Event::KeyDown { key: Key::A, repeat: false, mods: Mods {} })
+            // 3-ring gimbaled astrolabe snare ring locks around rival across the frost cathedral!
+            let snare_ir = lower_to_ir([tok(word_id(ROOT_LIGHTNING), TriggerKind::Strike, 0), tok(word_id(ROOT_HOLD), TriggerKind::Strike, 100)], lex, false)
+            let sn = spawn_active_spell(mut p.spells, 0, snare_ir, p.state.player_pos + vec3(0.55, 1.42, 0.0), p.state.rival_pos + vec3(0.0, 1.35, 0.0), 2)
+            p.spells.entries[sn].age = p.spells.entries[sn].telegraph_s + 0.10
+            p.spells.entries[sn].released = true
+            p.spells.entries[sn].total_life += 2.2
+        } else if f == 128 {
+            evs.push(Event::KeyUp { key: Key::A, mods: Mods {} })
+            evs.push(Event::KeyUp { key: Key::Space, mods: Mods {} })
+        }
+        // Track live hand position on player's fire/cryo beam & sapphire dome while strafing!
+        if f > 0 && p.spells.entries[0].active && p.spells.entries[0].owner == 0 {
+            p.spells.entries[0].origin = p.state.player_pos + vec3(0.42, 1.42, -0.18)
+        }
+        if f > 50 && p.ward_dome_timer > 0.05 {
+            let to_r = normalize(vec3(p.state.rival_pos.x - p.state.player_pos.x, 0.0, p.state.rival_pos.z - p.state.player_pos.z))
+            p.ward_dome_hand = p.state.player_pos + vec3(0.15, 1.38, 0.06)
+            p.ward_dome_pos = p.ward_dome_hand + to_r * 1.50
+            p.ward_dome_dir = normalize(to_r + vec3(0.0, 0.0, 0.54))
+        }
+    }
+}
+
 /// Renders one frame of `SCENE 22` across all 4 physical layers through the engine's single draw path.
 pub fn draw_scene_22(
     p: mut ArenaProto,
@@ -1084,7 +1415,8 @@ pub fn draw_scene_22(
     height: u32,
 ) -> bool {
     seed_showcase_view(mut p, view_idx)
-    let evs = events()
+    var evs = events()
+    drive_live_ots_gameplay(mut p, view_idx, sight.store_settled(), mut evs)
     step_arena(mut p, take evs, dt)
     pump_host_io(mut p)
 
@@ -1192,17 +1524,24 @@ pub fn draw_scene_22(
         )
     }
 
-    // Layer 3: Low-IOR GRIN optical distortion shell & reactive Airy duel ward perimeter.
+    // Layer 3: Low-IOR GRIN optical distortion shell, curved carved-light ParryWardDome, & perimeter halos.
     let grin = if p.grin_radius > 0.05 {
         spell_air_lens_at(p.grin_pos, p.grin_radius, 0.04, 1.032)
     } else {
         spell_air_lens_inactive()
+    }
+    let parry_dome = if p.ward_dome_timer > 0.02 {
+        let dome_vis = clamp(p.ward_dome_timer * 1.4, 0.0, 1.0)
+        parry_ward_dome_at(p.ward_dome_pos, p.ward_dome_dir, p.ward_dome_hand, dome_vis, p.ward_dome_palette, t)
+    } else {
+        parry_ward_dome_inactive()
     }
     let ward_vis = if p.state.style == PlayStyle::Duel { 1.0 } else { 0.25 }
     let ward_ring = arena_ward_ring(p.rally.ward_ripple_pos, p.rally.ward_ripple_age, t, ward_vis, p.state.ward_wave_age)
 
     let moving = all(arena_flames(t))
         .and(one(ward_ring))
+        .and(one(parry_dome))
         .and(one(grin))
         .and(one(active_glyph))
         .and(all(bodies))

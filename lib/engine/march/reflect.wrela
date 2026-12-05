@@ -36,22 +36,24 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
     hh: u32,
     qw: u32,
     qh: u32,
+    row0: u32,
     half_out: mut Texels<R32Float>,
     macro_out: mut Texels<Rgba16Float>,
     id: GlobalId,
 ) {
-    if id.x >= hw || id.y >= hh {
+    let iy = row0 + id.y
+    if id.x >= hw || iy >= hh {
         return
     }
     let x = min(id.x * 2, fw - 1)
-    let y = min(id.y * 2, fh - 1)
+    let y = min(iy * 2, fh - 1)
     let at = place.load(x, y)
-    half_out.store_at(id.x, id.y, at.w)
-    if (id.x & 1) != 0 || (id.y & 1) != 0 {
+    half_out.store_at(id.x, iy, at.w)
+    if (id.x & 1) != 0 || (iy & 1) != 0 {
         return
     }
     let qx = id.x >> 1
-    let qy = id.y >> 1
+    let qy = iy >> 1
     if qx >= qw || qy >= qh {
         return
     }
@@ -693,10 +695,16 @@ impl ReflectAo {
     pub fn trace_ao<O: Field<Substance>>(mut self, occ: O, v: View, place: Texture<Rgba32Float>, rc: RadianceField, fw: u32, fh: u32) {
         self.ensure(fw, fh)
         label("march_ao")
-        dispatch(
-            half_depth_macro_ao_cs.bind(occ: occ, v: v, place: place, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, qw: max(self.half_w / 2, 1), qh: max(self.half_h / 2, 1), half_out: mut self.half_depth, macro_out: mut self.macro_ao),
-            over: (self.half_w, self.half_h),
-        )
+        let row_band: u32 = 128
+        var row0: u32 = 0
+        while row0 < self.half_h {
+            let rows = min(row_band, self.half_h - row0)
+            dispatch(
+                half_depth_macro_ao_cs.bind(occ: occ, v: v, place: place, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, qw: max(self.half_w / 2, 1), qh: max(self.half_h / 2, 1), row0: row0, half_out: mut self.half_depth, macro_out: mut self.macro_ao),
+                over: (self.half_w, rows),
+            )
+            row0 += rows
+        }
         let p = begin_pass2(mut self.raw_ao, mut self.raw_rc, keep: false)
         draw(p, cover, contact_ao_trace.bind(v: v, place: place, half_depth: self.half_depth, macro_ao: self.macro_ao, rc: rc), vertices: 3)
         p.end()
