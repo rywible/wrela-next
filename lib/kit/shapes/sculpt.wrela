@@ -891,6 +891,51 @@ impl<const N: u32> Sculpt<N> {
         let exp = -clamp(crease * 0.22 + recess * 28.0, 0.0, 0.55)
         (d, story(exposure: exp, depth: recess))
     }
+
+    /// Evaluates distance and hardware `Story` with dual-material split at form index `split`
+    /// (`i < split` -> `piece_a`, `i >= split` -> `piece_b`; `split == 0` uses `piece_a` for all).
+    /// Also sets positive convex edge exposure (`+0.34`) on clean exterior hardware planes so forged
+    /// metal and oiled leather catch crisp rubbed edge highlights while creases oxidize dark.
+    pub fn eval_split(self, p: vec3, split: u32, piece_a: u32, piece_b: u32) -> (f32, Story) {
+        if self.count == 0 {
+            return (1.0e9, plain())
+        }
+        if self.cached_bound.below(p) > 0.25 {
+            return (self.distance(p), plain())
+        }
+        var d = eval_form(self.forms[0], p)
+        var win_piece = piece_a
+        var recess = 0.0
+        var crease = 0.0
+        for i in 1..N {
+            if i >= self.count {
+                break
+            }
+            let f = self.forms[i]
+            let df = eval_form(f, p)
+            let k = f.blend.x
+            let q_inv_k = f.blend.z
+            let sgn = f.blend.w
+            if sgn > 0.0 && df < d + 0.25 * k {
+                win_piece = if split > 0 && i >= split { piece_b } else { piece_a }
+            }
+            let sd = sgn * d
+            let h = max(k - abs(sd - df), 0.0)
+            let nh = h * 4.0 * q_inv_k
+            let nh2 = nh * nh
+            let nh4 = nh2 * nh2
+            let tight = min(nh4 * (q_inv_k * 0.028), nh4)
+            crease = max(crease, tight * sgn)
+            let neg_minus_d = -df - d
+            let t_cut = clamp(neg_minus_d * 60.0 + 0.35, 0.0, 1.0)
+            let cut = t_cut * t_cut * (3.0 - 2.0 * t_cut)
+            let is_cavity = if f.kind == KIND_FACET { 0.0 } else { 1.0 }
+            recess = max(recess, -(cut * clamp(max(neg_minus_d, 0.0), 0.0, 0.010) * sgn * is_cavity))
+            d = sgn * (min(sd, df) - h * h * q_inv_k)
+        }
+        let exp = clamp(0.34 - crease * 0.60 - recess * 34.0, -0.58, 0.42)
+        (d, Story { piece: win_piece, ..story(exposure: exp, depth: recess) })
+    }
 }
 
 impl<const N: u32> Surface for Sculpt<N> {

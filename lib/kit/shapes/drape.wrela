@@ -355,10 +355,9 @@ impl<const N: u32> DrapedPatch<N> {
         let best_c = best_idx - best_r * cols
 
         // 2. Voronoi-continuous edge-projected seed + narrow-band Gauss-Newton refinement:
-        //    voxels far outside the sheet (`> 8 cm` from nearest vertex) skip Gauss-Newton and
-        //    use the single continuous-seed evaluation directly for ~3x faster GPU proxy baking.
+        //    wider 16 cm refinement band keeps SheetProxy trilinear normals silky-smooth on curved cloaks.
         let seed = self.continuous_seed(p, best_r, best_c)
-        let ref_res = if best_d2 < 0.0085 {
+        let ref_res = if best_d2 < 0.010 {
             self.refine_uv(p, seed.x, seed.y)
         } else {
             let (s0, su0, sv0, amp0) = self.eval_surface_amp(seed.x, seed.y)
@@ -389,17 +388,17 @@ impl<const N: u32> DrapedPatch<N> {
         let u_ext = u + clamp((c * rhs0 - b * rhs1) * inv_det, -0.75, 0.75)
         let v_ext = v + clamp((-b * rhs0 + a * rhs1) * inv_det, -0.75, 0.75)
 
-        // 4. Smooth C¹ compression buckling flutes (amplitude precomputed per control vertex from
-        //    local weft compression `λ < 1` and interpolated by the B-spline basis).
+        // 4. Smooth C¹ multi-harmonic vertical gravity flutes & compression buckling folds.
         var relief: f32 = 0.0
         let buckle_max = self.buckle.w
         if buckle_max > 1.0e-5 && amp > 1.0e-5 {
             let freq = max(self.flute.x, 1.0)
-            let wave = sin(u * freq + self.flute.y)
+            let ph = u * freq + self.flute.y
+            let wave = 0.66 * sin(ph) + 0.34 * sin(ph * 1.9 + 0.85)
             let rest_u = max(mix(self.buckle.x, self.buckle.y, v), 0.04)
-            let slope = amp * freq / rest_u
+            let slope = amp * freq * 1.35 / rest_u
             d_mid = (d_mid - amp * wave) / sqrt(1.0 + slope * slope)
-            relief = clamp(wave * (amp / buckle_max) * 0.52, -0.55, 0.55)
+            relief = clamp(wave * (amp / buckle_max) * 0.62, -0.64, 0.64)
         }
         (d_mid, vec4(u_ext, v_ext, relief, d_euclid))
     }
@@ -423,11 +422,11 @@ pub fn draped_patch<const R: u32, const C: u32, const N: u32>(
     let inv_r = 1.0 / f32(max(R - 1, 1))
     let freq = max(buckle_cycles * TAU, 1.0)
 
-    // Precompute smooth arc-length-conserving weft compression buckling amplitude per vertex.
+    // Precompute smooth vertical gravity-drape flute + weft-compression buckling amplitude.
     for r in 0..R {
         let vf = f32(r) * inv_r
         let flare = mix(1.0, grid.weft_flare, vf)
-        let waist_fade = smoothstep(0.0, 0.22, vf)
+        let waist_fade = smoothstep(0.0, 0.24, vf)
         for c in 0..C {
             let q = grid.p[r][c]
             var amp: f32 = 0.0
@@ -445,8 +444,11 @@ pub fn draped_patch<const R: u32, const C: u32, const N: u32>(
                 }
                 let lambda = cur_w / max(rest_w, 1.0e-4)
                 let comp = max(1.0 - lambda, 0.0)
-                let raw = (2.0 / freq) * sqrt(2.0 * comp) * smoothstep(0.0, 0.04, comp)
-                amp = min(raw, buckle_max) * waist_fade
+                let comp_amp = (2.0 / freq) * sqrt(2.0 * comp) * smoothstep(0.0, 0.04, comp)
+                // Add subtle organic gravity drape flutes deepening toward the hem even in calm air
+                // so hanging cloaks and coat skirts show real 3D vertical pipe folds, not flat boards!
+                let gravity_flute = buckle_max * 0.42 * smoothstep(0.08, 0.85, vf)
+                amp = min(max(comp_amp, gravity_flute), buckle_max) * waist_fade
             }
             let idx = r * C + c
             if idx < N {

@@ -53,6 +53,32 @@ fn smax_lip(a: f32, b: f32, k: f32) -> f32 {
     }
 }
 
+/// Smooth polynomial `smin(a, b, k)` (strictly 1-Lipschitz convex combination of `∇a` and `∇b`).
+fn smin_lip(a: f32, b: f32, k: f32) -> f32 {
+    if k > 1.0e-6 {
+        let h = max(k - abs(a - b), 0.0)
+        min(a, b) - h * h * (0.25 / k)
+    } else {
+        min(a, b)
+    }
+}
+
+/// Strictly 1-Lipschitz axially-capped tapered elliptical tailored envelope along segment `a -> b`.
+/// Smoothly rounds off at `q.y = 0` and `q.y = len` so tailored volume never bulges past joints.
+fn eval_tailor_env(q: vec3, len: f32, env_p: vec4) -> f32 {
+    let inv_len = 1.0 / max(len, 1.0e-4)
+    let t = clamp(q.y * inv_len, 0.0, 1.0)
+    let rx = mix(env_p.x, env_p.y, t)
+    let rz_r = env_p.z
+    let min_s = min(1.0, rz_r)
+    let ex = q.x * min_s
+    let ez = (q.z - env_p.w) * (min_s / rz_r)
+    let dr_dy = abs(env_p.y - env_p.x) * min_s * inv_len
+    let d_rad = (sqrt(ex * ex + ez * ez + 1.0e-10) - rx * min_s) / (sqrt(1.0 + dr_dy * dr_dy) * 1.01)
+    let d_ax = max(-q.y, q.y - len)
+    smax_lip(d_rad, d_ax, 0.016)
+}
+
 /// Smooth asymmetric overlap step ledge in `[0, 1]` with flat rising band `[0, 1 - ramp]` and
 /// crisp drop-off ledge `[1 - ramp, 1]` (zero sine waves, exact global slope `<= 1 / ramp`).
 fn step_ledge(phase: f32, ramp: f32) -> (f32, f32) {
@@ -320,6 +346,10 @@ pub struct LayerSpec: Copy + GpuData + Eq + StateHash {
     pub wrap_p: vec4,
     /// Folded rim lapel/collar `(width, thick, rim_piece_f32, inv_l_wall)`.
     pub rim_p: vec4,
+    /// Optional architectural tailored envelope `(rx_a, rx_b, rz_ratio, z_off)` (`rx_a <= 0` disabled).
+    /// Blends smoothly with the anatomical hull via `smin` so coats, hoods, bell sleeves, trousers,
+    /// and cuffed boots hold structured tailored volume instead of shrink-wrapping muscles.
+    pub env_p: vec4,
     /// 2D cut pattern defining hems and openings.
     pub pat: Pattern2D,
     /// Material piece ID for `Story::piece`.
@@ -361,6 +391,10 @@ pub fn layer_spec(
     min_clear: f32 = 0.003,
     pleat_count: f32 = 0.0,
     pleat_depth: f32 = 0.0,
+    env_rx_a: f32 = 0.0,
+    env_rx_b: f32 = 0.0,
+    env_rz_ratio: f32 = 1.0,
+    env_z_off: f32 = 0.0,
 ) -> LayerSpec {
     let ab = b - a
     let len = max(length(ab), 1.0e-4)
@@ -397,11 +431,11 @@ pub fn layer_spec(
     let pc = max(pleat_count, 0.0)
     let pd = max(pleat_depth, 0.0)
     let g_pleat_xz = if pc > 0.5 && pd > 1.0e-5 {
-        pd * (0.5 / rd + 0.52 * pc / max(rd * 2.2, 0.060))
+        pd * (0.5 / rd + 0.80 * pc / max(rd * 2.0, 0.055))
     } else {
         0.0
     }
-    let g_pleat_y = if pc > 0.5 && pd > 1.0e-5 { pd * (5.2 / len) } else { 0.0 }
+    let g_pleat_y = if pc > 0.5 && pd > 1.0e-5 { pd * (6.4 / len) } else { 0.0 }
 
     let g_xz = g_flare_xz + g_wrap_xz + g_pleat_xz
     let g_y = g_ease_y + g_cinch_y + g_wrap_y + g_pleat_y
@@ -417,6 +451,7 @@ pub fn layer_spec(
         cinch_p: vec4(cinch_v_lo, cinch_v_hi, max(cinch_depth, 0.0), max(cinch_blouse, 0.0)),
         wrap_p: vec4(wp, wd, wrap_lead, wr),
         rim_p: vec4(max(rim_width, 0.0), max(rim_thick, 0.001), f32(rp), inv_l_wall),
+        env_p: vec4(max(env_rx_a, 0.0), max(env_rx_b, 0.0), clamp(env_rz_ratio, 0.45, 2.2), env_z_off),
         pat,
         piece,
         min_clear: max(min_clear, 0.001),
@@ -449,16 +484,38 @@ impl LayerSpec {
     /// high standing collars) so a collar never bloats the lower-thorax or ribcage AABB.
     pub fn tight_bound(self, br_b: Bound) -> Bound {
         let (lp, hp) = self.bound_pads()
-        var lo = br_b.lo - lp
-        var hi = br_b.hi + hp
+        var base_lo = br_b.lo
+        var base_hi = br_b.hi
+        var base_slope = br_b.slope
+        if self.env_p.x > 1.0e-4 {
+            let rot = self.inv_rot.inverse()
+            let m = rot.to_mat3()
+            let rx_m = max(self.env_p.x, self.env_p.y) + 0.004
+            let rz_m = rx_m * self.env_p.z + 0.004
+            let c_loc = vec3(0.0, 0.5 * self.a_len.w, self.env_p.w)
+            let h_loc = vec3(rx_m, 0.5 * self.a_len.w + 0.004, rz_m)
+            let c_w = self.a_len.xyz + rot.rotate(c_loc)
+            let h_w = abs(m[0]) * h_loc.x + abs(m[1]) * h_loc.y + abs(m[2]) * h_loc.z
+            base_lo = min(base_lo, c_w - h_w)
+            base_hi = max(base_hi, c_w + h_w)
+            let env_slope = min(self.env_p.z, 1.0 / max(self.env_p.z, 0.45)) * 0.94
+            base_slope = min(base_slope, env_slope)
+        }
+        var lo = base_lo - lp
+        var hi = base_hi + hp
         let ax = self.inv_rot.inverse().rotate(vec3(0.0, 1.0, 0.0))
         if ax.y > 0.85 {
             let a = self.a_len.xyz
-            let vlo = a.y + self.pat.v_limits.x - abs(self.pat.v_limits.z) - self.shell_p.y - 0.004
-            let vhi = a.y + self.pat.v_limits.y + abs(self.pat.v_limits.w) + self.shell_p.y + 0.004
+            let vlo = a.y + self.pat.v_limits.x - abs(self.pat.v_limits.z) - abs(self.pat.v_limits.w) - self.shell_p.y - 0.004
+            let vhi = a.y + self.pat.v_limits.y + abs(self.pat.top_hem.x) + abs(self.pat.top_hem.y) + self.shell_p.y + 0.004
             lo.y = max(lo.y, vlo)
             hi.y = min(hi.y, vhi)
-            let r_lim = self.pat.inv_lip.w + lp.x + 0.004
+            let env_lim = if self.env_p.x > 1.0e-4 {
+                max(self.env_p.x, self.env_p.y) * max(1.0, self.env_p.z) + abs(self.env_p.w) + 0.010
+            } else {
+                0.0
+            }
+            let r_lim = max(self.pat.inv_lip.w, env_lim) + lp.x + 0.004
             lo.x = max(lo.x, a.x - r_lim)
             hi.x = min(hi.x, a.x + r_lim)
             lo.z = max(lo.z, a.z - r_lim)
@@ -466,7 +523,7 @@ impl LayerSpec {
         }
         let lo_c = min(lo, hi)
         let hi_c = max(lo, hi)
-        Bound::boxed(lo_c, hi_c, max(br_b.slope * self.rim_p.w * 0.96, 0.05))
+        Bound::boxed(lo_c, hi_c, max(base_slope * self.rim_p.w * 0.96, 0.05))
     }
 
     /// Conservative `(lo_pad, hi_pad)` expansion beyond the underlying hull (m).
@@ -532,7 +589,7 @@ impl LayerSpec {
             ease += -self.cinch_p.z * in_band + self.cinch_p.w * 16.0 * (bt * bt + 0.55 * bb * bb)
         }
 
-        // Optional wrapped bands or sculpted vertical knife-pleats (mutually exclusive per layer).
+        // Optional wrapped bands or sculpted organic pinched drapery pleats (mutually exclusive).
         if self.wrap_p.y > 1.0e-5 {
             let phase = v_m / self.wrap_p.x + self.wrap_p.z * atan2(q.x, q.z) * (1.0 / TAU)
             let f = phase - floor(phase)
@@ -541,16 +598,24 @@ impl LayerSpec {
             ease += damp * self.wrap_p.y * ledge
         } else if self.pleat_count > 0.5 && self.pleat_depth > 1.0e-5 {
             let p_env = max((vn - 0.11) * (0.89 - vn) * 6.57, 0.0)
-            let p_wave = 0.5 + 0.5 * cos(atan2(q.x, q.z) * self.pleat_count)
+            let phi = atan2(q.x, q.z) * self.pleat_count + vn * 1.4
+            let c1 = 0.5 + 0.5 * cos(phi)
+            let c2 = 0.5 + 0.5 * cos(phi * 2.0 + 0.7)
+            let p_wave = 0.74 * c1 * c1 + 0.26 * c2
             ease += damp * damp * p_env * self.pleat_depth * p_wave
         }
 
+        let d_base = if self.env_p.x > 1.0e-4 {
+            smin_lip(d_under, eval_tailor_env(q, self.a_len.w, self.env_p), 0.014)
+        } else {
+            d_under
+        }
         let ease_eff = max(ease, self.min_clear)
         let ht = self.shell_p.x
         let inv_l = self.rim_p.w
-        let d_outer = (d_under - ease_eff) * inv_l
+        let d_outer = (d_base - ease_eff) * inv_l
         let d_wall = if ht > 1.0e-5 {
-            let d_mid = d_under - max(ease_eff - ht, self.min_clear)
+            let d_mid = d_base - max(ease_eff - ht, self.min_clear)
             (abs(d_mid) - ht) * inv_l
         } else {
             d_outer
@@ -558,13 +623,20 @@ impl LayerSpec {
         var d = smax_lip(d_wall, d_pat, self.shell_p.y)
 
         // Optional continuous turned-back `folded_rim` riding ONLY the opening cut boundary `d_cut == 0`
-        // (V-front lapels / collar edges), clipped cleanly within the vertical hem window `d_v`.
+        // (sweeping chest-flaring V-front lapels / collar edges), clipped within `d_v`.
         if self.rim_p.x > 1.0e-4 {
             let rt = self.rim_p.y
             let d_n = abs(d_outer - 0.5 * rt) - 0.5 * rt
             let d_edge = if self.pat.open_trig.z > 0.5 { d_cut } else { d_pat }
-            let d_band = max(max(-self.rim_p.x - d_edge, d_edge - 0.002), d_v)
-            let d_rim = smax_lip(d_n, d_band, 0.0014)
+            let w_rim = if self.pat.open_trig.z > 0.5 {
+                self.rim_p.x * mix(0.50, 1.25, smoothstep(0.0, 0.85, vn))
+            } else {
+                self.rim_p.x
+            }
+            let r_slope = 1.25 * self.rim_p.x / max(self.a_len.w, 0.04)
+            let inv_l_rim = 1.0 / (sqrt(1.0 + r_slope * r_slope) * 1.02)
+            let d_band = max(max((-w_rim - d_edge) * inv_l_rim, d_edge - 0.002), d_v)
+            let d_rim = smax_lip(d_n, d_band, 0.0016)
             d = min(d, d_rim)
         }
         d
@@ -607,18 +679,26 @@ impl LayerSpec {
             let rho = sqrt(q.x * q.x + q.z * q.z)
             let damp = rho / sqrt(rho * rho + rd * rd)
             let p_env = max((vn - 0.11) * (0.89 - vn) * 6.57, 0.0)
-            let p_wave = 0.5 + 0.5 * cos(atan2(q.x, q.z) * self.pleat_count)
+            let phi = atan2(q.x, q.z) * self.pleat_count + vn * 1.4
+            let c1 = 0.5 + 0.5 * cos(phi)
+            let c2 = 0.5 + 0.5 * cos(phi * 2.0 + 0.7)
+            let p_wave = 0.74 * c1 * c1 + 0.26 * c2
             ease += damp * damp * p_env * self.pleat_depth * p_wave
-            exp_ao += p_env * (0.44 * (p_wave - 0.5) - 0.50 * smoothstep(0.36, 0.06, p_wave))
+            exp_ao += p_env * (0.48 * (p_wave - 0.42) - 0.58 * smoothstep(0.32, 0.04, p_wave))
         }
 
+        let d_base = if self.env_p.x > 1.0e-4 {
+            smin_lip(d_under, eval_tailor_env(q, self.a_len.w, self.env_p), 0.014)
+        } else {
+            d_under
+        }
         let ease_eff = max(ease, self.min_clear)
         let ht = self.shell_p.x
         let inv_l = self.rim_p.w
-        let d_outer = (d_under - ease_eff) * inv_l
+        let d_outer = (d_base - ease_eff) * inv_l
         var lining_depth: f32 = 0.0
         let d_wall = if ht > 1.0e-5 {
-            let d_mid = d_under - max(ease_eff - ht, self.min_clear)
+            let d_mid = d_base - max(ease_eff - ht, self.min_clear)
             // Interior face (`d_mid < 0`) receives `KEPT_DEPTH` lining signal for `LinedFabric`.
             let inside = 1.0 - smoothstep(-ht * 0.45, ht * 0.25, d_mid)
             lining_depth = inside * KEPT_DEPTH
@@ -642,15 +722,22 @@ impl LayerSpec {
             let rt = self.rim_p.y
             let d_n = abs(d_outer - 0.5 * rt) - 0.5 * rt
             let d_edge = if self.pat.open_trig.z > 0.5 { d_cut } else { d_pat }
-            let d_band = max(max(-self.rim_p.x - d_edge, d_edge - 0.002), d_v)
-            let d_rim = smax_lip(d_n, d_band, 0.0014)
+            let w_rim = if self.pat.open_trig.z > 0.5 {
+                self.rim_p.x * mix(0.50, 1.25, smoothstep(0.0, 0.85, vn))
+            } else {
+                self.rim_p.x
+            }
+            let r_slope = 1.25 * self.rim_p.x / max(self.a_len.w, 0.04)
+            let inv_l_rim = 1.0 / (sqrt(1.0 + r_slope * r_slope) * 1.02)
+            let d_band = max(max((-w_rim - d_edge) * inv_l_rim, d_edge - 0.002), d_v)
+            let d_rim = smax_lip(d_n, d_band, 0.0016)
             if d_rim < best_d {
                 best_d = d_rim
                 best_story = story_uv(
-                    exposure: clamp(exp_ao + 0.18, -0.85, 0.85),
+                    exposure: clamp(exp_ao + 0.16, -0.85, 0.85),
                     depth: KEPT_DEPTH,
                     uv: vec2(u_m, v_m),
-                    edge: max(min(-d_edge, self.rim_p.x + d_edge), 0.0),
+                    edge: max(min(-d_edge, w_rim + d_edge), 0.0),
                     piece: u32(self.rim_p.z + 0.5),
                 )
             }
@@ -1009,6 +1096,8 @@ pub struct TailoredSegment<const B: u32, const A: u32>: Copy + GpuData + Eq + St
     pub layer_count: u32,
     pub body_piece: u32,
     pub accent_piece: u32,
+    pub accent_split: u32,
+    pub accent_piece_b: u32,
     pub accent_join: f32,
     pub drape_slack: f32,
     /// Optional sagittal midline clip: `> 0` clips to `p.x >= midline_clip` (left limb inseam),
@@ -1030,6 +1119,8 @@ pub fn tailored_segment<const B: u32, const A: u32>(
     accent_piece: u32 = 8,
     accent_join: f32 = 0.0,
     midline_clip: f32 = 0.0,
+    accent_split: u32 = 0,
+    accent_piece_b: u32 = 8,
 ) -> TailoredSegment<B, A> {
     let lc = min(layer_count, 4)
     var b = body.bound()
@@ -1087,6 +1178,8 @@ pub fn tailored_segment<const B: u32, const A: u32>(
         layer_count: lc,
         body_piece,
         accent_piece,
+        accent_split,
+        accent_piece_b,
         accent_join: max(accent_join, 0.0),
         drape_slack: max_slack,
         midline_clip,
@@ -1095,7 +1188,7 @@ pub fn tailored_segment<const B: u32, const A: u32>(
 }
 
 impl<const B: u32, const A: u32> Surface for TailoredSegment<B, A> {
-    @budget(work: 4096)
+    @budget(work: 5120)
     fn distance(self, p: vec3) -> f32 {
         let (d_body, d_hull) = self.body.distance_and_bridged(p, self.drape_slack)
         var d = d_body
@@ -1111,7 +1204,7 @@ impl<const B: u32, const A: u32> Surface for TailoredSegment<B, A> {
                 }
             }
         }
-        if self.accent.count > 0 {
+        if self.accent.count > 0 && self.accent.cached_bound.below(p) < d + self.accent_join {
             let da = self.accent.distance(p)
             if self.accent_join > 1.0e-5 {
                 let h = max(self.accent_join - abs(d - da), 0.0)
@@ -1210,10 +1303,10 @@ impl<const B: u32, const A: u32> Shaped for TailoredSegment<B, A> {
             }
         }
 
-        if self.accent.count > 0 {
-            let (da, sa_raw) = self.accent.shaped(p)
+        if self.accent.count > 0 && self.accent.cached_bound.below(p) < best_d + self.accent_join {
+            let (da, sa_raw) = self.accent.eval_split(p, self.accent_split, self.accent_piece, self.accent_piece_b)
             if da < best_d {
-                best_story = Story { piece: self.accent_piece, ..sa_raw }
+                best_story = sa_raw
             }
             if self.accent_join > 1.0e-5 {
                 let h = max(self.accent_join - abs(best_d - da), 0.0)
@@ -1246,6 +1339,8 @@ impl<const B: u32, const A: u32> TailoredSegment<B, A> {
             accent_piece: self.accent_piece,
             accent_join: self.accent_join,
             midline_clip: -self.midline_clip,
+            accent_split: self.accent_split,
+            accent_piece_b: self.accent_piece_b,
         )
     }
 }
@@ -1269,7 +1364,7 @@ pub fn dressed_segment<const B: u32, const A: u32, M: Finish>(
 }
 
 impl<const B: u32, const A: u32, M: Finish> Surface for DressedSegment<B, A, M> {
-    @budget(work: 4096)
+    @budget(work: 5120)
     fn distance(self, p: vec3) -> f32 {
         self.shape.distance(p)
     }
