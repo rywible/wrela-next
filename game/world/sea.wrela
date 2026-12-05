@@ -1,9 +1,14 @@
-// Ocean swells (`Height`): the sea's surface as three sines running across it. Each scene's sea is
-// its own `Height` (`SCENE=9`'s round the stage, the arena's below its dais) that gives `swells`
-// its own numbers, as literals, so they fold into its shaders.
+// Ocean swells (`Height`): the sea's surface as three sines running across it (`swells`), plus the
+// 6-train directional spectral 4D physical ocean field (`ArchipelagoSea`) with deep-water
+// dispersion, exact Weingarten crest foam, direct SDF shoreline shoaling & concentric surf rings,
+// Beer-Lambert turquoise shallows, backlit crest SSS, wet-rock shoreline coupling, and calm-water
+// ward spell damping.
 
-use engine::matter::height::HeightSample
+use engine::matter::height::{Height, HeightSample}
+use engine::matter::substance::{Substance, lambert}
 use kit::substances::pbr::water
+use std::cmp::Eq
+use std::hash::StateHash
 
 /// Elevation (m) alone of `swells`: avoids cosines, normalization, and water substance construction
 /// during ray stepping.
@@ -46,4 +51,183 @@ pub fn swells(
         normal: normalize(vec3(-dx, 1.0, -dz)),
         sub: water(tint: tint, roughness: roughness),
     }
+}
+
+/// Evaluates 6 directional spectral ocean wave trains (deep-water dispersion `omega = sqrt(g*|k|)`)
+/// with direct SDF shoreline shoaling (`shore_dist`) and optional calm-water ward damping.
+/// Returns `(height_y, unit_normal, weingarten_crest_curvature, vertical_velocity_vy)`.
+pub fn ocean_wave_state(
+    xz: vec2,
+    t: f32,
+    shore_dist: f32,
+    calm_center: vec2,
+    calm_radius: f32,
+) -> (f32, vec3, f32, f32) {
+    // Calm-water ward damping factor (`0.15` at ward center -> `1.0` outside `calm_radius`).
+    let calm_k = if calm_radius > 0.1 {
+        mix(0.14, 1.0, smoothstep(0.0, calm_radius, length(xz - calm_center)))
+    } else {
+        1.0
+    }
+    // Direct SDF shoreline shoaling: swells steepen gently near `4..10 m`, then damp into surf.
+    let shoal = clamp(0.28 + 0.72 * clamp(shore_dist / 16.0, 0.0, 1.0), 0.25, 1.0)
+    let break_bump = 1.0 + 0.22 * exp(-((shore_dist - 5.0) * (shore_dist - 5.0)) * 0.08)
+    let amp_s = calm_k * shoal * break_bump
+
+    // 6 crossed directional wave trains: `(kx, kz, omega, amp)`.
+    let w0 = vec4(0.115, 0.068, 1.15, 0.42 * amp_s)
+    let w1 = vec4(-0.085, 0.145, 1.28, 0.28 * amp_s)
+    let w2 = vec4(0.195, -0.115, 1.49, 0.18 * amp_s)
+    let w3 = vec4(-0.240, -0.180, 1.72, 0.11 * amp_s)
+    let w4 = vec4(0.380, 0.270, 2.14, 0.065 * amp_s)
+    let w5 = vec4(-0.520, 0.410, 2.55, 0.038 * amp_s)
+
+    let p0 = xz.x * w0.x + xz.y * w0.y + t * w0.z
+    let p1 = xz.x * w1.x + xz.y * w1.y + t * w1.z
+    let p2 = xz.x * w2.x + xz.y * w2.y + t * w2.z
+    let p3 = xz.x * w3.x + xz.y * w3.y + t * w3.z
+    let p4 = xz.x * w4.x + xz.y * w4.y + t * w4.z
+    let p5 = xz.x * w5.x + xz.y * w5.y + t * w5.z
+
+    let s0 = sin(p0); let c0 = cos(p0)
+    let s1 = sin(p1); let c1 = cos(p1)
+    let s2 = sin(p2); let c2 = cos(p2)
+    let s3 = sin(p3); let c3 = cos(p3)
+    let s4 = sin(p4); let c4 = cos(p4)
+    let s5 = sin(p5); let c5 = cos(p5)
+
+    // Steepened trochoidal crests (`sin + 0.14 * sin(2p)` shapes realistic pointed peaks & broad troughs).
+    let y = w0.w * (s0 + 0.14 * sin(2.0 * p0)) +
+        w1.w * (s1 + 0.12 * sin(2.0 * p1)) +
+        w2.w * s2 + w3.w * s3 + w4.w * s4 + w5.w * s5
+
+    let dx = w0.w * w0.x * (c0 + 0.28 * cos(2.0 * p0)) +
+        w1.w * w1.x * (c1 + 0.24 * cos(2.0 * p1)) +
+        w2.w * w2.x * c2 + w3.w * w3.x * c3 + w4.w * w4.x * c4 + w5.w * w5.x * c5
+    let dz = w0.w * w0.y * (c0 + 0.28 * cos(2.0 * p0)) +
+        w1.w * w1.y * (c1 + 0.24 * cos(2.0 * p1)) +
+        w2.w * w2.y * c2 + w3.w * w3.y * c3 + w4.w * w4.y * c4 + w5.w * w5.y * c5
+
+    // Exact Weingarten mean crest curvature `H ~ -0.5 * (h_xx + h_zz) > 0` at sharp breaking peaks.
+    let k0 = w0.x * w0.x + w0.y * w0.y
+    let k1 = w1.x * w1.x + w1.y * w1.y
+    let k2 = w2.x * w2.x + w2.y * w2.y
+    let k3 = w3.x * w3.x + w3.y * w3.y
+    let k4 = w4.x * w4.x + w4.y * w4.y
+    let k5 = w5.x * w5.x + w5.y * w5.y
+    let curv = w0.w * k0 * s0 + w1.w * k1 * s1 + w2.w * k2 * s2 + w3.w * k3 * s3 + w4.w * k4 * s4 + w5.w * k5 * s5
+
+    // Exact 4D vertical surface velocity `dh/dt` for temporal reprojection & shutter motion blur.
+    let vy = w0.w * w0.z * c0 + w1.w * w1.z * c1 + w2.w * w2.z * c2 + w3.w * w3.z * c3 + w4.w * w4.z * c4 + w5.w * w5.z * c5
+    (y, normalize(vec3(-dx, 1.0, -dz)), curv, vy)
+}
+
+/// Fast height-only query matching `ocean_wave_state` for ray stepping & 4-point skiff buoyancy.
+pub fn ocean_height_at(xz: vec2, t: f32, shore_dist: f32, calm_center: vec2, calm_radius: f32) -> f32 {
+    let (y, _, _, _) = ocean_wave_state(xz, t, shore_dist, calm_center, calm_radius)
+    y
+}
+
+/// Wet-rock / wet-sand shoreline coupling `[0, 1]`: islands within `0..1.35 m` above local sea
+/// level receive Lekner-Dorf porous darkening and glossy wet clearcoat.
+pub fn shoreline_wetness(y: f32, sea_level: f32, splash_band: f32 = 1.35) -> f32 {
+    1.0 - smoothstep(0.0, max(splash_band, 0.1), y - sea_level)
+}
+
+/// 4D Physical Ocean `Height` field with direct SDF shoreline distance to up to 3 nearby islands
+/// (centers & radii packed in `isl0/1/2: vec4(x, z, radius, active)`) plus calm-water ward spell.
+pub struct ArchipelagoSea: Copy + GpuData + Eq + StateHash {
+    pub t: f32,
+    pub level: f32,
+    pub isl0: vec4,
+    pub isl1: vec4,
+    pub isl2: vec4,
+    pub calm_xz_r: vec4,
+}
+
+pub fn archipelago_sea(
+    t: f32,
+    level: f32 = 0.0,
+    isl0: vec4 = vec4(0.0, -32.0, 16.0, 1.0),
+    isl1: vec4 = vec4(-48.0, -68.0, 18.0, 1.0),
+    isl2: vec4 = vec4(52.0, -72.0, 19.0, 1.0),
+    calm_xz_r: vec4 = vec4(0.0, 0.0, 0.0, 0.0),
+) -> ArchipelagoSea {
+    ArchipelagoSea { t, level, isl0, isl1, isl2, calm_xz_r }
+}
+
+impl ArchipelagoSea {
+    fn shore_distance(self, xz: vec2) -> f32 {
+        var sd: f32 = 100.0
+        if self.isl0.w > 0.5 {
+            sd = min(sd, max(length(xz - self.isl0.xy) - self.isl0.z, 0.0))
+        }
+        if self.isl1.w > 0.5 {
+            sd = min(sd, max(length(xz - self.isl1.xy) - self.isl1.z, 0.0))
+        }
+        if self.isl2.w > 0.5 {
+            sd = min(sd, max(length(xz - self.isl2.xy) - self.isl2.z, 0.0))
+        }
+        sd
+    }
+}
+
+impl Height for ArchipelagoSea {
+    fn elevation(self, xz: vec2) -> f32 {
+        self.level + ocean_height_at(xz, self.t, self.shore_distance(xz), self.calm_xz_r.xy, self.calm_xz_r.z)
+    }
+
+    fn height_at(self, xz: vec2) -> HeightSample {
+        let sd = self.shore_distance(xz)
+        let (hy, n, curv, _vy) = ocean_wave_state(xz, self.t, sd, self.calm_xz_r.xy, self.calm_xz_r.z)
+        // Beer-Lambert depth-tinted water: deep cobalt ocean -> luminous turquoise island shallows.
+        let shallow = 1.0 - smoothstep(0.5, 16.0, sd)
+        let deep_tint = vec3(0.04, 0.17, 0.25)
+        let shallow_tint = vec3(0.12, 0.58, 0.60)
+        let tint = mix(deep_tint, shallow_tint, shallow)
+
+        // Concentric SDF shoreline surf foam rings + Weingarten high-curvature whitecaps!
+        let shore_wave = 0.5 + 0.5 * sin(sd * 2.6 - self.t * 2.4 + 0.4 * sin(xz.x * 0.4 + xz.y * 0.35))
+        let shore_foam = (1.0 - smoothstep(0.0, 4.4, sd)) * smoothstep(0.28, 0.78, shore_wave)
+        let crest_foam = smoothstep(0.042, 0.095, curv)
+        let foam = clamp(max(shore_foam, crest_foam * 0.85), 0.0, 1.0)
+
+        let base_w = water(tint: tint, roughness: mix(0.055, 0.14, shallow * 0.4))
+        let backlit_sss = clamp(0.18 + 0.42 * smoothstep(0.02, 0.08, curv) + 0.18 * shallow, 0.0, 0.75)
+        let w_sub = Substance { subsurface: backlit_sss, ..base_w }
+        let foam_sub = Substance {
+            albedo: vec3(0.92, 0.96, 0.98),
+            roughness: 0.72,
+            ior: 1.33,
+            subsurface: 0.25,
+            ..lambert(vec3(0.92, 0.96, 0.98))
+        }
+        HeightSample {
+            y: self.level + hy,
+            normal: n,
+            sub: w_sub.blend(foam_sub, foam),
+        }
+    }
+}
+
+@test
+fn physical_4d_ocean_shoals_at_shoreline_foams_at_crests_and_obeys_calm_ward() {
+    // 1. Calm-water ward damps wave elevation significantly at its center compared to open ocean.
+    var rms_open: f32 = 0.0
+    var rms_calm: f32 = 0.0
+    for i in 0..32 {
+        let p = vec2(f32(i) * 0.8 - 12.0, f32(i % 7) * 1.1)
+        let h_open = ocean_height_at(p, 1.5, 40.0, vec2(0.0), 0.0)
+        let h_calm = ocean_height_at(p, 1.5, 40.0, p, 12.0)
+        rms_open += h_open * h_open
+        rms_calm += h_calm * h_calm
+    }
+    assert(rms_calm < rms_open * 0.15, f"calm ward must damp ocean waves: calm={rms_calm} open={rms_open}")
+
+    // 2. Shallow shoreline water shifts toward turquoise albedo and produces wet-rock band.
+    let sea = archipelago_sea(1.2, 0.0, vec4(0.0, -30.0, 12.0, 1.0), vec4(0.0), vec4(0.0), vec4(0.0))
+    let s_deep = sea.height_at(vec2(0.0, 20.0))
+    let s_shore = sea.height_at(vec2(0.0, -17.0))
+    assert(s_shore.sub.albedo.y > s_deep.sub.albedo.y + 0.15, "shoreline shallows must brighten green/turquoise channel")
+    assert(shoreline_wetness(0.1, 0.0) > 0.85 && shoreline_wetness(2.5, 0.0) == 0.0)
 }

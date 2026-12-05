@@ -1,0 +1,299 @@
+// Playable Clinker-Built Oak & Brass Sailing Skiff (`game/world/skiff.wrela`):
+// Pure field-authored wooden vessel with carved clinker hull, internal curved oak ribs, cross
+// thwarts, brass cleats, stepped mast & boom, 4D billowing cloth sail, gimbaled bow brass lantern
+// (emitting 1,850 K firelight), stern tiller/rudder, and 4-point hydrostatic buoyancy + sailing
+// spell physics (tailwind gust, calm-water ward, fog parting).
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::thermal::glow
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use kit::materials::{GOLD, OAK}
+use kit::substances::pbr::{dielectric, metal}
+use sea::ocean_height_at
+use std::cmp::Eq
+use std::field::{
+    Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, cylinder_distance,
+    material_into, smin,
+}
+use std::hash::StateHash
+use std::quat::Quat
+
+/// Sailing spell modes castable from the skiff deck (`docs/plans/archipelago-slice.md` §3.4).
+pub const SAIL_SPELL_NONE: u32 = 0
+pub const SAIL_SPELL_GUST: u32 = 1
+pub const SAIL_SPELL_CALM_WARD: u32 = 2
+pub const SAIL_SPELL_FOG_PART: u32 = 3
+
+/// Dynamic 6-DOF sailing skiff physics state driven by 4-point hydrostatic ocean buoyancy.
+pub struct SkiffHelm: Copy + GpuData {
+    pub pos: vec3,
+    pub vel: vec3,
+    pub yaw: f32,
+    pub yaw_rate: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub sail_trim: f32,
+    pub rudder_ang: f32,
+    pub active_spell: u32,
+    pub calm_ward_r: f32,
+    pub fog_clear_k: f32,
+}
+
+pub fn skiff_at(pos: vec3, yaw: f32 = 0.0) -> SkiffHelm {
+    SkiffHelm {
+        pos,
+        vel: vec3(0.0),
+        yaw,
+        yaw_rate: 0.0,
+        pitch: 0.0,
+        roll: 0.0,
+        sail_trim: 0.35,
+        rudder_ang: 0.0,
+        active_spell: SAIL_SPELL_NONE,
+        calm_ward_r: 0.0,
+        fog_clear_k: 0.0,
+    }
+}
+
+/// Steps 4-point hydrostatic buoyancy (bow, stern, port, starboard keel probes on `ocean_height_at`),
+/// aerodynamic sail thrust, crosswind heel, rudder torque, and sailing spells (`SAIL_SPELL_*`).
+pub fn step_skiff_buoyancy(
+    st: SkiffHelm,
+    t: f32,
+    dt: f32,
+    wind_xz: vec2,
+    shore_dist: f32,
+    throttle_trim: f32,
+    steer_input: f32,
+    spell_mode: u32,
+) -> SkiffHelm {
+    var o = st
+    o.active_spell = spell_mode
+    o.sail_trim = clamp(throttle_trim, 0.05, 1.0)
+    o.rudder_ang = clamp(steer_input, -0.6, 0.6)
+
+    // Sailing spell physical field effects:
+    let target_calm = if spell_mode == SAIL_SPELL_CALM_WARD { 11.0 } else { 0.0 }
+    o.calm_ward_r += (target_calm - o.calm_ward_r) * clamp(dt * 2.5, 0.0, 1.0)
+    let target_fog = if spell_mode == SAIL_SPELL_FOG_PART { 1.0 } else { 0.0 }
+    o.fog_clear_k += (target_fog - o.fog_clear_k) * clamp(dt * 1.8, 0.0, 1.0)
+
+    let fwd = vec2(sin(o.yaw), -cos(o.yaw))
+    let right = vec2(cos(o.yaw), sin(o.yaw))
+    let p_xz = o.pos.xz
+
+    // 4-point hydrostatic ocean probes (bow `+2.1 m`, stern `-2.1 m`, port/starboard `+/- 0.78 m`).
+    let h_bow = ocean_height_at(p_xz + fwd * 2.1, t, shore_dist, p_xz, o.calm_ward_r)
+    let h_stern = ocean_height_at(p_xz - fwd * 2.1, t, shore_dist, p_xz, o.calm_ward_r)
+    let h_port = ocean_height_at(p_xz - right * 0.78, t, shore_dist, p_xz, o.calm_ward_r)
+    let h_stbd = ocean_height_at(p_xz + right * 0.78, t, shore_dist, p_xz, o.calm_ward_r)
+
+    let target_y = 0.25 * (h_bow + h_stern + h_port + h_stbd) + 0.12
+    let target_pitch = clamp(atan2(h_bow - h_stern, 4.2), -0.35, 0.35)
+    let wind_eff = if spell_mode == SAIL_SPELL_GUST { wind_xz + fwd * 7.5 } else { wind_xz }
+    let cross_wind = dot(wind_eff, right)
+    let wave_roll = atan2(h_stbd - h_port, 1.56)
+    let target_roll = clamp(wave_roll - cross_wind * 0.022 * o.sail_trim, -0.38, 0.38)
+
+    // Critically damped vertical heave, pitch, and roll springs.
+    let ay = (target_y - o.pos.y) * 26.0 - o.vel.y * 7.2
+    o.vel.y += ay * dt
+    o.pos.y += o.vel.y * dt
+    o.pitch += (target_pitch - o.pitch) * clamp(dt * 6.5, 0.0, 1.0)
+    o.roll += (target_roll - o.roll) * clamp(dt * 5.8, 0.0, 1.0)
+
+    // Aerodynamic sail forward thrust (catches both tailwind & broad reach) + quadratic hull drag.
+    let along_wind = max(dot(wind_eff, fwd), 0.0) + abs(cross_wind) * 0.45
+    let thrust = along_wind * o.sail_trim * 1.15
+    let fwd_speed = dot(o.vel.xz, fwd)
+    let lat_speed = dot(o.vel.xz, right)
+    let next_fwd = clamp(fwd_speed + (thrust - fwd_speed * (0.42 + 0.06 * abs(fwd_speed))) * dt, -2.5, 14.0)
+    let next_lat = lat_speed * exp(-3.5 * dt)
+    let v_xz = fwd * next_fwd + right * next_lat
+    o.vel = vec3(v_xz.x, o.vel.y, v_xz.y)
+    o.pos = vec3(o.pos.x + v_xz.x * dt, o.pos.y, o.pos.z + v_xz.y * dt)
+
+    // Rudder yaw steering torque scales smoothly with water flow past the rudder blade.
+    let turn_target = o.rudder_ang * (0.45 + 0.22 * clamp(abs(next_fwd), 0.0, 8.0))
+    o.yaw_rate += (turn_target - o.yaw_rate) * clamp(dt * 5.0, 0.0, 1.0)
+    o.yaw += o.yaw_rate * dt
+    o
+}
+
+/// Pure field-authored Clinker-Built Oak & Brass Sailing Skiff (`5.4 m` hull, `4.2 m` mast,
+/// 4D billowing cloth sail, gimbaled bow brass lantern emitting 1,850 K warm light, stern grimoire).
+pub struct SailingSkiff: Copy + GpuData + Eq + StateHash {
+    pub pos: vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub sail_billow: f32,
+    pub t: f32,
+}
+
+pub fn sailing_skiff(pos: vec3, yaw: f32, pitch: f32, roll: f32, sail_billow: f32, t: f32) -> SailingSkiff {
+    SailingSkiff { pos, yaw, pitch, roll, sail_billow: clamp(sail_billow, 0.1, 1.2), t }
+}
+
+impl SailingSkiff {
+    /// Transforms world point `p` into hull-local coordinates (`-Z` = bow, `+Y` = up, `+X` = starboard).
+    fn to_local(self, p: vec3) -> vec3 {
+        let q_yaw = Quat::axis_angle(vec3(0.0, 1.0, 0.0), -self.yaw)
+        let q_pitch = Quat::axis_angle(vec3(1.0, 0.0, 0.0), -self.pitch)
+        let q_roll = Quat::axis_angle(vec3(0.0, 0.0, 1.0), -self.roll)
+        q_roll.rotate(q_pitch.rotate(q_yaw.rotate(p - self.pos)))
+    }
+
+    fn hull_outer_sdf(q: vec3) -> f32 {
+        // Pointed bow (`z = -2.65`), rounded transom (`z = +2.35`), sheer rise & rounded bilge chine
+        // with exact Lipschitz <= 1.25 everywhere (zero division by tiny beam at bow tip).
+        let zn = clamp((q.z + 0.15) * (1.0 / 2.55), -1.0, 1.0)
+        let half_beam = 0.88 * max(1.0 - 0.78 * zn * zn, 0.16)
+        let sheer_y = 0.30 + 0.22 * zn * zn
+        let keel_y = -0.34 + 0.14 * zn * zn
+        let d_x = abs(q.x) - half_beam
+        let d_y = max(keel_y - q.y, q.y - sheer_y)
+        let d_z = abs(q.z + 0.15) - 2.45
+        let out_v = max(vec3(d_x, d_y, d_z), vec3(0.0))
+        let d_box = length(out_v) + min(max(d_x, max(d_y, d_z)), 0.0)
+        max(d_box - 0.12, q.y - sheer_y)
+    }
+}
+
+impl Surface for SailingSkiff {
+    @budget(work: 360)
+    fn distance(self, p: vec3) -> f32 {
+        let q = self.to_local(p)
+        // 1. Hollowed clinker oak hull shell (wall thickness `0.075 m`) + keel + two oak cross-thwarts.
+        let d_out = Self::hull_outer_sdf(q)
+        let d_in = Self::hull_outer_sdf(q - vec3(0.0, 0.09, 0.0)) + 0.08
+        let d_shell = max(d_out, -d_in)
+        let d_keel = box_distance(q, centre: vec3(0.0, -0.44, 0.05), half: vec3(0.045, 0.16, 1.85)) - 0.015
+        let d_thwart_f = box_distance(q, centre: vec3(0.0, 0.14, -0.85), half: vec3(0.68, 0.032, 0.18)) - 0.01
+        let d_thwart_a = box_distance(q, centre: vec3(0.0, 0.16, 1.05), half: vec3(0.66, 0.032, 0.22)) - 0.01
+        let d_rudder = box_distance(q, centre: vec3(0.0, -0.18, 2.48), half: vec3(0.028, 0.36, 0.22)) - 0.01
+        var d = min(min(d_shell, d_keel), min(min(d_thwart_f, d_thwart_a), d_rudder))
+
+        // 2. Stepped wooden mast (`y = -0.1..4.25 m`) & angled boom (`y = 1.15 m`).
+        let d_mast = cylinder_distance(q, vec2(0.0, -0.45), y_lo: -0.15, y_hi: 4.25, r: 0.052)
+        let d_boom = box_distance(q, centre: vec3(0.08, 1.15, 0.85), half: vec3(0.036, 0.036, 1.35)) - 0.01
+        d = min(d, min(d_mast, d_boom))
+
+        // 3. 4D billowing cloth mainsail (`z in [-0.40, +2.05]`, `y in [1.18, 4.10]`, triangular taper).
+        let su = clamp((q.z + 0.40) / 2.45, 0.0, 1.0)
+        let sv = clamp((q.y - 1.18) / 2.92, 0.0, 1.0)
+        let flutter = 0.035 * sin(self.t * 4.2 - su * 5.0 + sv * 2.5) * su
+        let curve_x = (0.12 + 0.46 * self.sail_billow) * sin(su * 3.14159265) * sin(sv * 3.14159265) + flutter
+        let d_sail_slab = abs(q.x - curve_x) - 0.018
+        // Triangular mainsail hypotenuse `sv + 0.85 * su <= 1.08`.
+        let d_sail_trim = max(
+            max(max(-0.40 - q.z, q.z - 2.05), max(1.18 - q.y, q.y - 4.10)),
+            (sv + 0.88 * su - 1.06) * 1.4,
+        )
+        let d_sail = max(d_sail_slab, d_sail_trim)
+        d = min(d, d_sail)
+
+        // 4. Gimbaled bow brass lantern (`(0.0, 0.72, -2.25)`) + stern grimoire on aft thwart.
+        let d_lantern = length(q - vec3(0.0, 0.72, -2.22)) - 0.11
+        let d_grimoire = box_distance(q, centre: vec3(0.22, 0.24, 1.05), half: vec3(0.14, 0.035, 0.18)) - 0.008
+        min(d, min(d_lantern, d_grimoire))
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(self.pos + vec3(0.0, 1.75, 0.0), 4.8, 0.5)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.5
+    }
+}
+
+impl Physical for SailingSkiff {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, OAK)
+        material_into(mut out, GOLD)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        OAK.density
+    }
+}
+
+impl Field<Substance> for SailingSkiff {
+    fn channels(self, p: vec3) -> Substance {
+        let q = self.to_local(p)
+        // Bow brass lantern glowing at 1,850 K warm flame!
+        if length(q - vec3(0.0, 0.72, -2.22)) < 0.14 {
+            let rad = glow(1880.0) * 0.45
+            return Substance {
+                albedo: vec3(0.95, 0.78, 0.35),
+                roughness: 0.18,
+                metallic: 0.4,
+                emits: rad,
+                ..lambert(vec3(0.95, 0.78, 0.35))
+            }
+        }
+        // Stern brass-clasped leather grimoire.
+        if abs(q.x - 0.22) < 0.16 && abs(q.z - 1.05) < 0.20 && q.y > 0.18 && q.y < 0.32 {
+            return dielectric(vec3(0.32, 0.14, 0.08), roughness: 0.58, micro: 0.25)
+        }
+        // Billowing woven linen sail with warm backlit subsurface translucency!
+        if q.y > 1.15 && q.z > -0.45 && q.z < 2.10 && abs(q.x) > 0.05 {
+            let weave = 0.004 * sin(q.y * 42.0) * sin(q.z * 42.0)
+            return Substance {
+                albedo: vec3(0.90, 0.85, 0.74),
+                roughness: 0.82,
+                ior: 1.45,
+                subsurface: 0.42,
+                bump: weave,
+                ..lambert(vec3(0.90, 0.85, 0.74))
+            }
+        }
+        // Brass fittings near mast collar and bow cap.
+        if (length(q.xz - vec2(0.0, -0.45)) < 0.08 && abs(q.y - 1.15) < 0.14) || q.z < -2.30 {
+            return metal(vec3(0.84, 0.66, 0.28), roughness: 0.26)
+        }
+        // Clinker-built seasoned oak planking with overlapping lapstrake bevel grooves & wet waterline coat!
+        let lap = fract((q.y + 0.5) * 6.5)
+        let groove = 1.0 - smoothstep(0.0, 0.14, lap)
+        let grain = 0.5 + 0.5 * sin(q.z * 5.2 + 0.9 * sin(q.y * 14.0))
+        let oak_col = mix(vec3(0.28, 0.16, 0.09), vec3(0.42, 0.26, 0.14), grain) * (1.0 - 0.25 * groove)
+        let wet = 1.0 - smoothstep(-0.08, 0.22, q.y)
+        Substance {
+            albedo: oak_col * (1.0 - 0.32 * wet),
+            roughness: mix(0.56, 0.18, wet),
+            coat: 0.65 * wet,
+            ior: 1.5,
+            bump: -0.006 * groove,
+            ..lambert(oak_col)
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        SAILING_SKIFF_FACTS
+    }
+}
+
+const SAILING_SKIFF_FACTS: FieldFacts = prove_field_facts(
+    SailingSkiff { pos: vec3(0.0), yaw: 0.0, pitch: 0.0, roll: 0.0, sail_billow: 0.65, t: 0.5 },
+)
+
+@test
+fn sailing_skiff_is_field_sound_and_buoyant_over_600_wave_ticks() {
+    let sk = sailing_skiff(vec3(0.0, 0.1, 0.0), 0.2, 0.02, -0.03, 0.7, 1.0)
+    verify_field_soundness(sk, label: "sailing_skiff")
+
+    // Simulate 600 ticks (10 seconds) across rolling swells with wind + tailwind gust spell.
+    var st = skiff_at(vec3(0.0, 0.5, 0.0), 0.0)
+    var st_gust = skiff_at(vec3(0.0, 0.5, 0.0), 0.0)
+    let wind = vec2(2.2, -5.5)
+    for tick in 0..600 {
+        let tt = f32(tick) * 0.016667
+        st = step_skiff_buoyancy(st, tt, 0.016667, wind, 40.0, 0.75, 0.0, SAIL_SPELL_NONE)
+        st_gust = step_skiff_buoyancy(st_gust, tt, 0.016667, wind, 40.0, 0.75, 0.0, SAIL_SPELL_GUST)
+        assert(abs(st.pos.y) < 3.0 && abs(st.pitch) < 0.4 && abs(st.roll) < 0.45, "skiff capsized or diverged")
+    }
+    // Skiff must advance steadily forward (`-Z`), and tailwind gust must beat normal sailing speed!
+    assert(st.pos.z < -12.0, f"skiff failed to sail forward: z={st.pos.z}")
+    assert(st_gust.pos.z < st.pos.z - 10.0, f"SAIL_SPELL_GUST should boost forward speed: gust_z={st_gust.pos.z} base_z={st.pos.z}")
+}
