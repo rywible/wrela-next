@@ -842,6 +842,7 @@ fn handle_rpc(
         req.get("scene_key").and_then(|v| v.as_str()).unwrap_or(build_dir_s).to_string();
     let until = req.get("until").and_then(|v| v.as_str()).map(String::from);
     let reset = req.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+    let fixed_time = req.get("fixed_time").and_then(|v| v.as_f64()).map(|v| v as f32);
     let want_timestamps = req.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false);
     let serial = req.get("serial").and_then(|v| v.as_bool()).unwrap_or(false);
     let want_png_b64 = req.get("png_base64").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1011,7 +1012,7 @@ fn handle_rpc(
                     }),
                 );
             }
-            let t = frame_time(slot.frame_index, fps);
+            let t = fixed_time.unwrap_or_else(|| frame_time(slot.frame_index, fps));
             if let Err(e) = slot.host.frame(t, width, height) {
                 return (
                     500,
@@ -1137,7 +1138,7 @@ fn handle_rpc(
                 }),
             );
         }
-        let t = frame_time(slot.frame_index, fps);
+        let t = fixed_time.unwrap_or_else(|| frame_time(slot.frame_index, fps));
         if let Err(e) = slot.host.frame(t, width, height) {
             abort_ffmpeg(ffmpeg_pipe, mp4_out.as_deref());
             return (

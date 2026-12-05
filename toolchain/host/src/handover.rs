@@ -345,7 +345,14 @@ mod tests {
         program.hand_over_here();
         let mut host = Host {
             program: Some(program),
-            build: Build { manifest, shaders: Vec::new(), wasm_hash: 0, compiled, driven: None },
+            build: Build {
+                manifest,
+                shaders: Vec::new(),
+                f16_shaders: std::collections::HashMap::new(),
+                wasm_hash: 0,
+                compiled,
+                driven: None,
+            },
             dir: PathBuf::from("preparation-lifetime"),
             options: Options::default(),
             prepared: PreparedBuilds::new(),

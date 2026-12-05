@@ -107,6 +107,7 @@ TOOLS = os.path.join(ROOT, "tools")
 sys.path.insert(0, TOOLS)
 from _scenes import build_scene as _build_scene, parse_spans, prefetch_builds as _prefetch_builds
 MARKS = os.path.join(TOOLS, "gate.json")
+CEILINGS = os.path.join(TOOLS, "gate-ceilings.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 LIGHT_REF_CACHE = os.path.join(os.path.expanduser("~"), ".wrela", "light-ref")
 
@@ -208,9 +209,10 @@ IS_METAL = TIMING_PREFIX == ""
 
 
 class Results:
-    def __init__(self, marks, update):
+    def __init__(self, marks, update, ceilings=None):
         self.marks = marks
         self.update = update
+        self.ceilings = ceilings or {}
         self.rows = []
         self.ok = True
         self.new = {}
@@ -221,13 +223,25 @@ class Results:
 
     def hold(self, key, what, now, room=0.0, share=None, unit=""):
         """`now` held to the mark at `key`: no more than it and its room (`share` of itself and
-        `room` flat). With no mark yet, or --update, what was measured is the mark.
+        `room` flat), and NEVER above its absolute ceiling in `tools/gate-ceilings.json` (even
+        with `--update`). With no mark yet, or `--update`, what was measured is the mark unless
+        it violates its ceiling.
 
         On non-Metal (e.g. Linux RADV or NVIDIA Vulkan), timing marks (`ms`) are tracked separately
         under `<driver>/<key>` so M4 Metal timing marks in `tools/gate.json` are never compared
         against or overwritten by a different GPU backend.
         """
         eff_key = f"{TIMING_PREFIX}{key}" if (TIMING_PREFIX and unit.strip() == "ms") else key
+        ceil = self.ceilings.get(eff_key)
+        if ceil is not None and now > ceil + 1.0e-9:
+            self.row(
+                what,
+                f"<= {ceil:g}{unit}",
+                f"{now:g}{unit}",
+                False,
+                f"over ceiling {ceil:g}{unit}",
+            )
+            return
         self.new[eff_key] = now
         mark = self.marks.get(eff_key)
         if mark is None or self.update:
@@ -1268,7 +1282,12 @@ def main():
             marks = json.load(f)
     except (OSError, ValueError):
         marks = {}
-    res = Results(marks, opts["update"])
+    try:
+        with open(CEILINGS) as f:
+            ceilings = json.load(f)
+    except (OSError, ValueError):
+        ceilings = {}
+    res = Results(marks, opts["update"], ceilings)
     times = {}
     todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
             "kinds": step_kinds, "still": step_still, "tour": step_tour, "open": step_open, "many": step_many, "bodies": step_bodies, "far": step_far, "light": step_light, "upscale": step_upscale, "window": step_window}

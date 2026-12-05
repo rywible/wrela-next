@@ -128,6 +128,8 @@ SOAK_STATUS_FILE = os.path.join(WRELA_HOME, "soak-status.json")
 CARGO_LOCK_FILE = os.path.join(WRELA_HOME, "cargo.lock")
 WPROF_FILE = os.path.join(WRELA_HOME, "pgo.wprof")
 BUILT_STAMP_FILE = os.path.join(TARGET_DIR, ".wrela-built.stamp")
+GOLDENS_DIR = os.path.join(ROOT, "tools", "goldens")
+JUDGE_CACHE_DIR = os.path.join(WRELA_HOME, "judge-cache")
 
 
 def system_memory_mb():
@@ -854,9 +856,238 @@ def read_soak_alert():
         st = json.load(open(SOAK_STATUS_FILE))
         if not st.get("ok", True):
             return f"soak ALERT ({st.get('commit', '?')[:7]}): {st.get('summary', 'failed')}"
-    except Exception:
-        pass
+        finished_ts = st.get("finished_ts")
+        if finished_ts is None:
+            finished_ts = os.path.getmtime(SOAK_STATUS_FILE)
+        age_h = (time.time() - float(finished_ts)) / 3600.0
+        if age_h > 24.0:
+            return f"soak STALE ({age_h:.1f}h since last green soak > 24h)"
+    except Exception as e:
+        return f"soak UNREADABLE ({e})"
     return None
+
+
+def dirty_rust_crates():
+    """Returns sorted Cargo package names under toolchain/ with dirty or untracked .rs/Cargo.toml files."""
+    try:
+        r1 = subprocess.run(
+            ["git", "diff", "--name-only", "HEAD", "--", "toolchain/"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        r2 = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "--", "toolchain/"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        paths = [p.strip() for p in (r1.stdout + "\n" + r2.stdout).splitlines() if p.strip()]
+    except Exception:
+        return []
+    dirs = set()
+    for p in paths:
+        if not (p.endswith(".rs") or p.endswith("Cargo.toml")):
+            continue
+        parts = p.split("/")
+        if len(parts) >= 3 and parts[0] == "toolchain":
+            dirs.add(parts[1])
+    pkgs = set()
+    for d in sorted(dirs):
+        toml_path = os.path.join(ROOT, "toolchain", d, "Cargo.toml")
+        if not os.path.isfile(toml_path):
+            continue
+        try:
+            text = open(toml_path).read()
+            m = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', text)
+            if m:
+                name = m.group(1)
+                if name != "wrela-tests":
+                    pkgs.add((name, os.path.isfile(os.path.join(ROOT, "toolchain", d, "src", "lib.rs"))))
+        except OSError:
+            pass
+    return sorted(pkgs)
+
+
+def run_dirty_rust_tests():
+    """Runs `cargo test --release` for every dirty crate under toolchain/. Returns (ok, ms, pkgs, err)."""
+    crates = dirty_rust_crates()
+    if not crates:
+        return True, 0.0, [], ""
+    t0 = time.monotonic()
+    names = []
+    for pkg, has_lib in crates:
+        names.append(pkg)
+        cmd = ["cargo", "test", "--release", "-p", pkg]
+        if has_lib:
+            cmd.append("--lib")
+        else:
+            cmd.append("--bins")
+        os.makedirs(WRELA_HOME, exist_ok=True)
+        with open(CARGO_LOCK_FILE, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            p = subprocess.run(
+                cmd,
+                cwd=os.path.join(ROOT, "toolchain"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=300,
+            )
+        if p.returncode != 0:
+            tail = "\n".join(p.stdout.splitlines()[-40:])
+            return False, (time.monotonic() - t0) * 1000.0, names, f"cargo test -p {pkg} failed:\n{tail}"
+    return True, (time.monotonic() - t0) * 1000.0, names, ""
+
+
+def _golden_path(scene, view):
+    return os.path.join(GOLDENS_DIR, f"scene{scene}_v{view}.png")
+
+
+def compare_golden_png(cur_png, golden_png, diff_out=None, min_psnr=42.0, max_tile_mae=12.0):
+    """Compares cur_png against golden_png: PSNR >= min_psnr and max 16x16 tile MAE <= max_tile_mae."""
+    import math
+    import numpy as np
+    from PIL import Image
+
+    im_ref = Image.open(golden_png).convert("RGB")
+    im_cur = Image.open(cur_png).convert("RGB")
+    if im_ref.size != im_cur.size:
+        im_ref = im_ref.resize(im_cur.size, Image.Resampling.BILINEAR)
+    a_ref = np.asarray(im_ref, dtype=np.float32)
+    a_cur = np.asarray(im_cur, dtype=np.float32)
+    adiff = np.abs(a_cur - a_ref)
+    mae = float(adiff.mean())
+    mse = float(np.mean(adiff * adiff))
+    psnr = float("inf") if mse < 1e-12 else 10.0 * math.log10((255.0 * 255.0) / mse)
+    h, w, _ = adiff.shape
+    th, tw = max(1, h // 16), max(1, w // 16)
+    tiles = adiff[: th * 16, : tw * 16].reshape(th, 16, tw, 16, 3).mean(axis=(1, 3, 4))
+    worst_tile = float(tiles.max())
+    ok = (psnr >= min_psnr) and (worst_tile <= max_tile_mae)
+    if diff_out and (not ok or diff_out):
+        heat_mag = np.clip(adiff.max(axis=2) * 8.0, 0.0, 255.0)
+        heat = np.zeros_like(a_cur)
+        heat[:, :, 0] = heat_mag
+        heat[:, :, 1] = np.clip(heat_mag * 0.4, 0.0, 255.0)
+        heat[:, :, 2] = np.clip(255.0 - heat_mag, 0.0, 80.0)
+        panel = np.concatenate([a_ref, a_cur, heat], axis=1).clip(0, 255).astype(np.uint8)
+        os.makedirs(os.path.dirname(diff_out), exist_ok=True)
+        Image.fromarray(panel).save(diff_out)
+    return {
+        "ok": ok,
+        "psnr": 999.0 if math.isinf(psnr) else round(psnr, 2),
+        "mae": round(mae, 3),
+        "max_tile_mae": round(worst_tile, 2),
+        "diff_out": diff_out if not ok else None,
+    }
+
+
+def _parse_baked_judge(logs):
+    """Parses `baked judge:` summary lines from host logs."""
+    out = {}
+    for line in logs:
+        m = re.search(r"baked judge: (.*)$", line)
+        if not m:
+            continue
+        l = m.group(1)
+        g = re.search(r"not a number.*?the samples' (\d+), the field's (\d+)", l)
+        if g:
+            out["bad"] = (int(g.group(1)), int(g.group(2)))
+        g = re.search(r"holes [^0-9]*(\d+), extras (\d+)", l)
+        if g:
+            out["holes"], out["extras"] = int(g.group(1)), int(g.group(2))
+        g = re.search(r"hits off.*?under 0.25 (\d+), to 0.5 (\d+), to 1 (\d+), to 2 (\d+), more (\d+)", l)
+        if g:
+            a = [int(x) for x in g.groups()]
+            out["hits_pct"] = round(100.0 * sum(a[2:]) / max(sum(a), 1), 2)
+        g = re.search(r"facing.*?mean ([\d.]+);", l)
+        if g:
+            out["facing_deg"] = float(g.group(1))
+    return out if ("holes" in out and "extras" in out) else None
+
+
+def _build_content_hash(build_dir, scene, view, extra_sets):
+    h = hashlib.sha256()
+    norm_sets = sorted((k, v) for k, v in (extra_sets or []))
+    h.update(f"s={scene}|v={view}|sets={norm_sets}".encode())
+    for name in sorted(os.listdir(build_dir)):
+        if name == "manifest.json" or name.endswith(".wasm") or name.endswith(".wgsl"):
+            p = os.path.join(build_dir, name)
+            if os.path.isfile(p):
+                h.update(name.encode())
+                with open(p, "rb") as f:
+                    h.update(f.read())
+    return h.hexdigest()[:24]
+
+
+def run_field_truth_check(scene, view, target, build_dir, extra_sets):
+    """Content-hash cached settled JUDGE=true field-truth check (320x180, 0 holes, 0 extras, 0 NaNs).
+    Uses SCENE 4 VIEW 0 (the canonical stage) as the fast settled field-truth canary."""
+    t0 = time.monotonic()
+    os.makedirs(JUDGE_CACHE_DIR, exist_ok=True)
+    truth_scene = 4 if (scene == 21 and view == 0 and not extra_sets) else scene
+    truth_view = 0 if (scene == 21 and view == 0 and not extra_sets) else view
+    key = _build_content_hash(build_dir, truth_scene, truth_view, extra_sets)
+    cache_path = os.path.join(JUDGE_CACHE_DIR, f"{key}.json")
+    if os.path.isfile(cache_path):
+        try:
+            cached = json.load(open(cache_path))
+            if cached.get("ok"):
+                return True, (time.monotonic() - t0) * 1000.0, {**cached, "cached": True}, ""
+        except Exception:
+            pass
+    j_sets = [list(kv) for kv in (extra_sets or []) if kv[0] not in ("JUDGE", "JUDGE_SETTLE", "JUDGE_MIN", "JUDGE_AT", "SCALE")]
+    j_sets.extend([["JUDGE", "true"], ["JUDGE_SETTLE", "true"], ["JUDGE_MIN", "4"], ["JUDGE_AT", "160"], ["SCALE", "1"]])
+    j_key, j_dir = build_key_and_dir(truth_scene, truth_view, target, False, j_sets)
+    bresp = run_build("game/scenes", j_dir, target, truth_scene, truth_view, tally=False, extra_sets=j_sets)
+    if not bresp.get("ok"):
+        err_msg = bresp.get("stderr") or bresp.get("error") or "JUDGE=true build failed"
+        return False, (time.monotonic() - t0) * 1000.0, None, err_msg[:400]
+    try:
+        gresp = gpu_rpc(
+            {
+                "build_dir": os.path.abspath(j_dir),
+                "scene_key": j_key,
+                "frames": 180,
+                "size": [320, 180],
+                "fps": 60.0,
+                "settle_if_cold": False,
+                "reset": True,
+                "until": "judge: done",
+                "png_base64": False,
+                "timeout_s": 180,
+            },
+            timeout=190.0,
+        )
+    except Exception as e:
+        return False, (time.monotonic() - t0) * 1000.0, None, f"JUDGE=true gpu rpc error: {e}"
+    if not gresp.get("ok"):
+        return False, (time.monotonic() - t0) * 1000.0, None, f"JUDGE=true gpu error: {gresp.get('error')}"
+    parsed = _parse_baked_judge(gresp.get("logs") or [])
+    if not parsed:
+        return False, (time.monotonic() - t0) * 1000.0, None, "JUDGE=true produced no `baked judge:` output"
+    bad = parsed.get("bad", (0, 0))
+    ok = parsed["holes"] == 0 and parsed["extras"] == 0 and bad == (0, 0)
+    res = {
+        "ok": ok,
+        "holes": parsed["holes"],
+        "extras": parsed["extras"],
+        "bad": list(bad),
+        "hits_pct": parsed.get("hits_pct"),
+        "facing_deg": parsed.get("facing_deg"),
+        "cached": False,
+    }
+    if ok:
+        try:
+            with open(cache_path, "w") as f:
+                json.dump(res, f)
+        except OSError:
+            pass
+    err = "" if ok else f"holes={parsed['holes']} extras={parsed['extras']} nan={bad}"
+    return ok, (time.monotonic() - t0) * 1000.0, res, err
 
 
 def sim_rows(sim_data):
@@ -970,18 +1201,26 @@ def cmd_check(args):
         print(f"FAIL pipeline-budget:\n{pb_err}", file=sys.stderr)
         return 1
 
-    # 2. Overlap dirty shader validation, parallel cached CPU tests, and warm GPU canary frame!
+    # 2. Overlap dirty shader validation, parallel cached CPU tests, dirty-crate cargo tests,
+    #    warm GPU canary frame (reused for golden diff!), and cached field-truth check!
     changed = bresp.get("changed", [])
     log_offset = os.path.getsize(SERVE_LOG_FILE) if os.path.isfile(SERVE_LOG_FILE) else 0
+    golden_path = _golden_path(args.scene, args.view)
+    check_golden = (not extra_sets) and os.path.isfile(golden_path)
+    tmp_golden_png = None
     png_out = os.path.abspath(args.out) if args.out else None
     if png_out:
         os.makedirs(os.path.dirname(png_out), exist_ok=True)
+    elif check_golden:
+        tmp_golden_png = os.path.join(WRELA_HOME, f"check_canary_{os.getpid()}.png")
+        png_out = tmp_golden_png
     rpc_req = {
         "build_dir": os.path.abspath(build_dir),
         "scene_key": scene_key,
         "frames": 1,
         "size": [w, h],
         "fps": 60.0,
+        "fixed_time": 0.0,
         "settle_if_cold": True,
         "settle_max": 120,
         "png_out": png_out,
@@ -996,12 +1235,14 @@ def cmd_check(args):
         except urllib.error.HTTPError as e:
             return False, (time.monotonic() - tg0) * 1000.0, None, e.read().decode("utf-8", errors="replace")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         fut_sh = pool.submit(validate_dirty_shaders, build_dir, changed, target)
         fut_tests = pool.submit(run_wrela_tests, DEFAULT_TEST_PKGS)
+        fut_rust = pool.submit(run_dirty_rust_tests)
         fut_gpu = pool.submit(run_gpu)
         sh_ok, t_shaders, sh_err = fut_sh.result()
         tests_ok, t_tests, test_res = fut_tests.result()
+        rust_ok, t_rust, rust_pkgs, rust_err = fut_rust.result()
         gpu_http_ok, t_gpu, gresp, gpu_http_err = fut_gpu.result()
 
     if not sh_ok:
@@ -1012,11 +1253,40 @@ def cmd_check(args):
             if not r.get("ok"):
                 sys.stderr.write(f"FAIL tests {pkg}:\n{r.get('stdout', '')}{r.get('stderr', '')}")
         return 1
+    if not rust_ok:
+        print(f"FAIL rust-tests ({t_rust:.0f} ms):\n{rust_err}", file=sys.stderr)
+        return 1
     if not gpu_http_ok:
         print(f"FAIL gpu: {gpu_http_err}", file=sys.stderr)
         return 1
     if not gresp.get("ok"):
         print(f"FAIL gpu: {gresp.get('error')}", file=sys.stderr)
+        return 1
+
+    golden_res = None
+    if check_golden and png_out and os.path.isfile(png_out):
+        diff_png = os.path.join(WRELA_HOME, f"check_golden_diff_s{args.scene}_v{args.view}.png")
+        golden_res = compare_golden_png(png_out, golden_path, diff_out=diff_png)
+        if tmp_golden_png:
+            try:
+                os.remove(tmp_golden_png)
+            except OSError:
+                pass
+        if not golden_res["ok"]:
+            print(
+                f"FAIL golden (scene={args.scene} view={args.view}): PSNR={golden_res['psnr']}dB (<42) "
+                f"or max16x16_MAE={golden_res['max_tile_mae']}/255 (>12) vs {golden_path}\n"
+                f"  diff heatmap -> {diff_png}\n"
+                f"  if intentional, run `tools/w golden --ratify {args.scene} {args.view}`",
+                file=sys.stderr,
+            )
+            return 1
+
+    truth_ok, t_truth, truth_res, truth_err = run_field_truth_check(
+        args.scene, args.view, target, build_dir, extra_sets
+    )
+    if not truth_ok:
+        print(f"FAIL field-truth ({t_truth:.0f} ms): {truth_err}", file=sys.stderr)
         return 1
 
     vram_live = gresp.get("vram_live_mib")
@@ -1047,6 +1317,12 @@ def cmd_check(args):
         maybe_save_head_perf_baseline(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
     total_passed = sum(r.get("passed", 0) for _, r in test_res)
     soak_alert = read_soak_alert()
+    if soak_alert and not getattr(args, "allow_soak_recovery", False):
+        print(
+            f"FAIL check: {soak_alert} (fix regression and re-run soak, or pass --allow-soak-recovery)",
+            file=sys.stderr,
+        )
+        return 1
 
     web_data = None
     web_rc = 0
@@ -1092,6 +1368,9 @@ def cmd_check(args):
             "hot_swapped": gresp.get("hot_swapped", False),
             "png_out": gresp.get("png_out"),
             "sim": sim_data,
+            "golden": golden_res,
+            "field_truth": truth_res,
+            "rust_tests_pkgs": rust_pkgs,
             "soak_alert": soak_alert,
         }
         if web_data is not None:
@@ -1112,13 +1391,22 @@ def cmd_check(args):
         mem_str = f", vram {vram_live:.0f}/{vram_peak:.0f}/{vram_budget}MiB"
     if wasm_mib is not None:
         mem_str += f", wasm {wasm_mib:.1f}MiB"
+    truth_str = ""
+    if truth_res:
+        tag_c = "cached" if truth_res.get("cached") else f"{t_truth:.0f}ms"
+        truth_str = f", truth 0h/0e ({tag_c})"
+    golden_str = ""
+    if golden_res:
+        psnr_s = "inf" if golden_res["psnr"] >= 999.0 else f"{golden_res['psnr']:.1f}dB"
+        golden_str = f", golden {psnr_s}"
+    rust_str = f", rust {len(rust_pkgs)}p ({t_rust:.0f}ms)" if rust_pkgs else ""
     print(
-        f"PASS check ({t_total_ms:.0f} ms) | build {t_build:.0f}ms ({n_pipes}p/{n_mods}wgsl), tests {total_passed} ok ({t_tests:.0f}ms), "
-        f"gpu {mode}/{gresp.get('compiled_pipelines', 0)}p (swap {gresp.get('swap_ms', 0):.0f}ms, run {gresp.get('run_ms', 0):.0f}ms{mem_str})"
+        f"PASS check ({t_total_ms:.0f} ms) | build {t_build:.0f}ms ({n_pipes}p/{n_mods}wgsl), tests {total_passed} ok ({t_tests:.0f}ms){rust_str}, "
+        f"gpu {mode}/{gresp.get('compiled_pipelines', 0)}p (swap {gresp.get('swap_ms', 0):.0f}ms, run {gresp.get('run_ms', 0):.0f}ms{mem_str}{golden_str}{truth_str})"
     )
     if sim_str:
         print(f"  sim: {sim_str}")
-    if gresp.get("png_out"):
+    if args.out and gresp.get("png_out"):
         print(f"  png: {gresp['png_out']}")
     if web_data is not None:
         b = web_data.get("bundle") or {}
@@ -1127,8 +1415,6 @@ def cmd_check(args):
             f"  web: PASS ({web_data.get('totalMs', 0):.0f}ms, bundle {b.get('brMib', 0):.2f}/{b.get('budgetMib', 6):.1f}MiB br, "
             f"frames={h.get('frameCount', 0)}, errors=0)"
         )
-    if soak_alert:
-        print(f"  WARN {soak_alert}")
     return 0
 
 
@@ -1587,7 +1873,7 @@ def compute_perf_diff(sim_data, timings, baseline):
     return {"baseline_commit": baseline.get("commit"), "machines": machines, "passes": pass_deltas}
 
 
-def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=False):
+def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=False, fixed_time=None):
     extra_sets = extra_sets or []
     target = target_name()
     use_tally = scene == 21 and view == 0 and not extra_sets
@@ -1611,6 +1897,8 @@ def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=F
         "png_out": os.path.abspath(out_png),
         "png_base64": False,
     }
+    if fixed_time is not None:
+        rpc_req["fixed_time"] = float(fixed_time)
     try:
         gresp = gpu_rpc(rpc_req)
     except urllib.error.HTTPError as e:
@@ -1987,145 +2275,54 @@ def cmd_probe(args):
     return 0
 
 
-def cmd_judge(args):
-    """Automated Art Director Judge: grades grayscale value hierarchy, 60-30-10 spatial-frequency
-    rest/detail/hero distribution, chromatic material separation, and contact-grounding score."""
+def cmd_golden(args):
+    """Ratify or verify a tracked golden PNG in tools/goldens/."""
+    touch_activity()
+    ensure_binaries()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    golden_path = _golden_path(args.scene, args.view)
+    tmp_png = os.path.join(WRELA_HOME, f"golden_cur_s{args.scene}_v{args.view}_{os.getpid()}.png")
     try:
-        import numpy as np
-        from PIL import Image
-    except ImportError as e:
-        print(f"FAIL judge: missing Python dependency ({e}); install pillow and numpy", file=sys.stderr)
-        return 1
-
-    t_total = time.monotonic()
-    t_build = 0.0
-    if args.image:
-        arr = np.asarray(Image.open(args.image).convert("RGB"), dtype=np.float32)
-        h, w, _ = arr.shape
-    else:
-        touch_activity()
-        ensure_binaries()
-        w, h = parse_size(args.size)
-        extra_sets = parse_set_args(args.set)
-        tmp = os.path.join(WRELA_HOME, f"judge_{os.getpid()}.png")
+        gresp, _ = _render_still(args.scene, args.view, w, h, tmp_png, extra_sets=extra_sets, fixed_time=0.0)
+        if gresp is None:
+            return 1
+        diff_png = os.path.join(WRELA_HOME, f"golden_diff_s{args.scene}_v{args.view}.png")
+        prev_res = None
+        if os.path.isfile(golden_path):
+            prev_res = compare_golden_png(tmp_png, golden_path, diff_out=diff_png)
+        if args.ratify:
+            os.makedirs(GOLDENS_DIR, exist_ok=True)
+            shutil.copy2(tmp_png, golden_path)
+            if prev_res:
+                print(
+                    f"PASS golden --ratify (scene={args.scene} view={args.view}) -> {golden_path}\n"
+                    f"  vs previous: PSNR={prev_res['psnr']}dB, MAE={prev_res['mae']}/255, max16x16_MAE={prev_res['max_tile_mae']}/255\n"
+                    f"  diff panel -> {diff_png}"
+                )
+            else:
+                print(f"PASS golden --ratify (scene={args.scene} view={args.view}) -> {golden_path} (initial)")
+            return 0
+        if not prev_res:
+            print(f"FAIL golden: no golden at {golden_path} (run `tools/w golden --ratify {args.scene} {args.view}`)", file=sys.stderr)
+            return 1
+        if not prev_res["ok"]:
+            print(
+                f"FAIL golden (scene={args.scene} view={args.view}): PSNR={prev_res['psnr']}dB (<42) "
+                f"max16x16_MAE={prev_res['max_tile_mae']}/255 (>12)\n  diff panel -> {diff_png}",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"PASS golden (scene={args.scene} view={args.view}): PSNR={prev_res['psnr']}dB, "
+            f"MAE={prev_res['mae']}/255, max16x16_MAE={prev_res['max_tile_mae']}/255"
+        )
+        return 0
+    finally:
         try:
-            gresp, t_build = _render_still(args.scene, args.view, w, h, tmp, extra_sets=extra_sets)
-            if gresp is None:
-                return 1
-            arr = np.asarray(Image.open(tmp).convert("RGB"), dtype=np.float32)
-        finally:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-
-    # 1. Grayscale value hierarchy (dynamic range, sky/mid/ground separation, clip/crush safety).
-    luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
-    p05, p50, p95 = [float(np.percentile(luma, q)) for q in (5, 50, 95)]
-    dyn_range = p95 - p05
-    black_pct = float((luma < 4.0).mean() * 100.0)
-    clip_pct = float((luma > 251.0).mean() * 100.0)
-    top_l = float(luma[: max(1, h // 3), :].mean())
-    mid_l = float(luma[h // 3 : max(h // 3 + 1, (2 * h) // 3), :].mean())
-    bot_l = float(luma[(2 * h) // 3 :, :].mean())
-    band_sep = max(abs(top_l - mid_l), abs(mid_l - bot_l), abs(top_l - bot_l))
-    value_ok = dyn_range >= 55.0 and black_pct <= 8.0 and clip_pct <= 12.0
-
-    # 2. 60-30-10 spatial-frequency tile histogram (8x8 blocks by Sobel gradient magnitude).
-    gx = np.abs(luma[:, 2:] - luma[:, :-2])[1:-1, :] * 0.5
-    gy = np.abs(luma[2:, :] - luma[:-2, :])[:, 1:-1] * 0.5
-    grad = np.hypot(gx, gy)
-    th = max(1, grad.shape[0] // 8)
-    tw = max(1, grad.shape[1] // 8)
-    trimmed = grad[: th * 8, : tw * 8].reshape(th, 8, tw, 8).mean(axis=(1, 3))
-    calm_pct = float((trimmed < 4.5).mean() * 100.0)
-    med_pct = float(((trimmed >= 4.5) & (trimmed < 16.0)).mean() * 100.0)
-    hero_pct = float((trimmed >= 16.0).mean() * 100.0)
-    freq_ok = calm_pct >= 25.0 and (med_pct + hero_pct) >= 8.0 and hero_pct <= 45.0
-
-    # 3. Chromatic & material separation (saturation spread + specular highlight contrast).
-    cmax = arr.max(axis=2)
-    cmin = arr.min(axis=2)
-    sat = (cmax - cmin) / np.maximum(cmax, 1.0)
-    sat_p90 = float(np.percentile(sat, 90))
-    sat_std = float(sat.std())
-    mat_sep = sat_p90 * 100.0
-    mat_ok = sat_p90 >= 0.08 or dyn_range >= 75.0
-
-    # 4. Contact-grounding score (local contrast anchoring along lower-half subject contacts).
-    lower_grad = float(grad[grad.shape[0] // 2 :, :].mean())
-    ground_ok = lower_grad >= 1.2
-
-    passed = value_ok and freq_ok and mat_ok and ground_ok
-    if args.out:
-        # Write 4-panel Art Director diagnostic sheet: Original | Grayscale | 60-30-10 Heatmap | Edges.
-        gray_rgb = np.stack([luma, luma, luma], axis=2)
-        heat = np.zeros_like(arr)
-        tile_up = np.repeat(np.repeat(trimmed, 8, axis=0), 8, axis=1)
-        hh, ww = min(h, tile_up.shape[0]), min(w, tile_up.shape[1])
-        t_sub = tile_up[:hh, :ww]
-        # Calm = cool navy, Medium = teal-amber, Hero = warm gold-red.
-        heat[:hh, :ww, 0] = np.clip((t_sub - 4.5) * 14.0, 20.0, 255.0)
-        heat[:hh, :ww, 1] = np.clip(180.0 - np.abs(t_sub - 10.0) * 14.0, 24.0, 220.0)
-        heat[:hh, :ww, 2] = np.clip(210.0 - t_sub * 10.0, 20.0, 220.0)
-        edge_vis = np.zeros_like(arr)
-        eh, ew = min(h, grad.shape[0]), min(w, grad.shape[1])
-        ev = np.clip(grad[:eh, :ew] * 5.0, 0.0, 255.0)
-        edge_vis[:eh, :ew, :] = ev[:, :, None]
-        top_row = np.concatenate([arr, gray_rgb], axis=1)
-        bot_row = np.concatenate([heat, edge_vis], axis=1)
-        sheet = np.concatenate([top_row, bot_row], axis=0).clip(0, 255).astype(np.uint8)
-        Image.fromarray(sheet).save(args.out)
-
-    dt = (time.monotonic() - t_total) * 1000.0
-    result = {
-        "ok": passed,
-        "total_ms": round(dt, 1),
-        "build_ms": round(t_build, 1),
-        "value": {
-            "pass": value_ok,
-            "p05": round(p05, 1),
-            "p50": round(p50, 1),
-            "p95": round(p95, 1),
-            "dynamic_range": round(dyn_range, 1),
-            "band_sep": round(band_sep, 1),
-            "black_pct": round(black_pct, 2),
-            "clip_pct": round(clip_pct, 2),
-        },
-        "freq_60_30_10": {
-            "pass": freq_ok,
-            "calm_pct": round(calm_pct, 1),
-            "medium_pct": round(med_pct, 1),
-            "hero_pct": round(hero_pct, 1),
-        },
-        "material": {
-            "pass": mat_ok,
-            "sat_p90_pct": round(mat_sep, 1),
-            "sat_std": round(sat_std, 4),
-        },
-        "grounding": {
-            "pass": ground_ok,
-            "lower_grad_mean": round(lower_grad, 2),
-        },
-    }
-    if args.json:
-        print(json.dumps(result, indent=2))
-        return 0 if passed else 1
-    tag = "PASS" if passed else "WARN"
-    src = args.image if args.image else f"scene={args.scene} view={args.view}"
-    print(
-        f"{tag} judge ({src}, {w}x{h}, {dt:.0f} ms) | "
-        f"value[{'ok' if value_ok else 'FAIL'}]: dyn={dyn_range:.0f} (p05={p05:.0f} p50={p50:.0f} p95={p95:.0f}) "
-        f"bands=[{top_l:.0f}/{mid_l:.0f}/{bot_l:.0f}] black={black_pct:.1f}% clip={clip_pct:.1f}%"
-    )
-    print(
-        f"  60-30-10[{'ok' if freq_ok else 'FAIL'}]: calm={calm_pct:.1f}% med={med_pct:.1f}% hero={hero_pct:.1f}% | "
-        f"material[{'ok' if mat_ok else 'FAIL'}]: sat_p90={mat_sep:.1f}% | "
-        f"grounding[{'ok' if ground_ok else 'FAIL'}]: lower_edge={lower_grad:.2f}"
-    )
-    if args.out:
-        print(f"  diagnostic sheet saved -> {args.out}")
-    return 0 if passed else 1
+            os.remove(tmp_png)
+        except OSError:
+            pass
 
 
 def cmd_test(args):
@@ -2675,6 +2872,7 @@ def main():
     p_chk.add_argument("--size", default="640x360")
     p_chk.add_argument("--set", action="append", default=[])
     p_chk.add_argument("-o", "--out", default=None)
+    p_chk.add_argument("--allow-soak-recovery", action="store_true", help="Allow commit check while recovering from a failed soak")
     p_chk.add_argument("--json", action="store_true")
 
     p_shot = sub.add_parser("shot", help="Render a sub-second still PNG")
@@ -2729,14 +2927,12 @@ def main():
     p_probe.add_argument("--set", action="append", default=[])
     p_probe.add_argument("--json", action="store_true")
 
-    p_judge = sub.add_parser("judge", help="Automated Art Director visual hierarchy & 60-30-10 judge")
-    p_judge.add_argument("scene", nargs="?", type=int, default=21)
-    p_judge.add_argument("view", nargs="?", type=int, default=0)
-    p_judge.add_argument("--image", default=None, help="Judge an existing PNG offline")
-    p_judge.add_argument("-o", "--out", default=None, help="Save 4-panel diagnostic sheet PNG")
-    p_judge.add_argument("--size", default="640x360")
-    p_judge.add_argument("--set", action="append", default=[])
-    p_judge.add_argument("--json", action="store_true")
+    p_golden = sub.add_parser("golden", help="Verify or ratify a tracked golden PNG in tools/goldens/")
+    p_golden.add_argument("scene", nargs="?", type=int, default=21)
+    p_golden.add_argument("view", nargs="?", type=int, default=0)
+    p_golden.add_argument("--ratify", action="store_true", help="Save current settled render as the tracked golden")
+    p_golden.add_argument("--size", default="640x360")
+    p_golden.add_argument("--set", action="append", default=[])
 
     p_perf = sub.add_parser("perf", help="Measure GPU passes + 9-GPU wrela-sim FPS")
     p_perf.add_argument("scene", nargs="?", type=int, default=21)
@@ -2802,7 +2998,7 @@ def main():
         "diff": cmd_diff,
         "sheet": cmd_sheet,
         "probe": cmd_probe,
-        "judge": cmd_judge,
+        "golden": cmd_golden,
         "perf": cmd_perf,
         "pgo": cmd_pgo,
         "test": cmd_test,
