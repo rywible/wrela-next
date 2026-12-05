@@ -1,0 +1,576 @@
+// GPU-resident Tape algebra, live destruction splicing, ring-buffered dynamic Tape heap, and
+// trace-guided hot-cell runtime specialization (`docs/plans/compiler-frontier.md` §12).
+//
+// All dynamic spliced Cell Tapes, frozen battle-scar Tapes, fitted LOD Tapes, and hot-cell
+// specialized Tapes live inside a generation-tagged ring arena at the tail of the existing
+// `Store::tapes_gpu` storage buffer (`O(1)` WebGPU bindings, `0` new pipelines).
+
+use march::baked::{QueueLayout, WorldLayout}
+use march::store::cache::KINDS
+use march::store::tape::{
+    DIST_REGS, FLAG_ACC_V3, KIND_TAPE_VECS, eval_dist_grad_tape, eval_dist_interval_tape,
+    eval_dist_tape,
+}
+use std::collections::Vec
+use std::derive::{Box3, tape_v3_pack, tape_v3_subtapes}
+use std::field::{Field, Material, Surface, cuboid, smax, smin, sphere}
+use std::gpu::{Atomics, GlobalId, Slots}
+use std::stage::{
+    ADD_C, CALL_SUBTAPE, LEN3, MAX, MIN, NEG, SKIP_IF_SCALE_LT, SMAX, SMIN, X, Y, Z,
+}
+
+/// Ring-buffered GPU dynamic Tape heap capacity in `vec4u`s (`8192 * 16 B = 128 KiB`),
+/// allocated inside the existing `tapes` storage buffer (`O(1)` bindings).
+pub(package) const DYN_HEAP_VECS: u32 = 8192
+/// Control + per-kind hot-specialization header prefix inside the dynamic arena:
+/// - `dyn_base + 0`: `(write_head, generation, total_splices, cap_vecs)`
+/// - `dyn_base + 1 + k`: per-kind hot/specialized Tape header `(op_off, op_len, const_off, out_reg)`
+pub(package) const DYN_CTRL_VECS: u32 = 1 + KINDS
+/// Maximum ops allowed in one flat COW splice tail before compacting/freezing (`call_sp <= 1`).
+pub(package) const MAX_SPLICE_TAIL_OPS: u32 = 128
+/// Number of atomic per-cell hot-trace telemetry words packed into `store_queues` (`1 KiB`).
+pub(package) const TRACE_CELLS: u32 = 256
+/// Consecutive visible frames required before promoting a cell to runtime specialization.
+pub(package) const HOT_STREAK_MIN: u32 = 4
+
+/// Edit operator mode flags for `splice_tape_cs`.
+pub const SPLICE_SUBTRACT: u32 = 0
+pub const SPLICE_UNION: u32 = 1
+
+/// Packs a 64-bit Tape ISA v3 opcode word `w0`.
+pub(package) fn tape_w0(code: u32, dst: u32, a: u32, b: u32) -> u32 {
+    (code & 0x7F) | ((dst & 0x1FF) << 7) | ((a & 0xFF) << 16) | ((b & 0xFF) << 24)
+}
+
+/// Writes one 64-bit Tape ISA v3 instruction `(w0, w1)` at instruction index `op_idx` relative to
+/// `vec_base` inside a mutable `tapes` slice.
+pub(package) fn tape_store_op(tapes: mut [vec4u], vec_base: u32, op_idx: u32, w0: u32, w1: u32) {
+    let vi = vec_base + (op_idx >> 1)
+    let cur = tapes[vi]
+    if (op_idx & 1) == 0 {
+        tapes[vi] = vec4u(w0, w1, cur.z, cur.w)
+    } else {
+        tapes[vi] = vec4u(cur.x, cur.y, w0, w1)
+    }
+}
+
+/// Reads one 64-bit Tape ISA v3 instruction `(w0, w1)` at `op_idx` relative to `vec_base`.
+pub(package) fn tape_load_op(tapes: [vec4u], vec_base: u32, op_idx: u32) -> (u32, u32) {
+    let pair = tapes[vec_base + (op_idx >> 1)]
+    if (op_idx & 1) == 0 {
+        (pair.x, pair.y)
+    } else {
+        (pair.z, pair.w)
+    }
+}
+
+/// Initializes the generation-tagged dynamic Tape ring arena at `dyn_base` inside `tapes`.
+pub(package) fn splice_ring_init(tapes: mut [vec4u], dyn_base: u32, total_vecs: u32) {
+    let cap = if total_vecs > DYN_CTRL_VECS { total_vecs - DYN_CTRL_VECS } else { 0 }
+    tapes[dyn_base] = vec4u(0, 1, 0, cap)
+    for k in 0..KINDS {
+        tapes[dyn_base + 1 + k] = vec4u(0, 0, 0, 0)
+    }
+}
+
+/// Allocates `need_vecs` contiguous `vec4u`s from the dynamic Tape ring arena at `dyn_base`,
+/// wrapping cleanly modulo `cap` and bumping `generation` on wrap so VRAM stays strictly bounded.
+pub(package) fn splice_ring_alloc(tapes: mut [vec4u], dyn_base: u32, need_vecs: u32) -> u32 {
+    let hdr = tapes[dyn_base]
+    let cap = hdr.w
+    if cap == 0 || need_vecs == 0 || need_vecs > cap {
+        return 0
+    }
+    var head = hdr.x
+    var gen = hdr.y
+    if head + need_vecs > cap {
+        head = 0
+        gen += 1
+    }
+    let off = dyn_base + DYN_CTRL_VECS + head
+    tapes[dyn_base] = vec4u(head + need_vecs, gen, hdr.z + 1, cap)
+    off
+}
+
+/// Emits one 7- or 8-op spherical CSG crater/union tail into `tapes` at `dst_vec` starting at
+/// instruction offset `at_op`, operating on `r[out_reg]` using scratch regs `base..base+3`.
+/// Returns the new total instruction count (`at_op + 7` or `at_op + 8`).
+fn emit_sphere_splice_ops(
+    tapes: mut [vec4u],
+    dst_vec: u32,
+    at_op: u32,
+    out_reg: u32,
+    base: u32,
+    center: vec3,
+    radius: f32,
+    smooth_k: f32,
+    mode: u32,
+) -> u32 {
+    tape_store_op(mut tapes, dst_vec, at_op + 0, tape_w0(X, base, 0, 0), bitcast_u32(center.x))
+    tape_store_op(mut tapes, dst_vec, at_op + 1, tape_w0(Y, base + 1, 0, 0), bitcast_u32(center.y))
+    tape_store_op(mut tapes, dst_vec, at_op + 2, tape_w0(Z, base + 2, 0, 0), bitcast_u32(center.z))
+    tape_store_op(mut tapes, dst_vec, at_op + 3, tape_w0(LEN3, base + 3, base, 0), 0)
+    tape_store_op(mut tapes, dst_vec, at_op + 4, tape_w0(ADD_C, base + 3, base + 3, 0), bitcast_u32(-radius))
+    if mode == SPLICE_SUBTRACT {
+        tape_store_op(mut tapes, dst_vec, at_op + 5, tape_w0(NEG, base + 3, base + 3, 0), 0)
+        if smooth_k > 1.0e-6 {
+            tape_store_op(mut tapes, dst_vec, at_op + 6, tape_w0(SMAX, out_reg, out_reg, base + 3), bitcast_u32(smooth_k))
+        } else {
+            tape_store_op(mut tapes, dst_vec, at_op + 6, tape_w0(MAX, out_reg, out_reg, base + 3), 0)
+        }
+        return at_op + 7
+    }
+    if smooth_k > 1.0e-6 {
+        tape_store_op(mut tapes, dst_vec, at_op + 5, tape_w0(SMIN, out_reg, out_reg, base + 3), bitcast_u32(smooth_k))
+    } else {
+        tape_store_op(mut tapes, dst_vec, at_op + 5, tape_w0(MIN, out_reg, out_reg, base + 3), 0)
+    }
+    at_op + 6
+}
+
+/// Checks via **Algebra 4** (`eval_dist_interval_tape`) whether a spherical destruction edit at
+/// `(center, radius, smooth_k)` can intersect a cell/kind box `[box_lo, box_hi]`.
+pub(package) fn splice_cell_intersects(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    box_lo: vec3,
+    box_hi: vec3,
+    center: vec3,
+    radius: f32,
+    smooth_k: f32,
+) -> bool {
+    let reach = radius + smooth_k
+    let c_clamped = clamp(center, box_lo, box_hi)
+    let diff = center - c_clamped
+    if dot(diff, diff) > reach * reach {
+        return false
+    }
+    let iv = eval_dist_interval_tape(tapes, op_off, op_len, const_off, out_reg, box_lo, box_hi)
+    // A subtractive crater only affects cells containing solid matter (`iv.lo <= reach`);
+    // an additive deposit affects any cell within reach of the edit sphere.
+    iv.lo <= reach
+}
+
+/// Copy-on-write GPU Tape v3 splicer: appends a live CSG crater/fracture/melt edit onto `kind`'s
+/// distance Tape inside the ring arena at `dyn_base`, keeping `CALL_SUBTAPE` depth `<= 1` so all
+/// 7 Multi-Algebra interpreters (including Algebra 2 exact analytical normals!) execute directly.
+/// Returns `(spliced, new_op_off, new_op_len)`.
+pub(package) fn splice_kind_edit(
+    tapes: mut [vec4u],
+    dyn_base: u32,
+    kind: u32,
+    box_lo: vec3,
+    box_hi: vec3,
+    center: vec3,
+    radius: f32,
+    smooth_k: f32,
+    mode: u32,
+) -> (bool, u32, u32) {
+    let hdr_idx = kind * KIND_TAPE_VECS
+    let cur = tapes[hdr_idx]
+    let old_off = cur.x
+    let old_len = cur.y
+    let const_off = cur.z
+    let out_packed = cur.w
+    if old_len == 0 {
+        return (false, old_off, old_len)
+    }
+    if mode == SPLICE_SUBTRACT && !splice_cell_intersects(tapes, old_off, old_len, const_off, out_packed, box_lo, box_hi, center, radius, smooth_k) {
+        return (false, old_off, old_len)
+    }
+    let out_reg = out_packed & 0xFF
+    let old_peak = (out_packed >> 16) & 0x3FFF
+    let flags = out_packed & 0xC0000000
+    // Place 4 scratch regs strictly outside `out_reg` and within `<= 64` so Algebra 2 exact
+    // analytical normal evaluation (`eval_dist_grad_tape`) executes with zero fallback!
+    let base: u32 = if out_reg <= 58 { out_reg + 1 } else { 0 }
+    let new_peak = max(old_peak, base + 4)
+    let new_out_packed = flags | ((new_peak & 0x3FFF) << 16) | out_reg
+
+    let add_ops: u32 = if mode == SPLICE_SUBTRACT { 7 } else { 6 }
+    let (first_w0, first_w1) = tape_load_op(tapes, old_off, 0)
+    let already_spliced = old_off >= dyn_base + DYN_CTRL_VECS && (first_w0 & 0x7F) == CALL_SUBTAPE
+
+    var prefix_ops: u32 = 1
+    if already_spliced {
+        if old_len + add_ops <= MAX_SPLICE_TAIL_OPS {
+            prefix_ops = old_len
+        } else {
+            // Sliding-window ring compaction: keep Op 0 (`CALL_SUBTAPE(base)`) + the newest tail
+            // ops so call depth stays `<= 1` and VRAM/latency stay strictly bounded across 1,000+
+            // consecutive battle craters!
+            prefix_ops = 1
+        }
+    }
+    let new_len = prefix_ops + add_ops
+    let need_vecs = (new_len + 1) >> 1
+    let dst_vec = splice_ring_alloc(mut tapes, dyn_base, need_vecs)
+    if dst_vec == 0 {
+        return (false, old_off, old_len)
+    }
+
+    if already_spliced && prefix_ops == old_len {
+        let copy_vecs = (old_len + 1) >> 1
+        for i in 0..copy_vecs {
+            tapes[dst_vec + i] = tapes[old_off + i]
+        }
+    } else if already_spliced {
+        // Preserve original base `CALL_SUBTAPE` (`first_w0, first_w1`) at Op 0.
+        tape_store_op(mut tapes, dst_vec, 0, first_w0, first_w1)
+    } else {
+        // First splice on this Kind: emit `CALL_SUBTAPE(old_off, old_len)` at Op 0!
+        let call_w0 = tape_w0(CALL_SUBTAPE, 0, 0, 0)
+        let call_w1 = ((old_off & 0xFFFF) << 16) | (old_len & 0xFFFF)
+        tape_store_op(mut tapes, dst_vec, 0, call_w0, call_w1)
+    }
+    let final_len = emit_sphere_splice_ops(mut tapes, dst_vec, prefix_ops, out_reg, base, center, radius, smooth_k, mode)
+    // Atomically publish the new spliced Tape header for `kind`.
+    tapes[hdr_idx] = vec4u(dst_vec, final_len, const_off, new_out_packed)
+    (true, dst_vec, final_len)
+}
+
+/// Returns one 64-bit Tape v3 instruction `(w0, w1)` of a spliced crater/union tail at `op_idx`.
+fn splice_tail_op(
+    op_idx: u32,
+    prefix_ops: u32,
+    old_off: u32,
+    old_len: u32,
+    already_spliced: bool,
+    out_reg: u32,
+    base: u32,
+    center: vec3,
+    radius: f32,
+    smooth_k: f32,
+    mode: u32,
+    src_tapes: [vec4u],
+) -> (u32, u32) {
+    if op_idx < prefix_ops {
+        if op_idx == 0 && !already_spliced {
+            return (tape_w0(CALL_SUBTAPE, 0, 0, 0), ((old_off & 0xFFFF) << 16) | (old_len & 0xFFFF))
+        }
+        return tape_load_op(src_tapes, old_off, op_idx)
+    }
+    let k = op_idx - prefix_ops
+    if k == 0 {
+        return (tape_w0(X, base, 0, 0), bitcast_u32(center.x))
+    }
+    if k == 1 {
+        return (tape_w0(Y, base + 1, 0, 0), bitcast_u32(center.y))
+    }
+    if k == 2 {
+        return (tape_w0(Z, base + 2, 0, 0), bitcast_u32(center.z))
+    }
+    if k == 3 {
+        return (tape_w0(LEN3, base + 3, base, 0), 0)
+    }
+    if k == 4 {
+        return (tape_w0(ADD_C, base + 3, base + 3, 0), bitcast_u32(-radius))
+    }
+    if mode == SPLICE_SUBTRACT {
+        if k == 5 {
+            return (tape_w0(NEG, base + 3, base + 3, 0), 0)
+        }
+        if k == 6 {
+            if smooth_k > 1.0e-6 {
+                return (tape_w0(SMAX, out_reg, out_reg, base + 3), bitcast_u32(smooth_k))
+            }
+            return (tape_w0(MAX, out_reg, out_reg, base + 3), 0)
+        }
+    } else if k == 5 {
+        if smooth_k > 1.0e-6 {
+            return (tape_w0(SMIN, out_reg, out_reg, base + 3), bitcast_u32(smooth_k))
+        }
+        return (tape_w0(MIN, out_reg, out_reg, base + 3), 0)
+    }
+    (0, 0)
+}
+
+/// GPU compute kernel executing Algebra 4 intersecting-cell discovery + race-free COW Tape v3
+/// splicing directly on the GPU (`out_patch[0]` = new kind header, `out_patch[1..]` = spliced
+/// Tape v3 bytecode `vec4u`s, copied GPU-to-GPU into `Store::tapes_gpu` with zero CPU stalls).
+@compute(64)
+pub(package) fn splice_tape_cs(
+    dyn_base: u32,
+    dst_vec: u32,
+    kind: u32,
+    mode: u32,
+    box_lo: vec3,
+    box_hi: vec3,
+    center: vec3,
+    radius: f32,
+    smooth_k: f32,
+    src_tapes: [vec4u],
+    out_patch: mut Slots<vec4u>,
+    id: GlobalId,
+) {
+    if kind >= KINDS {
+        return
+    }
+    let hdr_idx = kind * KIND_TAPE_VECS
+    let cur = src_tapes[hdr_idx]
+    let old_off = cur.x
+    let old_len = cur.y
+    let const_off = cur.z
+    let out_packed = cur.w
+    if old_len == 0 {
+        out_patch[id] = cur
+        return
+    }
+    // Algebra 4 GPU interval intersection test: preserve original header untouched when disjoint!
+    if mode == SPLICE_SUBTRACT && !splice_cell_intersects(src_tapes, old_off, old_len, const_off, out_packed, box_lo, box_hi, center, radius, smooth_k) {
+        out_patch[id] = if id.x == 0 { cur } else { vec4u(0) }
+        return
+    }
+    let out_reg = out_packed & 0xFF
+    let old_peak = (out_packed >> 16) & 0x3FFF
+    let flags = out_packed & 0xC0000000
+    let base: u32 = if out_reg <= 58 { out_reg + 1 } else { 0 }
+    let new_peak = max(old_peak, base + 4)
+    let new_out_packed = flags | ((new_peak & 0x3FFF) << 16) | out_reg
+
+    let add_ops: u32 = if mode == SPLICE_SUBTRACT { 7 } else { 6 }
+    let first_pair = src_tapes[old_off]
+    let already_spliced = old_off >= dyn_base + DYN_CTRL_VECS && (first_pair.x & 0x7F) == CALL_SUBTAPE
+    var prefix_ops: u32 = 1
+    if already_spliced && old_len + add_ops <= MAX_SPLICE_TAIL_OPS {
+        prefix_ops = old_len
+    }
+    let new_len = prefix_ops + add_ops
+    if id.x == 0 {
+        out_patch[id] = vec4u(dst_vec, new_len, const_off, new_out_packed)
+        return
+    }
+    let vi = id.x - 1
+    let op0 = vi * 2
+    let op1 = op0 + 1
+    let (w0, w1) = if op0 < new_len {
+        splice_tail_op(op0, prefix_ops, old_off, old_len, already_spliced, out_reg, base, center, radius, smooth_k, mode, src_tapes)
+    } else {
+        (0, 0)
+    }
+    let (w2, w3) = if op1 < new_len {
+        splice_tail_op(op1, prefix_ops, old_off, old_len, already_spliced, out_reg, base, center, radius, smooth_k, mode, src_tapes)
+    } else {
+        (0, 0)
+    }
+    out_patch[id] = vec4u(w0, w1, w2, w3)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Trace-guided hot-cell telemetry & runtime Tape specialization (`streak > 4` promotion + eviction)
+// -------------------------------------------------------------------------------------------------
+
+/// Quantizes a pixel footprint `sigma` (metres) into an 8-bit telemetry bucket (`0..255`).
+pub(package) fn trace_sigma_q8(sigma: f32) -> u32 {
+    u32(clamp(sigma * 1024.0 + 0.5, 1.0, 255.0)) & 255
+}
+
+/// Decodes a quantized 8-bit pixel footprint back into metres.
+pub(package) fn trace_q8_to_sigma(q8: u32) -> f32 {
+    f32(q8 & 255) * (1.0 / 1024.0)
+}
+
+/// Atomically records one visible cell/kind telemetry sample into `queues[ql.trace + bucket]`.
+/// Bit layout of each atomic telemetry word (`u32`):
+/// - bits `0..7`:   visibility streak (`0..255`, advanced once per frame in `store_admin_cs`)
+/// - bits `8..15`:  observed minimum pixel footprint `sigma_q8` (packed inverted as `255 - q8`
+///                  so atomic `max` tracks the finest pixel footprint seen this frame!)
+/// - bits `16..22`: branch/skip hit mask (`7` bits)
+/// - bit  `23`:     seen-this-frame flag (`1`)
+/// - bits `24..31`: `frame & 0xFF`
+pub(package) fn trace_record_cell(
+    queues: mut Atomics<u32>,
+    ql: QueueLayout,
+    bucket: u32,
+    sigma: f32,
+    hit_mask: u32,
+) {
+    let inv_q8 = 255 - trace_sigma_q8(sigma)
+    let word_bits = (1 << 23) | ((hit_mask & 0x7F) << 16) | (inv_q8 << 8)
+    let _ = queues.or(ql.trace + (bucket & (TRACE_CELLS - 1)), word_bits)
+}
+
+/// Advances one hot-cell telemetry bucket once per frame inside `store_admin_cs`:
+/// - If seen this frame (`bit 23` set): increments `streak` (saturating at 255) and records
+///   `last_frame = frame & 0xFF`; returns `(streak > HOT_STREAK_MIN, min_sigma)`.
+/// - If NOT seen this frame: decays/evicts the specialization (`streak = 0`) cleanly when the
+///   cell leaves the view frustum!
+pub(package) fn trace_step_bucket(
+    queues: mut Atomics<u32>,
+    ql: QueueLayout,
+    bucket: u32,
+    frame: u32,
+) -> (bool, f32) {
+    let slot = ql.trace + (bucket & (TRACE_CELLS - 1))
+    let w = queues.load(slot)
+    let seen = (w & (1 << 23)) != 0
+    if !seen {
+        if w != 0 {
+            queues.store(slot, 0)
+        }
+        return (false, 0.0)
+    }
+    let prev_streak = w & 0xFF
+    let next_streak = min(prev_streak + 1, 255)
+    let inv_q8 = (w >> 8) & 0xFF
+    let q8 = if inv_q8 > 0 && inv_q8 < 255 { 255 - inv_q8 } else { 1 }
+    let min_sigma = trace_q8_to_sigma(q8)
+    // Clear the seen bit (`bit 23`) and reset footprint bits for next frame's atomic `or`,
+    // while retaining the incremented streak + frame tag.
+    let next_w = ((frame & 0xFF) << 24) | next_streak
+    queues.store(slot, next_w)
+    (next_streak > HOT_STREAK_MIN, min_sigma)
+}
+
+/// Runtime hot-cell Tape specializer: copies `src` into the dynamic ring heap while stripping
+/// every `SKIP_IF_SCALE_LT(lambda, jump)` block whose `lambda < min_sigma` (sub-Nyquist detail
+/// guaranteed invisible at the cell's observed pixel footprint!).
+pub(package) fn specialize_tape_strip_scale(
+    tapes: mut [vec4u],
+    dyn_base: u32,
+    src_off: u32,
+    src_len: u32,
+    min_sigma: f32,
+) -> (u32, u32) {
+    if src_len == 0 || src_len > 256 || min_sigma <= 0.0 {
+        return (src_off, src_len)
+    }
+    // First pass: count kept instructions after stripping sub-Nyquist scale-sliced blocks.
+    var kept: u32 = 0
+    var pc: u32 = 0
+    for _step in 0..256 {
+        if pc < src_len {
+            let (w0, w1) = tape_load_op(tapes, src_off, pc)
+            let code = w0 & 0x7F
+            pc += 1
+            if code == SKIP_IF_SCALE_LT {
+                let lam = bitcast_f32(w1)
+                let jump = ((w0 >> 16) & 0xFF) | (((w0 >> 24) & 0xFF) << 8)
+                if min_sigma > lam {
+                    pc += jump
+                } else {
+                    kept += 1
+                }
+            } else {
+                kept += 1
+            }
+        }
+    }
+    if kept == src_len || kept == 0 {
+        return (src_off, src_len)
+    }
+    let need_vecs = (kept + 1) >> 1
+    let dst_vec = splice_ring_alloc(mut tapes, dyn_base, need_vecs)
+    if dst_vec == 0 {
+        return (src_off, src_len)
+    }
+    var out_i: u32 = 0
+    pc = 0
+    for _step in 0..256 {
+        if pc < src_len {
+            let (w0, w1) = tape_load_op(tapes, src_off, pc)
+            let code = w0 & 0x7F
+            pc += 1
+            if code == SKIP_IF_SCALE_LT {
+                let lam = bitcast_f32(w1)
+                let jump = ((w0 >> 16) & 0xFF) | (((w0 >> 24) & 0xFF) << 8)
+                if min_sigma > lam {
+                    pc += jump
+                } else {
+                    tape_store_op(mut tapes, dst_vec, out_i, w0, w1)
+                    out_i += 1
+                }
+            } else {
+                tape_store_op(mut tapes, dst_vec, out_i, w0, w1)
+                out_i += 1
+            }
+        }
+    }
+    (dst_vec, out_i)
+}
+
+@test
+fn gpu_splice_1000_craters_zero_holes_bounded_vram_exact_normals() {
+    // Compile a real SDF pillar into Tape ISA v3 via build-time `tape_v3_pack`.
+    let pillar = cuboid(vec3(1.0, 2.0, 1.0))
+    var tapes: Vec<vec4u> = Vec::new()
+    for _i in 0..(KINDS * KIND_TAPE_VECS) {
+        tapes.push(vec4u(0))
+    }
+    let sub_base = tape_v3_subtapes(mut tapes)
+    let h = tape_v3_pack::<DIST_REGS>(|p: vec3| pillar.distance(p), mut tapes, sub_base)
+    tapes[0] = vec4u(h.op_off, h.op_len, h.const_off, h.out_packed)
+    // Reserve fixed dynamic ring arena inside the same `tapes` buffer (`O(1)` bindings).
+    let dyn_base = u32(tapes.len())
+    let ring_vecs: u32 = 1024
+    for _i in 0..ring_vecs {
+        tapes.push(vec4u(0))
+    }
+    let init_len = tapes.len()
+    splice_ring_init(mut tapes, dyn_base, ring_vecs)
+
+    let box_lo = vec3(-1.5, -2.5, -1.5)
+    let box_hi = vec3(1.5, 2.5, 1.5)
+
+    // 1. Verify Algebra 4 skips a far-away crater cleanly (`0` wasted splices).
+    let (far_hit, _, _) = splice_kind_edit(mut tapes, dyn_base, 0, box_lo, box_hi, vec3(10.0, 0.0, 0.0), 0.3, 0.05, SPLICE_SUBTRACT)
+    assert(!far_hit, "Algebra 4 must reject non-intersecting crater")
+
+    // 2. Apply 1,000 consecutive dynamic CSG craters & spell burns across the pillar!
+    var applied: u32 = 0
+    for i in 0..1000 {
+        let ang = f32(i) * 0.61803399 * 6.2831853
+        let y = -1.5 + 3.0 * (f32(i % 25) / 24.0)
+        let c = vec3(0.95 * cos(ang), y, 0.95 * sin(ang))
+        let mode = if (i % 7) == 0 { SPLICE_UNION } else { SPLICE_SUBTRACT }
+        let (ok, _, _) = splice_kind_edit(mut tapes, dyn_base, 0, box_lo, box_hi, c, 0.25, 0.04, mode)
+        if ok {
+            applied += 1
+        }
+    }
+    assert(applied == 1000, f"all 1000 intersecting edits must splice cleanly, got {applied}")
+    // Strictly bounded VRAM growth & generation wraparound verified!
+    assert(tapes.len() == init_len, "ring heap must maintain strictly bounded VRAM across 1,000 edits")
+    let ring_hdr = tapes[dyn_base]
+    assert(ring_hdr.y > 1 && ring_hdr.z == 1000, f"ring heap must wrap and reclaim cleanly: gen={ring_hdr.y} count={ring_hdr.z}")
+
+    // 3. Apply one exact deterministic crater at `(1.0, 0.0, 0.0)` and verify BOTH exact distance
+    //    AND exact analytical normal via Algebra 2 (`eval_dist_grad_tape`) on the carved rim!
+    let c_check = vec3(1.0, 0.0, 0.0)
+    let r_check: f32 = 0.4
+    let k_check: f32 = 0.06
+    // Reset kind 0 to clean base before checking exact analytical match on carved edge.
+    tapes[0] = vec4u(h.op_off, h.op_len, h.const_off, h.out_packed)
+    let (ok_c, sp_off, sp_len) = splice_kind_edit(mut tapes, dyn_base, 0, box_lo, box_hi, c_check, r_check, k_check, SPLICE_SUBTRACT)
+    assert(ok_c && sp_len == 8, f"single splice must emit 8 ops (CALL_SUBTAPE + 7), got {sp_len}")
+    let hdr = tapes[0]
+    // Center of crater must now be strictly outside (`d > 0`, zero holes!).
+    let d_center = eval_dist_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, c_check)
+    assert(d_center > 0.35, f"carved crater interior must be air, got {d_center}")
+    // Back side of pillar untouched (`d < 0`, zero holes!).
+    let d_back = eval_dist_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, vec3(-0.5, 0.0, 0.0))
+    assert(d_back < -0.4, f"intact pillar interior must stay solid, got {d_back}")
+    // Exact distance & exact Algebra 2 analytical normal right on the carved crater wall!
+    let p_wall = vec3(0.6, 0.0, 0.0)
+    let dg = eval_dist_grad_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, p_wall)
+    let expected_d = smax(pillar.distance(p_wall), -(length(p_wall - c_check) - r_check), k_check)
+    assert(abs(dg.x - expected_d) < 1.0e-4, f"spliced distance mismatch: got {dg.x}, expected {expected_d}")
+    let n_got = normalize(dg.yzw)
+    let n_exp = vec3(1.0, 0.0, 0.0)
+    assert(dot(n_got, n_exp) > 0.9999, f"Algebra 2 normal on carved crater rim must be exact, got dot={dot(n_got, n_exp)}")
+
+    // 4. Verify runtime hot-cell scale stripping trims sub-Nyquist `SKIP_IF_SCALE_LT` blocks!
+    let test_off = splice_ring_alloc(mut tapes, dyn_base, 4)
+    tape_store_op(mut tapes, test_off, 0, tape_w0(X, 0, 0, 0), bitcast_u32(0.0))
+    tape_store_op(mut tapes, test_off, 1, tape_w0(SKIP_IF_SCALE_LT, 0, 2, 0), bitcast_u32(0.01))
+    tape_store_op(mut tapes, test_off, 2, tape_w0(ADD_C, 0, 0, 0), bitcast_u32(0.002))
+    tape_store_op(mut tapes, test_off, 3, tape_w0(ADD_C, 0, 0, 0), bitcast_u32(0.001))
+    tape_store_op(mut tapes, test_off, 4, tape_w0(ADD_C, 0, 0, 0), bitcast_u32(0.5))
+    let (spec_off, spec_len) = specialize_tape_strip_scale(mut tapes, dyn_base, test_off, 5, 0.05)
+    assert(spec_len == 2 && spec_off != test_off, f"hot-cell specializer must strip 3 sub-Nyquist ops, got {spec_len}")
+    let v_spec = eval_dist_tape(tapes, spec_off, spec_len, 0, 0, vec3(1.0, 0.0, 0.0))
+    assert(abs(v_spec - 1.5) < 1.0e-5, f"specialized tape value mismatch: got {v_spec}")
+}

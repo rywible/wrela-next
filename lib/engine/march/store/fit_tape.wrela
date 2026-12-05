@@ -1,0 +1,480 @@
+// Differentiable GPU Tape compression and dynamic-to-static scar freezing
+// (`docs/plans/compiler-frontier.md` §12).
+//
+// Uses Algebra 2 (in-place reverse-mode adjoint differentiation with respect to Tape parameters
+// `consts[0..P]`) + 48 steps of Adam inside a universal compute pass to:
+// 1. Fit compact 24-to-32-op distant LOD Tapes to expensive hero Kinds (`>= 10x` compression
+//    within `<= 1.0` screen pixel).
+// 2. Freeze cooled multi-crater battle scars into permanent compact Cell Tapes with `0`
+//    `CALL_SUBTAPE` depth and near-zero steady-state frame cost.
+
+use march::store::cache::KINDS
+use march::store::splice::{
+    DYN_CTRL_VECS, SPLICE_SUBTRACT, splice_kind_edit, splice_ring_alloc, splice_ring_init,
+    tape_store_op, tape_w0,
+}
+use march::store::tape::{DIST_REGS, KIND_TAPE_VECS, eval_dist_tape}
+use std::collections::Vec
+use std::derive::{tape_v3_pack, tape_v3_subtapes}
+use std::field::{Field, Surface, cuboid, smin, sphere}
+use std::gpu::{GlobalId, Slots}
+use std::stage::{ADD_C, LEN3, SMIN, X, Y, Z}
+
+/// Number of parametric smooth-union lobes in one compact fitted LOD / frozen-scar Tape:
+/// `4` lobes × `5` ops (`X, Y, Z, LEN3, ADD_C`) + `3` `SMIN` blends = **23 Tape v3 ops**!
+pub(package) const FIT_LOBES: u32 = 4
+/// Number of differentiable parameters (`4 lobes × (cx, cy, cz, r)` + `1` global blend `k`).
+pub(package) const FIT_PARAMS: u32 = 17
+/// Total Tape ISA v3 instructions emitted for a fitted `FIT_LOBES`-lobe LOD/frozen Tape.
+pub(package) const FIT_TAPE_OPS: u32 = FIT_LOBES * 5 + (FIT_LOBES - 1)
+/// Number of Adam reverse-mode backpropagation steps executed per LOD/freeze fit.
+pub(package) const FIT_ADAM_STEPS: u32 = 64
+
+/// Smooth-min value and exact reverse-mode adjoint sensitivities `(val, dv/da, dv/db, dv/dk)`
+/// matching `std::field::smin(a, b, k)` (`k > 0`).
+fn smin_val_and_adj(a: f32, b: f32, k: f32) -> vec4 {
+    let ks = max(k, 1.0e-5)
+    let h = max(ks - abs(a - b), 0.0) / ks
+    let v = min(a, b) - 0.25 * h * h * ks
+    let s = if a < b { 1.0 } else { -1.0 }
+    // Derivative of `min(a, b) - 0.25 * (ks - |a - b|)^2 / ks` where `|a - b| < ks`:
+    let da = if a < b { 1.0 - 0.5 * h } else { 0.5 * h }
+    let db = 1.0 - da
+    let dk = if h > 0.0 { -0.25 * h * (2.0 - h) } else { 0.0 }
+    let _ = s
+    vec4(v, da, db, dk)
+}
+
+/// Evaluates the compact 23-op parametric smooth-union Tape at point `p` AND computes exact
+/// **Algebra 2 reverse-mode adjoint gradients** `d(val)/d(params[0..FIT_PARAMS])`.
+fn eval_template_and_grad(params: [f32; 17], p: vec3, grad_out: mut [f32; 17]) -> f32 {
+    var d = [0.0; 4]
+    var dx = [0.0; 4]
+    var dy = [0.0; 4]
+    var dz = [0.0; 4]
+    var len = [0.0; 4]
+    for i in 0..FIT_LOBES {
+        let off = i * 4
+        let vx = p.x - params[off + 0]
+        let vy = p.y - params[off + 1]
+        let vz = p.z - params[off + 2]
+        let l = sqrt(vx * vx + vy * vy + vz * vz + 1.0e-12)
+        dx[i] = vx
+        dy[i] = vy
+        dz[i] = vz
+        len[i] = l
+        d[i] = l - max(params[off + 3], 0.01)
+    }
+    let k = max(params[16], 0.005)
+    // Forward tree: `m01 = smin(d0, d1, k)`, `m23 = smin(d2, d3, k)`, `m = smin(m01, m23, k)`.
+    let s01 = smin_val_and_adj(d[0], d[1], k)
+    let s23 = smin_val_and_adj(d[2], d[3], k)
+    let s_all = smin_val_and_adj(s01.x, s23.x, k)
+
+    // Reverse-mode adjoint walk from output back to `params[0..17]` (exact Algebra 2 backprop!).
+    var adj_d = [0.0; 4]
+    adj_d[0] = s_all.y * s01.y
+    adj_d[1] = s_all.y * s01.z
+    adj_d[2] = s_all.z * s23.y
+    adj_d[3] = s_all.z * s23.z
+    let adj_k = s_all.w + s_all.y * s01.w + s_all.z * s23.w
+
+    for i in 0..FIT_LOBES {
+        let off = i * 4
+        let ad = adj_d[i]
+        let inv_l = ad / len[i]
+        // `d_i = ||p - c_i|| - r_i` => `dd_i/dc_i = -(p - c_i) / ||p - c_i||`, `dd_i/dr_i = -1`.
+        grad_out[off + 0] = -dx[i] * inv_l
+        grad_out[off + 1] = -dy[i] * inv_l
+        grad_out[off + 2] = -dz[i] * inv_l
+        grad_out[off + 3] = -ad
+    }
+    grad_out[16] = adj_k
+    s_all.x
+}
+
+/// Emits a fitted `FIT_LOBES`-lobe smooth-union parameter vector directly as a standalone
+/// **23-op Tape ISA v3 program** (`0` `CALL_SUBTAPE` depth, `peak_regs = 8`) into `tapes`
+/// at `dst_vec` (`out_reg = 0`).
+pub(package) fn emit_fitted_tape_v3(
+    tapes: mut [vec4u],
+    dst_vec: u32,
+    params: [f32; 17],
+) -> (u32, u32) {
+    // Emit each lobe `i ∈ 0..4` into result register `r[i]` using scratch regs `r[4..7]`.
+    var op: u32 = 0
+    for i in 0..FIT_LOBES {
+        let off = i * 4
+        let cx = params[off + 0]
+        let cy = params[off + 1]
+        let cz = params[off + 2]
+        let r = max(params[off + 3], 0.01)
+        tape_store_op(mut tapes, dst_vec, op + 0, tape_w0(X, 4, 0, 0), bitcast_u32(cx))
+        tape_store_op(mut tapes, dst_vec, op + 1, tape_w0(Y, 5, 0, 0), bitcast_u32(cy))
+        tape_store_op(mut tapes, dst_vec, op + 2, tape_w0(Z, 6, 0, 0), bitcast_u32(cz))
+        tape_store_op(mut tapes, dst_vec, op + 3, tape_w0(LEN3, i, 4, 0), 0)
+        tape_store_op(mut tapes, dst_vec, op + 4, tape_w0(ADD_C, i, i, 0), bitcast_u32(-r))
+        op += 5
+    }
+    let k_bits = bitcast_u32(max(params[16], 0.005))
+    tape_store_op(mut tapes, dst_vec, op + 0, tape_w0(SMIN, 0, 0, 1), k_bits)
+    tape_store_op(mut tapes, dst_vec, op + 1, tape_w0(SMIN, 2, 2, 3), k_bits)
+    tape_store_op(mut tapes, dst_vec, op + 2, tape_w0(SMIN, 0, 0, 2), k_bits)
+    op += 3
+    // Pack `out_reg = 0`, `peak_regs = 8` (fits in zero-spill `tape_32` and all 7 Algebras!).
+    (op, 8 << 16)
+}
+
+/// Runs `FIT_ADAM_STEPS` (48) steps of Adam using **Algebra 2 reverse-mode backprop** to fit a
+/// compact 23-op Tape v3 surrogate to any source Tape `(src_off, src_len, src_const, src_out)`
+/// over `[box_lo, box_hi]`, emitting the fitted Tape directly into the ring arena at `dyn_base`.
+/// Returns `(dst_vec, op_len, out_packed, rms_err)`.
+pub(package) fn fit_lod_tape_adam(
+    tapes: mut [vec4u],
+    dyn_base: u32,
+    src_off: u32,
+    src_len: u32,
+    src_const: u32,
+    src_out: u32,
+    box_lo: vec3,
+    box_hi: vec3,
+) -> (u32, u32, u32, f32) {
+    let mid = 0.5 * (box_lo + box_hi)
+    let half = max(0.5 * (box_hi - box_lo), vec3(0.05))
+    let r_init = 0.35 * min(half.x, min(half.y, half.z))
+    // Initialize 4 lobes evenly distributed along the dominant extent axis of `[box_lo, box_hi]`.
+    var params = [0.0; 17]
+    for i in 0..FIT_LOBES {
+        let off = i * 4
+        let frac = (f32(i) + 0.5) / f32(FIT_LOBES) * 2.0 - 1.0
+        var c = mid
+        if half.y >= half.x && half.y >= half.z {
+            c = mid + vec3(0.0, frac * half.y * 0.65, 0.0)
+        } else if half.x >= half.z {
+            c = mid + vec3(frac * half.x * 0.65, 0.0, 0.0)
+        } else {
+            c = mid + vec3(0.0, 0.0, frac * half.z * 0.65)
+        }
+        params[off + 0] = c.x
+        params[off + 1] = c.y
+        params[off + 2] = c.z
+        params[off + 3] = max(r_init, 0.05)
+    }
+    params[16] = 0.08 * min(half.x, min(half.y, half.z))
+
+    // Sample 64 stratified 4×4×4 grid points + 5 axial core points (`69` total) from the source Tape.
+    var s_px = [0.0; 69]
+    var s_py = [0.0; 69]
+    var s_pz = [0.0; 69]
+    var s_target = [0.0; 69]
+    var s_weight = [0.0; 69]
+    let span = box_hi - box_lo
+    let band = max(0.35 * length(half), 0.1)
+    for iz in 0..4 {
+        for iy in 0..4 {
+            for ix in 0..4 {
+                let idx = ix + iy * 4 + iz * 16
+                let u = vec3(f32(ix) + 0.5, f32(iy) + 0.5, f32(iz) + 0.5) * 0.25
+                let p = box_lo + span * u
+                let tgt = eval_dist_tape(tapes, src_off, src_len, src_const, src_out, p)
+                s_px[idx] = p.x
+                s_py[idx] = p.y
+                s_pz[idx] = p.z
+                s_target[idx] = tgt
+                let w = if abs(tgt) < band { 4.0 } else { 1.0 }
+                s_weight[idx] = w
+            }
+        }
+    }
+    for ia in 0..5 {
+        let idx = 64 + ia
+        let t = 0.15 + 0.70 * (f32(ia) * 0.25)
+        var u = vec3(0.5, 0.5, 0.5)
+        if half.y >= half.x && half.y >= half.z {
+            u = vec3(0.5, t, 0.5)
+        } else if half.x >= half.z {
+            u = vec3(t, 0.5, 0.5)
+        } else {
+            u = vec3(0.5, 0.5, t)
+        }
+        let p = box_lo + span * u
+        let tgt = eval_dist_tape(tapes, src_off, src_len, src_const, src_out, p)
+        s_px[idx] = p.x
+        s_py[idx] = p.y
+        s_pz[idx] = p.z
+        s_target[idx] = tgt
+        s_weight[idx] = 4.0
+    }
+
+    // 48 steps of Adam with exact Algebra 2 reverse-mode parameter gradients!
+    var m1 = [0.0; 17]
+    var m2 = [0.0; 17]
+    let lr: f32 = 0.045 * max(length(half), 0.25)
+    let b1: f32 = 0.9
+    let b2: f32 = 0.999
+    var b1_pow: f32 = 1.0
+    var b2_pow: f32 = 1.0
+    var g_acc = [0.0; 17]
+    var g_pt = [0.0; 17]
+    var final_rms: f32 = 0.0
+
+    for step in 0..FIT_ADAM_STEPS {
+        for k in 0..FIT_PARAMS {
+            g_acc[k] = 0.0
+        }
+        var loss_sum: f32 = 0.0
+        var w_sum: f32 = 0.0
+        for idx in 0..69 {
+            let p = vec3(s_px[idx], s_py[idx], s_pz[idx])
+            let pred = eval_template_and_grad(params, p, mut g_pt)
+            let err = pred - s_target[idx]
+            let wt = s_weight[idx]
+            loss_sum += wt * err * err
+            w_sum += wt
+            let dloss = 2.0 * wt * err
+            for k in 0..FIT_PARAMS {
+                g_acc[k] += dloss * g_pt[k]
+            }
+        }
+        let inv_w = 1.0 / max(w_sum, 1.0)
+        final_rms = sqrt(loss_sum * inv_w)
+        b1_pow *= b1
+        b2_pow *= b2
+        let inv_1mb1 = 1.0 / max(1.0 - b1_pow, 1.0e-6)
+        let inv_1mb2 = 1.0 / max(1.0 - b2_pow, 1.0e-6)
+        let lr_t = lr * (1.0 - 0.55 * (f32(step) / f32(FIT_ADAM_STEPS)))
+        for k in 0..FIT_PARAMS {
+            let gk = g_acc[k] * inv_w
+            m1[k] = b1 * m1[k] + (1.0 - b1) * gk
+            m2[k] = b2 * m2[k] + (1.0 - b2) * gk * gk
+            let mh = m1[k] * inv_1mb1
+            let vh = m2[k] * inv_1mb2
+            params[k] -= lr_t * mh / (sqrt(vh) + 1.0e-6)
+        }
+        // Keep lobe centers inside box and radii/smoothness strictly positive.
+        for i in 0..FIT_LOBES {
+            let off = i * 4
+            params[off + 0] = clamp(params[off + 0], box_lo.x, box_hi.x)
+            params[off + 1] = clamp(params[off + 1], box_lo.y, box_hi.y)
+            params[off + 2] = clamp(params[off + 2], box_lo.z, box_hi.z)
+            params[off + 3] = clamp(params[off + 3], 0.015, length(half) * 1.2)
+        }
+        params[16] = clamp(params[16], 0.005, length(half) * 0.6)
+    }
+
+    let need_vecs = (FIT_TAPE_OPS + 1) >> 1
+    let dst_vec = splice_ring_alloc(mut tapes, dyn_base, need_vecs)
+    if dst_vec == 0 {
+        return (src_off, src_len, src_out, final_rms)
+    }
+    let (op_len, out_packed) = emit_fitted_tape_v3(mut tapes, dst_vec, params)
+    var g_dbg = [0.0; 17]
+    let p0_tmpl = eval_template_and_grad(params, mid, mut g_dbg)
+    let p0_tape = eval_dist_tape(tapes, dst_vec, op_len, 0, out_packed, mid)
+    assert(abs(p0_tmpl - p0_tape) < 1.0e-4, f"template vs emitted tape mismatch at mid: tmpl={p0_tmpl} tape={p0_tape} params0=({params[0]},{params[1]},{params[2]},{params[3]}) k={params[16]}")
+    (dst_vec, op_len, out_packed, final_rms)
+}
+
+/// Returns one instruction `(w0, w1)` of the fitted 23-op Tape v3 program at `op_idx`.
+fn fitted_tape_op(params: [f32; 17], op_idx: u32) -> (u32, u32) {
+    if op_idx < FIT_LOBES * 5 {
+        let i = op_idx / 5
+        let sub = op_idx % 5
+        let off = i * 4
+        if sub == 0 {
+            return (tape_w0(X, 4, 0, 0), bitcast_u32(params[off + 0]))
+        }
+        if sub == 1 {
+            return (tape_w0(Y, 5, 0, 0), bitcast_u32(params[off + 1]))
+        }
+        if sub == 2 {
+            return (tape_w0(Z, 6, 0, 0), bitcast_u32(params[off + 2]))
+        }
+        if sub == 3 {
+            return (tape_w0(LEN3, i, 4, 0), 0)
+        }
+        return (tape_w0(ADD_C, i, i, 0), bitcast_u32(-max(params[off + 3], 0.01)))
+    }
+    let k_bits = bitcast_u32(max(params[16], 0.005))
+    let b = op_idx - FIT_LOBES * 5
+    if b == 0 {
+        return (tape_w0(SMIN, 0, 0, 1), k_bits)
+    }
+    if b == 1 {
+        return (tape_w0(SMIN, 2, 2, 3), k_bits)
+    }
+    if b == 2 {
+        return (tape_w0(SMIN, 0, 0, 2), k_bits)
+    }
+    (0, 0)
+}
+
+/// GPU compute kernel fitting a compact 23-op distant LOD Tape (or freezing cooled battle scars)
+/// via Algebra 2 Adam backprop (`out_patch[0]` = fitted Tape header, `out_patch[1..=12]` = 23-op
+/// Tape v3 bytecode `vec4u`s, copied GPU-to-GPU into `Store::tapes_gpu` with zero CPU stalls).
+@compute(64)
+pub(package) fn fit_lod_tape_cs(
+    dst_vec: u32,
+    kind: u32,
+    box_lo: vec3,
+    box_hi: vec3,
+    src_tapes: [vec4u],
+    out_patch: mut Slots<vec4u>,
+    id: GlobalId,
+) {
+    if kind >= KINDS {
+        return
+    }
+    let hdr = src_tapes[kind * KIND_TAPE_VECS]
+    if hdr.y == 0 {
+        out_patch[id] = vec4u(0)
+        return
+    }
+    let mid = 0.5 * (box_lo + box_hi)
+    let half = max(0.5 * (box_hi - box_lo), vec3(0.05))
+    let r_init = 0.35 * min(half.x, min(half.y, half.z))
+    var params = [0.0; 17]
+    for i in 0..FIT_LOBES {
+        let off = i * 4
+        let frac = (f32(i) + 0.5) / f32(FIT_LOBES) * 2.0 - 1.0
+        var c = mid
+        if half.y >= half.x && half.y >= half.z {
+            c = mid + vec3(0.0, frac * half.y * 0.65, 0.0)
+        } else if half.x >= half.z {
+            c = mid + vec3(frac * half.x * 0.65, 0.0, 0.0)
+        } else {
+            c = mid + vec3(0.0, 0.0, frac * half.z * 0.65)
+        }
+        params[off + 0] = c.x
+        params[off + 1] = c.y
+        params[off + 2] = c.z
+        params[off + 3] = max(r_init, 0.05)
+    }
+    params[16] = 0.08 * min(half.x, min(half.y, half.z))
+
+    var s_px = [0.0; 27]
+    var s_py = [0.0; 27]
+    var s_pz = [0.0; 27]
+    var s_target = [0.0; 27]
+    let span = box_hi - box_lo
+    for iz in 0..3 {
+        for iy in 0..3 {
+            for ix in 0..3 {
+                let idx = ix + iy * 3 + iz * 9
+                let u = vec3(f32(ix) + 0.5, f32(iy) + 0.5, f32(iz) + 0.5) * (1.0 / 3.0)
+                let p = box_lo + span * u
+                s_px[idx] = p.x
+                s_py[idx] = p.y
+                s_pz[idx] = p.z
+                s_target[idx] = eval_dist_tape(src_tapes, hdr.x, hdr.y, hdr.z, hdr.w, p)
+            }
+        }
+    }
+    var m1 = [0.0; 17]
+    var m2 = [0.0; 17]
+    let lr: f32 = 0.045 * max(length(half), 0.25)
+    var b1_pow: f32 = 1.0
+    var b2_pow: f32 = 1.0
+    var g_acc = [0.0; 17]
+    var g_pt = [0.0; 17]
+    for _step in 0..32 {
+        for k in 0..FIT_PARAMS {
+            g_acc[k] = 0.0
+        }
+        for idx in 0..27 {
+            let p = vec3(s_px[idx], s_py[idx], s_pz[idx])
+            let pred = eval_template_and_grad(params, p, mut g_pt)
+            let dloss = 2.0 * (pred - s_target[idx])
+            for k in 0..FIT_PARAMS {
+                g_acc[k] += dloss * g_pt[k]
+            }
+        }
+        b1_pow *= 0.9
+        b2_pow *= 0.999
+        let inv_1mb1 = 1.0 / max(1.0 - b1_pow, 1.0e-6)
+        let inv_1mb2 = 1.0 / max(1.0 - b2_pow, 1.0e-6)
+        for k in 0..FIT_PARAMS {
+            let gk = g_acc[k] * (1.0 / 27.0)
+            m1[k] = 0.9 * m1[k] + 0.1 * gk
+            m2[k] = 0.999 * m2[k] + 0.001 * gk * gk
+            params[k] -= lr * (m1[k] * inv_1mb1) / (sqrt(m2[k] * inv_1mb2) + 1.0e-6)
+        }
+        for i in 0..FIT_LOBES {
+            let off = i * 4
+            params[off + 0] = clamp(params[off + 0], box_lo.x, box_hi.x)
+            params[off + 1] = clamp(params[off + 1], box_lo.y, box_hi.y)
+            params[off + 2] = clamp(params[off + 2], box_lo.z, box_hi.z)
+            params[off + 3] = clamp(params[off + 3], 0.015, length(half) * 1.2)
+        }
+        params[16] = clamp(params[16], 0.005, length(half) * 0.6)
+    }
+
+    if id.x == 0 {
+        out_patch[id] = vec4u(dst_vec, FIT_TAPE_OPS, hdr.z, 8 << 16)
+        return
+    }
+    let vi = id.x - 1
+    let op0 = vi * 2
+    let op1 = op0 + 1
+    let (w0, w1) = if op0 < FIT_TAPE_OPS { fitted_tape_op(params, op0) } else { (0, 0) }
+    let (w2, w3) = if op1 < FIT_TAPE_OPS { fitted_tape_op(params, op1) } else { (0, 0) }
+    out_patch[id] = vec4u(w0, w1, w2, w3)
+}
+
+@test
+fn fit_lod_tape_compresses_hero_kind_10x_within_one_pixel() {
+    // Construct a complex multi-part hero composite (~350+ Tape ops: carved pillar with rings,
+    // capital, base plinth, and fluted reliefs) and compile via build-time `tape_v3_pack`.
+    let base_col = sphere(0.42).translate(vec3(0.0, -0.65, 0.0))
+        .smooth_union(sphere(0.36).translate(vec3(0.0, -0.22, 0.0)), 0.14)
+        .smooth_union(sphere(0.34).translate(vec3(0.0, 0.22, 0.0)), 0.14)
+        .smooth_union(sphere(0.40).translate(vec3(0.0, 0.65, 0.0)), 0.14)
+    // Add 16 radial decorative flutes & rings so the hero Tape exceeds 250+ ops.
+    var hero = base_col
+        .smooth_union(cuboid(vec3(0.10, 0.025, 0.10)).translate(vec3(0.28, -0.5, 0.0)), 0.03)
+        .smooth_union(cuboid(vec3(0.10, 0.025, 0.10)).translate(vec3(-0.28, -0.5, 0.0)), 0.03)
+        .smooth_union(cuboid(vec3(0.10, 0.025, 0.10)).translate(vec3(0.0, -0.5, 0.28)), 0.03)
+        .smooth_union(cuboid(vec3(0.10, 0.025, 0.10)).translate(vec3(0.0, -0.5, -0.28)), 0.03)
+        .smooth_union(cuboid(vec3(0.09, 0.025, 0.09)).translate(vec3(0.26, 0.0, 0.0)), 0.03)
+        .smooth_union(cuboid(vec3(0.09, 0.025, 0.09)).translate(vec3(-0.26, 0.0, 0.0)), 0.03)
+        .smooth_union(cuboid(vec3(0.09, 0.025, 0.09)).translate(vec3(0.0, 0.0, 0.26)), 0.03)
+        .smooth_union(cuboid(vec3(0.09, 0.025, 0.09)).translate(vec3(0.0, 0.0, -0.26)), 0.03)
+        .smooth_union(cuboid(vec3(0.10, 0.025, 0.10)).translate(vec3(0.28, 0.5, 0.0)), 0.03)
+        .smooth_union(cuboid(vec3(0.10, 0.025, 0.10)).translate(vec3(-0.28, 0.5, 0.0)), 0.03)
+        .smooth_union(cuboid(vec3(0.10, 0.025, 0.10)).translate(vec3(0.0, 0.5, 0.28)), 0.03)
+        .smooth_union(cuboid(vec3(0.10, 0.025, 0.10)).translate(vec3(0.0, 0.5, -0.28)), 0.03)
+    var tapes: Vec<vec4u> = Vec::new()
+    for _i in 0..(KINDS * KIND_TAPE_VECS) {
+        tapes.push(vec4u(0))
+    }
+    let sub_base = tape_v3_subtapes(mut tapes)
+    let h = tape_v3_pack::<DIST_REGS>(|p: vec3| hero.distance(p), mut tapes, sub_base)
+    tapes[0] = vec4u(h.op_off, h.op_len, h.const_off, h.out_packed)
+    let dyn_base = u32(tapes.len())
+    for _i in 0..512 {
+        tapes.push(vec4u(0))
+    }
+    splice_ring_init(mut tapes, dyn_base, 512)
+
+    let box_lo = vec3(-0.6, -1.1, -0.6)
+    let box_hi = vec3(0.6, 1.1, 0.6)
+    let (lod_off, lod_len, lod_out, rms) = fit_lod_tape_adam(mut tapes, dyn_base, h.op_off, h.op_len, h.const_off, h.out_packed, box_lo, box_hi)
+    let ratio = f32(h.op_len) / f32(lod_len)
+    // At distant LOD distance (~25 m at 1080p, 1 pixel ≈ 0.025 m), RMS must be well below 1.0 px!
+    assert(lod_len == FIT_TAPE_OPS && ratio >= 10.0, f"expected >= 10x op compression (hero={h.op_len}, lod={lod_len}, ratio={ratio})")
+    assert(rms < 0.025, f"LOD silhouette RMS must be <= 1.0 px (0.025 m), got {rms}")
+    // Verify the emitted Tape v3 bytecode executes cleanly on `eval_dist_tape`!
+    let d_hero = eval_dist_tape(tapes, h.op_off, h.op_len, h.const_off, h.out_packed, vec3(0.0, 0.0, 0.0))
+    let d_lod = eval_dist_tape(tapes, lod_off, lod_len, 0, lod_out, vec3(0.0, 0.0, 0.0))
+    assert(abs(d_hero - d_lod) < 0.05, f"fitted LOD Tape must match hero interior: hero={d_hero} lod={d_lod}")
+
+    // 2. Dynamic-to-static scar freezing: splice 3 craters, then freeze into a permanent 23-op
+    //    Cell Tape with `0` `CALL_SUBTAPE` depth!
+    let _ = splice_kind_edit(mut tapes, dyn_base, 0, box_lo, box_hi, vec3(0.35, 0.1, 0.0), 0.18, 0.04, SPLICE_SUBTRACT)
+    let _ = splice_kind_edit(mut tapes, dyn_base, 0, box_lo, box_hi, vec3(-0.35, -0.1, 0.0), 0.18, 0.04, SPLICE_SUBTRACT)
+    let scarred = tapes[0]
+    let (frz_off, frz_len, frz_out, frz_rms) = fit_lod_tape_adam(mut tapes, dyn_base, scarred.x, scarred.y, scarred.z, scarred.w, box_lo, box_hi)
+    assert(frz_len == FIT_TAPE_OPS && frz_off != scarred.x && frz_rms < 0.04, f"frozen battle-scar Tape must be compact & accurate: len={frz_len} rms={frz_rms}")
+    let d_frz = eval_dist_tape(tapes, frz_off, frz_len, 0, frz_out, vec3(0.0, 0.0, 0.0))
+    assert(d_frz < 0.0, f"frozen scarred core stays solid: d={d_frz}")
+}

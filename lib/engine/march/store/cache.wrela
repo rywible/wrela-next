@@ -10,6 +10,7 @@ use march::baked::{
 }
 use march::store::codec::boxes_meet
 use march::store::grids::{first_holder, holders_in}
+use march::store::splice::{TRACE_CELLS, trace_record_cell, trace_step_bucket}
 use march::store::tape::{FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_OPS, eval_dist_affine_tape, eval_dist_tape, eval_sub_tape_4, eval_sub_tape_raw}
 use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, is_analytic}
 use picture::eye::View
@@ -373,7 +374,9 @@ pub(package) fn store_ask_cs(
                     let (has_q, lq) = samples_level(world, wl, pl, q, l, t_pix, fine)
                     if has_q {
                         held = true
-                        late = max(late, seen_at(q, lq, t_pix, blend, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues))
+                        let cell_late = seen_at(q, lq, t_pix, blend, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues)
+                        late = max(late, cell_late)
+                        trace_record_cell(mut queues, ql, (pl.kind << 3) | (want & 7), t_pix, if cell_late > 0 { 1 } else { 2 })
                         if joined_of(world, wl, i).1 > 0.0 {
                             let _ = seen_at(q, lq + f32(PARTNER_LEVELS), t_pix, 0, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues)
                         }
@@ -586,6 +589,9 @@ pub(package) fn store_admin_cs(
     id: GlobalId,
 ) {
     if op == 0 {
+        if id.x < TRACE_CELLS {
+            let _ = trace_step_bucket(mut queues, ql, id.x, frame)
+        }
         if id.x >= ASKS {
             return
         }

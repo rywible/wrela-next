@@ -80,10 +80,12 @@ use march::store::codec::{
 use march::store::finish::{
     FINISH_FRESH, FINISH_WORK_MOST, FIN_TILE, finish_binned_128_cs, finish_binned_cs,
 }
+use march::store::fit_tape::fit_lod_tape_cs
 use march::store::grids::{
     SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, footprint, put_run, spatial_grid_cs,
 }
 use march::store::shadows::{SUN_FRESH, sun_through}
+use march::store::splice::{DYN_CTRL_VECS, DYN_HEAP_VECS, TRACE_CELLS, splice_tape_cs}
 use march::survey::{
     EMPTY, NODE_TEXELS, PLANE, PLANE_MOST, SAMPLES, SPLIT, SUB, Survey, Ways, analytic_node,
     analytic_what, is_analytic, pack_analytic, survey_of, word,
@@ -188,11 +190,13 @@ fn queue_layout() -> (QueueLayout, u32) {
     let oct_mask = oct_f + JOBS * 8
     let thin_mask = oct_mask + JOBS
     let run_descs = thin_mask + JOBS
-    let total = run_descs + RUNS * RUN_WORDS
+    let trace = run_descs + RUNS * RUN_WORDS
+    let total = trace + TRACE_CELLS
     (
         QueueLayout {
             asks: asks, jobs: jobs, state: state, ranks: ranks, counts: counts, job_count: job_count,
-            lists: lists, job_live: job_live, oct_f: oct_f, oct_mask: oct_mask, thin_mask: thin_mask, run_descs: run_descs,
+            lists: lists, job_live: job_live, oct_f: oct_f, oct_mask: oct_mask, thin_mask: thin_mask,
+            run_descs: run_descs, trace: trace, pad0: 0, pad1: 0, pad2: 0,
         },
         total,
     )
@@ -302,6 +306,8 @@ pub struct Store {
     tapes_cpu: Vec<vec4u>,
     tapes_gpu: GpuBuffer<vec4u>,
     tapes_sub_base: u32,
+    tapes_dyn_base: u32,
+    tapes_dyn_head: u32,
     tapes_dirty: bool,
     any_thin: bool,
     any_non_uniform: bool,
@@ -548,7 +554,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         tapes_cpu.push(vec4u(0))
     }
     let tapes_sub_base = tape_v3_subtapes(mut tapes_cpu)
-    let tapes_init_len = max(u32(tapes_cpu.len()), KINDS * KIND_TAPE_VECS)
+    let tapes_dyn_base = max(u32(tapes_cpu.len()), KINDS * KIND_TAPE_VECS)
+    let tapes_init_len = tapes_dyn_base + DYN_HEAP_VECS
     let qa_ax = max(ax / 2, 1)
     let qa_ay = max(ay / 2, 1)
     let qa_az = az
@@ -602,6 +609,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         tapes_cpu: tapes_cpu,
         tapes_gpu: buffer(tapes_init_len),
         tapes_sub_base: tapes_sub_base,
+        tapes_dyn_base: tapes_dyn_base,
+        tapes_dyn_head: 0,
         tapes_dirty: true,
         any_thin: false,
         any_non_uniform: false,
@@ -966,17 +975,127 @@ impl Store {
         self.kind_stuff_dirty = true
     }
 
-    /// Uploads any newly recorded kind bytecode tapes to `self.tapes_gpu`.
+    /// Uploads any newly recorded kind bytecode tapes to `self.tapes_gpu` and initializes the
+    /// ring-buffered dynamic GPU Tape heap right behind the static bytecode (`O(1)` bindings).
     fn flush_tapes(mut self) {
         if !self.tapes_dirty {
             return
         }
-        let need = max(u32(self.tapes_cpu.len()), KINDS * KIND_TAPE_VECS)
+        let static_len = max(u32(self.tapes_cpu.len()), KINDS * KIND_TAPE_VECS)
+        let need = static_len + DYN_HEAP_VECS
         if self.tapes_gpu.len() < need {
             self.tapes_gpu = buffer(need)
         }
         write(mut self.tapes_gpu, 0, self.tapes_cpu)
+        self.tapes_dyn_base = static_len
+        self.tapes_dyn_head = 0
+        var ring_ctrl: Vec<vec4u> = Vec::new()
+        ring_ctrl.push(vec4u(0, 1, 0, DYN_HEAP_VECS - DYN_CTRL_VECS))
+        for _k in 0..KINDS {
+            ring_ctrl.push(vec4u(0, 0, 0, 0))
+        }
+        write(mut self.tapes_gpu, static_len, ring_ctrl)
         self.tapes_dirty = false
+    }
+
+    /// Reserves `need_vecs` contiguous slots from the GPU dynamic Tape ring heap (wrapping cleanly
+    /// so VRAM stays strictly bounded across infinite live battles).
+    fn alloc_dyn_ring(mut self, need_vecs: u32) -> u32 {
+        let cap = DYN_HEAP_VECS - DYN_CTRL_VECS
+        if self.tapes_dyn_head + need_vecs > cap {
+            self.tapes_dyn_head = 0
+        }
+        let dst = self.tapes_dyn_base + DYN_CTRL_VECS + self.tapes_dyn_head
+        self.tapes_dyn_head += need_vecs
+        dst
+    }
+
+    /// Executes live GPU-resident COW Tape splicing (`splice_tape_cs` + Algebra 4 interval check)
+    /// inside `self.tapes_gpu` for a spherical crater/fracture/melt edit on `kind` with zero CPU
+    /// stalls, then invalidates only bricks overlapping the edit sphere.
+    pub fn splice_edit(mut self, kind: u32, center: vec3, radius: f32, smooth_k: f32, mode: u32) {
+        if kind >= KINDS {
+            return
+        }
+        self.flush_tapes()
+        let patch_vecs: u32 = 64
+        let dst_vec = self.alloc_dyn_ring(patch_vecs)
+        var patch: GpuBuffer<vec4u> = buffer(patch_vecs + 1)
+        let box_lo = self.kind_lo[kind]
+        let box_hi = self.kind_hi[kind]
+        dispatch(
+            splice_tape_cs.bind(
+                dyn_base: self.tapes_dyn_base,
+                dst_vec: dst_vec,
+                kind: kind,
+                mode: mode,
+                box_lo: box_lo,
+                box_hi: box_hi,
+                center: center,
+                radius: radius,
+                smooth_k: smooth_k,
+                src_tapes: self.tapes_gpu.items(),
+                out_patch: mut patch,
+            ),
+            over: patch_vecs + 1,
+        )
+        copy(from: patch.span(1, patch_vecs), to: self.tapes_gpu.span_mut(dst_vec, patch_vecs))
+        copy(from: patch.span(0, 1), to: self.tapes_gpu.span_mut(kind * KIND_TAPE_VECS, 1))
+        let reach = radius + smooth_k + self.fine * f32(BRICK)
+        let edit_lo = center - vec3(reach)
+        let edit_hi = center + vec3(reach)
+        dispatch(
+            store_admin_cs.bind(
+                op: 9,
+                frame: self.frame,
+                slots: self.slots,
+                qa_slots: self.qa_slots,
+                qbc_slots: self.qbc_slots,
+                most: 0,
+                kinds: KINDS,
+                mask: self.buckets - 1,
+                origin: self.origin,
+                fine: self.fine,
+                lo: edit_lo,
+                hi: edit_hi,
+                il: self.i_lay,
+                ql: self.q_lay,
+                wl: self.w_lay,
+                world: self.store_world.items(),
+                idx: mut self.store_index,
+                queues: mut self.store_queues,
+                args: mut self.run_args,
+            ),
+            over: self.slots,
+        )
+    }
+
+    /// Fits a compact 23-op distant LOD Tape (or freezes cooled battle scars when
+    /// `freeze_into_main` is true) for `kind` via Algebra 2 GPU Adam backprop (`fit_lod_tape_cs`).
+    pub fn fit_lod_tape(mut self, kind: u32, freeze_into_main: bool) {
+        if kind >= KINDS {
+            return
+        }
+        self.flush_tapes()
+        let patch_vecs: u32 = 12
+        let dst_vec = self.alloc_dyn_ring(patch_vecs)
+        var patch: GpuBuffer<vec4u> = buffer(patch_vecs + 1)
+        dispatch(
+            fit_lod_tape_cs.bind(
+                dst_vec: dst_vec,
+                kind: kind,
+                box_lo: self.kind_lo[kind],
+                box_hi: self.kind_hi[kind],
+                src_tapes: self.tapes_gpu.items(),
+                out_patch: mut patch,
+            ),
+            over: patch_vecs + 1,
+        )
+        copy(from: patch.span(1, patch_vecs), to: self.tapes_gpu.span_mut(dst_vec, patch_vecs))
+        copy(from: patch.span(0, 1), to: self.tapes_gpu.span_mut(self.tapes_dyn_base + 1 + kind, 1))
+        if freeze_into_main {
+            copy(from: patch.span(0, 1), to: self.tapes_gpu.span_mut(kind * KIND_TAPE_VECS, 1))
+        }
     }
 
     /// Compiles and packs kind `k`'s fine/coarse distance, filtered substance, and mass `(dist,
