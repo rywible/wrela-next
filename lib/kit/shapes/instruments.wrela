@@ -1,0 +1,180 @@
+// Diegetic 7-Algebra Scholar Instruments (`lib/kit/shapes/instruments.wrela`):
+// Physical brass-rimmed refractive SDF lenses held in world space (`LENS_THERMAL_STRESS`,
+// `LENS_RESONANCE_SYNTAX`, `LENS_ATTUNEMENT`) that reveal alternate physical Tape channels
+// (Biot thermal stress, Weingarten curvature / Chladni eigenmodes, harmonic flux lines) strictly
+// through the physical lens aperture — zero flat HUD overlays!
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::thermal::glow
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use materials::{GLASS, GOLD}
+use substances::pbr::{glass, metal}
+use std::cmp::Eq
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, material_into}
+use std::hash::StateHash
+
+pub const LENS_THERMAL_STRESS: u32 = 0
+pub const LENS_RESONANCE_SYNTAX: u32 = 1
+pub const LENS_ATTUNEMENT: u32 = 2
+
+/// Maps a normalized thermal/stress reading `u` in `[0, 1]` to a physically legible ironbow
+/// spectrum (`deep indigo -> crimson -> molten amber -> incandescent white`).
+pub fn thermal_prism_color(u: f32) -> vec3 {
+    let t = clamp(u, 0.0, 1.0)
+    if t < 0.35 {
+        mix(vec3(0.08, 0.12, 0.42), vec3(0.68, 0.12, 0.38), t / 0.35)
+    } else if t < 0.72 {
+        mix(vec3(0.68, 0.12, 0.38), vec3(0.98, 0.62, 0.12), (t - 0.35) / 0.37)
+    } else {
+        mix(vec3(0.98, 0.62, 0.12), vec3(1.0, 0.98, 0.88), (t - 0.72) / 0.28)
+    }
+}
+
+/// Physical brass-rimmed refractive Scholar Instrument (`ScholarLens`):
+/// - Brass bezel torus + handle stem around a thin biconvex crystal aperture (`radius`).
+/// - Aperture renders live physical channel contours (`mode`) combined with Airy thin-film sheen
+///   and refractive Sellmeier glass optics.
+pub struct ScholarLens: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub normal: vec3,
+    pub radius: f32,
+    pub mode: u32,
+    pub signal: f32,
+    pub phase: f32,
+}
+
+pub fn scholar_lens(
+    center: vec3,
+    normal: vec3,
+    radius: f32 = 0.22,
+    mode: u32 = LENS_THERMAL_STRESS,
+    signal: f32 = 0.65,
+    phase: f32 = 0.0,
+) -> ScholarLens {
+    let nl = length(normal)
+    let n = if nl > 1.0e-5 { normal / nl } else { vec3(0.0, 0.0, 1.0) }
+    ScholarLens {
+        center,
+        normal: n,
+        radius: max(radius, 0.08),
+        mode: min(mode, LENS_ATTUNEMENT),
+        signal: clamp(signal, 0.0, 1.0),
+        phase,
+    }
+}
+
+impl ScholarLens {
+    fn local_uvz(self, p: vec3) -> vec3 {
+        let rel = p - self.center
+        let ref_v = if abs(self.normal.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+        let ax_u = normalize(cross(ref_v, self.normal))
+        let ax_v = cross(self.normal, ax_u)
+        vec3(dot(rel, ax_u), dot(rel, ax_v), dot(rel, self.normal))
+    }
+}
+
+impl Surface for ScholarLens {
+    @budget(work: 120)
+    fn distance(self, p: vec3) -> f32 {
+        let q = self.local_uvz(p)
+        let r_xy = length(q.xy)
+        // Brass outer bezel torus + handle stem below `-ax_v`.
+        let d_rim = length(vec2(r_xy - self.radius, q.z)) - 0.018
+        let h_y = clamp(q.y + self.radius + 0.14, -0.14, 0.14)
+        let d_stem = length(vec3(q.x, q.y + self.radius + 0.14 - h_y, q.z)) - 0.016
+        // Biconvex refractive crystal lens disc inside the brass bezel.
+        let r_norm = clamp(r_xy / self.radius, 0.0, 1.0)
+        let lens_half_t = 0.014 * (1.0 - 0.65 * r_norm * r_norm)
+        let d_disc = max(r_xy - (self.radius - 0.008), abs(q.z) - lens_half_t)
+        min(min(d_rim, d_stem), d_disc)
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(self.center, self.radius + 0.34, 0.5)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.15
+    }
+}
+
+impl Physical for ScholarLens {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, GOLD)
+        material_into(mut out, GLASS)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        GLASS.density
+    }
+}
+
+impl Field<Substance> for ScholarLens {
+    fn channels(self, p: vec3) -> Substance {
+        let q = self.local_uvz(p)
+        let r_xy = length(q.xy)
+        if r_xy >= self.radius - 0.014 || q.y < -self.radius + 0.01 {
+            return metal(vec3(0.84, 0.66, 0.28), roughness: 0.24)
+        }
+        let rn = clamp(r_xy / self.radius, 0.0, 1.0)
+        let g_base = glass(vec3(0.95, 0.98, 1.0), roughness: 0.04, ior: 1.54)
+        if self.mode == LENS_THERMAL_STRESS {
+            // Thermal / Biot stress false-color contour lines inside the prism aperture.
+            let contour = smoothstep(0.72, 0.96, abs(sin(rn * 18.0 - self.phase * 2.0)))
+            let col = thermal_prism_color(clamp(self.signal * (1.0 - 0.35 * rn), 0.0, 1.0))
+            return Substance {
+                emits: col * (0.45 + 1.15 * contour) * self.signal,
+                film_nm: 320.0 + 180.0 * rn,
+                ..g_base
+            }
+        }
+        if self.mode == LENS_RESONANCE_SYNTAX {
+            // Weingarten curvature / Chladni standing-wave eigenmode interference grid.
+            let ux = q.x / self.radius
+            let uy = q.y / self.radius
+            let eig = abs(cos(ux * 9.42) * cos(uy * 6.28) - cos(ux * 6.28) * cos(uy * 9.42))
+            let node = 1.0 - smoothstep(0.05, 0.22, eig)
+            return Substance {
+                emits: vec3(0.35, 0.82, 1.35) * (0.25 + 1.45 * node),
+                film_nm: 420.0 + 120.0 * node,
+                ..g_base
+            }
+        }
+        // Attunement lens: golden harmonic reticle + Airy thin-film resonance ring.
+        let ring = 1.0 - smoothstep(0.02, 0.08, abs(rn - (0.35 + 0.45 * self.signal)))
+        let rad = glow(1850.0) * (0.04 + 0.22 * ring)
+        Substance {
+            emits: rad,
+            film_nm: 280.0 + 280.0 * self.signal,
+            ..g_base
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        SCHOLAR_LENS_FACTS
+    }
+}
+
+const SCHOLAR_LENS_FACTS: FieldFacts = prove_field_facts(
+    ScholarLens {
+        center: vec3(0.0, 1.4, 0.0),
+        normal: vec3(0.0, 0.0, 1.0),
+        radius: 0.22,
+        mode: LENS_THERMAL_STRESS,
+        signal: 0.7,
+        phase: 0.5,
+    },
+)
+
+@test
+fn scholar_lens_7_algebra_instruments_are_field_sound() {
+    let l0 = scholar_lens(vec3(0.0, 1.4, 0.0), vec3(0.0, 0.0, 1.0), 0.22, LENS_THERMAL_STRESS, 0.8, 0.2)
+    let l1 = scholar_lens(vec3(0.0, 1.4, 0.0), vec3(0.0, 0.0, 1.0), 0.22, LENS_RESONANCE_SYNTAX, 0.8, 0.2)
+    let l2 = scholar_lens(vec3(0.0, 1.4, 0.0), vec3(0.0, 0.0, 1.0), 0.22, LENS_ATTUNEMENT, 0.8, 0.2)
+    verify_field_soundness(l0, label: "scholar_lens_thermal")
+    verify_field_soundness(l1, label: "scholar_lens_resonance")
+    verify_field_soundness(l2, label: "scholar_lens_attunement")
+    // Rim is metallic brass, aperture center is transmissive refractive glass with active channel emission.
+    assert(l0.channels(vec3(0.22, 1.4, 0.0)).metallic > 0.9)
+    assert(l0.channels(vec3(0.0, 1.4, 0.0)).transmission > 0.85 && l0.channels(vec3(0.0, 1.4, 0.0)).emits.x > 0.05)
+}

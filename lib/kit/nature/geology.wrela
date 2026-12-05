@@ -1,0 +1,159 @@
+// Physical Geology Grammar (`lib/kit/nature/geology.wrela`):
+// Stratified coastal overhangs, sea caves, hexagonal basalt column fields, talus scree, cracking
+// pahoehoe magma crusts glowing at 1,220 K Planck blackbody, and wet coastal cavity moss.
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::thermal::glow
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use materials::BASALT
+use substances::pbr::{basalt, dielectric, glazed, stone}
+use std::cmp::Eq
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, material_into, smin}
+use std::hash::StateHash
+
+/// Continuous 2D hexagonal lattice distance & cell-height hash for columnar basalt jointing
+/// (`col_width` = flat-to-flat column diameter in metres). Returns `(dist_to_hex_edge, cell_hash)`.
+pub fn hex_basalt_cell(xz: vec2, col_width: f32) -> (f32, f32) {
+    let s = max(col_width, 0.2)
+    let p = xz / s
+    let k = vec2(1.0, 1.7320508)
+    let half_k = k * 0.5
+    let a = p - k * floor(p / k + vec2(0.5))
+    let b = (p - half_k) - k * floor((p - half_k) / k + vec2(0.5))
+    let pick_a = dot(a, a) < dot(b, b)
+    let gv = if pick_a { a } else { b }
+    let cid = if pick_a { floor(p / k + vec2(0.5)) } else { floor((p - half_k) / k + vec2(0.5)) + vec2(0.5) }
+    let ap = abs(gv)
+    // Exact hexagonal SDF in normalized cell units (`inradius = 0.5`).
+    let d_hex = max(dot(ap, normalize(vec2(1.0, 1.7320508))), ap.x) - 0.48
+    let h = fract(sin(dot(cid, vec2(127.1, 311.7))) * 43758.5453)
+    (d_hex * s, h)
+}
+
+/// Evaluates hexagonal basalt column elevation offset (stepped horizontal fracture plateaus).
+pub fn hex_basalt_step_height(xz: vec2, col_width: f32, max_step: f32) -> f32 {
+    let (_, h) = hex_basalt_cell(xz, col_width)
+    floor(h * 5.0) * (max_step * 0.2)
+}
+
+/// Stratified cliff overhang & volcanic basalt ridge SDF (exact Lipschitz <= 1.35):
+/// `radius` = island base radius (m), `peak_h` = volcanic summit height (m), `caldera_r` = rim radius.
+pub fn volcanic_caldera_sdf(p: vec3, center_xz: vec2, radius: f32, peak_h: f32, caldera_r: f32) -> f32 {
+    let rel = p.xz - center_xz
+    let r = length(rel)
+    let ang = atan2(rel.y, rel.x)
+    // Asymmetric geological ridges + coastal sea-cliff overhangs.
+    let ridge = 0.14 * sin(ang * 3.0 + 0.6) + 0.08 * cos(ang * 5.0 - 0.9)
+    let r_eff = r / max(radius * (1.0 + ridge), 1.0)
+    // Steep coastal cliffs rising sharply out of the surf to a broad volcanic shoulder + central cone.
+    let cliff_wall = (1.0 - smoothstep(0.62, 1.02, r_eff)) * (peak_h * 0.42)
+    let cone_h = exp(-r_eff * r_eff * 3.2) * (peak_h * 0.68)
+    let strata = 0.28 * sin(p.y * 1.4 + 0.5 * sin(rel.x * 0.18 + rel.y * 0.15))
+    let raw_h = cliff_wall + cone_h + strata - 1.2
+    // Carve summit caldera depression (`r < caldera_r`) exposing molten pahoehoe floor!
+    let caldera_cut = (1.0 - smoothstep(caldera_r * 0.55, caldera_r * 1.15, r)) * (peak_h * 0.34)
+    let surf_y = raw_h - caldera_cut
+    let d_terrain = (p.y - surf_y) * 0.62
+    // Carve a dramatic sea-cave arch tunnel along `-Z` coastal cliff face.
+    let cave_p = vec3(rel.x - radius * 0.35, p.y - 1.4, rel.y - radius * 0.68)
+    let d_cave = length(vec2(cave_p.x, cave_p.y * 0.85)) - 2.35
+    let d_cave_z = abs(cave_p.z) - 5.5
+    max(d_terrain, -max(d_cave, d_cave_z))
+}
+
+/// Cracking pahoehoe magma crust substance: dark ropey basalt cooled crust over glowing 1,220 K
+/// Planck blackbody lava veins (`lava_mask` in `[0, 1]`).
+pub fn pahoehoe_lava_substance(p: vec3, lava_mask: f32, wet_shore: f32) -> Substance {
+    let crack_v = abs(sin(p.x * 2.4 + 0.9 * sin(p.z * 2.1)) * cos(p.z * 2.3 - 0.8 * cos(p.x * 1.9)))
+    let fissure = (1.0 - smoothstep(0.03, 0.16, crack_v)) * clamp(lava_mask, 0.0, 1.0)
+    if fissure > 0.05 {
+        let tk = mix(950.0, 1280.0, fissure)
+        let rad = glow(tk) * (0.45 * fissure)
+        return Substance {
+            albedo: vec3(0.08, 0.05, 0.04),
+            roughness: 0.42,
+            ior: 1.52,
+            emits: rad,
+            ..lambert(vec3(0.08, 0.05, 0.04))
+        }
+    }
+    let (d_hex, h_cell) = hex_basalt_cell(p.xz, 1.35)
+    let joint = 1.0 - smoothstep(-0.08, 0.02, d_hex)
+    let dark_rock = mix(vec3(0.10, 0.11, 0.125), vec3(0.17, 0.175, 0.185), h_cell) * (1.0 - 0.32 * joint)
+    // Coastal mossy crevices above high tide, glossy wet basalt right at the surf line!
+    let moss = smoothstep(2.0, 5.5, p.y) * (1.0 - lava_mask) * smoothstep(0.45, 0.85, sin(p.x * 0.35 + p.z * 0.42) * 0.5 + 0.5)
+    let rock_col = mix(dark_rock, vec3(0.12, 0.24, 0.11), moss * 0.65)
+    let wet = clamp(wet_shore, 0.0, 1.0)
+    glazed(rock_col * (1.0 - 0.30 * wet), mix(0.72, 0.22, wet), 0.72 * wet, micro: 0.35)
+}
+
+/// Standalone field-sound basalt column cluster for testing and reusable island outcrops.
+pub struct BasaltOutcrop: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub radius: f32,
+    pub height: f32,
+}
+
+pub fn basalt_outcrop(center: vec3, radius: f32, height: f32) -> BasaltOutcrop {
+    BasaltOutcrop { center, radius: max(radius, 1.0), height: max(height, 1.0) }
+}
+
+impl Surface for BasaltOutcrop {
+    @budget(work: 140)
+    fn distance(self, p: vec3) -> f32 {
+        let rel = p - self.center
+        let r = length(rel.xz)
+        let d_r = r - self.radius
+        let step_h = hex_basalt_step_height(rel.xz, 1.1, self.height * 0.32)
+        let top = self.height * (1.0 - 0.35 * clamp(r / self.radius, 0.0, 1.0)) + step_h * 0.25
+        let d_y = max(rel.y - top, -1.2 - rel.y)
+        let out_v = max(vec2(d_r, d_y), vec2(0.0))
+        length(out_v) + min(max(d_r, d_y), 0.0)
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(self.center + vec3(0.0, self.height * 0.5, 0.0), max(self.radius, self.height) + 2.0, 0.55)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.65
+    }
+}
+
+impl Physical for BasaltOutcrop {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, BASALT)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        BASALT.density
+    }
+}
+
+impl Field<Substance> for BasaltOutcrop {
+    fn channels(self, p: vec3) -> Substance {
+        let wet = 1.0 - smoothstep(0.0, 1.2, p.y - self.center.y)
+        pahoehoe_lava_substance(p, 0.35 * smoothstep(self.height * 0.5, self.height, p.y - self.center.y), wet)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        BASALT_OUTCROP_FACTS
+    }
+}
+
+const BASALT_OUTCROP_FACTS: FieldFacts = prove_field_facts(BasaltOutcrop { center: vec3(0.0), radius: 3.5, height: 4.0 })
+
+@test
+fn geology_grammar_basalt_outcrop_and_pahoehoe_lava_are_sound() {
+    let out = basalt_outcrop(vec3(0.0), 3.5, 4.0)
+    verify_field_soundness(out, label: "basalt_outcrop")
+    // Cracking pahoehoe crust emits positive blackbody radiance in fissures and stays dark on cool rock.
+    var saw_lava = false
+    for i in 0..24 {
+        let sub = pahoehoe_lava_substance(vec3(f32(i) * 0.14, 4.0, f32(i) * 0.09), 1.0, 0.0)
+        if sub.emits.x > 0.01 {
+            saw_lava = true
+        }
+    }
+    assert(saw_lava, "pahoehoe crust fissures must emit Planck blackbody magma glow")
+}

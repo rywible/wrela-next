@@ -1,0 +1,179 @@
+// Physical Botanical Forest Grammar (`lib/kit/nature/forest.wrela`):
+// Fluted buttress trunks, curved primary boughs, fallen nurse logs, and backlit 3D subsurface
+// botanical canopy clusters with 4D wind sway across 4 distinct biome profiles (Pine, Oak, Palm,
+// Cypress). Pure fields: zero meshes, zero billboard cards, zero alpha-tested textures.
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use materials::OAK
+use substances::pbr::dielectric
+use std::cmp::Eq
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, material_into, smin}
+use std::hash::StateHash
+
+pub const BIOME_PINE: u32 = 0
+pub const BIOME_OAK: u32 = 1
+pub const BIOME_PALM: u32 = 2
+pub const BIOME_CYPRESS: u32 = 3
+
+/// 4D wind sway displacement (m) scaling smoothly with height `h` above root collar.
+pub fn canopy_wind_sway(p: vec3, h: f32, t: f32, wind_amp: f32) -> vec3 {
+    let k = clamp(h * 0.14, 0.0, 1.0)
+    let bend = k * k * wind_amp
+    vec3(
+        sin(t * 1.8 + p.z * 0.35) * bend,
+        0.0,
+        cos(t * 1.45 + p.x * 0.35) * bend * 0.65,
+    )
+}
+
+/// Tapered capsule SDF from `a` to `b` with radii `ra -> rb` (exact `Lipschitz <= 1.0`).
+fn limb_capsule(p: vec3, a: vec3, b: vec3, ra: f32, rb: f32) -> f32 {
+    let pa = p - a
+    let ba = b - a
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-6), 0.0, 1.0)
+    length(pa - ba * h) - mix(ra, rb, h)
+}
+
+/// Pure field-authored Cathedral Forest Tree (`ForestTree`) with fluted buttress roots, curved
+/// boughs, and multi-lobe backlit botanical foliage clusters (subsurface emerald/gold glow!).
+pub struct ForestTree: Copy + GpuData + Eq + StateHash {
+    pub base: vec3,
+    pub height: f32,
+    pub canopy_r: f32,
+    pub biome: u32,
+    pub t: f32,
+    pub seed: f32,
+}
+
+pub fn forest_tree(base: vec3, height: f32, canopy_r: f32, biome: u32 = BIOME_OAK, t: f32 = 0.0, seed: f32 = 0.0) -> ForestTree {
+    ForestTree {
+        base,
+        height: max(height, 2.5),
+        canopy_r: max(canopy_r, 1.0),
+        biome: min(biome, BIOME_CYPRESS),
+        t,
+        seed,
+    }
+}
+
+impl Surface for ForestTree {
+    @budget(work: 220)
+    fn distance(self, p: vec3) -> f32 {
+        let rel = p - self.base
+        let sway = canopy_wind_sway(p, max(rel.y, 0.0), self.t, 0.16)
+        let q = rel - sway
+        let h = self.height
+        let r0 = h * 0.068
+        let r1 = h * 0.024
+
+        // Fluted buttress root flare near base (`y < 1.4 m`).
+        let root_flare = (1.0 - smoothstep(0.0, 1.6, q.y)) * r0 * 0.72
+        let trunk_top = vec3(0.25 * sin(self.seed + 0.5), h * 0.72, 0.22 * cos(self.seed + 0.9))
+        let d_trunk = limb_capsule(q, vec3(0.0, -0.35, 0.0), trunk_top, r0 + root_flare, r1)
+
+        // Two sculptural primary boughs branching outward from upper trunk.
+        let b1_start = trunk_top * 0.72
+        let b1_end = trunk_top + vec3(self.canopy_r * 0.62, h * 0.14, self.canopy_r * 0.25)
+        let b2_start = trunk_top * 0.78
+        let b2_end = trunk_top + vec3(-self.canopy_r * 0.56, h * 0.16, -self.canopy_r * 0.34)
+        let d_boughs = min(
+            limb_capsule(q, b1_start, b1_end, r1 * 1.15, r1 * 0.45),
+            limb_capsule(q, b2_start, b2_end, r1 * 1.15, r1 * 0.45),
+        )
+        let d_wood = smin(d_trunk, d_boughs, 0.12)
+
+        // Layered botanical foliage canopy lobes (3 sculpted clusters with organic crown relief).
+        let c0 = trunk_top + vec3(0.0, h * 0.22, 0.0)
+        let c1 = b1_end + vec3(0.0, 0.25, 0.0)
+        let c2 = b2_end + vec3(0.0, 0.20, 0.0)
+        let cr = self.canopy_r
+        let d_c0 = if self.biome == BIOME_PINE || self.biome == BIOME_CYPRESS {
+            // Tiered conical conifer silhouette.
+            let cy = clamp((q.y - h * 0.35) / (h * 0.72), 0.0, 1.0)
+            let tier = 0.14 * sin(cy * 15.0)
+            let rad_c = cr * (1.0 - 0.82 * cy) + tier
+            max(length(q.xz - trunk_top.xz * cy) - max(rad_c, 0.18), max(h * 0.32 - q.y, q.y - h * 1.06)) * 0.72
+        } else {
+            let l0 = length((q - c0) * vec3(1.0, 1.25, 1.0)) - cr * 0.76
+            let l1 = length((q - c1) * vec3(1.0, 1.32, 1.0)) - cr * 0.56
+            let l2 = length((q - c2) * vec3(1.0, 1.30, 1.0)) - cr * 0.54
+            let lump = 0.14 * sin(q.x * 2.8 + self.seed) * cos(q.z * 2.8 - self.seed) * sin(q.y * 2.5)
+            smin(l0, smin(l1, l2, 0.45), 0.45) * 0.76 + lump
+        }
+        min(d_wood, d_c0)
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(
+            self.base + vec3(0.0, self.height * 0.55, 0.0),
+            max(self.height * 0.65, self.canopy_r * 1.45) + 1.5,
+            0.55,
+        )
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.55
+    }
+}
+
+impl Physical for ForestTree {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, OAK)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        OAK.density
+    }
+}
+
+impl Field<Substance> for ForestTree {
+    fn channels(self, p: vec3) -> Substance {
+        let rel = p - self.base
+        let in_canopy = rel.y > self.height * 0.42 && length(rel.xz) > self.height * 0.065
+        if in_canopy {
+            // Backlit 3D subsurface botanical foliage (`subsurface = 0.46`)!
+            let var_g = 0.5 + 0.5 * sin(p.x * 1.9 + p.y * 1.4 - p.z * 1.7)
+            let base_g = if self.biome == BIOME_PINE {
+                mix(vec3(0.08, 0.22, 0.11), vec3(0.14, 0.34, 0.16), var_g)
+            } else if self.biome == BIOME_PALM {
+                mix(vec3(0.14, 0.34, 0.12), vec3(0.28, 0.48, 0.16), var_g)
+            } else {
+                mix(vec3(0.10, 0.28, 0.10), vec3(0.24, 0.44, 0.14), var_g)
+            }
+            return Substance {
+                albedo: base_g,
+                roughness: 0.64,
+                ior: 1.42,
+                subsurface: 0.46,
+                bump: 0.008 * sin(p.x * 16.0) * cos(p.z * 16.0),
+                ..lambert(base_g)
+            }
+        }
+        // Deep furrowed bark + damp moss along trunk base.
+        let furrow = 0.5 + 0.5 * sin(atan2(rel.z, rel.x) * 14.0 + rel.y * 2.2)
+        let bark_c = mix(vec3(0.16, 0.11, 0.08), vec3(0.28, 0.21, 0.15), furrow)
+        let moss = (1.0 - smoothstep(0.0, 1.8, rel.y)) * smoothstep(0.35, 0.8, furrow)
+        let col = mix(bark_c, vec3(0.12, 0.26, 0.10), moss * 0.65)
+        let s = dielectric(col, roughness: 0.88, micro: 0.22)
+        Substance { bump: -0.01 * (1.0 - furrow), ..s }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        FOREST_TREE_FACTS
+    }
+}
+
+const FOREST_TREE_FACTS: FieldFacts = prove_field_facts(
+    ForestTree { base: vec3(0.0), height: 7.5, canopy_r: 2.6, biome: BIOME_OAK, t: 0.4, seed: 1.0 },
+)
+
+@test
+fn forest_grammar_tree_oak_and_pine_are_field_sound() {
+    let oak = forest_tree(vec3(0.0), 7.5, 2.6, BIOME_OAK, 0.4, 1.0)
+    let pine = forest_tree(vec3(0.0), 8.5, 2.2, BIOME_PINE, 0.4, 2.0)
+    verify_field_soundness(oak, label: "forest_tree_oak")
+    verify_field_soundness(pine, label: "forest_tree_pine")
+    let leaf = oak.channels(vec3(1.2, 6.2, 0.5))
+    assert(leaf.subsurface > 0.35 && leaf.albedo.y > leaf.albedo.x, "canopy must have green backlit SSS")
+}
