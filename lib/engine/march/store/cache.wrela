@@ -10,7 +10,8 @@ use march::baked::{
 }
 use march::store::codec::boxes_meet
 use march::store::grids::{first_holder, holders_in}
-use march::store::tape::{FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_OPS, eval_dist_affine_tape, eval_dist_tape, eval_sub_tape_4, eval_sub_tape_raw}
+use march::store::splice::{TRACE_CELLS, trace_record_cell, trace_step_bucket}
+use march::store::tape::{FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_4_OPS, eval_dist_affine_tape, eval_dist_tape, eval_sub_tape, eval_sub_tape_4}
 use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, is_analytic}
 use picture::eye::View
 use std::derive::Box3
@@ -373,7 +374,9 @@ pub(package) fn store_ask_cs(
                     let (has_q, lq) = samples_level(world, wl, pl, q, l, t_pix, fine)
                     if has_q {
                         held = true
-                        late = max(late, seen_at(q, lq, t_pix, blend, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues))
+                        let cell_late = seen_at(q, lq, t_pix, blend, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues)
+                        late = max(late, cell_late)
+                        trace_record_cell(mut queues, ql, (pl.kind << 3) | (want & 7), t_pix, if cell_late > 0 { 1 } else { 2 })
                         if joined_of(world, wl, i).1 > 0.0 {
                             let _ = seen_at(q, lq + f32(PARTNER_LEVELS), t_pix, 0, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues)
                         }
@@ -586,6 +589,9 @@ pub(package) fn store_admin_cs(
     id: GlobalId,
 ) {
     if op == 0 {
+        if id.x < TRACE_CELLS {
+            let _ = trace_step_bucket(mut queues, ql, id.x, frame)
+        }
         if id.x >= ASKS {
             return
         }
@@ -1066,7 +1072,7 @@ pub(package) fn store_brick_meta_cs(
                     if is_analytic(what) || what == SOLID {
                         keep = false
                     } else if what == EMPTY {
-                        let d_emp = bitcast_f32(world[wl.nodes + cell_node(tw) * NODE_TEXELS * 4 + 3])
+                        let d_emp = bitcast_f32(world[wl.nodes + cell_node(tw) * 4 + 3])
                         if d_emp > voxel {
                             keep = false
                         }
@@ -1376,7 +1382,7 @@ pub(package) fn store_stuff(
     let qc_s = qbc >> 16
     let qb_base = vec3u(qb_s % qbc_ax, (qb_s / qbc_ax) % qbc_ay, qb_s / (qbc_ax * qbc_ay)) * STUFF_TEX
     let qc_base = vec3u(qc_s % qbc_ax, (qc_s / qbc_ax) % qbc_ay, qc_s / (qbc_ax * qbc_ay)) * STUFF_TEX
-    let is_fast = (shdr.w & FLAG_ACC_V3) != 0 && shdr.y <= MAX_FIN_OPS
+    let is_fast = (shdr.w & FLAG_ACC_V3) != 0 && (shdr.y & 0xFFFF) <= MAX_FIN_4_OPS
     if sub_lane == 0 {
         if is_fast {
             let t1 = min(t0 + 1, n - 1)
@@ -1407,7 +1413,7 @@ pub(package) fn store_stuff(
         if ti < n {
             let l = vec3u(ti % STUFF_TEX, (ti / STUFF_TEX) % STUFF_TEX, ti / (STUFF_TEX * STUFF_TEX))
             let p = base_p + vec3(l) * (2.0 * step_v)
-            let sub = eval_sub_tape_raw(tapes, shdr.x, shdr.y, shdr.z, shdr.w, p, vec3(0.0))
+            let sub = eval_sub_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, p, vec3(0.0))
             store_stuff_lane(qa_base, qb_s, qb_base, qc_s, qc_base, l, sub, mut a, mut b, mut c)
         }
     }

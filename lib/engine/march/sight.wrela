@@ -38,17 +38,19 @@ use std::hash::{Hasher, StateHash, canonical_bits}
 use std::io::print
 
 /// Adaptive brick-atlas capacity (across, up, deep in 8^3-voxel bricks) chosen from the host's
-/// physical VRAM budget (`std::gpu::limits().vram_budget_mib`):
-/// - Desktop (`>= 750 MiB`): `64 x 64 x 64` (262,144 bricks, ~256 MiB distance atlas)
-/// - 8-16 GiB unified / laptop (`>= 400 MiB`): `64 x 32 x 64` (131,072 bricks, ~128 MiB distance atlas)
-/// - Constrained / 256 MiB fallback (`< 400 MiB`): `32 x 32 x 64` (65,536 bricks, ~64 MiB distance atlas)
+/// physical VRAM budget (`std::gpu::limits().vram_budget_mib`). With adaptive degree-1/2/3
+/// Bernstein surrogates absorbing smooth curved and planar cells directly without bricks, power-
+/// of-two aligned budgets cut atlas + hash-index + substance VRAM >2x while boosting L2 locality:
+/// - Desktop (`>= 750 MiB`): `32 x 32 x 48` (49,152 bricks, ~68 MiB distance atlas)
+/// - 8-16 GiB unified / laptop (`>= 400 MiB`): `32 x 32 x 32` (32,768 bricks, ~46 MiB atlas)
+/// - Constrained / 256 MiB fallback (`< 400 MiB`): `32 x 16 x 32` (16,384 bricks, ~23 MiB atlas)
 fn atlas_for_budget(mib: u32) -> vec3u {
     if mib >= 750 {
-        vec3u(64, 48, 48)
-    } else if mib >= 400 {
-        vec3u(56, 32, 48)
-    } else {
         vec3u(32, 32, 48)
+    } else if mib >= 400 {
+        vec3u(32, 32, 32)
+    } else {
+        vec3u(32, 16, 32)
     }
 }
 const PACE: u32 = 4096
@@ -157,6 +159,7 @@ impl Sight {
         self.march.draw(one(stored), sky, look, eye, width, height)
         self.march.over(false)
         let star = sky.sun()
+        self.march.ensure_full_sun()
         // Full-res store sun right after `boxed` while `place` is hot in M4's SLC (`SUN_STEPS = 200`
         // + temporal reuse), with a single compacted carry pass for the rare rays past 200 steps.
         self.store.sun_begun(v, star.way, tan(star.size), self.bias, self.march.drawn.place, mut self.march.sun_b, stride: 1, ox: 0, oy: 0)
@@ -311,9 +314,8 @@ impl Sight {
             self.last_moving_keys = take next_keys
         }
         let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
-        let shadow_mask: u32 = if self.last_moving_keys.len() == 0 { 1 } else { 3 }
-        let both_shadow = Beside { stored: stored_shadow, moving: matter(moving.field()), mask: shadow_mask }
-        self.march.lights.cast(both_shadow)
+        let has_moving = self.last_moving_keys.len() > 0
+        self.march.lights.cast_split(stored_shadow, moving.field(), has_moving)
         self.march.radiance.update(stored_shadow, v, self.march.drawn.place, sky.sun(), self.march.sky.maps, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, self.march.lights.any_switched)
         let store_trans = self.store.has_transmissive()
         let mov_trans = moving.field().field_facts().may_transmit

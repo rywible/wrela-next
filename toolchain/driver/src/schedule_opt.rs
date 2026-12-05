@@ -8,8 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use wrela_abi::manifest::StaticCost;
 use wrela_ir::fuse_passes::{AccessMode, FusionKind, FusionPlan, PassNode};
+use wrela_ir::vram_alias::{VramAliasPlan, alias_frame_vram, verify_no_lifetime_overlap};
 
-/// Summary of whole-frame schedule optimization.
+/// Summary of whole-frame schedule optimization and transient VRAM lifetime aliasing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScheduleOptReport {
     pub passes_before: usize,
@@ -18,6 +19,10 @@ pub struct ScheduleOptReport {
     pub total_saved_us: f64,
     pub total_saved_ipc_us: f64,
     pub total_saved_dram_bytes: u64,
+    pub vram_alias: VramAliasPlan,
+    pub vram_unaliased_bytes: u64,
+    pub vram_aliased_peak_bytes: u64,
+    pub vram_saved_bytes: u64,
 }
 
 /// Plans legal, `wrela-sim`-certified compute-to-compute pass fusions over a frame's [`PassNode`]
@@ -139,6 +144,13 @@ pub fn plan_frame_fusions(
         }
     }
 
+    let vram_alias = alias_frame_vram(nodes);
+    debug_assert!(verify_no_lifetime_overlap(&vram_alias).is_ok());
+    report.vram_unaliased_bytes = vram_alias.unaliased_bytes;
+    report.vram_aliased_peak_bytes = vram_alias.aliased_peak_bytes;
+    report.vram_saved_bytes = vram_alias.saved_bytes;
+    report.vram_alias = vram_alias;
+
     report
 }
 
@@ -237,5 +249,14 @@ mod tests {
         assert_eq!(report.fusions[1].kind, FusionKind::WorkgroupHalo { radius: 1 });
         assert!(report.total_saved_us > 0.0);
         assert!(report.total_saved_dram_bytes > 0);
+        assert!(report.vram_unaliased_bytes > 0);
+        assert!(
+            report.vram_aliased_peak_bytes < report.vram_unaliased_bytes,
+            "expected lifetime VRAM aliasing to cut peak transient bytes: unaliased={} peak={}",
+            report.vram_unaliased_bytes,
+            report.vram_aliased_peak_bytes
+        );
+        assert!(report.vram_saved_bytes > 0);
+        assert!(verify_no_lifetime_overlap(&report.vram_alias).is_ok());
     }
 }

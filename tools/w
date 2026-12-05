@@ -126,6 +126,7 @@ ACTIVITY_FILE = os.path.join(WRELA_HOME, "w-activity")
 PRUNE_STAMP_FILE = os.path.join(WRELA_HOME, ".pruned-at")
 SOAK_STATUS_FILE = os.path.join(WRELA_HOME, "soak-status.json")
 CARGO_LOCK_FILE = os.path.join(WRELA_HOME, "cargo.lock")
+WPROF_FILE = os.path.join(WRELA_HOME, "pgo.wprof")
 BUILT_STAMP_FILE = os.path.join(TARGET_DIR, ".wrela-built.stamp")
 
 
@@ -712,10 +713,78 @@ def parse_tally_frames(text):
     return by_frame
 
 
-def run_sim_from_tallies(build_dir, tallies, baseline=None):
+def write_wprof(tallies, timings=None, scene="21", out_path=None):
+    """Atomically writes a deterministic `wprof 1` profile consumed by `wrela-ir::pgo::Wprof`."""
+    if not tallies:
+        return None
+    dest = out_path or os.environ.get("WRELA_PGO_PROFILE") or WPROF_FILE
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    agg = {}
+    for t in tallies:
+        name = t.get("name") or t.get("pipeline")
+        if not name:
+            continue
+        cur = agg.setdefault(
+            name,
+            {"alu": 0, "inv": 0, "mem": 0, "tex": 0, "l64": 0, "tl": 0, "gpu_ms": 0.0},
+        )
+        cur["alu"] += int(t.get("work", 0) or 0)
+        cur["inv"] += int(t.get("invocations", 0) or 0)
+        cur["mem"] += int(t.get("mem_bytes", 0) or 0)
+        cur["tex"] += int(t.get("tex_ops", 0) or 0)
+        cur["l64"] += int(t.get("lines_64", 0) or 0)
+        cur["tl"] += int(t.get("tex_lines", 0) or 0)
+    if not agg:
+        return None
+    pass_ms = {}
+    if isinstance(timings, dict):
+        if isinstance(timings.get("passes"), list):
+            for p in timings["passes"]:
+                if isinstance(p, dict) and p.get("label"):
+                    lbl = p["label"]
+                    pass_ms[lbl] = pass_ms.get(lbl, 0.0) + float(p.get("us", 0.0) or 0.0) / 1000.0
+        for k, v in timings.items():
+            if isinstance(v, (int, float)):
+                pass_ms[k] = float(v)
+    elif isinstance(timings, list):
+        for item in timings:
+            if isinstance(item, dict) and item.get("name"):
+                pass_ms[item["name"]] = float(item.get("ms", 0.0) or 0.0)
+    lines = [f"wprof 1 scene={scene}"]
+    for name in sorted(agg.keys()):
+        d = agg[name]
+        alu = d["alu"]
+        mem_lines = d["l64"] + d["tl"]
+        if alu < 2_000_000 and mem_lines < 15_000:
+            bn = "LAUNCH"
+        elif mem_lines * 600 > alu:
+            bn = "DRAM"
+        else:
+            bn = "ALU"
+        gms = pass_ms.get(name, 0.0)
+        lines.append(
+            f"kernel {name} alu={alu} inv={d['inv']} mem={d['mem']} tex={d['tex']} "
+            f"l64={d['l64']} tl={d['tl']} gpu_ms={gms:.3f} bottleneck={bn}"
+        )
+    tmp = f"{dest}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, dest)
+        return dest
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return None
+
+
+def run_sim_from_tallies(build_dir, tallies, baseline=None, timings=None, scene="21"):
     """Runs wrela-sim in < 1 ms on a list of tally dicts and returns parsed JSON."""
     if not tallies or not os.path.isfile(WRELA_SIM_BIN):
         return None
+    write_wprof(tallies, timings=timings, scene=scene)
     manifest = os.path.join(build_dir, "manifest.json")
     if not os.path.isfile(manifest):
         return None
@@ -751,11 +820,11 @@ def run_sim_from_tallies(build_dir, tallies, baseline=None):
             pass
 
 
-def run_sim_from_log(build_dir, log_chunk, baseline=None, tallies=None):
+def run_sim_from_log(build_dir, log_chunk, baseline=None, tallies=None, timings=None, scene="21"):
     """Runs wrela-sim in < 1 ms: prefers direct race-free per-slot tallies from wrela-host --serve,
     falling back to captured tally log lines only for older host binaries."""
     if tallies:
-        res = run_sim_from_tallies(build_dir, tallies, baseline=baseline)
+        res = run_sim_from_tallies(build_dir, tallies, baseline=baseline, timings=timings, scene=scene)
         if res is not None:
             return res
     if not os.path.isfile(WRELA_SIM_BIN):
@@ -775,7 +844,7 @@ def run_sim_from_log(build_dir, log_chunk, baseline=None, tallies=None):
     if not by_frame:
         return None
     complete = [f for f, v in by_frame.items() if len(v) >= max(1, max_n // 2)]
-    return run_sim_from_tallies(build_dir, by_frame[max(complete)], baseline=baseline)
+    return run_sim_from_tallies(build_dir, by_frame[max(complete)], baseline=baseline, timings=timings, scene=scene)
 
 
 def read_soak_alert():
@@ -1217,7 +1286,8 @@ def cmd_perf(args):
             lf.seek(log_offset)
             log_chunk = lf.read().decode("utf-8", errors="replace")
     sim_data = run_sim_from_log(
-        build_dir, log_chunk, baseline=args.baseline, tallies=gresp.get("tallies")
+        build_dir, log_chunk, baseline=args.baseline, tallies=gresp.get("tallies"),
+        timings=gresp.get("timings"), scene=str(args.scene),
     )
     saved_bl = None
     if args.save_baseline and sim_data:
@@ -1305,6 +1375,74 @@ def cmd_perf(args):
             print(f"  {p.get('machine', '?'):<20} {ov:7.2f}ms {sr:7.2f}ms {fps:5.0f}  {bn}{delta}")
     elif args.diff and not head_bl:
         print("  note: no HEAD baseline saved yet (run `tools/w perf --save-baseline` on a clean commit)")
+    return 0
+
+
+def cmd_pgo(args):
+    """Captures a live settled `.wprof` profile from `wrela-host --serve` and optionally rebuilds
+    shaders under the updated profile (`--rebuild`)."""
+    touch_activity()
+    ensure_binaries(need_sim=True)
+    target = target_name()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    scene_key, build_dir = build_key_and_dir(args.scene, args.view, target, True, extra_sets)
+    bresp = run_build("game/scenes", build_dir, target, args.scene, args.view, tally=True, extra_sets=extra_sets)
+    if not bresp.get("ok"):
+        print_build_errors(bresp)
+        return 1
+    rpc_req = {
+        "build_dir": os.path.abspath(build_dir),
+        "scene_key": scene_key,
+        "frames": 1,
+        "size": [w, h],
+        "fps": 60.0,
+        "settle_if_cold": True,
+        "settle_max": 120,
+        "timestamps": True,
+        "serial": False,
+    }
+    gresp = gpu_rpc(rpc_req)
+    if not gresp.get("ok"):
+        print(f"FAIL pgo: {gresp.get('error')}", file=sys.stderr)
+        return 1
+    tallies = gresp.get("tallies") or []
+    dest = write_wprof(tallies, timings=gresp.get("timings"), scene=str(args.scene), out_path=args.out)
+    if not dest:
+        print("FAIL pgo: no tallies available to write .wprof", file=sys.stderr)
+        return 1
+    print(f"pgo: wrote {dest} ({len(tallies)} kernel tallies from scene {args.scene})")
+    with open(dest, "r", encoding="utf-8") as f:
+        rows = [ln.strip() for ln in f if ln.startswith("kernel ")]
+    def _alu(ln):
+        for tok in ln.split():
+            if tok.startswith("alu="):
+                return int(tok.split("=", 1)[1])
+        return 0
+    for ln in sorted(rows, key=_alu, reverse=True)[:10]:
+        print("  " + ln)
+    if args.rebuild:
+        print("pgo: rebuilding shaders with live .wprof feedback...")
+        try:
+            daemon_rpc_raw({"op": "shutdown"}, timeout=1.0, sock_path=daemon_sock_path())
+        except Exception:
+            pass
+        shutil.rmtree(build_dir, ignore_errors=True)
+        b2 = run_build("game/scenes", build_dir, target, args.scene, args.view, tally=True, extra_sets=extra_sets)
+        if not b2.get("ok"):
+            print_build_errors(b2)
+            return 1
+        g2 = gpu_rpc(rpc_req)
+        if not g2.get("ok"):
+            print(f"FAIL pgo rebuild: {g2.get('error')}", file=sys.stderr)
+            return 1
+        sim2 = run_sim_from_tallies(build_dir, g2.get("tallies"), timings=g2.get("timings"), scene=str(args.scene))
+        for r in sim_rows(sim2):
+            m = r.get("machine", "")
+            if m in ("m4_air", "m4_pro", "amd_rdna2_handheld", "nvidia_rtx4060"):
+                ov = r.get("overlap_ms") or r.get("predicted_ms") or 0.0
+                fps = 1000.0 / ov if ov > 0 else 0.0
+                print(f"  {m:<20} {ov:6.2f}ms ({fps:5.0f} fps) {r.get('top_bottleneck', '')}")
     return 0
 
 
@@ -2462,6 +2600,14 @@ def main():
     p_perf.add_argument("--set", action="append", default=[])
     p_perf.add_argument("--json", action="store_true")
 
+    p_pgo = sub.add_parser("pgo", help="Capture live .wprof GPU profile and inspect/apply PGO feedback")
+    p_pgo.add_argument("scene", nargs="?", type=int, default=21)
+    p_pgo.add_argument("view", nargs="?", type=int, default=0)
+    p_pgo.add_argument("--size", default="640x360")
+    p_pgo.add_argument("--rebuild", action="store_true", help="Restart daemon and rebuild shaders under the fresh .wprof")
+    p_pgo.add_argument("--out", default=None, help="Output .wprof path (defaults to ~/.wrela/pgo.wprof)")
+    p_pgo.add_argument("--set", action="append", default=[])
+
     p_test = sub.add_parser("test", help="Run layers + cached CPU Wrela tests")
     p_test.add_argument("pkgs", nargs="*")
     p_test.add_argument("--filter", default=None)
@@ -2507,6 +2653,7 @@ def main():
         "sheet": cmd_sheet,
         "probe": cmd_probe,
         "perf": cmd_perf,
+        "pgo": cmd_pgo,
         "test": cmd_test,
         "prune": cmd_prune,
         "trim": cmd_trim,

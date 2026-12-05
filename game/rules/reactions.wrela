@@ -1,0 +1,97 @@
+// Seasonal spell/biome zero-knowledge Tape streaming & rule definitions (`docs/lore.md` §2,
+// `docs/plans/compiler-frontier.md` §13).
+//
+// Authoritative servers fold the private season vocabulary seed into pure physical Tape v3
+// constants at compile time, stream certified `<= 1,200 B` single-MTU `WTZ1` packets, and sync
+// traveling/reconnecting clients strictly by SHA-256 dirty-cell hashes with `0` client binary
+// updates and `0` new WebGPU pipelines.
+
+use std::collections::Vec
+use std::hash::sha256::sha256
+use std::net::{
+    DirtyCellSync, TapeStreamCache, ZK_TAPE_MAX_MTU, zk_tape_encode, zk_tape_to_gpu_vecs,
+    zk_tape_verify,
+}
+
+/// Folds a private 32-byte season vocabulary seed + slot into a deterministic bounded physical
+/// scalar `[lo, hi]` via SHA-256 so ZERO secret seed bytes ever survive into streamed Tapes.
+pub fn fold_season_resonance(seed: [u8; 32], slot: u32, lo: f32, hi: f32) -> f32 {
+    var msg: Vec<u8> = Vec::new()
+    for i in 0..32 {
+        msg.push(seed[i])
+    }
+    msg.push(u8(slot & 255))
+    msg.push(u8((slot >> 8) & 255))
+    let d = sha256(msg)
+    let u = u32(d[0]) | (u32(d[1]) << 8) | (u32(d[2]) << 16) | (u32(d[3]) << 24)
+    let t = f32(u & 0x00FFFFFF) * (1.0 / 16777216.0)
+    lo + (hi - lo) * t
+}
+
+fn pack_op(code: u32, dst: u32, a: u32, b: u32) -> u32 {
+    (code & 0x7F) | ((dst & 0x1FF) << 7) | ((a & 0xFF) << 16) | ((b & 0xFF) << 24)
+}
+
+/// Compiles a zero-knowledge seasonal fulgurite parry spell (`lightning + silica sand -> branching
+/// glass core`) into a certified single-MTU `WTZ1` wire packet (`<= 1,200 B`, `0` secret seed
+/// bytes).
+pub fn compile_season_fulgurite_packet(
+    seed: [u8; 32],
+    pair_id: u32,
+    center: vec3,
+    base_radius: f32,
+) -> Vec<u8> {
+    let r_folded = base_radius * fold_season_resonance(seed, slot: 17, lo: 0.85, hi: 1.20)
+    let y_off = fold_season_resonance(seed, slot: 18, lo: -0.08, hi: 0.08)
+    let k_blend = fold_season_resonance(seed, slot: 19, lo: 0.03, hi: 0.09)
+    // Emit 12-op Tape v3 smooth-union of a central molten sphere + vertical fulgurite spire:
+    var ops: Vec<vec2u> = Vec::new()
+    // Lobe 0 (core sphere) -> r[3]
+    ops.push(vec2u(pack_op(0, 0, 0, 0), bitcast_u32(center.x)))
+    ops.push(vec2u(pack_op(1, 1, 0, 0), bitcast_u32(center.y + y_off)))
+    ops.push(vec2u(pack_op(2, 2, 0, 0), bitcast_u32(center.z)))
+    ops.push(vec2u(pack_op(33, 3, 0, 0), 0))
+    ops.push(vec2u(pack_op(76, 3, 3, 0), bitcast_u32(-r_folded)))
+    // Lobe 1 (vertical lightning glass spire: LEN2(dx, dz) - 0.35 * r_folded) -> r[4]
+    ops.push(vec2u(pack_op(81, 4, 0, 2), 0))
+    ops.push(vec2u(pack_op(76, 4, 4, 0), bitcast_u32(-0.35 * r_folded)))
+    // Cap height via BOX_AX(dy, 0.8) -> r[5], MAX(r[4], r[5]) -> r[4]
+    ops.push(vec2u(pack_op(79, 5, 1, 0), bitcast_u32(0.8)))
+    ops.push(vec2u(pack_op(9, 4, 4, 5), 0))
+    // Smooth union SMIN(r[3], r[4], k_blend) -> r[3]
+    ops.push(vec2u(pack_op(10, 3, 3, 4), bitcast_u32(k_blend)))
+    zk_tape_encode(pair_id: pair_id, out_reg: 3, peak_regs: 6, lipschitz: 1.0, ops: ops).expect("fulgurite MTU packet")
+}
+
+@test
+fn season_fulgurite_zk_packet_streams_without_secret_leakage() {
+    let secret: [u8; 32] = [
+        u8(0xDE), u8(0xAD), u8(0xBE), u8(0xEF), u8(0x42), u8(0x13), u8(0x37), u8(0x99),
+        u8(0xA1), u8(0xB2), u8(0xC3), u8(0xD4), u8(0xE5), u8(0xF6), u8(0x07), u8(0x18),
+        u8(0x29), u8(0x3A), u8(0x4B), u8(0x5C), u8(0x6D), u8(0x7E), u8(0x8F), u8(0x90),
+        u8(0x11), u8(0x22), u8(0x33), u8(0x44), u8(0x55), u8(0x66), u8(0x77), u8(0x88),
+    ]
+    let wire = compile_season_fulgurite_packet(secret, pair_id: 404, center: vec3(1.0, 0.5, -2.0), base_radius: 0.35)
+    assert(u32(wire.len()) <= ZK_TAPE_MAX_MTU, "wire packet fits in 1200 B MTU")
+    // Confirm ZERO 4-byte secret seed windows appear anywhere in the wire packet.
+    let wn = u32(wire.len())
+    for s in 0..29 {
+        for j in 0..(wn - 3) {
+            let match4 = wire[j] == secret[s] &&
+                wire[j + 1] == secret[s + 1] &&
+                wire[j + 2] == secret[s + 2] &&
+                wire[j + 3] == secret[s + 3]
+            assert(!match4, "secret season seed leaked into streamed Tape packet")
+        }
+    }
+    let pkt = zk_tape_verify(wire).expect("client verifies streamed fulgurite Tape packet")
+    assert(pkt.pair_id == 404 && pkt.ops.len() == 10, "decoded fulgurite Tape matches")
+    var cache = TapeStreamCache::new()
+    let h = pkt.hash
+    let vecs = zk_tape_to_gpu_vecs(pkt)
+    assert(vecs.len() == 5, "10 ops pack into 5 GPU vec4u words")
+    let pkt_c = zk_tape_verify(wire).expect("verify for cache")
+    assert(cache.insert_verified(take pkt_c), "client caches SHA-256 Tape blob")
+    let sync = [DirtyCellSync { cell_id: 77, edit_seq: 12, tape_hash: h }]
+    assert(cache.missing_hashes(sync, client_seq: 10).len() == 0, "cached hash needs zero re-transfer")
+}

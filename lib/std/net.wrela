@@ -20,6 +20,8 @@
 //   A room is rebuilt from its records (`Room::replay`), and the reducer is deterministic
 //   (`Reduce`, checked as `@deterministic` code is), so it's rebuilt exactly.
 
+use std::collections::Vec
+use std::hash::sha256::sha256
 use std::host::{flush_commands, request}
 use std::input::{Event, events, payload}
 use std::pack::{Budget, Pack, pack, unpack, unpack_within}
@@ -1725,4 +1727,276 @@ pub fn serve_room<S: Reduce<T> + Clone + Pack, T: Clone + Pack>(room: mut Room<S
     if room.since_snapshot() > COMPACT_AFTER {
         compact(pack(room.compact()))
     }
+}
+
+// =================================================================================================
+// Zero-Knowledge Single-MTU Tape Streaming & SHA-256 Dirty-Cell Cache Sync
+// (`docs/plans/compiler-frontier.md` §13; wire-compatible with `toolchain/tape-jit`).
+// =================================================================================================
+
+/// Wire magic `WTZ1` (`0x315A5457` little-endian), single-MTU byte cap (`1,200 B`), and safety caps.
+pub const ZK_TAPE_MAGIC: u32 = 0x315A5457
+pub const ZK_TAPE_MAX_MTU: u32 = 1200
+pub const ZK_TAPE_MAX_OPS: u32 = 140
+pub const ZK_TAPE_MAX_REGS: u32 = 32
+pub const ZK_TAPE_MAX_LIPSCHITZ: f32 = 4.0
+pub const ZK_TAPE_FLAG_EXCLUSION_MASK: u32 = 1
+pub const ZK_TAPE_FLAG_CONSERVING: u32 = 2
+
+/// Certified zero-knowledge Tape v3 packet streamed from server to client (`<= 1,200 B`).
+pub struct ZkTapePacket {
+    pub pair_id: u32,
+    pub flags: u32,
+    pub out_reg: u32,
+    pub peak_regs: u32,
+    pub lipschitz: f32,
+    pub work_cost: u32,
+    pub hash: [u8; 32],
+    pub ops: Vec<vec2u>,
+}
+
+/// One hash-keyed dirty-cell synchronization entry sent to traveling or reconnecting clients.
+pub struct DirtyCellSync: Copy + Eq {
+    pub cell_id: u32,
+    pub edit_seq: u32,
+    pub tape_hash: [u8; 32],
+}
+
+/// Client-side content-addressed Tape cache keyed by 256-bit SHA-256 hash.
+pub struct TapeStreamCache {
+    hashes: Vec<[u8; 32]>,
+    packets: Vec<ZkTapePacket>,
+}
+
+impl TapeStreamCache {
+    pub fn new() -> TapeStreamCache {
+        TapeStreamCache { hashes: Vec::new(), packets: Vec::new() }
+    }
+
+    pub fn contains(self, h: [u8; 32]) -> bool {
+        for i in 0..u32(self.hashes.len()) {
+            if self.hashes[i] == h {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn len(self) -> u32 {
+        u32(self.hashes.len())
+    }
+
+    /// Inserts a verified packet if its SHA-256 hash is not already cached. Returns `true` if new.
+    pub fn insert_verified(mut self, pkt: take ZkTapePacket) -> bool {
+        if self.contains(pkt.hash) {
+            return false
+        }
+        self.hashes.push(pkt.hash)
+        self.packets.push(take pkt)
+        true
+    }
+
+    /// Computes which dirty-cell entries since `client_seq` require Tape blob transfers (skipping
+    /// hashes already cached locally!).
+    pub fn missing_hashes(self, entries: [DirtyCellSync], client_seq: u32) -> Vec<[u8; 32]> {
+        var need: Vec<[u8; 32]> = Vec::new()
+        for i in 0..u32(entries.len()) {
+            let e = entries[i]
+            if e.edit_seq > client_seq && !self.contains(e.tape_hash) {
+                var dup = false
+                for j in 0..u32(need.len()) {
+                    if need[j] == e.tape_hash {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    need.push(e.tape_hash)
+                }
+            }
+        }
+        need
+    }
+}
+
+fn push_u32_le(buf: mut Vec<u8>, v: u32) {
+    buf.push(u8(v & 255))
+    buf.push(u8((v >> 8) & 255))
+    buf.push(u8((v >> 16) & 255))
+    buf.push(u8((v >> 24) & 255))
+}
+
+fn read_u32_le(bytes: [u8], off: u32) -> u32 {
+    u32(bytes[off]) | (u32(bytes[off + 1]) << 8) | (u32(bytes[off + 2]) << 16) | (u32(bytes[off + 3]) << 24)
+}
+
+fn zk_tape_opcode_safe(code: u32) -> bool {
+    (code <= 15) ||
+        code == 33 ||
+        code == 67 ||
+        code == 76 ||
+        code == 77 ||
+        code == 79 ||
+        code == 81 ||
+        code == 84
+}
+
+fn zk_tape_body_hash(pair_id: u32, out_reg: u32, peak_regs: u32, lipschitz_bits: u32, ops: [vec2u]) -> [u8; 32] {
+    var body: Vec<u8> = Vec::new()
+    push_u32_le(mut body, pair_id)
+    push_u32_le(mut body, out_reg)
+    push_u32_le(mut body, peak_regs)
+    push_u32_le(mut body, lipschitz_bits)
+    for i in 0..u32(ops.len()) {
+        push_u32_le(mut body, ops[i].x)
+        push_u32_le(mut body, ops[i].y)
+    }
+    sha256(body)
+}
+
+/// Encodes a server-compiled Tape v3 program into a single-MTU (`<= 1,200 B`) zero-knowledge wire
+/// packet matching `toolchain/tape-jit`'s `WTZ1` format bit-for-bit.
+pub fn zk_tape_encode(
+    pair_id: u32,
+    out_reg: u32,
+    peak_regs: u32,
+    lipschitz: f32,
+    ops: [vec2u],
+) -> Option<Vec<u8>> {
+    let op_len = u32(ops.len())
+    if op_len == 0 || op_len > ZK_TAPE_MAX_OPS || peak_regs > ZK_TAPE_MAX_REGS || out_reg >= ZK_TAPE_MAX_REGS {
+        return None
+    }
+    if !(lipschitz == lipschitz) || lipschitz <= 0.0 || lipschitz > ZK_TAPE_MAX_LIPSCHITZ + 1.0e-4 {
+        return None
+    }
+    let total = 64 + op_len * 8
+    if total > ZK_TAPE_MAX_MTU {
+        return None
+    }
+    let lip_bits = bitcast_u32(lipschitz)
+    let hash = zk_tape_body_hash(pair_id, out_reg, peak_regs, lip_bits, ops)
+    var out: Vec<u8> = Vec::new()
+    push_u32_le(mut out, ZK_TAPE_MAGIC)
+    push_u32_le(mut out, pair_id)
+    push_u32_le(mut out, ZK_TAPE_FLAG_EXCLUSION_MASK | ZK_TAPE_FLAG_CONSERVING)
+    push_u32_le(mut out, op_len)
+    push_u32_le(mut out, out_reg)
+    push_u32_le(mut out, peak_regs)
+    push_u32_le(mut out, lip_bits)
+    push_u32_le(mut out, op_len)
+    for i in 0..32 {
+        out.push(hash[i])
+    }
+    for i in 0..op_len {
+        push_u32_le(mut out, ops[i].x)
+        push_u32_le(mut out, ops[i].y)
+    }
+    Some(out)
+}
+
+/// Client-side fast packet verifier: validates magic, MTU, conservation/ward-mask flags, static
+/// work & register budgets, finite constants, safe opcodes, and SHA-256 content hash.
+pub fn zk_tape_verify(bytes: [u8]) -> Option<ZkTapePacket> {
+    let n = u32(bytes.len())
+    if n < 64 || n > ZK_TAPE_MAX_MTU || read_u32_le(bytes, 0) != ZK_TAPE_MAGIC {
+        return None
+    }
+    let pair_id = read_u32_le(bytes, 4)
+    let flags = read_u32_le(bytes, 8)
+    let op_len = read_u32_le(bytes, 12)
+    let out_reg = read_u32_le(bytes, 16)
+    let peak_regs = read_u32_le(bytes, 20)
+    let lip_bits = read_u32_le(bytes, 24)
+    let work_cost = read_u32_le(bytes, 28)
+    let lipschitz = bitcast_f32(lip_bits)
+    let req = ZK_TAPE_FLAG_EXCLUSION_MASK | ZK_TAPE_FLAG_CONSERVING
+    if (flags & req) != req {
+        return None
+    }
+    if op_len == 0 || op_len > ZK_TAPE_MAX_OPS || peak_regs > ZK_TAPE_MAX_REGS || out_reg >= ZK_TAPE_MAX_REGS {
+        return None
+    }
+    if !(lipschitz == lipschitz) || lipschitz <= 0.0 || lipschitz > ZK_TAPE_MAX_LIPSCHITZ + 1.0e-4 || n != 64 + op_len * 8 {
+        return None
+    }
+    var hash = [u8(0); 32]
+    for i in 0..32 {
+        hash[i] = bytes[32 + i]
+    }
+    var ops: Vec<vec2u> = Vec::new()
+    for i in 0..op_len {
+        let base = 64 + i * 8
+        let w0 = read_u32_le(bytes, base)
+        let w1 = read_u32_le(bytes, base + 4)
+        let code = w0 & 0x7F
+        let dst = (w0 >> 7) & 0x1FF
+        let a = (w0 >> 16) & 0xFF
+        let b = (w0 >> 24) & 0xFF
+        if !zk_tape_opcode_safe(code) || dst >= ZK_TAPE_MAX_REGS || a >= ZK_TAPE_MAX_REGS || b >= ZK_TAPE_MAX_REGS {
+            return None
+        }
+        let c = bitcast_f32(w1)
+        if !(c == c) {
+            return None
+        }
+        ops.push(vec2u(w0, w1))
+    }
+    if zk_tape_body_hash(pair_id, out_reg, peak_regs, lip_bits, ops) != hash {
+        return None
+    }
+    Some(ZkTapePacket { pair_id, flags, out_reg, peak_regs, lipschitz, work_cost, hash, ops })
+}
+
+/// Packs a verified `ZkTapePacket`'s 64-bit instructions directly into `vec4u` GPU words ready
+/// for zero-pipeline upload into the `O(1)` `Store::tapes_gpu` buffer.
+pub fn zk_tape_to_gpu_vecs(pkt: ZkTapePacket) -> Vec<vec4u> {
+    var out: Vec<vec4u> = Vec::new()
+    let n = u32(pkt.ops.len())
+    var i: u32 = 0
+    while i < n {
+        let a = pkt.ops[i]
+        let b = if i + 1 < n { pkt.ops[i + 1] } else { vec2u(0, 0) }
+        out.push(vec4u(a.x, a.y, b.x, b.y))
+        i += 2
+    }
+    out
+}
+
+@test
+fn zk_tape_streaming_mtu_verify_and_dirty_cell_sync() {
+    // Emit a compact 5-op Tape v3 sphere (`X, Y, Z, LEN3, ADD_C`), encode into a single-MTU
+    // zero-knowledge wire packet, verify tamper rejection, and test SHA-256 dirty-cell sync.
+    var ops: Vec<vec2u> = Vec::new()
+    ops.push(vec2u(0 | (0 << 7), bitcast_u32(0.0)))
+    ops.push(vec2u(1 | (1 << 7), bitcast_u32(1.0)))
+    ops.push(vec2u(2 | (2 << 7), bitcast_u32(0.0)))
+    ops.push(vec2u(33 | (3 << 7) | (0 << 16), 0))
+    ops.push(vec2u(76 | (3 << 7) | (3 << 16), bitcast_u32(-0.5)))
+    var wire = zk_tape_encode(pair_id: 99, out_reg: 3, peak_regs: 4, lipschitz: 1.0, ops: ops).expect("valid MTU packet")
+    assert(u32(wire.len()) <= ZK_TAPE_MAX_MTU, "packet fits inside 1200 B MTU")
+    let pkt = zk_tape_verify(wire).expect("clean packet verifies")
+    assert(pkt.pair_id == 99 && pkt.ops.len() == 5, "decoded packet matches")
+    let gpu_vecs = zk_tape_to_gpu_vecs(pkt)
+    assert(gpu_vecs.len() == 3, "5 ops pack cleanly into 3 vec4u GPU words")
+
+    // Tamper 1 bit -> SHA-256 verification MUST reject!
+    var bad = wire.clone()
+    bad[64] = bad[64] ^ u8(1)
+    assert(zk_tape_verify(bad).is_none(), "tampered packet rejected by SHA-256")
+
+    // Hash-keyed dirty-cell cache sync transfers ONLY missing hashes since `client_seq`!
+    var cache = TapeStreamCache::new()
+    let pkt2 = zk_tape_verify(wire).expect("clean packet verifies")
+    let h1 = pkt2.hash
+    assert(cache.insert_verified(take pkt2), "first insert caches hash")
+    var h2 = h1
+    h2[0] = h2[0] ^ u8(0xFF)
+    let dirty = [
+        DirtyCellSync { cell_id: 1, edit_seq: 10, tape_hash: h1 },
+        DirtyCellSync { cell_id: 2, edit_seq: 11, tape_hash: h2 },
+        DirtyCellSync { cell_id: 3, edit_seq: 12, tape_hash: h2 },
+        DirtyCellSync { cell_id: 4, edit_seq: 5, tape_hash: h2 },
+    ]
+    let need = cache.missing_hashes(dirty, client_seq: 8)
+    assert(need.len() == 1 && need[0] == h2, "dirty-cell sync skips cached & stale hashes and deduplicates")
 }

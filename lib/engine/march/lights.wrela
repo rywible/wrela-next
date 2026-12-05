@@ -22,7 +22,7 @@ use matter::substance::Substance
 use matter::thermal::luminance
 use matter::world::Things
 use std::collections::Vec
-use std::derive::Box3
+use std::derive::{Box3, specular_aa_roughness}
 use std::field::{Bound, Field, Live, Physical, Surface}
 use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, SharedAtomics, Slots, Texels3d, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
@@ -634,7 +634,7 @@ const TILES_PER_FACE: u32 = TILES_SIDE * TILES_SIDE
 const TILES_PER_LIGHT: u32 = 6 * TILES_PER_FACE
 const CAST_TILES_MAX: u32 = LIGHTS_MOST * TILES_PER_LIGHT
 const TILES_PER_GROUP: u32 = 64 / (CUBE_TILE * CUBE_TILE)
-const DEPTH_STEPS: u32 = 16
+const DEPTH_STEPS: u32 = 12
 const DEPTH_REACH: f32 = 80.0
 
 /// How far (m, and a hundredth of the way come) a light's ray is from matter when it is clear of
@@ -817,8 +817,13 @@ fn face_box_tile_mask(blo: vec3, bhi: vec3, face: u32) -> vec2u {
 }
 
 /// Fused shadow-cube dirty-tile discovery and batched indirect-dispatch setup in a single
+/// Stride (u32 words) separating dynamic `cast_tiles` (`[0..]`) from static `cast_tiles`
+/// (`[CAST_TILES_STRIDE..]`) inside the single packed `Lights::cast_tiles` storage buffer.
+const CAST_TILES_STRIDE: u32 = 1 + CAST_TILES_MAX
+
 /// 1-workgroup (`128`-thread) pass: threads `0..95` classify all 6 faces of all 16 lights into
-/// `cast_tiles` (`[0]` = total count, `[1 + s]` = tile entry), sync on `tile_cnt`, then write `args`.
+/// packed `cast_tiles` (`[0..]` dynamic/combined tiles, `[CAST_TILES_STRIDE..]` static tiles),
+/// sync on `tile_cnt`, then write indirect `args` (`[0..runs]` dynamic, `[runs..2*runs]` static).
 @compute(128)
 pub fn light_depth_setup_cs(
     lights: [Light],
@@ -830,7 +835,8 @@ pub fn light_depth_setup_cs(
     cast_at: [u32],
     runs: u32,
     per_tiles: u32,
-    tile_cnt: mut SharedAtomics<1>,
+    split_mode: u32,
+    tile_cnt: mut SharedAtomics<2>,
     now_at: mut Atomics<u32>,
     cast_tiles: mut Atomics<u32>,
     args: mut Slots<DispatchArgs>,
@@ -838,6 +844,7 @@ pub fn light_depth_setup_cs(
 ) {
     if id.x == 0 {
         tile_cnt.store(i: 0, value: 0)
+        tile_cnt.store(i: 1, value: 0)
     }
     tile_cnt.barrier()
     if id.x < LIGHTS_MOST * 6 {
@@ -858,27 +865,35 @@ pub fn light_depth_setup_cs(
                 let lkey = abs(l.spare) - 1.0
                 if full {
                     for t in 0..TILES_PER_FACE {
+                        let entry = (j << 10) | (face << 6) | t
+                        if split_mode != 0 {
+                            let ss = tile_cnt.add(i: 1, value: 1)
+                            if ss < CAST_TILES_MAX {
+                                cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: entry)
+                            }
+                        }
                         let s = tile_cnt.add(i: 0, value: 1)
                         if s < CAST_TILES_MAX {
-                            cast_tiles.store(i: 1 + s, value: (j << 10) | (face << 6) | t)
+                            cast_tiles.store(i: 1 + s, value: entry)
                         }
                     }
                 } else {
-                    let sweep_mod: u32 = if smooth_move { 192 } else { 96 }
+                    let sweep_mod: u32 = if smooth_move { 384 } else { 192 }
                     let sweep_idx = (frame + j * 13) % sweep_mod
-                    let sweep_face = if smooth_move { sweep_idx / 32 } else { sweep_idx / 16 }
-                    let sweep_slot = if smooth_move { sweep_idx % 32 } else { sweep_idx % 16 }
+                    let sweep_face = if smooth_move { sweep_idx / 64 } else { sweep_idx / 32 }
+                    let sweep_slot = if smooth_move { sweep_idx % 64 } else { sweep_idx % 32 }
                     let sweep_lo = if smooth_move {
-                        if sweep_slot < 16 { 0x3 << (sweep_slot * 2) } else { 0 }
+                        if sweep_slot < 32 { 0x1 << sweep_slot } else { 0 }
                     } else {
-                        if sweep_slot < 8 { 0xF << (sweep_slot * 4) } else { 0 }
+                        if sweep_slot < 16 { 0x3 << (sweep_slot * 2) } else { 0 }
                     }
                     let sweep_hi = if smooth_move {
-                        if sweep_slot >= 16 { 0x3 << ((sweep_slot - 16) * 2) } else { 0 }
+                        if sweep_slot >= 32 { 0x1 << (sweep_slot - 32) } else { 0 }
                     } else {
-                        if sweep_slot >= 8 { 0xF << ((sweep_slot - 8) * 4) } else { 0 }
+                        if sweep_slot >= 16 { 0x3 << ((sweep_slot - 16) * 2) } else { 0 }
                     }
-                    var mask = if face == sweep_face { vec2u(sweep_lo, sweep_hi) } else { vec2u(0) }
+                    let static_mask = if face == sweep_face { vec2u(sweep_lo, sweep_hi) } else { vec2u(0) }
+                    var mask = static_mask
                     if moved_n > 0 && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
                         for m in 0..MOVED_MOST {
                             if m < moved_n && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
@@ -895,6 +910,28 @@ pub fn light_depth_setup_cs(
                                             let bm = face_box_tile_mask(blo, bhi, face)
                                             mask = vec2u(mask.x | bm.x, mask.y | bm.y)
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if split_mode != 0 {
+                        if static_mask.x != 0 {
+                            for t in 0..32 {
+                                if (static_mask.x >> t) & 1 != 0 {
+                                    let ss = tile_cnt.add(i: 1, value: 1)
+                                    if ss < CAST_TILES_MAX {
+                                        cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: (j << 10) | (face << 6) | t)
+                                    }
+                                }
+                            }
+                        }
+                        if static_mask.y != 0 {
+                            for t in 0..32 {
+                                if (static_mask.y >> t) & 1 != 0 {
+                                    let ss = tile_cnt.add(i: 1, value: 1)
+                                    if ss < CAST_TILES_MAX {
+                                        cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: (j << 10) | (face << 6) | (32 + t))
                                     }
                                 }
                             }
@@ -932,29 +969,37 @@ pub fn light_depth_setup_cs(
     }
     tile_cnt.barrier()
     let total = min(tile_cnt.load(0), CAST_TILES_MAX)
+    let stotal = min(tile_cnt.load(1), CAST_TILES_MAX)
     if id.x == 0 {
         cast_tiles.store(i: 0, value: total)
+        if split_mode != 0 {
+            cast_tiles.store(i: CAST_TILES_STRIDE, value: stotal)
+        }
     }
     if id.x < runs {
         let first = id.x * per_tiles
         let n = if first < total { min(per_tiles, total - first) } else { 0 }
         args[id] = DispatchArgs { x: (n + TILES_PER_GROUP - 1) / TILES_PER_GROUP, y: 1, z: 1 }
+    } else if split_mode != 0 && id.x < runs * 2 {
+        let first = (id.x - runs) * per_tiles
+        let sn = if first < stotal { min(per_tiles, stotal - first) } else { 0 }
+        args[id] = DispatchArgs { x: (sn + TILES_PER_GROUP - 1) / TILES_PER_GROUP, y: 1, z: 1 }
     }
 }
 
-/// Traces 4x4 shadow-cube tiles `first_tile` to `first_tile + count_tiles` in `cast_tiles`
-/// (`cast_tiles[0]` dirty tiles total), 4 tiles (16 rays each) per 64-thread workgroup.
+/// Traces 4x4 shadow-cube tiles `first_tile` to `first_tile + count_tiles` starting at `tiles_base`
+/// inside `cast_tiles`, 4 tiles (16 rays each) per 64-thread workgroup.
 @compute(64)
-pub fn light_depths<S: Surface>(stored: S, lights: [Light], cast_tiles: [u32], first_tile: u32, count_tiles: u32, depth: mut Texels3d<R32Float>, id: GlobalId) {
+pub fn light_depths<S: Surface>(stored: S, lights: [Light], cast_tiles: [u32], tiles_base: u32, first_tile: u32, count_tiles: u32, depth: mut Texels3d<R32Float>, id: GlobalId) {
     let local_tile = id.x / 16
     if local_tile >= count_tiles {
         return
     }
     let tile_idx = first_tile + local_tile
-    if tile_idx >= cast_tiles[0] {
+    if tile_idx >= cast_tiles[tiles_base] {
         return
     }
-    let entry = cast_tiles[1 + tile_idx]
+    let entry = cast_tiles[tiles_base + 1 + tile_idx]
     let slot = entry >> 10
     let face = (entry >> 6) & 7
     let ty = (entry >> 3) & 7
@@ -988,6 +1033,65 @@ pub fn light_depths<S: Surface>(stored: S, lights: [Light], cast_tiles: [u32], f
         }
     }
     depth.store_at(face * FACE + x, y, slot, if met { at } else { DEPTH_REACH })
+}
+
+/// Moving-only shadow-cube overlay kernel: marches ONLY the compact dynamic `moving` field up to
+/// the cached static shadow depth `static_depth` (`0` static `store_world`/`atlas` reads!) and
+/// composites `min(static_depth, dyn_depth)` into `depth`.
+@compute(64)
+pub fn light_depths_moving<M: Surface>(
+    moving: M,
+    lights: [Light],
+    cast_tiles: [u32],
+    first_tile: u32,
+    count_tiles: u32,
+    static_depth: Texture3d<R32Float>,
+    depth: mut Texels3d<R32Float>,
+    id: GlobalId,
+) {
+    let local_tile = id.x / 16
+    if local_tile >= count_tiles {
+        return
+    }
+    let tile_idx = first_tile + local_tile
+    if tile_idx >= cast_tiles[0] {
+        return
+    }
+    let entry = cast_tiles[1 + tile_idx]
+    let slot = entry >> 10
+    let face = (entry >> 6) & 7
+    let ty = (entry >> 3) & 7
+    let tx = entry & 7
+    let lane = id.x & 15
+    let x = tx * CUBE_TILE + (lane & 3)
+    let y = ty * CUBE_TILE + (lane >> 2)
+    let l = lights[slot]
+    if !(luminance(l.power) > 0.0) {
+        return
+    }
+    let base_d = static_depth.load(face * FACE + x, y, slot)
+    let reach = min(light_reach(l), base_d)
+    let leave_step = max(CLEAR, 0.4 * l.radius)
+    let w = cube_way(face, (f32(x) + 0.5) / f32(FACE), (f32(y) + 0.5) / f32(FACE))
+    var at = 0.5 * l.radius
+    var met = false
+    var leaving = true
+    var step: u32 = 0
+    while step < DEPTH_STEPS && !met && at < reach {
+        step += 1
+        let h = moving.ray_step(l.at + w * at, w, reach - at, inv_steep: 1.0, _over: 1.0)
+        if leaving {
+            if h > CLEAR + 0.01 * at {
+                leaving = false
+            }
+            at += max(abs(h), leave_step)
+        } else if h < 0.012 * at + 0.002 {
+            met = true
+        } else {
+            at += h
+        }
+    }
+    depth.store_at(face * FACE + x, y, slot, if met { min(at, base_d) } else { base_d })
 }
 
 /// Fast 1-tap shadow-cube visibility check for jittered participating-medium marching
@@ -1058,6 +1162,13 @@ fn patch_mrp(pt: LightPatch, p: vec3, refl: vec3) -> (vec3, f32) {
     let cos_e = clamp(dot(u, -w_mrp), 0.1, 1.0)
     let ang_r = clamp(sqrt(max(pt.e2.w * cos_e, 0.0)) / max(2.0 * ml, 1.0e-3), 0.0, 0.5)
     (w_mrp, ang_r)
+}
+
+/// Curvature-broadened `Substance` copy using Weingarten `std::derive::specular_aa_roughness`
+/// so thin curved edges suppress grazing microfacet specular fireflies.
+pub fn substance_with_specular_aa(s: Substance, max_abs_k: f32, footprint: f32) -> Substance {
+    let r_aa = specular_aa_roughness(s.roughness, max_abs_k, footprint)
+    Substance { roughness: r_aa, ..s }
 }
 
 /// The light each of the frame's lights (`count` of `lights`, their six patches in `patches`,
@@ -1228,6 +1339,7 @@ pub struct Lights {
     pub patches: GpuBuffer<LightPatch>,
     pub count: u32,
     pub depth: Texture3d<R32Float>,
+    static_depth: Texture3d<R32Float>,
     pub baked: GpuBuffer<u32>,
     lit: GpuBuffer<vec4>,
     pos_face: GpuBuffer<vec4>,
@@ -1248,6 +1360,9 @@ pub struct Lights {
     moved: Vec<vec4>,
     moved_buf: GpuBuffer<vec4>,
     all: bool,
+    grid_ready: bool,
+    depth_ready: bool,
+    static_depth_ready: bool,
     pub any_switched: bool,
 }
 
@@ -1260,20 +1375,20 @@ pub fn lights() -> Lights {
         states.push(0)
         decided.push(0)
     }
-    let cells = LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS
-    let col_bins = LIGHT_CELLS * LIGHT_CELLS * PATCHES_PER_LIGHT
-    let row_bins = LIGHT_CELLS * PATCHES_PER_LIGHT
+    // Lazy-allocate heavy reduction grids (`lit/pos_face/norm_c/moments`) and shadow-cube
+    // depth/tile storage on first use so inactive `MarchSight` instances (`Sight::truth`) hold ~0 MiB.
     Lights {
         lights: buffer(LIGHTS_MOST),
         patches: buffer(LIGHTS_MOST * PATCHES_PER_LIGHT),
         count: 0,
-        depth: texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST),
+        depth: texture3d(width: 1, height: 1, depth: 1),
+        static_depth: texture3d(width: 1, height: 1, depth: 1),
         baked: buffer(1),
-        lit: buffer(cells),
-        pos_face: buffer(cells),
-        norm_c: buffer(cells),
-        col_moments: buffer(col_bins),
-        row_moments: buffer(row_bins),
+        lit: buffer(1),
+        pos_face: buffer(1),
+        norm_c: buffer(1),
+        col_moments: buffer(1),
+        row_moments: buffer(1),
         one: buffer(1),
         one_patches: buffer(PATCHES_PER_LIGHT),
         keys: keys.clone(),
@@ -1283,16 +1398,52 @@ pub fn lights() -> Lights {
         frames: 1,
         cast_at: buffer(LIGHTS_MOST * 4),
         now_at: buffer(LIGHTS_MOST * 4),
-        cast_tiles: buffer(1 + CAST_TILES_MAX),
-        args: buffer(LIGHTS_MOST),
+        cast_tiles: buffer(1),
+        args: buffer(LIGHTS_MOST * 2),
         moved: Vec::new(),
         moved_buf: buffer(MOVED_MOST * 2),
         all: true,
+        grid_ready: false,
+        depth_ready: false,
+        static_depth_ready: false,
         any_switched: false,
     }
 }
 
 impl Lights {
+    fn ensure_grid(mut self) {
+        if self.grid_ready {
+            return
+        }
+        self.grid_ready = true
+        let cells = LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS
+        let col_bins = LIGHT_CELLS * LIGHT_CELLS * PATCHES_PER_LIGHT
+        let row_bins = LIGHT_CELLS * PATCHES_PER_LIGHT
+        self.lit = buffer(cells)
+        self.pos_face = buffer(cells)
+        self.norm_c = buffer(cells)
+        self.col_moments = buffer(col_bins)
+        self.row_moments = buffer(row_bins)
+    }
+
+    fn ensure_depth(mut self) {
+        if self.depth_ready {
+            return
+        }
+        self.depth_ready = true
+        self.depth = texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST)
+        self.cast_tiles = buffer(CAST_TILES_STRIDE * 2)
+    }
+
+    fn ensure_static_depth(mut self) {
+        self.ensure_depth()
+        if self.static_depth_ready {
+            return
+        }
+        self.static_depth_ready = true
+        self.static_depth = texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST)
+        self.all = true
+    }
     /// Empties the list for a new frame: each place's key kept as the last frame's.
     pub fn begun(mut self) {
         self.count = 0
@@ -1377,6 +1528,7 @@ impl Lights {
 
     /// Runs the 5-stage light reduction for `field` (over bound `b`, at `cells` resolution) into `self.one`/`self.one_patches`.
     fn reduce_field<M: Field<Substance>>(mut self, field: M, b: Bound, tag: f32, cells: u32) {
+        self.ensure_grid()
         label("lights_gathered")
         let g = light_grid_of(b, cells)
         let cols = g.n.x * g.n.y
@@ -1419,6 +1571,7 @@ impl Lights {
         if !(b.radius > 0.0 && b.radius < 1.0e4) {
             return
         }
+        self.ensure_grid()
         label("lights_gathered")
         let g = light_grid_of(b, LIGHT_CELLS)
         let cols = g.n.x * g.n.y
@@ -1501,15 +1654,16 @@ impl Lights {
         if self.count == 0 {
             return
         }
+        self.ensure_depth()
         label("lights_cast")
         let max_tiles = self.count * TILES_PER_LIGHT
-        let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), first_tile: 0, count_tiles: 0, depth: mut self.depth))
+        let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), tiles_base: 0, first_tile: 0, count_tiles: 0, depth: mut self.depth))
         let per_rays = clamp(u32(f32(limits().step_work) * 1000.0 * CAST_SHARE / (f32(w) + 200.0)) / 64 * 64, 64, max_tiles * 16)
         let per_tiles_raw = max((per_rays / 16 + TILES_PER_GROUP - 1) / TILES_PER_GROUP * TILES_PER_GROUP, TILES_PER_GROUP)
         let per_tiles = max(per_tiles_raw, ((max_tiles + 127) / 128 + TILES_PER_GROUP - 1) / TILES_PER_GROUP * TILES_PER_GROUP)
         let runs = (max_tiles + per_tiles - 1) / per_tiles
-        if self.args.len() < runs {
-            self.args = buffer(runs)
+        if self.args.len() < runs * 2 {
+            self.args = buffer(runs * 2)
         }
         let moved_n = u32(self.moved.len()) / 2
         if moved_n > 0 {
@@ -1526,6 +1680,7 @@ impl Lights {
                 cast_at: self.cast_at.items(),
                 runs: runs,
                 per_tiles: per_tiles,
+                split_mode: 0,
                 now_at: mut self.now_at,
                 cast_tiles: mut self.cast_tiles,
                 args: mut self.args,
@@ -1536,7 +1691,92 @@ impl Lights {
         for r in 0..runs {
             let first_tile = r * per_tiles
             let cnt_tiles = min(per_tiles, max_tiles - first_tile)
-            dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), first_tile: first_tile, count_tiles: cnt_tiles, depth: mut self.depth), groups: self.args.at(r), most: (cnt_tiles + TILES_PER_GROUP - 1) / TILES_PER_GROUP)
+            dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), tiles_base: 0, first_tile: first_tile, count_tiles: cnt_tiles, depth: mut self.depth), groups: self.args.at(r), most: (cnt_tiles + TILES_PER_GROUP - 1) / TILES_PER_GROUP)
+        }
+    }
+
+    /// Split static + moving shadow-cube cast: traces the heavy static world (`stored`) ONLY for
+    /// new/moved lights and slow background sweep into `static_depth`, then composites dirty
+    /// moving-occluder tiles against ONLY the compact `moving` field (`min(static_depth, dyn_d)`),
+    /// eliminating static `store_world`/`atlas` DRAM traffic on moving-character frames.
+    pub fn cast_split<S: Surface, M: Surface>(mut self, stored: S, moving: M, has_moving: bool) {
+        if !has_moving {
+            self.cast(stored)
+            return
+        }
+        self.ensure_static_depth()
+        self.frames += 1
+        self.any_switched = false
+        var again: u32 = 0
+        for j in 0..LIGHTS_MOST {
+            if self.keys[j] == NO_KEY {
+                if self.was[j] != NO_KEY {
+                    self.any_switched = true
+                }
+                if j < self.count {
+                    write(mut self.lights, j, [no_light()])
+                    write(mut self.patches, j * PATCHES_PER_LIGHT, [no_patch(); PATCHES_PER_LIGHT])
+                }
+                self.states[j] = 0
+            } else {
+                if self.keys[j] != self.was[j] {
+                    self.any_switched = true
+                }
+                if self.all || self.decided[j] + 1 != self.frames || self.keys[j] != self.was[j] {
+                    again = again | (1 << j)
+                }
+                self.decided[j] = self.frames
+            }
+        }
+        self.all = false
+        if self.count == 0 {
+            return
+        }
+        label("lights_cast")
+        let max_tiles = self.count * TILES_PER_LIGHT
+        let w = max(
+            kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), tiles_base: CAST_TILES_STRIDE, first_tile: 0, count_tiles: 0, depth: mut self.static_depth)),
+            kernel_work(light_depths_moving.bind(moving: moving, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), first_tile: 0, count_tiles: 0, static_depth: self.static_depth, depth: mut self.depth)),
+        )
+        let per_rays = clamp(u32(f32(limits().step_work) * 1000.0 * CAST_SHARE / (f32(w) + 200.0)) / 64 * 64, 64, max_tiles * 16)
+        let per_tiles_raw = max((per_rays / 16 + TILES_PER_GROUP - 1) / TILES_PER_GROUP * TILES_PER_GROUP, TILES_PER_GROUP)
+        let per_tiles = max(per_tiles_raw, ((max_tiles + 127) / 128 + TILES_PER_GROUP - 1) / TILES_PER_GROUP * TILES_PER_GROUP)
+        let runs = (max_tiles + per_tiles - 1) / per_tiles
+        if self.args.len() < runs * 2 {
+            self.args = buffer(runs * 2)
+        }
+        let moved_n = u32(self.moved.len()) / 2
+        if moved_n > 0 {
+            write(mut self.moved_buf, 0, self.moved)
+        }
+        dispatch(
+            light_depth_setup_cs.bind(
+                lights: self.lights.items(),
+                count: self.count,
+                again: again,
+                frame: self.frames,
+                moved: self.moved_buf.items(),
+                moved_n: moved_n,
+                cast_at: self.cast_at.items(),
+                runs: runs,
+                per_tiles: per_tiles,
+                split_mode: 1,
+                now_at: mut self.now_at,
+                cast_tiles: mut self.cast_tiles,
+                args: mut self.args,
+            ),
+            groups: (1, 1, 1),
+        )
+        copy(self.now_at.span(0, LIGHTS_MOST * 4), self.cast_at.span_mut(0, LIGHTS_MOST * 4))
+        for r in 0..runs {
+            let first_tile = r * per_tiles
+            let cnt_tiles = min(per_tiles, max_tiles - first_tile)
+            dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), tiles_base: CAST_TILES_STRIDE, first_tile: first_tile, count_tiles: cnt_tiles, depth: mut self.static_depth), groups: self.args.at(runs + r), most: (cnt_tiles + TILES_PER_GROUP - 1) / TILES_PER_GROUP)
+        }
+        for r in 0..runs {
+            let first_tile = r * per_tiles
+            let cnt_tiles = min(per_tiles, max_tiles - first_tile)
+            dispatch(light_depths_moving.bind(moving: moving, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), first_tile: first_tile, count_tiles: cnt_tiles, static_depth: self.static_depth, depth: mut self.depth), groups: self.args.at(r), most: (cnt_tiles + TILES_PER_GROUP - 1) / TILES_PER_GROUP)
         }
     }
 }

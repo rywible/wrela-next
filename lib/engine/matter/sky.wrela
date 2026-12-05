@@ -44,3 +44,32 @@ pub fn seen<S: Sky>(sky: S, way: vec3) -> vec3 {
     }
     sky.light(way)
 }
+
+/// Tape-driven universal sky profile (`docs/plans/compiler-frontier.md` §17): swaps complete
+/// atmospheric scattering, horizon haze, and solar spectra strictly via content-addressed Tape
+/// parameters with `0` new WebGPU pipelines.
+pub struct TapeSky: Copy + GpuData + StateHash {
+    pub zenith: vec3,
+    pub horizon: vec3,
+    pub ground: vec3,
+    pub haze_exp: f32,
+    pub sun_way: vec3,
+    pub sun_size: f32,
+    pub sun_light: vec3,
+    pub manifest_id: u32,
+}
+
+impl Sky for TapeSky {
+    fn light(self, way: vec3) -> vec3 {
+        let up = clamp(way.y, -1.0, 1.0)
+        if up >= 0.0 {
+            let t = pow(1.0 - up, max(self.haze_exp, 0.25))
+            return mix(self.zenith, self.horizon, t)
+        }
+        mix(self.horizon, self.ground, clamp(-up * 2.0, 0.0, 1.0))
+    }
+
+    fn sun(self) -> Sun {
+        Sun { way: normalize(self.sun_way), size: self.sun_size, light: self.sun_light, spare: 0.0 }
+    }
+}

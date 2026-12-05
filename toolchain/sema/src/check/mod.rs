@@ -6,9 +6,11 @@ mod expr;
 pub mod infer;
 pub mod job;
 mod pat;
+pub mod refinements;
 mod units;
 pub(crate) mod zonk;
 
+pub use refinements::{Refinement, RefinementEliminationStats, check_erasable_guards};
 pub use zonk::opaque_cycles;
 
 use crate::defs::*;

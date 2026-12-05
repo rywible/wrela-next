@@ -36,11 +36,11 @@ use std::gpu::{
 }
 use std::math::{PI, TAU}
 
-/// 4-way associative spatial hash table geometry: `256 x 256 = 65,536` buckets x `4` ways =
-/// `262,144` surface cells (`~16.2 MiB` total GPU storage across keys, ping-pong radiance,
-/// surface descriptors, metadata, and ray scratch).
+/// 4-way associative spatial hash table geometry: `256 x 128 = 32,768` buckets x `4` ways =
+/// `131,072` surface cells (`~8.4 MiB` total GPU storage, 16x headroom over `RC_ACTIVE_CAP`,
+/// fitting hot in GPU L2/SLC).
 pub const RC_W: u32 = 256
-pub const RC_H: u32 = 256
+pub const RC_H: u32 = 128
 pub const RC_WAYS: u32 = 4
 pub const RC_BUCKETS: u32 = RC_W * RC_H
 pub const RC_MASK: u32 = RC_BUCKETS - 1
@@ -49,9 +49,9 @@ pub const RC_SLOTS: u32 = RC_BUCKETS * RC_WAYS
 /// Maximum deduplicated active surface cells updated per pass and rays traced per active cell.
 const RC_ACTIVE_CAP: u32 = 8192
 const RC_SEEDS_CAP: u32 = 16384
-const RC_RAYS: u32 = 8
-const RC_STEPS: u32 = 36
-const RC_SUN_STEPS: u32 = 24
+const RC_RAYS: u32 = 4
+const RC_STEPS: u32 = 32
+const RC_SUN_STEPS: u32 = 20
 
 /// Cascade voxel sizes (m): 0.25 m near camera, 1.0 m mid-range, 4.0 m far-range.
 const RC_STEP_0: f32 = 0.25
@@ -787,18 +787,20 @@ pub struct RadianceCache {
 }
 
 pub fn radiance_cache() -> RadianceCache {
+    // Lazy-allocate heavy spatial hash tables on first `update()` so unused `MarchSight`
+    // instances (e.g. `Sight::truth` during normal frames) hold 0 MiB of cache VRAM.
     RadianceCache {
-        keys_buf: buffer(RC_SLOTS * 2),
-        meta_buf: buffer(RC_SLOTS * 2),
-        keys_tex: texture3d(width: RC_W, height: RC_H, depth: RC_WAYS),
-        rad: texture3d(width: RC_W, height: RC_H, depth: RC_WAYS),
-        surf: texture3d(width: RC_W, height: RC_H, depth: RC_WAYS),
-        rays: texture3d(width: RC_RAYS, height: 256, depth: RC_ACTIVE_CAP / 256),
-        resolved: buffer(RC_ACTIVE_CAP),
-        active: buffer(1 + RC_ACTIVE_CAP),
-        active_b: buffer(1 + RC_ACTIVE_CAP),
-        bounce_seeds: buffer(1 + RC_SEEDS_CAP * 4),
-        ray_args: buffer(32),
+        keys_buf: buffer(1),
+        meta_buf: buffer(1),
+        keys_tex: texture3d(width: 1, height: 1, depth: 1),
+        rad: texture3d(width: 1, height: 1, depth: 1),
+        surf: texture3d(width: 1, height: 1, depth: 1),
+        rays: texture3d(width: 1, height: 1, depth: 1),
+        resolved: buffer(1),
+        active: buffer(1),
+        active_b: buffer(1),
+        bounce_seeds: buffer(1),
+        ray_args: buffer(1),
         res_args: buffer(1),
         seed_args: buffer(1),
         flash_state: buffer(2),
@@ -957,6 +959,17 @@ impl RadianceCache {
         label("radiance_cache")
         if !self.inited {
             self.inited = true
+            self.keys_buf = buffer(RC_SLOTS * 2)
+            self.meta_buf = buffer(RC_SLOTS * 2)
+            self.keys_tex = texture3d(width: RC_W, height: RC_H, depth: RC_WAYS)
+            self.rad = texture3d(width: RC_W, height: RC_H, depth: RC_WAYS)
+            self.surf = texture3d(width: RC_W, height: RC_H, depth: RC_WAYS)
+            self.rays = texture3d(width: RC_RAYS, height: 256, depth: RC_ACTIVE_CAP / 256)
+            self.resolved = buffer(RC_ACTIVE_CAP)
+            self.active = buffer(1 + RC_ACTIVE_CAP)
+            self.active_b = buffer(1 + RC_ACTIVE_CAP)
+            self.bounce_seeds = buffer(1 + RC_SEEDS_CAP * 4)
+            self.ray_args = buffer(32)
             write(mut self.flash_state, 0, [0, 3])
             dispatch(rc_write_cs.bind(op: 0, v: v, place: place, width: 1, height: 1, src_buf: self.bounce_seeds.items(), resolved: self.resolved.items(), frame: 0, flash_state: self.flash_state.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf, active_out: mut self.active_b), groups: ((RC_SLOTS + 63) / 64, 1, 1))
         }
@@ -1053,4 +1066,13 @@ fn radiance_cache_keys_separate_thin_wall_sides_and_hash_cleanly() {
     let (n_out, c_out) = rc_unpack_nc(rc_pack_nc(normalize(vec3(0.3, 0.8, -0.5)), 2))
     assert(c_out == 2, f"cascade unpacked {c_out}")
     assert(dot(n_out, normalize(vec3(0.3, 0.8, -0.5))) > 0.998, f"normal pack error {n_out}")
+    // Verify level-set motion-compensated radiance-cache lookup stays locked to moving surfaces!
+    let p_shifted = rc_motion_shifted_pos(vec3(1.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), -2.0, 0.016)
+    assert(abs(p_shifted.x - (1.0 - 0.032)) < 1.0e-5, f"motion shifted pos mismatch: {p_shifted.x}")
+}
+
+/// Shifts a moving or morphing implicit surface query `p` back to its previous-frame world-space
+/// radiance cache coordinate using `std::derive::surface_velocity` (`p_prev = p - v(p) * dt`).
+pub fn rc_motion_shifted_pos(p: vec3, grad_f: vec3, df_dt: f32, dt: f32) -> vec3 {
+    p - std::derive::surface_velocity(grad_f, df_dt) * dt
 }

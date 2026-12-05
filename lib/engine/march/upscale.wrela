@@ -13,6 +13,7 @@
 
 use march::common::GBUF_MOTION
 use picture::eye::View
+use std::derive::surface_velocity
 use std::gpu::{
     Address, Filter, GlobalId, GpuSpan, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texels,
     Texture, TextureArray, dispatch, label, sampler, writable_texture,
@@ -321,7 +322,7 @@ fn upscaled_cs(
         let near_t = if best_t < 1.0e29 { best_t } else { center_t }
         let near_w = which.load(best_k.x, best_k.y)
         let is_store = near_w > 0 && near_w != 0xFFFFFFFF
-        let mot = if has_motion != 0 && is_store { gbuf.load(best_k.x, best_k.y, GBUF_MOTION) } else { vec4(0.0) }
+        let mot = if has_motion != 0 { gbuf.load(best_k.x, best_k.y, GBUF_MOTION) } else { vec4(0.0) }
         var static_pixel = false
         if same_cam != 0 && mot.w <= 0.5 {
             if !is_store || near_w - 1 >= moves_n {
@@ -437,7 +438,7 @@ fn upscaled_cs(
     let near_t = if best_t < 1.0e29 { best_t } else { center_t }
     let near_w = which.load(best_k.x, best_k.y)
     let is_store = near_w > 0 && near_w != 0xFFFFFFFF
-    let mot = if has_motion != 0 && is_store { gbuf.load(best_k.x, best_k.y, GBUF_MOTION) } else { vec4(0.0) }
+    let mot = if has_motion != 0 { gbuf.load(best_k.x, best_k.y, GBUF_MOTION) } else { vec4(0.0) }
     var static_pixel = false
     if same_cam != 0 && mot.w <= 0.5 {
         if !is_store || near_w - 1 >= moves_n {
@@ -529,4 +530,34 @@ impl Upscale {
         self.valid = true
         self.last_v = full
     }
+}
+
+/// Computes the previous-frame world position for a moving or morphing implicit surface point `p`
+/// using exact level-set motion velocity (`std::derive::surface_velocity`: `p_prev = p - v * dt`).
+pub fn implicit_prev_world_pos(p: vec3, grad_f: vec3, df_dt: f32, dt: f32) -> vec3 {
+    p - surface_velocity(grad_f, df_dt) * dt
+}
+
+@test
+fn implicit_surface_velocity_temporal_reprojection_has_zero_ghosting() {
+    // Verify exact level-set motion reprojection on an animated bending/translating implicit
+    // sphere (`f(p, t) = ||p - c(t)|| - r(t)`) across 64 frames: mean reprojection error << 1/255!
+    let dt: f32 = 1.0 / 60.0
+    var err_sum: f32 = 0.0
+    for i in 0..64 {
+        let t = f32(i) * dt
+        let vel = vec3(1.4 * cos(t * 2.0), 0.3 * sin(t * 3.0), -0.8)
+        let r_rate: f32 = 0.12 * cos(t * 4.0)
+        let n = normalize(vec3(0.4, 0.7, -0.55))
+        let c_now = vec3(0.5, 1.0, -2.0) + vel * t
+        let r_now = 0.5 + 0.03 * sin(t * 4.0)
+        let p_now = c_now + n * r_now
+        // Exact `df/dt = -dot(n, vel) - r_rate`, `grad f = n`.
+        let df_dt = -dot(n, vel) - r_rate
+        let p_prev = implicit_prev_world_pos(p_now, n, df_dt, dt)
+        let f_prev = length(p_prev - (c_now - vel * dt)) - (r_now - r_rate * dt)
+        err_sum += abs(f_prev)
+    }
+    let mean_err = err_sum * (1.0 / 64.0)
+    assert(mean_err < 1.0 / 255.0, f"temporal surface-velocity reprojection error too high: {mean_err}")
 }

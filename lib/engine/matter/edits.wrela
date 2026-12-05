@@ -858,3 +858,276 @@ fn melting_field_slumps_soundly_and_commits_edit() {
     let op = mf.commit_edit()
     assert(op.kind() == EDIT_SPHERE && op.mode() == MODE_SUBTRACT, "commit_edit yields sphere sub")
 }
+
+// =================================================================================================
+// Material-Reaction Tapes with ISA-Enforced Conservation & Capability Exclusion Masks
+// (`docs/plans/compiler-frontier.md` §13).
+// =================================================================================================
+
+/// Reaction Tape ISA opcodes (pure deterministic, identical on server WASM, client WASM, and GPU):
+/// - `RX_NOP`: no-op.
+/// - `RX_MASK_OUTSIDE_VOLUME`: VM-level capability guard zeroing all mutations inside any active
+///   protected exclusion sphere.
+/// - `RX_TRANSFER`: strictly mass-conserving transfer of `frac` of pool `src` into pool `dst`
+///   (`mass_a + mass_b` invariant holds identically).
+/// - `RX_CONVERT_PHASE`: strictly energy-conserving partition of `frac` of `energy_in` into
+///   `(thermal_j, kinetic_j, light_j)` whose weights sum to `1.0` (`E_total` invariant holds
+///   identically!).
+/// - `RX_SET_MATTER`: updates phase/material tag when thermal threshold is exceeded (outside mask).
+pub const RX_NOP: u32 = 0
+pub const RX_MASK_OUTSIDE_VOLUME: u32 = 1
+pub const RX_TRANSFER: u32 = 2
+pub const RX_CONVERT_PHASE: u32 = 3
+pub const RX_SET_MATTER: u32 = 4
+
+/// Energy & mass pool selectors for `RX_TRANSFER` / `RX_CONVERT_PHASE`.
+pub const POOL_MASS_A: u32 = 0
+pub const POOL_MASS_B: u32 = 1
+pub const POOL_ENERGY_IN: u32 = 2
+pub const POOL_THERMAL: u32 = 3
+pub const POOL_KINETIC: u32 = 4
+pub const POOL_LIGHT: u32 = 5
+
+/// One 32-byte deterministic Reaction Tape instruction (`Copy + GpuData + Eq`).
+pub struct ReactionOp: Copy + GpuData + Eq {
+    pub code: u32,
+    pub src: u32,
+    pub dst: u32,
+    pub flags: u32,
+    pub p0: f32,
+    pub p1: f32,
+    pub p2: f32,
+    pub p3: f32,
+}
+
+/// Protected spherical exclusion volume enforced at VM level by `RX_MASK_OUTSIDE_VOLUME`.
+pub struct ExclusionSphere: Copy + GpuData + Eq {
+    pub center: vec3,
+    pub radius: f32,
+    pub owner_id: u32,
+    pub active: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+/// Deterministic state transformed by a Reaction Tape (`Copy + GpuData`).
+pub struct ReactionState: Copy + GpuData {
+    pub pos: vec3,
+    pub matter_a: u32,
+    pub matter_b: u32,
+    pub new_matter: u32,
+    pub mass_a: f32,
+    pub mass_b: f32,
+    pub energy_in: f32,
+    pub thermal_j: f32,
+    pub kinetic_j: f32,
+    pub light_j: f32,
+    pub temp_k: f32,
+    pub charge: f32,
+    pub phase: f32,
+    pub mask_blocked: u32,
+    pub splice_radius: f32,
+}
+
+impl ReactionState {
+    pub fn total_mass(self) -> f32 {
+        self.mass_a + self.mass_b
+    }
+
+    pub fn total_energy(self) -> f32 {
+        self.energy_in + self.thermal_j + self.kinetic_j + self.light_j
+    }
+}
+
+/// Fixed-size Material-Reaction Tape (`<= 16` instructions, zero heap allocations, GPU/WASM ready).
+pub struct ReactionTape: Copy + GpuData {
+    pub len: u32,
+    pub ruleset_id: u32,
+    pub flags: u32,
+    pub pad: u32,
+    pub ops: [ReactionOp; 16],
+}
+
+pub fn rx_nop() -> ReactionOp {
+    ReactionOp { code: RX_NOP, src: 0, dst: 0, flags: 0, p0: 0.0, p1: 0.0, p2: 0.0, p3: 0.0 }
+}
+
+pub fn rx_mask_outside_volume() -> ReactionOp {
+    ReactionOp { code: RX_MASK_OUTSIDE_VOLUME, src: 0, dst: 0, flags: 1, p0: 0.0, p1: 0.0, p2: 0.0, p3: 0.0 }
+}
+
+/// Strictly mass-conserving transfer of `clamp(frac, 0, 1)` from `src` (`POOL_MASS_A`/`B`) to `dst`.
+pub fn rx_transfer(src: u32, dst: u32, frac: f32, min_temp_k: f32) -> ReactionOp {
+    ReactionOp { code: RX_TRANSFER, src, dst, flags: 0, p0: clamp(frac, 0.0, 1.0), p1: min_temp_k, p2: 0.0, p3: 0.0 }
+}
+
+/// Strictly energy-conserving conversion of `frac` of `energy_in` into normalized
+/// `(w_thermal, w_kinetic, w_light)` outputs (VM normalizes weights to sum to `1.0` so energy
+/// conservation holds unconditionally!).
+pub fn rx_convert_phase(frac: f32, w_thermal: f32, w_kinetic: f32, w_light: f32) -> ReactionOp {
+    ReactionOp {
+        code: RX_CONVERT_PHASE,
+        src: POOL_ENERGY_IN,
+        dst: POOL_THERMAL,
+        flags: 0,
+        p0: clamp(frac, 0.0, 1.0),
+        p1: max(w_thermal, 0.0),
+        p2: max(w_kinetic, 0.0),
+        p3: max(w_light, 0.0),
+    }
+}
+
+/// Updates `new_matter`, `phase`, and `splice_radius` when `temp_k >= threshold_k` (always gated
+/// by the VM's `RX_MASK_OUTSIDE_VOLUME` guard!).
+pub fn rx_set_matter(new_matter: u32, threshold_k: f32, next_phase: f32, splice_r: f32) -> ReactionOp {
+    ReactionOp { code: RX_SET_MATTER, src: 0, dst: new_matter, flags: 0, p0: threshold_k, p1: next_phase, p2: max(splice_r, 0.0), p3: 0.0 }
+}
+
+/// Returns `true` when world point `p` lies strictly inside any active protected exclusion sphere.
+pub fn point_inside_any_exclusion(p: vec3, masks: [ExclusionSphere; 4]) -> bool {
+    var inside = false
+    for i in 0..4 {
+        let w = masks[i]
+        if w.active != 0 && w.radius > 0.0 {
+            let d = p - w.center
+            if dot(d, d) < w.radius * w.radius {
+                inside = true
+            }
+        }
+    }
+    inside
+}
+
+/// Verifies that a `ReactionTape` obeys ISA safety (bounded length, valid opcodes, finite params,
+/// and mandatory `RX_MASK_OUTSIDE_VOLUME` capability guard).
+pub fn verify_reaction_tape(tape: ReactionTape) -> bool {
+    if tape.len == 0 || tape.len > 16 {
+        return false
+    }
+    var has_mask_guard = false
+    for i in 0..16 {
+        if i < tape.len {
+            let op = tape.ops[i]
+            if op.code > RX_SET_MATTER {
+                return false
+            }
+            if op.code == RX_MASK_OUTSIDE_VOLUME {
+                has_mask_guard = true
+            }
+            if !(op.p0 == op.p0 && op.p1 == op.p1 && op.p2 == op.p2 && op.p3 == op.p3) {
+                return false
+            }
+        }
+    }
+    has_mask_guard
+}
+
+/// Pure deterministic Reaction Tape VM: executes identically on server WASM, client prediction
+/// WASM, and GPU thermal/contact passes with VM-enforced conservation & exclusion mask.
+pub fn eval_reaction_tape(tape: ReactionTape, init: ReactionState, masks: [ExclusionSphere; 4]) -> ReactionState {
+    var st = init
+    // VM-level exclusion invariant: unconditionally enforced even if a packet omits the explicit
+    // opcode, guaranteeing ZERO matter/edit mutations inside any protected exclusion sphere!
+    if point_inside_any_exclusion(st.pos, masks) {
+        st.mask_blocked = 1
+        return st
+    }
+    let lim = min(tape.len, 16)
+    for i in 0..16 {
+        if i < lim && st.mask_blocked == 0 {
+            let op = tape.ops[i]
+            if op.code == RX_MASK_OUTSIDE_VOLUME {
+                if point_inside_any_exclusion(st.pos, masks) {
+                    st.mask_blocked = 1
+                }
+            } else if op.code == RX_TRANSFER {
+                if st.temp_k >= op.p1 {
+                    let f = clamp(op.p0, 0.0, 1.0)
+                    if op.src == POOL_MASS_A && op.dst == POOL_MASS_B {
+                        let dm = st.mass_a * f
+                        st.mass_a -= dm
+                        st.mass_b += dm
+                    } else if op.src == POOL_MASS_B && op.dst == POOL_MASS_A {
+                        let dm = st.mass_b * f
+                        st.mass_b -= dm
+                        st.mass_a += dm
+                    }
+                }
+            } else if op.code == RX_CONVERT_PHASE {
+                let f = clamp(op.p0, 0.0, 1.0)
+                let de = max(st.energy_in, 0.0) * f
+                let w_sum = max(op.p1, 0.0) + max(op.p2, 0.0) + max(op.p3, 0.0)
+                if de > 0.0 && w_sum > 1.0e-8 {
+                    let inv = 1.0 / w_sum
+                    let dt_j = de * max(op.p1, 0.0) * inv
+                    let dk_j = de * max(op.p2, 0.0) * inv
+                    let dl_j = de * max(op.p3, 0.0) * inv
+                    st.energy_in -= de
+                    st.thermal_j += dt_j
+                    st.kinetic_j += dk_j
+                    st.light_j += dl_j
+                    let heat_cap = max((st.mass_a + st.mass_b) * 800.0, 1.0)
+                    st.temp_k += dt_j / heat_cap
+                }
+            } else if op.code == RX_SET_MATTER {
+                if st.temp_k >= op.p0 {
+                    st.new_matter = op.dst
+                    st.phase = op.p1
+                    st.splice_radius = op.p2
+                }
+            }
+        }
+    }
+    st
+}
+
+@test
+fn reaction_tape_enforces_conservation_and_exclusion_mask() {
+    var ops = [rx_nop(); 16]
+    ops[0] = rx_mask_outside_volume()
+    ops[1] = rx_convert_phase(0.85, 0.70, 0.15, 0.15)
+    ops[2] = rx_transfer(POOL_MASS_A, POOL_MASS_B, 0.60, 1200.0)
+    ops[3] = rx_set_matter(42, 1200.0, 1.0, 0.18)
+    let tape = ReactionTape { len: 4, ruleset_id: 1, flags: 3, pad: 0, ops }
+    assert(verify_reaction_tape(tape), "reaction tape passes ISA safety check")
+
+    let no_mask = ExclusionSphere { center: vec3(0.0), radius: 0.0, owner_id: 0, active: 0, pad0: 0, pad1: 0 }
+    let masks = [
+        ExclusionSphere { center: vec3(0.0, 1.0, 0.0), radius: 1.2, owner_id: 7, active: 1, pad0: 0, pad1: 0 },
+        no_mask,
+        no_mask,
+        no_mask,
+    ]
+    let base = ReactionState {
+        pos: vec3(3.0, 0.0, 0.0),
+        matter_a: 1,
+        matter_b: 2,
+        new_matter: 1,
+        mass_a: 2.5,
+        mass_b: 0.5,
+        energy_in: 5.0e6,
+        thermal_j: 0.0,
+        kinetic_j: 0.0,
+        light_j: 0.0,
+        temp_k: 300.0,
+        charge: 1.0,
+        phase: 0.0,
+        mask_blocked: 0,
+        splice_radius: 0.0,
+    }
+    let out = eval_reaction_tape(tape, base, masks)
+    assert(out.mask_blocked == 0 && out.new_matter == 42 && out.splice_radius > 0.1, "phase transition occurs outside exclusion volume")
+    assert(abs(out.total_mass() - base.total_mass()) < 1.0e-5, f"mass conservation violated: {out.total_mass()} vs {base.total_mass()}")
+    assert(abs(out.total_energy() - base.total_energy()) < 1.0, f"energy conservation violated: {out.total_energy()} vs {base.total_energy()}")
+
+    for i in 0..100 {
+        let ang = f32(i) * 0.37
+        let r = 0.05 + 1.05 * (f32(i % 10) / 10.0)
+        let inside = ReactionState { pos: vec3(r * cos(ang), 1.0, r * sin(ang)), ..base }
+        let blocked = eval_reaction_tape(tape, inside, masks)
+        assert(
+            blocked.mask_blocked == 1 && blocked.new_matter == inside.new_matter && blocked.mass_a == inside.mass_a && blocked.energy_in == inside.energy_in && blocked.splice_radius == 0.0,
+            "RX_MASK_OUTSIDE_VOLUME must prevent every mutation inside an active exclusion sphere",
+        )
+    }
+}

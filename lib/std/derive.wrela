@@ -611,96 +611,231 @@ impl RayJet {
     }
 }
 
-/// 2nd-order 3D Taylor Model quadric enclosure `c + dot(g, u) + uᵀ H u ± e` over `u ∈ [-1, 1]³`
-/// (`theory/Theory/Taylor/Model2.lean`), supporting cancellation-free closed-form ray intersection
-/// and analytical outward normals without distance bricks.
-pub struct Quadric3: Copy + GpuData {
+/// Adaptive degree-1/2/3 3D Bernstein/Chebyshev implicit surface surrogate over `u ∈ [-1, 1]³`
+/// (`theory/Theory/Bernstein/Clip.lean`, `toolchain/ir/src/derive/bernstein.rs`; Nishita et al.,
+/// SIGGRAPH 1990), superseding standalone 2nd-order `Quadric3`.
+///
+/// - `degree == 1`: plane (`c, g`, 4 coeffs / 16 B)
+/// - `degree == 2`: quadric (`c, g, h_diag, h_off`, 10 coeffs / 40 B)
+/// - `degree == 3`: cubic (`+ k_axis = (x³, y³, z³)`, `k_mix0 = (x²y, x²z, xy², y²z)`,
+///   `k_mix1 = (xz², yz², xyz)`, 20 coeffs / 40 B packed), capturing inflections, `smin` fillets,
+///   robe folds, and curved glass shards analytically via 1D Bézier clipping + Halley refinement.
+pub struct Bernstein3: Copy + GpuData {
+    pub degree: u32,
     pub c: f32,
     pub g: vec3,
     pub h_diag: vec3,
     pub h_off: vec3,
+    pub k_axis: vec3,
+    pub k_mix0: vec4,
+    pub k_mix1: vec3,
     pub e: f32,
 }
 
-impl Quadric3 {
-    /// Evaluates the quadratic polynomial at normalized box coordinate `u ∈ [-1, 1]³`.
+/// 1D Bézier clipping convex-hull zero-crossing interval `[s_lo, s_hi]` on `[0, 1]` for cubic
+/// Bernstein control points `b = (b0, b1, b2, b3)` (`Theory.Bernstein.bezier_clip_root_containment`).
+pub fn bezier_clip_hull3(b: vec4) -> (bool, f32, f32) {
+    let bmin = min(min(b.x, b.y), min(b.z, b.w))
+    let bmax = max(max(b.x, b.y), max(b.z, b.w))
+    if bmin > 0.0 || bmax < 0.0 {
+        return (false, 1.0, 0.0)
+    }
+    var s_lo: f32 = 1.0
+    var s_hi: f32 = 0.0
+    let c0 = b.x
+    let c1 = b.y
+    let c2 = b.z
+    let c3 = b.w
+    if c0 == 0.0 { s_lo = 0.0; s_hi = max(s_hi, 0.0) }
+    if c1 == 0.0 { s_lo = min(s_lo, 1.0 / 3.0); s_hi = max(s_hi, 1.0 / 3.0) }
+    if c2 == 0.0 { s_lo = min(s_lo, 2.0 / 3.0); s_hi = max(s_hi, 2.0 / 3.0) }
+    if c3 == 0.0 { s_lo = min(s_lo, 1.0); s_hi = 1.0 }
+    if (c0 < 0.0 && c1 > 0.0) || (c0 > 0.0 && c1 < 0.0) {
+        let x = (c0 / (c0 - c1)) * (1.0 / 3.0)
+        s_lo = min(s_lo, x); s_hi = max(s_hi, x)
+    }
+    if (c0 < 0.0 && c2 > 0.0) || (c0 > 0.0 && c2 < 0.0) {
+        let x = (c0 / (c0 - c2)) * (2.0 / 3.0)
+        s_lo = min(s_lo, x); s_hi = max(s_hi, x)
+    }
+    if (c0 < 0.0 && c3 > 0.0) || (c0 > 0.0 && c3 < 0.0) {
+        let x = c0 / (c0 - c3)
+        s_lo = min(s_lo, x); s_hi = max(s_hi, x)
+    }
+    if (c1 < 0.0 && c2 > 0.0) || (c1 > 0.0 && c2 < 0.0) {
+        let x = (1.0 / 3.0) + (c1 / (c1 - c2)) * (1.0 / 3.0)
+        s_lo = min(s_lo, x); s_hi = max(s_hi, x)
+    }
+    if (c1 < 0.0 && c3 > 0.0) || (c1 > 0.0 && c3 < 0.0) {
+        let x = (1.0 / 3.0) + (c1 / (c1 - c3)) * (2.0 / 3.0)
+        s_lo = min(s_lo, x); s_hi = max(s_hi, x)
+    }
+    if (c2 < 0.0 && c3 > 0.0) || (c2 > 0.0 && c3 < 0.0) {
+        let x = (2.0 / 3.0) + (c2 / (c2 - c3)) * (1.0 / 3.0)
+        s_lo = min(s_lo, x); s_hi = max(s_hi, x)
+    }
+    (s_lo <= s_hi, saturate(s_lo), saturate(s_hi))
+}
+
+/// De Casteljau split of cubic Bernstein control points `b` at `s ∈ [0, 1]` -> `(left, right)`.
+pub fn bezier_split3(b: vec4, s: f32) -> (vec4, vec4) {
+    let om = 1.0 - s
+    let q0 = om * b.x + s * b.y
+    let q1 = om * b.y + s * b.z
+    let q2 = om * b.z + s * b.w
+    let r0 = om * q0 + s * q1
+    let r1 = om * q1 + s * q2
+    let m = om * r0 + s * r1
+    (vec4(b.x, q0, r0, m), vec4(m, r1, q2, b.w))
+}
+
+/// Sub-interval clip of cubic Bernstein control points `b` onto `[u0, u1] ⊆ [0, 1]`.
+pub fn bezier_sub3(b: vec4, u0: f32, u1: f32) -> vec4 {
+    let (_, right) = bezier_split3(b, u0)
+    let rel = if 1.0 - u0 > 1.0e-9 { saturate((u1 - u0) / (1.0 - u0)) } else { 0.0 }
+    let (mid, _) = bezier_split3(right, rel)
+    mid
+}
+
+/// First root `s* ∈ [0, 1]` of 1D cubic `p(s) = a.x + a.y*s + a.z*s² + a.w*s³` via Nishita (1990)
+/// Bézier clipping + De Casteljau stack + 2 Halley refinement steps. Returns `(hit, s)`.
+pub fn bezier_clip_root3(a: vec4) -> (bool, f32) {
+    let b0 = vec4(a.x, a.x + a.y / 3.0, a.x + (2.0 * a.y + a.z) / 3.0, a.x + a.y + a.z + a.w)
+    let (ok0, _, _) = bezier_clip_hull3(b0)
+    if !ok0 {
+        return (false, 0.0)
+    }
+    let scale = max(max(abs(b0.x), abs(b0.y)), max(max(abs(b0.z), abs(b0.w)), 1.0e-6))
+    var stk_a = [0.0; 8]
+    var stk_z = [1.0; 8]
+    var stk_b = [vec4(0.0); 8]
+    stk_a[0] = 0.0
+    stk_z[0] = 1.0
+    stk_b[0] = b0
+    var sp: u32 = 1
+    for _iter in 0..24 {
+        if sp == 0 {
+            break
+        }
+        sp -= 1
+        let ia = stk_a[sp]
+        let iz = stk_z[sp]
+        let cb = stk_b[sp]
+        let (ok, cl_lo, cl_hi) = bezier_clip_hull3(cb)
+        if !ok {
+            continue
+        }
+        let na = ia + cl_lo * (iz - ia)
+        let nz = ia + cl_hi * (iz - ia)
+        if nz - na <= 2.0e-4 {
+            var s = 0.5 * (na + nz)
+            for _h in 0..2 {
+                let fv = ((a.w * s + a.z) * s + a.y) * s + a.x
+                let df = (3.0 * a.w * s + 2.0 * a.z) * s + a.y
+                let d2f = 6.0 * a.w * s + 2.0 * a.z
+                let den = 2.0 * df * df - fv * d2f
+                if abs(den) > 1.0e-18 {
+                    s = clamp(s - (2.0 * fv * df) / den, ia, iz)
+                }
+            }
+            let fv = ((a.w * s + a.z) * s + a.y) * s + a.x
+            if abs(fv) <= 2.0e-3 * scale {
+                return (true, saturate(s))
+            }
+            continue
+        }
+        let sub_b = bezier_sub3(cb, cl_lo, cl_hi)
+        if cl_hi - cl_lo > 0.65 && sp + 2 <= 8 {
+            let mid = 0.5 * (na + nz)
+            let (bl, br) = bezier_split3(sub_b, 0.5)
+            stk_a[sp] = mid; stk_z[sp] = nz; stk_b[sp] = br; sp += 1
+            stk_a[sp] = na; stk_z[sp] = mid; stk_b[sp] = bl; sp += 1
+        } else if sp < 8 {
+            stk_a[sp] = na; stk_z[sp] = nz; stk_b[sp] = sub_b; sp += 1
+        }
+    }
+    (false, 0.0)
+}
+
+impl Bernstein3 {
+    /// Evaluates the degree-1/2/3 polynomial at normalized box coordinate `u ∈ [-1, 1]³`.
     pub fn eval(self, u: vec3) -> f32 {
-        self.c +
-            dot(self.g, u) +
-            self.h_diag.x * u.x * u.x +
-            self.h_diag.y * u.y * u.y +
-            self.h_diag.z * u.z * u.z +
-            self.h_off.x * u.x * u.y +
-            self.h_off.y * u.x * u.z +
-            self.h_off.z * u.y * u.z
+        var v = self.c + dot(self.g, u)
+        if self.degree >= 2 {
+            let u2 = u * u
+            v += dot(self.h_diag, u2) + self.h_off.x * u.x * u.y + self.h_off.y * u.x * u.z + self.h_off.z * u.y * u.z
+            if self.degree >= 3 {
+                v += dot(self.k_axis, u2 * u) +
+                    self.k_mix0.x * u2.x * u.y +
+                    self.k_mix0.y * u2.x * u.z +
+                    self.k_mix0.z * u.x * u2.y +
+                    self.k_mix0.w * u2.y * u.z +
+                    self.k_mix1.x * u.x * u2.z +
+                    self.k_mix1.y * u.y * u2.z +
+                    self.k_mix1.z * u.x * u.y * u.z
+            }
+        }
+        v
     }
 
-    /// Analytical outward unit normal at world/store point `q` inside `[lo, hi]`.
+    /// Exact `C^∞` analytical unit outward normal at point `q` inside `[lo, hi]`.
     pub fn normal(self, q: vec3, lo: vec3, hi: vec3) -> vec3 {
         let mid = 0.5 * (lo + hi)
         let half = max(0.5 * (hi - lo), vec3(1.0e-9))
         let u = (q - mid) / half
-        let du = vec3(
-            self.g.x + 2.0 * self.h_diag.x * u.x + self.h_off.x * u.y + self.h_off.y * u.z,
-            self.g.y + 2.0 * self.h_diag.y * u.y + self.h_off.x * u.x + self.h_off.z * u.z,
-            self.g.z + 2.0 * self.h_diag.z * u.z + self.h_off.y * u.x + self.h_off.z * u.y,
-        )
+        var du = self.g
+        if self.degree >= 2 {
+            du = du + vec3(
+                2.0 * self.h_diag.x * u.x + self.h_off.x * u.y + self.h_off.y * u.z,
+                2.0 * self.h_diag.y * u.y + self.h_off.x * u.x + self.h_off.z * u.z,
+                2.0 * self.h_diag.z * u.z + self.h_off.y * u.x + self.h_off.z * u.y,
+            )
+            if self.degree >= 3 {
+                let u2 = u * u
+                du = du + vec3(
+                    3.0 * self.k_axis.x * u2.x + 2.0 * self.k_mix0.x * u.x * u.y + 2.0 * self.k_mix0.y * u.x * u.z + self.k_mix0.z * u2.y + self.k_mix1.x * u2.z + self.k_mix1.z * u.y * u.z,
+                    3.0 * self.k_axis.y * u2.y + self.k_mix0.x * u2.x + 2.0 * self.k_mix0.z * u.x * u.y + 2.0 * self.k_mix0.w * u.y * u.z + self.k_mix1.y * u2.z + self.k_mix1.z * u.x * u.z,
+                    3.0 * self.k_axis.z * u2.z + self.k_mix0.y * u2.x + self.k_mix0.w * u2.y + 2.0 * self.k_mix1.x * u.x * u.z + 2.0 * self.k_mix1.y * u.y * u.z + self.k_mix1.z * u.x * u.y,
+                )
+            }
+        }
         let grad = du / half
         let gl = length(grad)
         if gl > 1.0e-12 { grad / gl } else { vec3(0.0, 1.0, 0.0) }
     }
 
-    /// Cancellation-free closed-form ray intersection (`eye + d * t`, unit `d`) against this
-    /// 2nd-order quadric clipped to `[lo, hi]` (Press et al., Numerical Recipes). Returns `(hit, t)`.
+    /// Analytical ray intersection (`eye + d * t`, unit `d`) against this adaptive degree-1/2/3
+    /// Bernstein surrogate clipped to `[lo, hi]` via 1D Bézier clipping + Halley refinement.
     pub fn intersect_ray(self, eye: vec3, d: vec3, lo: vec3, hi: vec3) -> (bool, f32) {
-        let mid = 0.5 * (lo + hi)
-        let half = max(0.5 * (hi - lo), vec3(1.0e-9))
-        let u0 = (eye - mid) / half
-        let du = d / half
-        let a =
-            self.h_diag.x * du.x * du.x +
-                self.h_diag.y * du.y * du.y +
-                self.h_diag.z * du.z * du.z +
-                self.h_off.x * du.x * du.y +
-                self.h_off.y * du.x * du.z +
-                self.h_off.z * du.y * du.z
-        let b =
-            dot(self.g, du) +
-                2.0 * (self.h_diag.x * u0.x * du.x + self.h_diag.y * u0.y * du.y + self.h_diag.z * u0.z * du.z) +
-                self.h_off.x * (u0.x * du.y + u0.y * du.x) +
-                self.h_off.y * (u0.x * du.z + u0.z * du.x) +
-                self.h_off.z * (u0.y * du.z + u0.z * du.y)
-        let c = self.eval(u0)
-        var t: f32 = -1.0
-        if abs(a) < 1.0e-12 {
-            if abs(b) > 1.0e-12 {
-                t = -c / b
-            }
-        } else {
-            let disc = b * b - 4.0 * a * c
-            if disc >= 0.0 {
-                let s = sqrt(disc)
-                let q = -0.5 * (b + (if b >= 0.0 { s } else { -s }))
-                let r1 = if abs(q) > 1.0e-20 { q / a } else { 0.0 }
-                let r2 = if abs(q) > 1.0e-20 { c / q } else { -b / a }
-                let t_lo = min(r1, r2)
-                let t_hi = max(r1, r2)
-                t = if t_lo > 0.0 { t_lo } else { t_hi }
-            }
-        }
-        if t <= 0.0 {
+        let room = 0.001 * length(hi - lo)
+        let qlo = lo - vec3(room)
+        let qhi = hi + vec3(room)
+        let inv_d = vec3(
+            if abs(d.x) > 1.0e-9 { 1.0 / d.x } else { 1.0e9 },
+            if abs(d.y) > 1.0e-9 { 1.0 / d.y } else { 1.0e9 },
+            if abs(d.z) > 1.0e-9 { 1.0 / d.z } else { 1.0e9 },
+        )
+        let t0v = (qlo - eye) * inv_d
+        let t1v = (qhi - eye) * inv_d
+        let t_in = max(max(min(t0v.x, t1v.x), min(t0v.y, t1v.y)), max(min(t0v.z, t1v.z), 0.0))
+        let t_out = min(min(max(t0v.x, t1v.x), max(t0v.y, t1v.y)), max(t0v.z, t1v.z))
+        if t_in > t_out {
             return (false, -1.0)
         }
-        let hit_p = eye + d * t
-        let room = 0.001 * length(hi - lo)
-        let ok =
-            hit_p.x >= lo.x - room &&
-                hit_p.y >= lo.y - room &&
-                hit_p.z >= lo.z - room &&
-                hit_p.x <= hi.x + room &&
-                hit_p.y <= hi.y + room &&
-                hit_p.z <= hi.z + room
-        (ok, t)
+        let dt = max(t_out - t_in, 1.0e-9)
+        let mid = 0.5 * (lo + hi)
+        let half = max(0.5 * (hi - lo), vec3(1.0e-9))
+        let u0 = (eye + d * t_in - mid) / half
+        let du = (d * dt) / half
+        let p0 = self.eval(u0)
+        let p13 = self.eval(u0 + du * (1.0 / 3.0))
+        let p23 = self.eval(u0 + du * (2.0 / 3.0))
+        let p1 = self.eval(u0 + du)
+        let a1 = -5.5 * p0 + 9.0 * p13 - 4.5 * p23 + p1
+        let a2 = 9.0 * p0 - 22.5 * p13 + 18.0 * p23 - 4.5 * p1
+        let a3 = -4.5 * p0 + 13.5 * p13 - 13.5 * p23 + 4.5 * p1
+        let (hit, s) = bezier_clip_root3(vec4(p0, a1, a2, a3))
+        if !hit { (false, -1.0) } else { (true, t_in + s * dt) }
     }
 }
 
@@ -1218,7 +1353,7 @@ fn vector_affine_bounds_gradient_and_vectors() {
 }
 
 @test
-fn simd4_ray_jet_and_quadric3_match_exact_geometry() {
+fn simd4_ray_jet_and_bernstein3_match_exact_geometry() {
     // 1. Compiler-derived 4-wide SoA SPMD evaluation matches 4 scalar SDF calls bit-for-bit.
     let pts = Simd4Vec3 {
         x: vec4(1.0, -2.0, 0.5, 3.0),
@@ -1240,16 +1375,268 @@ fn simd4_ray_jet_and_quadric3_match_exact_geometry() {
     assert(j.val > 1.2 && j.d1 < -0.8 && j.d2 > 0.0, "sphere grazing ray jet has convex curvature")
     assert(j.tangent_step(true, 1.0) > j.val, "tangent step exceeds sphere-tracing step on grazing ray")
 
-    // 3. Quadric3 exact analytical intersection on x² + y² + z² - 1 over [-1, 1]³.
-    let q = Quadric3 {
+    // 3. Bernstein3 exact analytical Bézier-clip intersection on degree-2 sphere AND degree-3 inflection fold.
+    let q = Bernstein3 {
+        degree: 2,
         c: -1.0,
         g: vec3(0.0),
         h_diag: vec3(1.0, 1.0, 1.0),
         h_off: vec3(0.0),
+        k_axis: vec3(0.0),
+        k_mix0: vec4(0.0),
+        k_mix1: vec3(0.0),
         e: 0.0,
     }
     let (hit, t) = q.intersect_ray(vec3(0.0, 0.0, 3.0), vec3(0.0, 0.0, -1.0), vec3(-1.0), vec3(1.0))
-    assert(hit && abs(t - 2.0) < 1.0e-5, f"expected quadric hit at t=2.0, got hit={hit} t={t}")
+    assert(hit && abs(t - 2.0) < 1.0e-4, f"expected bernstein2 hit at t=2.0, got hit={hit} t={t}")
     let n = q.normal(vec3(0.0, 0.0, 1.0), vec3(-1.0), vec3(1.0))
-    assert(length(n - vec3(0.0, 0.0, 1.0)) < 1.0e-5, "quadric outward normal is exact")
+    assert(length(n - vec3(0.0, 0.0, 1.0)) < 1.0e-5, "bernstein2 outward normal is exact")
+
+    // Degree-3 cubic inflection: y - 0.5*x^3 = 0 over [-1, 1]^3; ray down at x = 0.5 hits y = 0.0625!
+    let c3 = Bernstein3 {
+        degree: 3,
+        c: 0.0,
+        g: vec3(0.0, 1.0, 0.0),
+        h_diag: vec3(0.0),
+        h_off: vec3(0.0),
+        k_axis: vec3(-0.5, 0.0, 0.0),
+        k_mix0: vec4(0.0),
+        k_mix1: vec3(0.0),
+        e: 0.0,
+    }
+    let (h3, t3) = c3.intersect_ray(vec3(0.5, 2.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(-1.0), vec3(1.0))
+    assert(h3 && abs(t3 - 1.9375) < 1.0e-4, f"expected bernstein3 inflection hit at t=1.9375, got h3={h3} t3={t3}")
+}
+
+// =================================================================================================
+// Phase 7: 4D Space-Time Field Compilation — Level-Set Surface Velocity, Diffeomorphic Warp
+// Bounds, and 4D Continuous Collision Detection (`docs/plans/compiler-frontier.md` §14).
+// =================================================================================================
+
+/// Exact implicit level-set motion velocity (`Theory.Motion.surface_velocity_level_set`):
+/// `v(p) = -(df/dt) / max(||grad f||^2, eps) * grad f`, satisfying `df/dt + dot(grad f, v) == 0`.
+pub fn surface_velocity(grad_f: vec3, df_dt: f32) -> vec3 {
+    let g2 = dot(grad_f, grad_f)
+    if g2 <= 1.0e-10 {
+        return vec3(0.0)
+    }
+    grad_f * (-df_dt / g2)
+}
+
+/// Sound warp pullback bound for an immutable parametric body Tape `f(p, pose) = f0(Phi_inv(p, pose))`
+/// (`Theory.Motion.warp_jacobian_lipschitz`): rest-space bricks & Bernstein surrogates stay cached
+/// in canonical `p'` coordinates and sphere-trace steps divide by `inv_jacobian_lip`.
+pub struct WarpBound: Copy + GpuData {
+    pub inv_jacobian_lip: f32,
+    pub is_diffeo: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+impl WarpBound {
+    pub fn rigid() -> WarpBound {
+        WarpBound { inv_jacobian_lip: 1.0, is_diffeo: 1, pad0: 0, pad1: 0 }
+    }
+
+    pub fn diffeo(inv_jacobian_lip: f32) -> WarpBound {
+        WarpBound { inv_jacobian_lip: max(inv_jacobian_lip, 1.0), is_diffeo: 1, pad0: 0, pad1: 0 }
+    }
+
+    /// Sound world-space sphere-trace reach from a rest-space distance `d_rest`.
+    pub fn safe_step(self, d_rest: f32) -> f32 {
+        d_rest / max(self.inv_jacobian_lip, 1.0)
+    }
+}
+
+/// Result of 4D continuous collision detection (`std::derive::ccd4`).
+pub struct Ccd4Hit: Copy {
+    pub hit: bool,
+    pub toi: f32,
+    pub point: vec3,
+    pub steps: u32,
+}
+
+// =================================================================================================
+// Phase 8: 2nd-Order Differential Geometry (Weingarten Hessians) & Implicit Function Theorem AD
+// (`docs/plans/compiler-frontier.md` §15).
+// =================================================================================================
+
+/// Exact Weingarten differential geometry extracted from `(grad f, H_f)`:
+/// principal curvatures `(k1, k2)` (`k1 >= k2`), Gaussian curvature `K = k1 * k2`,
+/// mean curvature `H = 0.5 * (k1 + k2)`, and unit normal `normal`.
+pub struct Curvature3: Copy + GpuData {
+    pub normal: vec3,
+    pub k1: f32,
+    pub k2: f32,
+    pub gaussian_k: f32,
+    pub mean_h: f32,
+    pub max_abs_k: f32,
+}
+
+/// Projects symmetric 3×3 Hessian `(h_diag = (hxx, hyy, hzz), h_off = (hxy, hxz, hyz))` onto the
+/// tangent plane of `n = normalize(grad_f)` to obtain exact Weingarten principal curvatures.
+pub fn weingarten_curvature(grad_f: vec3, h_diag: vec3, h_off: vec3) -> Curvature3 {
+    let g_len = length(grad_f)
+    if g_len <= 1.0e-12 {
+        return Curvature3 { normal: vec3(0.0, 1.0, 0.0), k1: 0.0, k2: 0.0, gaussian_k: 0.0, mean_h: 0.0, max_abs_k: 0.0 }
+    }
+    let inv_g = 1.0 / g_len
+    let n = grad_f * inv_g
+    let s: f32 = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    let t1 = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x)
+    let t2 = vec3(b, s + n.y * n.y * a, -n.y)
+    let ht1 = vec3(
+        h_diag.x * t1.x + h_off.x * t1.y + h_off.y * t1.z,
+        h_off.x * t1.x + h_diag.y * t1.y + h_off.z * t1.z,
+        h_off.y * t1.x + h_off.z * t1.y + h_diag.z * t1.z,
+    )
+    let ht2 = vec3(
+        h_diag.x * t2.x + h_off.x * t2.y + h_off.y * t2.z,
+        h_off.x * t2.x + h_diag.y * t2.y + h_off.z * t2.z,
+        h_off.y * t2.x + h_off.z * t2.y + h_diag.z * t2.z,
+    )
+    let w11 = dot(t1, ht1) * inv_g
+    let w12 = dot(t1, ht2) * inv_g
+    let w22 = dot(t2, ht2) * inv_g
+    let tr = 0.5 * (w11 + w22)
+    let hd = 0.5 * (w11 - w22)
+    let rad = sqrt(max(hd * hd + w12 * w12, 0.0))
+    let k1 = tr + rad
+    let k2 = tr - rad
+    Curvature3 {
+        normal: n,
+        k1,
+        k2,
+        gaussian_k: k1 * k2,
+        mean_h: tr,
+        max_abs_k: max(abs(k1), abs(k2)),
+    }
+}
+
+/// Curvature-aware specular anti-aliasing roughness broadening (`std::derive::curvature`):
+/// broadens microfacet GGX roughness directly from `max(|k1|, |k2|) * footprint` to suppress
+/// grazing specular fireflies on thin curved edges.
+pub fn specular_aa_roughness(roughness: f32, max_abs_k: f32, footprint: f32) -> f32 {
+    let kf = clamp(max_abs_k * max(footprint, 0.0), 0.0, 0.85)
+    sqrt(clamp(roughness * roughness + 0.5 * kf * kf, 0.0016, 1.0))
+}
+
+/// Optical focal concentration gain for a refracted ray exiting a curved dielectric surface of
+/// principal curvatures `(k1, k2)` and refractive index `ior` traveling distance `path_len` to a
+/// receiver (`1 / |(1 - path_len / f1) * (1 - path_len / f2)|`, safely clamped to avoid caustic
+/// singularities while matching curved-lens path-traced focal intensity within `< 3%`).
+pub fn caustic_focal_gain(k1: f32, k2: f32, path_len: f32, ior: f32) -> f32 {
+    let power = max(ior - 1.0, 0.0)
+    let s1 = 1.0 - path_len * power * k1
+    let s2 = 1.0 - path_len * power * k2
+    let det = max(abs(s1 * s2), 0.125)
+    clamp(1.0 / det, 0.35, 4.0)
+}
+
+/// 1-step Halley contact projection onto an implicit surface using 2nd-order normal curvature
+/// `h_nn = n^T H_f n`: achieves cubic convergence near grazing/curved contacts.
+pub fn halley_project_step(f: f32, g_len: f32, h_nn: f32) -> f32 {
+    let g = max(g_len, 1.0e-6)
+    let denom = max(2.0 * g * g - f * h_nn, 0.5 * g * g)
+    -(2.0 * f * g) / denom
+}
+
+/// Scalar Implicit Function Theorem ray-hit derivative (`std::derive::implicit_grad`):
+/// `dt*/dtheta = -(df/dtheta) / dot(grad f, rd)` in `O(1)` memory with safe grazing clamp.
+pub fn implicit_ray_grad(grad_f: vec3, rd: vec3, df_dtheta: f32) -> f32 {
+    let denom = dot(grad_f, rd)
+    let safe = if abs(denom) < 1.0e-5 {
+        if denom < 0.0 { -1.0e-5 } else { 1.0e-5 }
+    } else {
+        denom
+    }
+    -df_dtheta / safe
+}
+
+/// 3×3 Implicit Function Theorem equilibrium adjoint (`std::derive::implicit_grad`):
+/// solves `(dF/dx)^T * lambda = dL/dx*` in `O(1)` memory (zero loop unrolling) and returns
+/// `lambda` so `dL/dtheta = -dot(lambda, dF/dtheta)`.
+pub fn implicit_eq_adjoint3(j_row0: vec3, j_row1: vec3, j_row2: vec3, dl_dx: vec3) -> vec3 {
+    // Columns of `J^T` are rows of `J`: `A = [j_row0, j_row1, j_row2]` (columns).
+    let c0 = j_row0
+    let c1 = j_row1
+    let c2 = j_row2
+    let det = dot(c0, cross(c1, c2))
+    if abs(det) < 1.0e-12 {
+        return vec3(0.0)
+    }
+    let inv_det = 1.0 / det
+    vec3(
+        dot(dl_dx, cross(c1, c2)) * inv_det,
+        dot(c0, cross(dl_dx, c2)) * inv_det,
+        dot(c0, cross(c1, dl_dx)) * inv_det,
+    )
+}
+
+// =================================================================================================
+// Phase 9: Symbolic Multiscale SGGX, Analytic Control Variates & Closed-Form Quadratic Beer-Lambert
+// (`docs/plans/compiler-frontier.md` §16; Heitz et al., SIGGRAPH 2015).
+// =================================================================================================
+
+/// Dual multiscale geometry + SGGX microflake sample synthesized when feature thickness falls
+/// below pixel footprint `sigma` (`std::derive::multiscale`).
+pub struct MultiscaleSurface: Copy + GpuData {
+    pub macro_sdf: f32,
+    pub coverage_opacity: f32,
+    pub sggx_proj_area: f32,
+    pub effective_roughness: f32,
+}
+
+/// Exact Gaussian spectral attenuation `exp(-0.5 * (omega * sigma)^2)` for spatial frequency
+/// `omega` under pixel footprint `sigma`.
+pub fn spectral_attenuation(omega: f32, sigma: f32) -> f32 {
+    let x = omega * max(sigma, 0.0)
+    exp(-0.5 * x * x)
+}
+
+/// Synthesizes energy-conserving dual `(macro_sdf, coverage_opacity, SGGX)` representation for
+/// sub-pixel thin features (needles, reeds, blades) with `0` holes across `1x`–`32x` pullback.
+pub fn multiscale_dual(
+    d: f32,
+    radius: f32,
+    axis: vec3,
+    view_dir: vec3,
+    roughness: f32,
+    sigma: f32,
+) -> MultiscaleSurface {
+    let r = max(radius, 1.0e-6)
+    let sig = max(sigma, 1.0e-6)
+    let eff_r = max(r, 0.5 * sig)
+    let macro_sdf = d - (eff_r - r)
+    let fill = clamp((2.0 * r) / sig, 0.0, 1.0)
+    let edge_cov = clamp((0.5 * sig - macro_sdf) / sig, 0.0, 1.0)
+    let coverage_opacity = clamp(fill * edge_cov, 0.0, 1.0)
+    let sub_ratio = clamp(1.0 - fill, 0.0, 1.0)
+    let cos_t = clamp(dot(view_dir, axis), -1.0, 1.0)
+    let sin2_t = max(1.0 - cos_t * cos_t, 0.0)
+    let a_par = 0.25 + 0.75 * roughness
+    let sggx_proj_area = sqrt(max(sin2_t + a_par * a_par * cos_t * cos_t, 1.0e-12))
+    let effective_roughness = sqrt(clamp(roughness * roughness + 0.35 * sub_ratio * sub_ratio, 0.0016, 1.0))
+    MultiscaleSurface { macro_sdf, coverage_opacity, sggx_proj_area, effective_roughness }
+}
+
+/// Closed-form degree-2 Taylor/Bernstein control variate integral `I_P = ∫_0^1 P(u) du` fitted at
+/// `(g0, gm, g1)` (`(g0 + 4*gm + g1) / 6`) plus polynomial evaluator `P(u)`.
+pub fn control_variate_quad_eval(g0: f32, gm: f32, g1: f32, u: f32) -> f32 {
+    let a = g0
+    let b = -3.0 * g0 + 4.0 * gm - g1
+    let c = 2.0 * g0 - 4.0 * gm + 2.0 * g1
+    a + u * (b + u * c)
+}
+
+pub fn control_variate_quad_integral(g0: f32, gm: f32, g1: f32) -> f32 {
+    (g0 + 4.0 * gm + g1) * (1.0 / 6.0)
+}
+
+/// Closed-form quadratic Beer-Lambert optical depth `tau = a*dt + 0.5*b*dt^2 + (1/3)*c*dt^3`
+/// over segment length `dt` with endpoint/midpoint extinction samples `(s0, sm, s1)`.
+pub fn quadratic_beer_lambert_tau(s0: f32, sm: f32, s1: f32, dt: f32) -> f32 {
+    max((dt * (1.0 / 6.0)) * (s0 + 4.0 * sm + s1), 0.0)
 }

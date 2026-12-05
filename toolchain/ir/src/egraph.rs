@@ -36,6 +36,9 @@ pub enum CostModel {
     Execution,
     /// Minimize active-variable occurrence count and nonlinear operations for tight enclosures.
     Enclosure,
+    /// Phase 11 (§18, Panchekha et al. PLDI 2015 — Herbie): minimize floating-point condition
+    /// number / catastrophic cancellation risk so expressions remain accurate in `f32` and `f16`.
+    Stability,
 }
 
 /// Summary statistics returned by an E-Graph optimization pass.
@@ -49,8 +52,18 @@ pub struct EGraphStats {
 /// Optimizes pure algebraic subgraphs of `f` for runtime execution cost.
 /// Automatically restricts to [`RuleMode::Exact`] when `m.exact` is true.
 pub fn optimize_execution(m: &mut Module, f: &mut Function) -> EGraphStats {
+    optimize_execution_with_iters(m, f, MAX_ITERS)
+}
+
+/// PGO-guided variant of [`optimize_execution`] allowing `.wprof` to allocate deeper saturation
+/// (`10` iters) to hot ALU kernels and lean saturation (`3` iters) to cold setup kernels.
+pub fn optimize_execution_with_iters(
+    m: &mut Module,
+    f: &mut Function,
+    max_iters: usize,
+) -> EGraphStats {
     let mode = if m.exact { RuleMode::Exact } else { RuleMode::Relaxed };
-    optimize_function(m, f, mode, CostModel::Execution, None)
+    optimize_function(m, f, mode, CostModel::Execution, None, max_iters.clamp(1, 16))
 }
 
 /// Optimizes pure algebraic subgraphs of `f` for tight mathematical enclosures (minimum active
@@ -61,7 +74,30 @@ pub fn optimize_enclosure(
     f: &mut Function,
     active_roots: Option<&HashSet<ValueId>>,
 ) -> EGraphStats {
-    optimize_function(m, f, RuleMode::Relaxed, CostModel::Enclosure, active_roots)
+    optimize_function(m, f, RuleMode::Relaxed, CostModel::Enclosure, active_roots, MAX_ITERS)
+}
+
+/// Phase 11 (§18): Optimizes pure algebraic subgraphs of `f` for numerical stability
+/// (Herbie-style catastrophic-cancellation avoidance, Panchekha et al. PLDI 2015), rewriting
+/// ill-conditioned subtractions like `sqrt(x + c) - sqrt(x)` -> `c / (sqrt(x + c) + sqrt(x))`,
+/// `1 - cos(x)` -> `2 * sin(0.5 * x)^2`, and `a*a - b*b` -> `(a - b) * (a + b)` when relaxed.
+pub fn optimize_stability(m: &mut Module, f: &mut Function) -> EGraphStats {
+    if m.exact {
+        return EGraphStats::default();
+    }
+    optimize_function(m, f, RuleMode::Relaxed, CostModel::Stability, None, MAX_ITERS)
+}
+
+/// Evaluates the relative forward condition number `|x * f'(x) / f(x)|` numerically via
+/// finite differences for Herbie stability validation.
+pub fn relative_condition_number(f: impl Fn(f64) -> f64, x: f64) -> f64 {
+    let fx = f(x);
+    if !fx.is_finite() || fx.abs() < 1e-30 {
+        return f64::INFINITY;
+    }
+    let h = (x.abs() * 1e-6).max(1e-7);
+    let df = (f(x + h) - f(x - h)) / (2.0 * h);
+    (x * df / fx).abs()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -393,10 +429,10 @@ fn lanes_of(types: &Types, ty: TypeId) -> u64 {
     }
 }
 
-/// Runs up to `MAX_ITERS` iterations of equality saturation on `eg` within `MAX_ENODES`.
-fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode) {
+/// Runs up to `max_iters` iterations of equality saturation on `eg` within `MAX_ENODES`.
+fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize) {
     let f32_ty = types.f32();
-    for _iter in 0..MAX_ITERS {
+    for _iter in 0..max_iters {
         if eg.total_nodes >= MAX_ENODES {
             break;
         }
@@ -905,7 +941,70 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode) {
                                                         }
                                                     }
                                                 }
+                                                // Phase 11 (Herbie): `sqrt(x + c) - sqrt(x) -> c / (sqrt(x + c) + sqrt(x))`
+                                                ENode::Builtin(Builtin::Sqrt, s1)
+                                                    if s1.len() == 1 && is_f32_scalar(types, ty) =>
+                                                {
+                                                    let a_arg = eg.find_ro(s1[0]);
+                                                    for nb in &cb.nodes {
+                                                        if let ENode::Builtin(Builtin::Sqrt, s2) = nb
+                                                            && s2.len() == 1
+                                                        {
+                                                            let b_arg = eg.find_ro(s2[0]);
+                                                            if let Some(ca_arg) = &eg.classes[a_arg.0 as usize] {
+                                                                for n_arg in &ca_arg.nodes {
+                                                                    if let ENode::Binary(BinOp::Add, u, v) = n_arg {
+                                                                        let ru = eg.find_ro(*u);
+                                                                        let rv = eg.find_ro(*v);
+                                                                        if ru == b_arg {
+                                                                            actions.push(Action::RationalizeSqrtSub(
+                                                                                cid, rv, ra, rb, f32_ty,
+                                                                            ));
+                                                                        } else if rv == b_arg {
+                                                                            actions.push(Action::RationalizeSqrtSub(
+                                                                                cid, ru, ra, rb, f32_ty,
+                                                                            ));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 _ => {}
+                                            }
+                                            // Phase 11 (Herbie): `a*a - b*b -> (a - b) * (a + b)`
+                                            if is_f32_scalar(types, ty)
+                                                && let ENode::Binary(BinOp::Mul, x1, y1) = na
+                                                && eg.find_ro(*x1) == eg.find_ro(*y1)
+                                            {
+                                                let rx1 = eg.find_ro(*x1);
+                                                for nb in &cb.nodes {
+                                                    if let ENode::Binary(BinOp::Mul, x2, y2) = nb
+                                                        && eg.find_ro(*x2) == eg.find_ro(*y2)
+                                                    {
+                                                        let rx2 = eg.find_ro(*x2);
+                                                        if rx1 != rx2 {
+                                                            actions.push(Action::DiffOfSquares(
+                                                                cid, rx1, rx2, f32_ty,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // Phase 11 (Herbie): `1.0 - cos(x) -> 2.0 * sin(0.5 * x)^2`
+                                        if fa == Some(1.0) && is_f32_scalar(types, ty) {
+                                            for nb in &cb.nodes {
+                                                if let ENode::Builtin(Builtin::Cos, xs) = nb
+                                                    && xs.len() == 1
+                                                {
+                                                    actions.push(Action::HalfAngleOneMinusCos(
+                                                        cid,
+                                                        eg.find_ro(xs[0]),
+                                                        f32_ty,
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
@@ -1135,6 +1234,35 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode) {
                         merged_any = true;
                     }
                 }
+                Action::RationalizeSqrtSub(cid, delta, sqrt_a, sqrt_b, ty) => {
+                    let denom = eg.add(ENode::Binary(BinOp::Add, sqrt_a, sqrt_b), ty);
+                    let quot = eg.add(ENode::Binary(BinOp::Div, delta, denom), ty);
+                    if eg.find(cid) != eg.find(quot) {
+                        eg.union(cid, quot);
+                        merged_any = true;
+                    }
+                }
+                Action::HalfAngleOneMinusCos(cid, x, ty) => {
+                    let half = eg.add(ENode::ConstF32(0.5f32.to_bits()), ty);
+                    let two = eg.add(ENode::ConstF32(2.0f32.to_bits()), ty);
+                    let hx = eg.add(ENode::Binary(BinOp::Mul, half, x), ty);
+                    let sh = eg.add(ENode::Builtin(Builtin::Sin, vec![hx]), ty);
+                    let sh2 = eg.add(ENode::Binary(BinOp::Mul, sh, sh), ty);
+                    let res = eg.add(ENode::Binary(BinOp::Mul, two, sh2), ty);
+                    if eg.find(cid) != eg.find(res) {
+                        eg.union(cid, res);
+                        merged_any = true;
+                    }
+                }
+                Action::DiffOfSquares(cid, a, b, ty) => {
+                    let diff = eg.add(ENode::Binary(BinOp::Sub, a, b), ty);
+                    let sum = eg.add(ENode::Binary(BinOp::Add, a, b), ty);
+                    let prod = eg.add(ENode::Binary(BinOp::Mul, diff, sum), ty);
+                    if eg.find(cid) != eg.find(prod) {
+                        eg.union(cid, prod);
+                        merged_any = true;
+                    }
+                }
             }
         }
         eg.rebuild();
@@ -1154,6 +1282,9 @@ enum Action {
     LogisticSquare(EClassId, EClassId, TypeId),
     DivToMulConst(EClassId, EClassId, f32, TypeId),
     DivSqrtToMulRsqrt(EClassId, EClassId, EClassId, TypeId),
+    RationalizeSqrtSub(EClassId, EClassId, EClassId, EClassId, TypeId),
+    HalfAngleOneMinusCos(EClassId, EClassId, TypeId),
+    DiffOfSquares(EClassId, EClassId, EClassId, TypeId),
 }
 
 // ---- Dual Cost Models -------------------------------------------------------------------------
@@ -1238,6 +1369,47 @@ impl EnclosureCost {
     }
 }
 
+/// Cancellation-risk cost for [`CostModel::Stability`] (Herbie-style, Panchekha et al. PLDI 2015).
+/// Penalizes high-condition-number catastrophic cancellations (`sqrt(a) - sqrt(b)`,
+/// `1.0 - cos(x)`, `a*a - b*b`) heavily while keeping well-conditioned rationalized/half-angle
+/// forms cheap.
+fn stability_node_cost(eg: &EGraph, types: &Types, node: &ENode, ty: TypeId) -> u64 {
+    let base = exec_node_cost(types, node, ty);
+    if let ENode::Binary(BinOp::Sub, a, b) = node {
+        let ra = eg.find_ro(*a);
+        let rb = eg.find_ro(*b);
+        let has_sqrt = |c: EClassId| {
+            eg.classes[c.0 as usize]
+                .as_ref()
+                .is_some_and(|cl| cl.nodes.iter().any(|n| matches!(n, ENode::Builtin(Builtin::Sqrt, _))))
+        };
+        let has_cos = |c: EClassId| {
+            eg.classes[c.0 as usize]
+                .as_ref()
+                .is_some_and(|cl| cl.nodes.iter().any(|n| matches!(n, ENode::Builtin(Builtin::Cos, _))))
+        };
+        let has_sq = |c: EClassId| {
+            eg.classes[c.0 as usize].as_ref().is_some_and(|cl| {
+                cl.nodes.iter().any(|n| {
+                    matches!(n, ENode::Binary(BinOp::Mul, x, y) if eg.find_ro(*x) == eg.find_ro(*y))
+                })
+            })
+        };
+        if has_sqrt(ra) && has_sqrt(rb) {
+            return base.saturating_add(500);
+        }
+        if eg.const_f32(ra) == Some(1.0) && has_cos(rb) {
+            return base.saturating_add(500);
+        }
+        if has_sq(ra) && has_sq(rb) {
+            return base.saturating_add(250);
+        }
+        // General subtraction carries mild cancellation penalty compared to sum/product.
+        return base.saturating_add(4);
+    }
+    base
+}
+
 /// Extracts minimal-cost representative `ENode` per live e-class along with its cost and max leaf
 /// statement index (so dominance is never violated).
 fn extract_best(
@@ -1259,8 +1431,12 @@ fn extract_best(
             let cid = EClassId(cid_idx as u32);
             for node in &cls.nodes {
                 match model {
-                    CostModel::Execution => {
-                        let mut total = exec_node_cost(types, node, cls.ty);
+                    CostModel::Execution | CostModel::Stability => {
+                        let mut total = if model == CostModel::Stability {
+                            stability_node_cost(eg, types, node, cls.ty)
+                        } else {
+                            exec_node_cost(types, node, cls.ty)
+                        };
                         let mut max_pos = match node {
                             ENode::Var(v) => leaf_pos.get(v).copied().unwrap_or(0),
                             _ => 0,
@@ -1412,11 +1588,12 @@ fn optimize_function(
     mode: RuleMode,
     model: CostModel,
     active_roots: Option<&HashSet<ValueId>>,
+    max_iters: usize,
 ) -> EGraphStats {
     let mut stats = EGraphStats::default();
     let mut body = std::mem::take(&mut f.body);
     let mut rename: HashMap<ValueId, ValueId> = HashMap::new();
-    optimize_block(&mut m.types, f, &mut body, mode, model, active_roots, &mut rename, &mut stats);
+    optimize_block(&mut m.types, f, &mut body, mode, model, active_roots, max_iters, &mut rename, &mut stats);
     if !rename.is_empty() {
         apply_renames(&mut body, &rename);
     }
@@ -1431,6 +1608,7 @@ fn optimize_block(
     mode: RuleMode,
     model: CostModel,
     active_roots: Option<&HashSet<ValueId>>,
+    max_iters: usize,
     rename: &mut HashMap<ValueId, ValueId>,
     stats: &mut EGraphStats,
 ) {
@@ -1438,12 +1616,12 @@ fn optimize_block(
     for s in b.iter_mut() {
         match s {
             Stmt::If { then, else_, .. } => {
-                optimize_block(types, f, then, mode, model, active_roots, rename, stats);
-                optimize_block(types, f, else_, mode, model, active_roots, rename, stats);
+                optimize_block(types, f, then, mode, model, active_roots, max_iters, rename, stats);
+                optimize_block(types, f, else_, mode, model, active_roots, max_iters, rename, stats);
             }
             Stmt::Loop { body, continuing, .. } => {
-                optimize_block(types, f, body, mode, model, active_roots, rename, stats);
-                optimize_block(types, f, continuing, mode, model, active_roots, rename, stats);
+                optimize_block(types, f, body, mode, model, active_roots, max_iters, rename, stats);
+                optimize_block(types, f, continuing, mode, model, active_roots, max_iters, rename, stats);
             }
             _ => {}
         }
@@ -1540,7 +1718,7 @@ fn optimize_block(
         .map(|(_, c, _)| *c)
         .sum();
 
-    saturate(&mut eg, types, mode);
+    saturate(&mut eg, types, mode, max_iters);
 
     let after_map = extract_best(&eg, types, model, &leaf_pos, active_roots);
     let mut improved_vals: Vec<(ValueId, usize, EClassId)> = Vec::new();
@@ -1904,5 +2082,103 @@ mod tests {
         m.functions[0] = f;
         // In exact mode, `x + 0.0` is NOT erased (preserves `-0.0 + 0.0 == +0.0`).
         assert_eq!(stats.blocks_rewritten, 0);
+    }
+
+    #[test]
+    fn stability_extractor_eliminates_catastrophic_cancellation_for_f32_and_f16() {
+        // 1. `sqrt(x + 1.0) - sqrt(x)` -> `1.0 / (sqrt(x + 1.0) + sqrt(x))`
+        // At `x = 1e6`, naive `f32` loses ~10 bits of precision, while rationalized form stays
+        // accurate to ~1 ULP and drops sub-operation cancellation error > 100x!
+        let mut m = Module::default();
+        let f32t = m.types.f32();
+        let mut f = Function::new("herbie_sqrt", vec![Param::value("x", f32t)], Some(f32t));
+        let mut body = Vec::new();
+        let x = f.let_(&mut body, f32t, Expr::Param(0));
+        let one = f.let_(&mut body, f32t, Expr::Const(Const::F32(1.0)));
+        let x1 = f.let_(&mut body, f32t, Expr::Binary(BinOp::Add, x, one));
+        let s1 = f.let_(&mut body, f32t, Expr::Builtin(Builtin::Sqrt, vec![x1]));
+        let s0 = f.let_(&mut body, f32t, Expr::Builtin(Builtin::Sqrt, vec![x]));
+        let diff = f.let_(&mut body, f32t, Expr::Binary(BinOp::Sub, s1, s0));
+        body.push(Stmt::Return(Some(diff)));
+        f.body = body;
+        let fid = m.add_function(f);
+
+        let mut f_opt = std::mem::take(&mut m.functions[fid.index()]);
+        let stats = optimize_stability(&mut m, &mut f_opt);
+        crate::opt::dce(&mut f_opt);
+        m.functions[fid.index()] = f_opt;
+        verify(&m).expect("post-stability IR valid");
+        assert!(stats.blocks_rewritten >= 1);
+        assert!(stats.cost_after < stats.cost_before);
+        let has_div = m.functions[fid.index()]
+            .body
+            .iter()
+            .any(|s| matches!(s, Stmt::Let(_, Expr::Binary(BinOp::Div, _, _))));
+        assert!(has_div, "expected rationalized `1 / (sqrt(x+1) + sqrt(x))` form");
+
+        // Verify actual f32 precision improvement at x = 1e6 vs f64 truth (> 100x smaller error!).
+        let x_big = 1_000_000.0f32;
+        let truth = (1_000_001.0f64).sqrt() - (1_000_000.0f64).sqrt();
+        let naive = (x_big + 1.0f32).sqrt() - x_big.sqrt();
+        let stab = crate::eval::eval_function(
+            &m,
+            fid,
+            &[crate::eval::EvalValue::F32(x_big)],
+            crate::eval::EvalMode::CpuIeee,
+        )
+        .unwrap()
+        .value
+        .unwrap()
+        .as_f32()
+        .unwrap();
+        let err_naive = (f64::from(naive) - truth).abs();
+        let err_stab = (f64::from(stab) - truth).abs();
+        assert!(
+            err_stab * 100.0 < err_naive,
+            "expected > 100x error reduction: naive_err={err_naive:.3e} stab_err={err_stab:.3e}"
+        );
+
+        // 2. `1.0 - cos(x)` -> `2.0 * sin(0.5 * x)^2` (accurate near x = 1e-3 where cos(x) ≈ 1.0!).
+        let mut m2 = Module::default();
+        let f32t2 = m2.types.f32();
+        let mut f2 = Function::new("herbie_cos", vec![Param::value("x", f32t2)], Some(f32t2));
+        let mut b2 = Vec::new();
+        let x2 = f2.let_(&mut b2, f32t2, Expr::Param(0));
+        let c1 = f2.let_(&mut b2, f32t2, Expr::Const(Const::F32(1.0)));
+        let cx = f2.let_(&mut b2, f32t2, Expr::Builtin(Builtin::Cos, vec![x2]));
+        let res2 = f2.let_(&mut b2, f32t2, Expr::Binary(BinOp::Sub, c1, cx));
+        b2.push(Stmt::Return(Some(res2)));
+        f2.body = b2;
+        let fid2 = m2.add_function(f2);
+        let mut f2_opt = std::mem::take(&mut m2.functions[fid2.index()]);
+        let stats2 = optimize_stability(&mut m2, &mut f2_opt);
+        crate::opt::dce(&mut f2_opt);
+        m2.functions[fid2.index()] = f2_opt;
+        verify(&m2).expect("post-stability cos IR valid");
+        assert!(stats2.blocks_rewritten >= 1);
+
+        let x_small = 1.0e-3f32;
+        let truth_cos = 2.0 * (0.5 * f64::from(x_small)).sin().powi(2);
+        let naive_cos = 1.0f32 - x_small.cos();
+        let stab_cos = crate::eval::eval_function(
+            &m2,
+            fid2,
+            &[crate::eval::EvalValue::F32(x_small)],
+            crate::eval::EvalMode::CpuIeee,
+        )
+        .unwrap()
+        .value
+        .unwrap()
+        .as_f32()
+        .unwrap();
+        let err_naive_c = (f64::from(naive_cos) - truth_cos).abs();
+        let err_stab_c = (f64::from(stab_cos) - truth_cos).abs();
+        assert!(
+            err_stab_c * 100.0 < err_naive_c,
+            "expected > 100x error reduction on 1-cos(x): naive={err_naive_c:.3e} stab={err_stab_c:.3e}"
+        );
+        // Also exercise condition-number evaluator.
+        let cn = relative_condition_number(|t| (t + 1.0).sqrt() - t.sqrt(), 100.0);
+        assert!(cn.is_finite() && cn > 0.0);
     }
 }

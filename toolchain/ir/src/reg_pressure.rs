@@ -88,19 +88,28 @@ fn is_long_latency_stmt(s: &Stmt) -> bool {
     )
 }
 
-/// Runs occupancy-aware live-range analysis and rematerialization on `f`.
-/// When `peak_live_scalars` exceeds a `wrela_sim::oracle::OCCUPANCY_KNEES` threshold (`32`),
-/// cheap pure expressions whose operands remain cheap/live are rematerialized adjacent to their
-/// late uses across long-latency loads/barriers to reduce simultaneous live registers.
+/// Runs occupancy-aware live-range analysis and rematerialization on `f` using default heuristics.
 pub fn schedule_register_pressure(m: &Module, f: &mut Function) -> RegPressureStats {
+    schedule_register_pressure_pgo(m, f, None)
+}
+
+/// PGO-guided variant of [`schedule_register_pressure`] driven by live `.wprof` kernel profiles:
+/// uses actual profiled invocation counts and selects `32`-scalar aggressive rematerialization for
+/// DRAM/latency-bound kernels vs `48`-scalar balanced budget for ALU-bound kernels.
+pub fn schedule_register_pressure_pgo(
+    m: &Module,
+    f: &mut Function,
+    prof: Option<&crate::pgo::KernelProfile>,
+) -> RegPressureStats {
     if m.exact {
         return RegPressureStats::default();
     }
+    let invocs = prof.map(|p| p.invocations.max(1)).unwrap_or(230_400);
     let peak_before = peak_live_scalars_in_block(m, f, &f.body);
     let est_before = wrela_sim::oracle::estimate_kernel_cost(
         wrela_abi::manifest::StaticCost { peak_live_scalars: peak_before, ..Default::default() },
         0,
-        230_400,
+        invocs,
     );
     let mut stats = RegPressureStats {
         peak_live_before: peak_before,
@@ -110,8 +119,12 @@ pub fn schedule_register_pressure(m: &Module, f: &mut Function) -> RegPressureSt
         occupancy_after_pct: (est_before.min_occupancy * 100.0).round() as u32,
     };
 
-    // Only rematerialize if live pressure crosses the first hardware occupancy knee (32 scalars).
-    let target_knee = wrela_sim::oracle::OCCUPANCY_KNEES[0];
+    // DRAM-bound kernels target the 32-scalar occupancy knee to hide memory latency; ALU-bound
+    // hot kernels use the 48-scalar knee to avoid trading registers for extra recomputed ALU.
+    let target_knee = match prof {
+        Some(p) if !p.is_dram_bound() && p.is_hot_alu() => wrela_sim::oracle::OCCUPANCY_KNEES[1],
+        _ => wrela_sim::oracle::OCCUPANCY_KNEES[0],
+    };
     if peak_before <= target_knee {
         return stats;
     }
@@ -219,7 +232,7 @@ pub fn schedule_register_pressure(m: &Module, f: &mut Function) -> RegPressureSt
     let est_after = wrela_sim::oracle::estimate_kernel_cost(
         wrela_abi::manifest::StaticCost { peak_live_scalars: peak_after, ..Default::default() },
         0,
-        230_400,
+        invocs,
     );
     stats.peak_live_after = peak_after;
     stats.rematerialized = sink_plan.len();

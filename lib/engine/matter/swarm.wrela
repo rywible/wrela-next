@@ -104,3 +104,74 @@ impl Swarm for NoSwarm {
         lambert(vec3(0.0))
     }
 }
+
+// =================================================================================================
+// Phase 10: Tape-Driven Force Fields & Algebra 4 CFL Stability Timestep Bounds
+// (`docs/plans/compiler-frontier.md` §17).
+// =================================================================================================
+
+/// Computes the exact CFL-safe simulation timestep `dt_safe <= cfl * cell_size / max_speed`
+/// from Algebra 4 (Interval + Lipschitz) upper bounds on advection speed and force acceleration.
+pub fn cfl_safe_dt(max_vel: f32, max_accel: f32, cell_size: f32, max_dt: f32) -> f32 {
+    let dx = max(cell_size, 1.0e-4)
+    let dt_adv = 0.45 * dx / max(max_vel, 1.0e-4)
+    let dt_acc = 0.45 * sqrt(dx / max(max_accel, 1.0e-4))
+    clamp(min(dt_adv, dt_acc), 1.0e-5, max_dt)
+}
+
+/// Universal Tape-parameterized 3D force field (wind + gravity well + swirl vortex) with
+/// analytical Algebra 4 interval upper bounds for CFL-certified simulation stepping.
+pub struct TapeForceField: Copy + GpuData {
+    pub wind: vec3,
+    pub drag: f32,
+    pub well_center: vec3,
+    pub well_strength: f32,
+    pub swirl_strength: f32,
+    pub max_speed_cap: f32,
+}
+
+impl TapeForceField {
+    pub fn eval_force(self, p: vec3, v: vec3) -> vec3 {
+        let to_w = self.well_center - p
+        let r2 = dot(to_w, to_w) + 0.25
+        let inv_r = 1.0 / sqrt(r2)
+        let grav = to_w * (self.well_strength * inv_r / r2)
+        let swirl = vec3(-to_w.z, 0.0, to_w.x) * (self.swirl_strength * inv_r)
+        self.wind + grav + swirl - v * self.drag
+    }
+
+    /// Sound Algebra 4 upper bound on `||force(p, v)||` over any cell box.
+    pub fn max_accel_bound(self) -> f32 {
+        length(self.wind) + abs(self.well_strength) * 8.0 + abs(self.swirl_strength) * 2.0 + self.max_speed_cap * max(self.drag, 0.0)
+    }
+}
+
+@test
+fn force_field_tape_cfl_stays_stable_for_10000_ticks() {
+    let ff = TapeForceField {
+        wind: vec3(2.5, -9.81, -1.2),
+        drag: 0.45,
+        well_center: vec3(0.0, 2.0, 0.0),
+        well_strength: 6.0,
+        swirl_strength: 4.0,
+        max_speed_cap: 25.0,
+    }
+    let dt = cfl_safe_dt(ff.max_speed_cap, ff.max_accel_bound(), cell_size: 0.25, max_dt: 0.016)
+    var p = vec3(1.5, 3.0, -0.5)
+    var v = vec3(0.0, 0.0, 0.0)
+    for _tick in 0..10000 {
+        let a = ff.eval_force(p, v)
+        v = v + a * dt
+        let sp = length(v)
+        if sp > ff.max_speed_cap {
+            v = v * (ff.max_speed_cap / sp)
+        }
+        p = p + v * dt
+        // Bounce softly off floor `y = 0` so trajectory remains in active domain.
+        if p.y < 0.0 {
+            p = vec3(p.x, 0.0, p.z)
+            v = vec3(v.x * 0.85, abs(v.y) * 0.4, v.z * 0.85)
+        }
+        assert(p.x == p.x && p.y == p.y && p.z == p.z && length(p) < 1.0e4, "CFL simulation blowup detected")
+    }
+}

@@ -14,9 +14,10 @@ use march::store::cache::{
     KINDS, PARTNER_LEVELS, SUB_LEVEL, drawable, found_in,
 }
 use march::survey::{
-    CAPSULE, CREASE, EMPTY, NODE_TEXELS, PLANE, QUADRIC, SAMPLES, SPHERE, analytic_distance,
-    analytic_intersect, analytic_node, analytic_normal, analytic_what, is_analytic, oct_unpack_f32,
-    quadric_distance, quadric_intersect, quadric_normal, quadric_unpack,
+    BERNSTEIN_2, BERNSTEIN_3, CAPSULE, CREASE, EMPTY, NODE_TEXELS, PLANE, SAMPLES, SPHERE,
+    analytic_distance, analytic_intersect, analytic_node, analytic_normal, analytic_what,
+    bernstein_distance_packed, bernstein_intersect, bernstein_normal_packed, is_analytic,
+    is_bernstein, oct_unpack_f32,
 }
 use matter::world::joint_strain
 use picture::eye::View
@@ -344,7 +345,7 @@ pub(package) fn draw_list_a(
     let packed = world[wl.plane_nodes + (first + pair % n) * 2]
     let what = analytic_what(packed)
     let node = analytic_node(packed)
-    let b = wl.nodes + node * NODE_TEXELS * 4
+    let b = wl.nodes + node * 4
     let eo = wl.eyes + i * 8
     let eye = vec3(bitcast_f32(world[eo]), bitcast_f32(world[eo + 1]), bitcast_f32(world[eo + 2]))
     if what == PLANE {
@@ -510,16 +511,18 @@ pub(package) fn draw_list_b(
                             } else if cw != OUTSIDE {
                                 let nd = cell_node(cw)
                                 let what = cell_what(cw)
-                                if what == QUADRIC {
-                                    let bw = wl.nodes + nd * NODE_TEXELS * 4
+                                if is_bernstein(what) {
+                                    let bw = wl.nodes + nd * 4
                                     let p0 = world_vec4(world, bw)
                                     let blo_q = vec3(bitcast_f32(world[bw + 16]), bitcast_f32(world[bw + 17]), bitcast_f32(world[bw + 18]))
                                     let bhi_q = vec3(bitcast_f32(world[bw + 20]), bitcast_f32(world[bw + 21]), bitcast_f32(world[bw + 22]))
                                     let aux = vec2(bitcast_f32(world[bw + 19]), bitcast_f32(world[bw + 23]))
-                                    let (h_diag, h_off) = quadric_unpack(aux, bitcast_f32(world[bw + 13]), blo_q, bhi_q)
-                                    e = quadric_distance(p0, h_diag, h_off, blo_q, bhi_q, q)
+                                    let h_yz = if what >= BERNSTEIN_2 { bitcast_f32(world[bw + 13]) } else { 0.0 }
+                                    let ca = if what == BERNSTEIN_3 { world_vec4(world, bw + NODE_TEXELS * 4) } else { vec4(0.0) }
+                                    let cb = if what == BERNSTEIN_3 { bitcast_f32(world[bw + NODE_TEXELS * 4 + 4]) } else { 0.0 }
+                                    e = bernstein_distance_packed(what, p0, aux, h_yz, ca, cb, blo_q, bhi_q, q)
                                 } else if is_analytic(what) {
-                                    let bw = wl.nodes + nd * NODE_TEXELS * 4
+                                    let bw = wl.nodes + nd * 4
                                     let p0 = world_vec4(world, bw)
                                     let aux = vec2(bitcast_f32(world[bw + 19]), bitcast_f32(world[bw + 23]))
                                     e = analytic_distance(what, p0, aux, q)
@@ -1411,10 +1414,9 @@ fn surveyed_empty(tw: u32, world: [u32], wl: WorldLayout, reach: f32) -> bool {
     tw != OUTSIDE && cell_what(tw) == EMPTY && node_word(world, wl, cell_node(tw), 3) > reach
 }
 
-/// Word `k` of node `node`'s first texel (`world` at `wl.nodes`: `NODE_TEXELS` texels of four
-/// words a node, an `f32`'s bits each).
+/// Word `k` of variable-stride node starting at texel offset `node`.
 pub(package) fn node_word(world: [u32], wl: WorldLayout, node: u32, k: u32) -> f32 {
-    bitcast_f32(world[wl.nodes + node * NODE_TEXELS * 4 + k])
+    bitcast_f32(world[wl.nodes + node * 4 + k])
 }
 
 /// The cell word of a kind's tree at the store's point `q` (`baked::survey_cell`), its grid's low
@@ -1465,6 +1467,7 @@ struct PlaneVary: Copy {
     bhi_ay: Flat<vec4>,
     eye: Flat<vec4>,
     fwd: Flat<vec4>,
+    cubic: Flat<vec4>,
 }
 
 /// A vertex of listed analytic node `ii`'s box in its instance: emits a tight 2-triangle flat
@@ -1476,12 +1479,14 @@ pub(package) fn plane_vs(draw: [u32], dl: DrawLayout, world: [u32], wl: WorldLay
     let which = draw[dl.planes + ii.index * 2 + 1]
     let what = analytic_what(packed)
     let node = analytic_node(packed)
-    let b = wl.nodes + node * NODE_TEXELS * 4
+    let b = wl.nodes + node * 4
     let p0 = world_vec4(world, b)
     let blo = vec3(bitcast_f32(world[b + 16]), bitcast_f32(world[b + 17]), bitcast_f32(world[b + 18]))
     let bhi = vec3(bitcast_f32(world[b + 20]), bitcast_f32(world[b + 21]), bitcast_f32(world[b + 22]))
     let aux = vec2(bitcast_f32(world[b + 19]), bitcast_f32(world[b + 23]))
-    let q_hyz = if what == QUADRIC { bitcast_f32(world[b + 13]) } else { 0.0 }
+    let q_hyz = if what >= BERNSTEIN_2 && what <= BERNSTEIN_3 { bitcast_f32(world[b + 13]) } else { 0.0 }
+    let cubic_a = if what == BERNSTEIN_3 { world_vec4(world, b + NODE_TEXELS * 4) } else { vec4(0.0) }
+    let cubic_b = if what == BERNSTEIN_3 { bitcast_f32(world[b + NODE_TEXELS * 4 + 4]) } else { 0.0 }
     let eo = wl.eyes + which * 8
     let eye = vec3(bitcast_f32(world[eo]), bitcast_f32(world[eo + 1]), bitcast_f32(world[eo + 2]))
     let fwd = vec3(bitcast_f32(world[eo + 4]), bitcast_f32(world[eo + 5]), bitcast_f32(world[eo + 6]))
@@ -1501,6 +1506,7 @@ pub(package) fn plane_vs(draw: [u32], dl: DrawLayout, world: [u32], wl: WorldLay
                     bhi_ay: Flat { value: vec4(bhi, aux.y) },
                     eye: Flat { value: vec4(eye, 0.0) },
                     fwd: Flat { value: vec4(fwd, 0.0) },
+                    cubic: Flat { value: vec4(0.0) },
                 }
             }
             let pl = placing_of(world, wl, which)
@@ -1526,6 +1532,7 @@ pub(package) fn plane_vs(draw: [u32], dl: DrawLayout, world: [u32], wl: WorldLay
                 bhi_ay: Flat { value: vec4(bhi, aux.y) },
                 eye: Flat { value: vec4(eye, 0.0) },
                 fwd: Flat { value: vec4(fwd, 0.0) },
+                cubic: Flat { value: vec4(0.0) },
             }
         }
     }
@@ -1541,13 +1548,15 @@ pub(package) fn plane_vs(draw: [u32], dl: DrawLayout, world: [u32], wl: WorldLay
         blo_ax: Flat { value: vec4(blo, aux.x) },
         bhi_ay: Flat { value: vec4(bhi, aux.y) },
         eye: Flat { value: vec4(eye, q_hyz) },
-        fwd: Flat { value: vec4(fwd, 0.0) },
+        fwd: Flat { value: vec4(fwd, cubic_b) },
+        cubic: Flat { value: cubic_a },
     }
 }
 
-/// A pixel of an analytic node's box (`PLANE`, `CREASE`, `SPHERE`, `CAPSULE`, `QUADRIC`): closed-form
-/// front surface intersection clipped to the node's box; writes `(which + 1, (VIS_PLANE_BIT | packed, bitcast_u32(t)))`
-/// into the VisBuffer with zero storage buffer loads so depth stays strictly tile-local.
+/// A pixel of an analytic node's box (`PLANE`, `CREASE`, `SPHERE`, `CAPSULE`, `BERNSTEIN_1/2/3`):
+/// closed-form front surface intersection (Nishita 1990 Bézier clipping for `BERNSTEIN_3`) clipped
+/// to the node's box; writes `(which + 1, (VIS_PLANE_BIT | packed, bitcast_u32(t)))` into the
+/// VisBuffer with zero storage buffer loads so depth stays strictly tile-local.
 @fragment
 pub(package) fn plane_fs(vary: PlaneVary, v: View) -> WithDepth<Targets2<u32, vec2u>> {
     let packed = vary.node.value.x
@@ -1560,9 +1569,8 @@ pub(package) fn plane_fs(vary: PlaneVary, v: View) -> WithDepth<Targets2<u32, ve
     let eye = vary.eye.value.xyz
     let srel = vary.sp - eye
     let d = srel / max(length(srel), 1.0e-9)
-    let (within, t) = if what == QUADRIC {
-        let (h_diag, h_off) = quadric_unpack(aux, vary.eye.value.w, blo, bhi)
-        quadric_intersect(p0, h_diag, h_off, blo, bhi, eye, d)
+    let (within, t) = if is_bernstein(what) {
+        bernstein_intersect(what, p0, aux, vary.eye.value.w, vary.cubic.value, vary.fwd.value.w, blo, bhi, eye, d)
     } else {
         analytic_intersect(what, p0, aux, blo, bhi, eye, d, v.pixel())
     }
@@ -1717,16 +1725,18 @@ pub(package) fn resolve_cs(
         let packed = vis & 0x3FFFFFFF
         let what = analytic_what(packed)
         let node = analytic_node(packed)
-        let b = wl.nodes + node * NODE_TEXELS * 4
+        let b = wl.nodes + node * 4
         let p0 = world_vec4(world, b)
         let n = if what == PLANE {
             p0.xyz
-        } else if what == QUADRIC {
+        } else if is_bernstein(what) {
             let blo = vec3(bitcast_f32(world[b + 16]), bitcast_f32(world[b + 17]), bitcast_f32(world[b + 18]))
             let bhi = vec3(bitcast_f32(world[b + 20]), bitcast_f32(world[b + 21]), bitcast_f32(world[b + 22]))
             let aux = vec2(bitcast_f32(world[b + 19]), bitcast_f32(world[b + 23]))
-            let (h_diag, h_off) = quadric_unpack(aux, bitcast_f32(world[b + 13]), blo, bhi)
-            quadric_normal(p0, h_diag, h_off, blo, bhi, pl.to_store(wp))
+            let h_yz = if what >= BERNSTEIN_2 { bitcast_f32(world[b + 13]) } else { 0.0 }
+            let ca = if what == BERNSTEIN_3 { world_vec4(world, b + NODE_TEXELS * 4) } else { vec4(0.0) }
+            let cb = if what == BERNSTEIN_3 { bitcast_f32(world[b + NODE_TEXELS * 4 + 4]) } else { 0.0 }
+            bernstein_normal_packed(what, p0, aux, h_yz, ca, cb, blo, bhi, pl.to_store(wp))
         } else {
             let aux = vec2(bitcast_f32(world[b + 19]), bitcast_f32(world[b + 23]))
             analytic_normal(what, p0, aux, pl.to_store(wp), pl.way_to_store(way))
@@ -1743,7 +1753,7 @@ pub(package) fn resolve_cs(
             gbuf_out.store_at(x, y, GBUF_A, world_vec4(world, b + 4))
             gbuf_out.store_at(x, y, GBUF_B, world_vec4(world, b + 8))
             let gc = world_vec4(world, b + 12)
-            gbuf_out.store_at(x, y, GBUF_C, if what == QUADRIC { vec4(gc.x, 0.0, gc.z, gc.w) } else { gc })
+            gbuf_out.store_at(x, y, GBUF_C, if what >= BERNSTEIN_2 && what <= BERNSTEIN_3 { vec4(gc.x, 0.0, gc.z, gc.w) } else { gc })
             gbuf_out.store_at(x, y, GBUF_N, vec4(0.0))
         }
         return

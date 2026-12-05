@@ -6,7 +6,7 @@ use march::baked::{BRICK, IndexLayout, PLACE_WORDS, TEX, WorldLayout, placing_of
 use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
 use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
 use march::store::cache::KINDS
-use march::store::tape::{KIND_TAPE_VECS, eval_finish_filtered_tape, eval_finish_filtered_tape_32, eval_finish_tape, eval_finish_tape_32}
+use march::store::tape::{KIND_TAPE_VECS, eval_finish_filtered_tape, eval_finish_filtered_tape_32}
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
 use picture::eye::View
 use std::gpu::{
@@ -27,8 +27,8 @@ pub(package) const FIN_TILE: u32 = 8
 const FINISH_SAME: f32 = 0.5
 
 /// The share of the pixels whose finish is worked out afresh each frame, at the least: one in
-/// this many (`finish_binned_cs`).
-pub(package) const FINISH_FRESH: u32 = 32
+/// this many (`finish_binned_cs`: 1/8 staggered refresh keeps subpixel-reused finishes crisp).
+pub(package) const FINISH_FRESH: u32 = 8
 
 /// Samples baked distance directly inside brick `slot`'s `[lo, lo + BRICK * voxel]` bounds.
 fn slot_dist_at(
@@ -50,6 +50,7 @@ fn try_reuse_finish(
     x: u32,
     y: u32,
     w: u32,
+    at_n: vec3,
     at_w: f32,
     i: u32,
     v: View,
@@ -72,7 +73,7 @@ fn try_reuse_finish(
     }
     if same_view != 0 {
         let was = last_place.load(x, y)
-        if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at_w) < FINISH_SAME * fp {
+        if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at_w) < FINISH_SAME * fp && dot(was.xyz, at_n) > 0.992 {
             gbuf.store_at(x, y, GBUF_A, last_gbuf.load(x, y, GBUF_A))
             gbuf.store_at(x, y, GBUF_B, last_gbuf.load(x, y, GBUF_B))
             gbuf.store_at(x, y, GBUF_C, last_gbuf.load(x, y, GBUF_C))
@@ -81,6 +82,7 @@ fn try_reuse_finish(
         }
         return false
     }
+    let rfp = fp * max(v.across, 1.0)
     let d0 = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let p0 = v.at + d0 * at_w
     let lp = lv.pixel_of(p0) - lv.jitter
@@ -89,7 +91,9 @@ fn try_reuse_finish(
         let ly = u32(lp.y)
         let was = last_place.load(lx, ly)
         let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
-        if last_which.load(lx, ly) == w && was.w > 0.0 && length(p_prev - p0) < FINISH_SAME * fp {
+        let dp = p_prev - p0
+        let max_d = 1.6 * rfp
+        if last_which.load(lx, ly) == w && was.w > 0.0 && abs(dot(dp, at_n)) < 0.35 * rfp && dot(dp, dp) < max_d * max_d && dot(was.xyz, at_n) > 0.992 {
             gbuf.store_at(x, y, GBUF_A, last_gbuf.load(lx, ly, GBUF_A))
             gbuf.store_at(x, y, GBUF_B, last_gbuf.load(lx, ly, GBUF_B))
             gbuf.store_at(x, y, GBUF_C, last_gbuf.load(lx, ly, GBUF_C))
@@ -183,17 +187,10 @@ fn finish_eval_pixel(
     let dp_y = pl.way_to_store((v.up - d * (dot(v.up, n_world) / nd)) * fp)
     let width = sqrt(dp_x * dp_x + dp_y * dp_y)
     let shdr = tapes[hdr + 3]
-    let w_max = max(width.x, max(width.y, width.z))
     let s = if tier == 32 {
-        if w_max > 1.0e-5 {
-            eval_finish_filtered_tape_32(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
-        } else {
-            eval_finish_tape_32(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
-        }
-    } else if w_max > 1.0e-5 {
-        eval_finish_filtered_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
+        eval_finish_filtered_tape_32(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
     } else {
-        eval_finish_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
+        eval_finish_filtered_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
     }
     let p_surf = p + d * pull_t
     let m_tilt = if s.micro > 0.01 { pack_tilt(at.xyz, micro_grad(p_surf, s.micro, fp)) } else { vec2(0.0) }
@@ -273,7 +270,7 @@ fn finish_binned_body(
                 let at = place.load(x, y)
                 if at.w > 0.0 {
                     let st_y = if has_strain != 0 { strain.load(x, y).y } else { 0.0 }
-                    if !try_reuse_finish(x, y, w, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, st_y, same_view, fresh, mut gbuf) {
+                    if !try_reuse_finish(x, y, w, at.xyz, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, st_y, same_view, fresh, mut gbuf) {
                         need_eval = true
                         kind = k
                         let _ = sh.or(0, 1 << k)

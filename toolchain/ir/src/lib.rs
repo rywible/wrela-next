@@ -38,6 +38,7 @@ pub mod lean_export;
 pub mod merge;
 mod merge_calls;
 pub mod opt;
+pub mod pgo;
 pub mod precision_opt;
 pub mod print;
 pub mod proofs;
@@ -60,6 +61,7 @@ mod unroll;
 mod verify;
 pub mod verify_opt;
 pub mod visit;
+pub mod vram_alias;
 pub mod work;
 pub mod workgroup;
 

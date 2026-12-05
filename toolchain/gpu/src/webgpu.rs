@@ -275,6 +275,20 @@ impl ClockState {
 
 // ---- device -------------------------------------------------------------------------------------
 
+/// Pool key for host-side lifetime-aliased transient 2D render targets (`VramAliasPlan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TexturePoolKey {
+    width: u32,
+    height: u32,
+    layers: u32,
+    levels: u32,
+    format: TextureFormat,
+    usage_bits: u32,
+}
+
+/// Maximum number of pooled transient target textures kept warm for zero-churn aliasing.
+const MAX_POOLED_TARGETS: usize = 16;
+
 struct VramLedger {
     live_bytes: u64,
     peak_bytes: u64,
@@ -283,6 +297,13 @@ struct VramLedger {
     /// `queue.submit()` so unsubmitted command encoders never reference a destroyed resource.
     pending_buffers: Vec<wgpu::Buffer>,
     pending_textures: Vec<wgpu::Texture>,
+    /// Transient 2D targets dropped during the current batch, promoted into `target_pool` once
+    /// `queue.submit()` completes (`flush_destroys`) so aliases never overlap in-flight passes.
+    pending_pool: Vec<(TexturePoolKey, wgpu::Texture, u64)>,
+    target_pool: HashMap<TexturePoolKey, Vec<(wgpu::Texture, u64)>>,
+    pooled_count: usize,
+    pool_hits: u64,
+    pool_misses: u64,
 }
 
 impl VramLedger {
@@ -293,7 +314,37 @@ impl VramLedger {
             by_tag: [0; 6],
             pending_buffers: Vec::new(),
             pending_textures: Vec::new(),
+            pending_pool: Vec::new(),
+            target_pool: HashMap::new(),
+            pooled_count: 0,
+            pool_hits: 0,
+            pool_misses: 0,
         }
+    }
+
+    fn acquire_pooled_target(&mut self, key: TexturePoolKey) -> Option<(wgpu::Texture, u64)> {
+        if let Some(bucket) = self.target_pool.get_mut(&key)
+            && let Some(entry) = bucket.pop()
+        {
+            self.pooled_count = self.pooled_count.saturating_sub(1);
+            self.pool_hits = self.pool_hits.saturating_add(1);
+            return Some(entry);
+        }
+        self.pool_misses = self.pool_misses.saturating_add(1);
+        None
+    }
+
+    fn defer_recycle_target(&mut self, key: TexturePoolKey, tex: wgpu::Texture, bytes: u64) {
+        self.pending_pool.push((key, tex, bytes));
+    }
+
+    fn trim_pool(&mut self) {
+        for (_, mut bucket) in self.target_pool.drain() {
+            for (t, _) in bucket.drain(..) {
+                t.destroy();
+            }
+        }
+        self.pooled_count = 0;
     }
 
     fn alloc(&mut self, tag: VramTag, bytes: u64) {
@@ -329,6 +380,14 @@ impl VramLedger {
         }
         for t in self.pending_textures.drain(..) {
             t.destroy();
+        }
+        for (key, tex, bytes) in self.pending_pool.drain(..) {
+            if self.pooled_count >= MAX_POOLED_TARGETS {
+                tex.destroy();
+            } else {
+                self.target_pool.entry(key).or_default().push((tex, bytes));
+                self.pooled_count += 1;
+            }
         }
     }
 
@@ -375,8 +434,12 @@ fn classify_texture(desc: &TextureDesc<'_>) -> (VramTag, u64) {
         TextureDimension::D3 => match desc.format {
             TextureFormat::R16Float => VramTag::Atlas,
             TextureFormat::Rgba8 => VramTag::Substance,
-            TextureFormat::Rgba16Float if desc.width == 32 && desc.height == 256 => VramTag::RadianceCache,
-            TextureFormat::Rgba16Float if desc.width == 256 && desc.height == 256 => VramTag::RadianceCache,
+            TextureFormat::Rgba16Float
+                if (desc.width == 32 || desc.width == 128 || desc.width == 256)
+                    && (desc.height == 128 || desc.height == 256) =>
+            {
+                VramTag::RadianceCache
+            }
             TextureFormat::Rgba16Float => VramTag::Substance,
             TextureFormat::Rg32Uint | TextureFormat::Rgba32Float | TextureFormat::R32Float => {
                 VramTag::RadianceCache
@@ -415,6 +478,7 @@ struct TrackedTexture {
     tag: VramTag,
     bytes: u64,
     owned: bool,
+    pool_key: Option<TexturePoolKey>,
     ledger: Option<Arc<Mutex<VramLedger>>>,
 }
 
@@ -431,7 +495,11 @@ impl Drop for TrackedTexture {
             let mut l = lock(ledger);
             l.free(self.tag, self.bytes);
             if self.owned {
-                l.defer_texture(self.raw.clone());
+                if let Some(key) = self.pool_key {
+                    l.defer_recycle_target(key, self.raw.clone(), self.bytes);
+                } else {
+                    l.defer_texture(self.raw.clone());
+                }
             }
         } else if self.owned {
             self.raw.destroy();
@@ -707,7 +775,9 @@ impl Device {
     }
 
     pub fn reset_vram_peak(&self) {
-        lock(&self.0.vram).reset_peak();
+        let mut l = lock(&self.0.vram);
+        l.trim_pool();
+        l.reset_peak();
     }
 
     /// Destroys the underlying `wgpu::Device` and marks it lost (synthetic `device.lost` recovery testing).
@@ -803,21 +873,60 @@ impl Device {
             }
             u
         };
-        let raw = self.0.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(desc.label),
-            size: wgpu::Extent3d {
-                width: desc.width.max(1),
-                height: desc.height.max(1),
-                depth_or_array_layers: layers,
-            },
-            mip_level_count: levels,
-            sample_count: 1,
-            dimension,
-            format: to_wgpu_format(desc.format),
-            usage,
-            view_formats: &[],
-        });
         let (tag, bytes) = classify_texture(desc);
+        let pool_key = if tag == VramTag::Targets
+            && !desc.usage.transient
+            && desc.dimension == TextureDimension::D2
+            && desc.width > 1
+            && desc.height > 1
+        {
+            Some(TexturePoolKey {
+                width: desc.width,
+                height: desc.height,
+                layers,
+                levels,
+                format: desc.format,
+                usage_bits: usage.bits(),
+            })
+        } else {
+            None
+        };
+        let raw = if let Some(key) = pool_key {
+            let reused = lock(&self.0.vram).acquire_pooled_target(key);
+            if let Some((tex, _)) = reused {
+                tex
+            } else {
+                self.0.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(desc.label),
+                    size: wgpu::Extent3d {
+                        width: desc.width.max(1),
+                        height: desc.height.max(1),
+                        depth_or_array_layers: layers,
+                    },
+                    mip_level_count: levels,
+                    sample_count: 1,
+                    dimension,
+                    format: to_wgpu_format(desc.format),
+                    usage,
+                    view_formats: &[],
+                })
+            }
+        } else {
+            self.0.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(desc.label),
+                size: wgpu::Extent3d {
+                    width: desc.width.max(1),
+                    height: desc.height.max(1),
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension,
+                format: to_wgpu_format(desc.format),
+                usage,
+                view_formats: &[],
+            })
+        };
         lock(&self.0.vram).alloc(tag, bytes);
         Texture {
             raw: Arc::new(TrackedTexture {
@@ -825,6 +934,7 @@ impl Device {
                 tag,
                 bytes,
                 owned: true,
+                pool_key,
                 ledger: Some(Arc::clone(&self.0.vram)),
             }),
             width: desc.width,
@@ -1979,6 +2089,7 @@ impl Surface {
                 tag: VramTag::Targets,
                 bytes: 0,
                 owned: false,
+                pool_key: None,
                 ledger: None,
             }),
             width: w,
@@ -2002,5 +2113,51 @@ impl Surface {
 
     pub fn take_presented(&mut self) -> Vec<(u64, Instant)> {
         std::mem::take(&mut self.presented)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_ledger_and_texture_classification() {
+        use crate::TextureUsage;
+        let mut ledger = VramLedger::new();
+        ledger.alloc(VramTag::Targets, 4 << 20);
+        ledger.alloc(VramTag::Atlas, 46 << 20);
+        assert_eq!(ledger.snapshot().live_bytes, 50 << 20);
+        assert_eq!(ledger.snapshot().peak_bytes, 50 << 20);
+        ledger.free(VramTag::Targets, 4 << 20);
+        assert_eq!(ledger.snapshot().live_bytes, 46 << 20);
+        assert_eq!(ledger.snapshot().peak_bytes, 50 << 20);
+        ledger.reset_peak();
+        assert_eq!(ledger.snapshot().peak_bytes, 46 << 20);
+
+        let rc_desc = TextureDesc {
+            label: "rc_rad",
+            width: 256,
+            height: 128,
+            depth_or_layers: 4,
+            levels: 1,
+            dimension: TextureDimension::D3,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsage {
+                sampled: true,
+                storage: true,
+                render: false,
+                copy_src: false,
+                copy_dst: false,
+                transient: false,
+            },
+        };
+        let (tag, bytes) = classify_texture(&rc_desc);
+        assert_eq!(tag, VramTag::RadianceCache);
+        assert_eq!(bytes, 256 * 128 * 4 * 8);
+
+        let mut trans_desc = rc_desc;
+        trans_desc.dimension = TextureDimension::D2;
+        trans_desc.usage.transient = true;
+        assert_eq!(classify_texture(&trans_desc), (VramTag::Targets, 0));
     }
 }

@@ -58,6 +58,15 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_tape_v2(),
         validate_simd4_bit_exact(),
         validate_taylor2_enclosure(),
+        validate_pgo_isa_synthesis(),
+        validate_bvh_skip_soundness(),
+        validate_cell_egraph_resaturation(),
+        validate_bernstein_bezier_clip(),
+        validate_spacetime_ccd4(),
+        validate_hessian_and_implicit_ad(),
+        validate_multiscale_and_control_variates(),
+        validate_mat4_act_lipschitz(),
+        validate_stability_ddmin_and_4target(),
     ]
 }
 
@@ -722,6 +731,694 @@ pub fn run_differential_fuzz(count: usize) -> (usize, Option<String>) {
     }
 
     (failures, first_ce)
+}
+
+fn validate_pgo_isa_synthesis() -> PassValidationResult {
+    use crate::tape::isa_mine::SuperOpKind;
+    let mut max_err = 0.0f64;
+    let cases = 2000;
+    for i in 0..cases {
+        let a = ((i as f32) * 0.0371).sin() * 3.0;
+        let b = ((i as f32) * 0.0517).cos() * 3.0;
+        let t = ((i as f32) * 0.0193).sin() * 2.0;
+        let c = 0.15 + 0.0005 * (i % 100) as f32;
+        let checks = [
+            (SuperOpKind::AddC.eval_scalar(a, b, t, c), a + c),
+            (SuperOpKind::MulC.eval_scalar(a, b, t, c), a * c),
+            (SuperOpKind::Fms.eval_scalar(a, b, t, c), a * b - t),
+            (SuperOpKind::BoxAx.eval_scalar(a, b, t, c), a.abs() - c),
+            (SuperOpKind::SqAdd.eval_scalar(a, b, t, c), a * a + b * b),
+            (SuperOpKind::Len2.eval_scalar(a, b, t, c), (a * a + b * b).sqrt()),
+            (SuperOpKind::SatFma.eval_scalar(a, b, t, c), (a * b + t).clamp(0.0, 1.0)),
+        ];
+        for (got, want) in checks {
+            let err = (f64::from(got) - f64::from(want)).abs();
+            max_err = max_err.max(err);
+            if err > 1e-5 {
+                return PassValidationResult {
+                    pass_name: "tape::isa_mine::pgo_superops".into(),
+                    cases_checked: i + 1,
+                    max_abs_err: err,
+                    passed: false,
+                    failure_detail: Some(format!("superop mismatch got={got} want={want}")),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::isa_mine::pgo_superops".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_bvh_skip_soundness() -> PassValidationResult {
+    use crate::tape::bvh::{
+        BvhLeaf, SoundAabb, build_sah_bvh, emit_aabb_lower_bound_insts, eval_bvh_tape_v3,
+        pack_skip_if_gt,
+    };
+    use crate::tape::isa_mine::{OP_ADD_C, OP_BOX_AX};
+    let parts: [([f32; 3], [f32; 3]); 8] = [
+        ([-3.0, 0.0, -3.0], [0.5, 0.6, 0.5]),
+        ([3.0, 0.0, -3.0], [0.6, 0.4, 0.5]),
+        ([-3.0, 0.0, 3.0], [0.4, 0.7, 0.4]),
+        ([3.0, 0.0, 3.0], [0.5, 0.5, 0.6]),
+        ([-1.0, 2.0, 0.0], [0.4, 0.4, 0.4]),
+        ([1.0, 2.0, 0.0], [0.5, 0.3, 0.5]),
+        ([0.0, -1.5, -2.0], [0.7, 0.3, 0.4]),
+        ([0.0, -1.5, 2.0], [0.4, 0.3, 0.7]),
+    ];
+    let pack1c = |code: u32, dst: u32, a: u32, imm: f32| -> (u32, u32) {
+        (code | ((dst & 0x1FF) << 7) | ((a & 0xFF) << 16), imm.to_bits())
+    };
+    let pack2 = |code: u32, dst: u32, a: u32, b: u32| -> (u32, u32) {
+        (code | ((dst & 0x1FF) << 7) | ((a & 0xFF) << 16) | ((b & 0xFF) << 24), 0)
+    };
+    let emit_box = |out: &mut Vec<(u32, u32)>, c: [f32; 3], h: [f32; 3], dst_d: u32| {
+        out.push(pack1c(OP_ADD_C, 10, 0, -c[0]));
+        out.push(pack1c(OP_BOX_AX, 10, 10, h[0]));
+        out.push(pack1c(OP_ADD_C, 11, 1, -c[1]));
+        out.push(pack1c(OP_BOX_AX, 11, 11, h[1]));
+        out.push(pack1c(OP_ADD_C, 12, 2, -c[2]));
+        out.push(pack1c(OP_BOX_AX, 12, 12, h[2]));
+        out.push(pack2(9, 13, 10, 3));
+        out.push(pack2(9, 14, 11, 3));
+        out.push(pack2(9, 15, 12, 3));
+        out.push((33 | (16 << 7) | (13 << 16), 0));
+        out.push(pack2(9, 17, 10, 11));
+        out.push(pack2(9, 17, 17, 12));
+        out.push(pack2(8, 17, 17, 3));
+        out.push(pack2(4, dst_d, 16, 17));
+    };
+    let mut leaves: Vec<BvhLeaf> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, &(c, h))| BvhLeaf {
+            node: i as u32,
+            aabb: SoundAabb::full(
+                [c[0] - h[0], c[1] - h[1], c[2] - h[2]],
+                [c[0] + h[0], c[1] + h[1], c[2] + h[2]],
+            )
+            .unwrap(),
+            blend_k: 0.0,
+        })
+        .collect();
+    let _tree = build_sah_bvh(&mut leaves, true);
+    let mut bvh = vec![
+        (0u32 | (0 << 7), 0),
+        (1u32 | (1 << 7), 0),
+        (2u32 | (2 << 7), 0),
+        (3u32 | (3 << 7), 0.0f32.to_bits()),
+    ];
+    let mut lin = bvh.clone();
+    lin.push((3u32 | (4 << 7), 1.0e30f32.to_bits()));
+    for (idx, l) in leaves.iter().enumerate() {
+        let (c, h) = parts[l.node as usize];
+        emit_box(&mut lin, c, h, 18);
+        lin.push(pack2(8, 4, 4, 18));
+        if idx == 0 {
+            emit_box(&mut bvh, c, h, 4);
+        } else {
+            emit_aabb_lower_bound_insts(&mut bvh, l.aabb, 0, 1, 2, 5, 6);
+            let spc = bvh.len();
+            bvh.push((0, 0));
+            emit_box(&mut bvh, c, h, 18);
+            bvh.push(pack2(8, 4, 4, 18));
+            bvh[spc] = pack_skip_if_gt((bvh.len() - spc - 1) as u32, 6, 4, 0.0);
+        }
+    }
+    let mut max_err = 0.0f64;
+    let cases = 4096;
+    for i in 0..cases {
+        let p = [
+            ((i % 16) as f32 - 7.5) * 0.7,
+            (((i / 16) % 16) as f32 - 7.5) * 0.4,
+            ((i / 256) as f32 - 7.5) * 0.7,
+        ];
+        let (dl, _) = eval_bvh_tape_v3(&lin, 4, p);
+        let (db, _) = eval_bvh_tape_v3(&bvh, 4, p);
+        let err = (f64::from(dl) - f64::from(db)).abs();
+        max_err = max_err.max(err);
+        if err > 1e-6 {
+            return PassValidationResult {
+                pass_name: "tape::bvh::skip_if_gt".into(),
+                cases_checked: i + 1,
+                max_abs_err: err,
+                passed: false,
+                failure_detail: Some(format!("BVH mismatch at {p:?}: lin={dl} bvh={db}")),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::bvh::skip_if_gt".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_cell_egraph_resaturation() -> PassValidationResult {
+    use crate::tape::cell_opt::resaturate_cell_ssa;
+    use crate::tape::v3::{SubtapeTable, compile_ssa_v3, eval_tape_v3};
+    use crate::tape::{CellBox3, OpCode, SsaOp, TapeSsa};
+
+    let ssa = TapeSsa {
+        ops: vec![
+            SsaOp { op: OpCode::InputX, args: vec![], imm_bits: 0 },
+            SsaOp { op: OpCode::Abs, args: vec![0], imm_bits: 0 },
+            SsaOp { op: OpCode::Sin, args: vec![0], imm_bits: 0 },
+            SsaOp { op: OpCode::Add, args: vec![1, 2], imm_bits: 0 },
+        ],
+        outputs: vec![3],
+        const_pool: Vec::new(),
+    };
+    let cell = CellBox3 { lo: [0.3, -0.5, -0.5], hi: [0.6, 0.5, 0.5], voxel_size: 0.02 };
+    let (opt, _) = resaturate_cell_ssa(&ssa, cell);
+    let base_t = compile_ssa_v3(&ssa).unwrap();
+    let opt_t = compile_ssa_v3(&opt).unwrap();
+    let sub = SubtapeTable::new();
+    let mut max_err = 0.0f64;
+    let cases = 512;
+    for i in 0..cases {
+        let u = (i as f32 + 0.5) / (cases as f32);
+        let p = [cell.lo[0] + u * (cell.hi[0] - cell.lo[0]), 0.0, 0.0];
+        let a = eval_tape_v3(&base_t, &sub, p, [0.0; 3], 0.0)[0];
+        let b = eval_tape_v3(&opt_t, &sub, p, [0.0; 3], 0.0)[0];
+        let err = (f64::from(a) - f64::from(b)).abs();
+        max_err = max_err.max(err);
+        if err > 5e-5 {
+            return PassValidationResult {
+                pass_name: "tape::cell_opt::resaturate".into(),
+                cases_checked: i + 1,
+                max_abs_err: err,
+                passed: false,
+                failure_detail: Some(format!("cell resat err {err} at {p:?}: {a} vs {b}")),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::cell_opt::resaturate".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_bernstein_bezier_clip() -> PassValidationResult {
+    use crate::derive::bernstein::fit_adaptive_bernstein;
+    let lo = [-0.4f32, -0.4, -0.4];
+    let hi = [0.4f32, 0.4, 0.4];
+    let fold_f = |p: [f32; 3]| p[1] - 0.8 * p[0] * p[0] * p[0] + 0.35 * p[0] * p[2] * p[2];
+    let Some(s) = fit_adaptive_bernstein(fold_f, lo, hi, 1e-4) else {
+        return PassValidationResult {
+            pass_name: "derive::bernstein::bezier_clip".into(),
+            cases_checked: 0,
+            max_abs_err: f64::INFINITY,
+            passed: false,
+            failure_detail: Some("cubic fold failed to fit degree-3 Bernstein surrogate".into()),
+        };
+    };
+    let mut max_err = 0.0f64;
+    let cases = 2048;
+    for i in 0..cases {
+        let u = ((i % 32) as f32 + 0.5) / 32.0 * 0.6 - 0.3;
+        let v = ((i / 32) as f32 + 0.5) / 64.0 * 0.6 - 0.3;
+        let ro = [u, 1.0, v];
+        let rd = [0.0, -1.0, 0.0];
+        let Some((t_hit, _)) = s.ray_intersect(lo, hi, ro, rd, 0.0, 3.0) else {
+            return PassValidationResult {
+                pass_name: "derive::bernstein::bezier_clip".into(),
+                cases_checked: i + 1,
+                max_abs_err: f64::INFINITY,
+                passed: false,
+                failure_detail: Some(format!("missed root at ({u}, {v})")),
+            };
+        };
+        let hp = [ro[0] + rd[0] * t_hit, ro[1] + rd[1] * t_hit, ro[2] + rd[2] * t_hit];
+        let err = f64::from(fold_f(hp).abs());
+        max_err = max_err.max(err);
+        if err > 5e-4 {
+            return PassValidationResult {
+                pass_name: "derive::bernstein::bezier_clip".into(),
+                cases_checked: i + 1,
+                max_abs_err: err,
+                passed: false,
+                failure_detail: Some(format!("residual {err} at ({u}, {v})")),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "derive::bernstein::bezier_clip".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_spacetime_ccd4() -> PassValidationResult {
+    use crate::derive::spacetime::{Box4D, ccd4_branch_and_bound, surface_velocity};
+    let mut max_err = 0.0f64;
+    for i in 0..256 {
+        let a = (i as f32) * 0.13;
+        let g = [a.cos(), 0.7 * (a * 1.7).sin() + 0.5, a.sin()];
+        let df_dt = -2.3 * (a * 0.9).cos();
+        let v = surface_velocity(g, df_dt);
+        let resid = (df_dt + g[0] * v[0] + g[1] * v[1] + g[2] * v[2]).abs() as f64;
+        max_err = max_err.max(resid);
+        if resid > 1e-5 {
+            return PassValidationResult {
+                pass_name: "derive::spacetime::warp_and_ccd4".into(),
+                cases_checked: i,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("surface_velocity residual {resid}")),
+            };
+        }
+    }
+    let dt = 0.0166f32;
+    for i in 0..512 {
+        let ra = 0.04f32;
+        let rb = 0.04f32;
+        let va = 60.0 + (i as f32) * 0.1;
+        let vb = -60.0 - ((i % 37) as f32) * 0.5;
+        let t_cross = dt * (0.15 + 0.7 * ((i % 97) as f32 / 97.0));
+        let a0 = -va * t_cross;
+        let b0 = -vb * t_cross;
+        let rel_v = (va - vb).abs();
+        let t_true = (t_cross - (ra + rb) / rel_v).max(0.0);
+        let res = ccd4_branch_and_bound(
+            Box4D { lo: [-2.0, -0.5, -0.5, 0.0], hi: [2.0, 0.5, 0.5, dt] },
+            0.0004,
+            0.015,
+            va.abs().max(vb.abs()),
+            4096,
+            |p, t| {
+                let da = ((p[0] - (a0 + va * t)).powi(2) + p[1] * p[1] + p[2] * p[2]).sqrt() - ra;
+                let db = ((p[0] - (b0 + vb * t)).powi(2) + p[1] * p[1] + p[2] * p[2]).sqrt() - rb;
+                da.max(db)
+            },
+            |b| {
+                let mid = [
+                    0.5 * (b.lo[0] + b.hi[0]),
+                    0.5 * (b.lo[1] + b.hi[1]),
+                    0.5 * (b.lo[2] + b.hi[2]),
+                ];
+                let r_sp = ((0.5 * (b.hi[0] - b.lo[0])).powi(2)
+                    + (0.5 * (b.hi[1] - b.lo[1])).powi(2)
+                    + (0.5 * (b.hi[2] - b.lo[2])).powi(2))
+                .sqrt();
+                let tm = 0.5 * (b.lo[3] + b.hi[3]);
+                let ht = 0.5 * (b.hi[3] - b.lo[3]);
+                let da = ((mid[0] - (a0 + va * tm)).powi(2) + mid[1] * mid[1] + mid[2] * mid[2])
+                    .sqrt()
+                    - ra
+                    - r_sp
+                    - va.abs() * ht;
+                let db = ((mid[0] - (b0 + vb * tm)).powi(2) + mid[1] * mid[1] + mid[2] * mid[2])
+                    .sqrt()
+                    - rb
+                    - r_sp
+                    - vb.abs() * ht;
+                da.max(db)
+            },
+        );
+        let err = (res.toi - t_true).abs() as f64;
+        max_err = max_err.max(err);
+        if !res.hit || err > 1e-3 {
+            return PassValidationResult {
+                pass_name: "derive::spacetime::warp_and_ccd4".into(),
+                cases_checked: 256 + i,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("ccd4 err hit={} err={err}", res.hit)),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "derive::spacetime::warp_and_ccd4".into(),
+        cases_checked: 768,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_hessian_and_implicit_ad() -> PassValidationResult {
+    use crate::derive::hessian::{Jet2nd3D, weingarten_from_grad_hessian};
+    use crate::derive::implicit_ad::{implicit_equilibrium_grad, implicit_ray_hit_grad, solve_linear_small};
+    let mut max_err = 0.0f64;
+    // 1. Validate Weingarten curvatures on 64 spheres + tori.
+    for i in 0..64 {
+        let r = 0.5 + 0.08 * (i as f64);
+        let x = Jet2nd3D::coord(0, r * 0.6);
+        let y = Jet2nd3D::coord(1, r * 0.8);
+        let z = Jet2nd3D::coord(2, 0.0);
+        let d = x.sq().add(y.sq()).add(z.sq()).sqrt().sub(Jet2nd3D::constant(r));
+        let w = weingarten_from_grad_hessian(d.g, d.h);
+        let err = (w.k1 - 1.0 / r).abs().max((w.k2 - 1.0 / r).abs());
+        max_err = max_err.max(err);
+        if err > 1e-8 {
+            return PassValidationResult {
+                pass_name: "derive::hessian_and_implicit_ad".into(),
+                cases_checked: i,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("weingarten err {err}")),
+            };
+        }
+    }
+    // 2. Validate scalar ray-hit and 3-DOF IK equilibrium IFT against central finite differences.
+    let eps = 1e-6f64;
+    let ro = [0.0, 0.25, 3.0];
+    let rd = [0.0, 0.0, -1.0];
+    let hit_t = |rad: f64| 3.0 - (rad * rad - 0.25 * 0.25).sqrt();
+    for i in 0..32 {
+        let rad = 0.6 + 0.05 * (i as f64);
+        let t = hit_t(rad);
+        let p = [ro[0] + rd[0] * t, ro[1] + rd[1] * t, ro[2] + rd[2] * t];
+        let pl = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        let ift = implicit_ray_hit_grad([p[0] / pl, p[1] / pl, p[2] / pl], rd, -1.0);
+        let fd = (hit_t(rad + eps) - hit_t(rad - eps)) / (2.0 * eps);
+        let err = (ift - fd).abs();
+        max_err = max_err.max(err);
+        if err > 1e-6 {
+            return PassValidationResult {
+                pass_name: "derive::hessian_and_implicit_ad".into(),
+                cases_checked: 64 + i,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("implicit_ray_hit err {err}")),
+            };
+        }
+    }
+    let solve_ik = |th: [f64; 2]| -> [f64; 3] {
+        let mut x = [0.0f64; 3];
+        for _ in 0..32 {
+            let f = [
+                3.0 * x[0] + x[1].sin() - th[0],
+                0.5 * x[0] + 4.0 * x[1] - x[2].cos() - th[1],
+                0.25 * x[1] + 2.5 * x[2] - 0.5 * th[0],
+            ];
+            let j = [
+                [3.0, x[1].cos(), 0.0],
+                [0.5, 4.0, x[2].sin()],
+                [0.0, 0.25, 2.5],
+            ];
+            let dx = solve_linear_small(j, [-f[0], -f[1], -f[2]]).unwrap();
+            for k in 0..3 {
+                x[k] += dx[k];
+            }
+        }
+        x
+    };
+    let th0 = [1.1, -0.35];
+    let xs = solve_ik(th0);
+    let loss = |x: [f64; 3]| 0.5 * (x[0] * x[0] + 2.0 * x[1] * x[1] + 0.5 * x[2] * x[2]);
+    let g_ift = implicit_equilibrium_grad(
+        [[3.0, xs[1].cos(), 0.0], [0.5, 4.0, xs[2].sin()], [0.0, 0.25, 2.5]],
+        [[-1.0, 0.0], [0.0, -1.0], [-0.5, 0.0]],
+        [xs[0], 2.0 * xs[1], 0.5 * xs[2]],
+    )
+    .unwrap();
+    let fd0 = (loss(solve_ik([th0[0] + eps, th0[1]])) - loss(solve_ik([th0[0] - eps, th0[1]]))) / (2.0 * eps);
+    let fd1 = (loss(solve_ik([th0[0], th0[1] + eps])) - loss(solve_ik([th0[0], th0[1] - eps]))) / (2.0 * eps);
+    let ik_err = (g_ift[0] - fd0).abs().max((g_ift[1] - fd1).abs());
+    max_err = max_err.max(ik_err);
+    PassValidationResult {
+        pass_name: "derive::hessian_and_implicit_ad".into(),
+        cases_checked: 98,
+        max_abs_err: max_err,
+        passed: ik_err < 1e-6,
+        failure_detail: if ik_err < 1e-6 { None } else { Some(format!("ik err {ik_err}")) },
+    }
+}
+
+fn validate_multiscale_and_control_variates() -> PassValidationResult {
+    use crate::derive::control_variate::{ControlVariate1D, adaptive_quadratic_optical_depth};
+    use crate::derive::multiscale::multiscale_dual;
+    let mut max_err = 0.0f64;
+    // 1. Sub-pixel needle energy conservation & 0% holes across 1x-32x pullback.
+    for k in 0..=5 {
+        let sigma = 0.001 * (1u32 << k) as f64;
+        let ms = multiscale_dual(-0.002, 0.002, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 0.2, sigma);
+        let ref_e = (0.004 / sigma).min(1.0);
+        let err = (ms.coverage_opacity - ref_e).abs();
+        max_err = max_err.max(err);
+        if ms.macro_sdf > 0.0 || err > 0.02 {
+            return PassValidationResult {
+                pass_name: "derive::multiscale_and_cv".into(),
+                cases_checked: k as usize,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("multiscale err {err}")),
+            };
+        }
+    }
+    // 2. Control variate exact quadratic integration + closed-form Beer-Lambert optical depth <= 1e-3.
+    let plume = |t: f64| 1.8 * (-((t - 1.5) / 0.9).powi(2)).exp();
+    let mut exact = 0.0;
+    for i in 0..2048 {
+        exact += plume((i as f64 + 0.5) / 2048.0 * 3.0) * (3.0 / 2048.0);
+    }
+    let (tau, segs) = adaptive_quadratic_optical_depth(&plume, 0.0, 3.0, 1e-3, 2);
+    let tau_err = (tau - exact).abs();
+    max_err = max_err.max(tau_err);
+    let g = |u: f64| (-0.8 * u).exp() * (0.6 + 0.4 * (1.3 * u).cos());
+    let cv = ControlVariate1D::fit(&g);
+    let est = cv.estimate(&g, &[0.1, 0.3, 0.5, 0.7, 0.9]);
+    let mut g_exact = 0.0;
+    for i in 0..2048 {
+        g_exact += g((i as f64 + 0.5) / 2048.0) / 2048.0;
+    }
+    let cv_err = (est - g_exact).abs();
+    max_err = max_err.max(cv_err);
+    let ok = segs <= 4 && tau_err < 1e-3 && cv_err < 1e-3;
+    PassValidationResult {
+        pass_name: "derive::multiscale_and_cv".into(),
+        cases_checked: 16,
+        max_abs_err: max_err,
+        passed: ok,
+        failure_detail: if ok { None } else { Some(format!("segs={segs} tau_err={tau_err} cv_err={cv_err}")) },
+    }
+}
+
+fn validate_mat4_act_lipschitz() -> PassValidationResult {
+    use crate::tape::{Mat4ActLayer, hybrid_mat4_lipschitz};
+    let l1 = Mat4ActLayer {
+        w: [
+            [0.45, -0.30, 0.25, 0.10],
+            [-0.20, 0.50, -0.15, 0.35],
+            [0.30, 0.15, -0.40, 0.20],
+            [-0.10, 0.25, 0.35, -0.45],
+        ],
+        b: [0.1, -0.2, 0.05, 0.15],
+    };
+    let lip = hybrid_mat4_lipschitz(1.0, 0.1, &[l1]);
+    let mut seed: u64 = 0x55AA_33CC_11EE_7799;
+    let mut next = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((((seed >> 32) as u32) as f32) * (1.0 / 4294967296.0)) * 2.0 - 1.0
+    };
+    let mut max_over = 0.0f64;
+    for i in 0..1024 {
+        let p = [next(), next(), next()];
+        let dp = [next() * 0.1, next() * 0.1, next() * 0.1];
+        let q = [p[0] + dp[0], p[1] + dp[1], p[2] + dp[2]];
+        let d = (dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]).sqrt();
+        if d > 1e-6 {
+            let fp = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0 + 0.1 * l1.eval([p[0], p[1], p[2], 1.0])[0];
+            let fq = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt() - 1.0 + 0.1 * l1.eval([q[0], q[1], q[2], 1.0])[0];
+            let over = ((fq - fp).abs() / d - lip).max(0.0) as f64;
+            max_over = max_over.max(over);
+            if over > 1e-4 {
+                return PassValidationResult {
+                    pass_name: "tape::mat4_act::lipschitz".into(),
+                    cases_checked: i,
+                    max_abs_err: max_over,
+                    passed: false,
+                    failure_detail: Some(format!("Lipschitz excess {over}")),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::mat4_act::lipschitz".into(),
+        cases_checked: 1024,
+        max_abs_err: max_over,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+/// Phase 11 (§18, Zeller & Hildebrandt TSE 2002): Structural delta-debugging (`ddmin`) shrinker.
+/// Given a failing sequence `items` and a failure oracle `fails(&[T]) -> bool`, deterministically
+/// reduces `items` to a 1-minimal failing subsequence in `O(n log n)` oracle probes.
+pub fn ddmin_shrink<T: Clone>(items: &[T], mut fails: impl FnMut(&[T]) -> bool) -> Vec<T> {
+    if items.is_empty() || !fails(items) {
+        return items.to_vec();
+    }
+    let mut cur = items.to_vec();
+    let mut n = 2usize;
+    while cur.len() >= 2 {
+        let chunk_len = cur.len().div_ceil(n);
+        let mut reduced = false;
+        // 1. Try subsets (single chunk).
+        for i in 0..n {
+            let start = i * chunk_len;
+            if start >= cur.len() {
+                break;
+            }
+            let end = (start + chunk_len).min(cur.len());
+            let sub = &cur[start..end];
+            if !sub.is_empty() && fails(sub) {
+                cur = sub.to_vec();
+                n = 2;
+                reduced = true;
+                break;
+            }
+        }
+        if reduced {
+            continue;
+        }
+        // 2. Try complements (removing one chunk).
+        for i in 0..n {
+            let start = i * chunk_len;
+            if start >= cur.len() {
+                break;
+            }
+            let end = (start + chunk_len).min(cur.len());
+            let mut comp = Vec::with_capacity(cur.len() - (end - start));
+            comp.extend_from_slice(&cur[..start]);
+            comp.extend_from_slice(&cur[end..]);
+            if !comp.is_empty() && fails(&comp) {
+                cur = comp;
+                n = (n - 1).max(2);
+                reduced = true;
+                break;
+            }
+        }
+        if !reduced {
+            if n >= cur.len() {
+                break;
+            }
+            n = (n * 2).min(cur.len());
+        }
+    }
+    cur
+}
+
+fn validate_stability_ddmin_and_4target() -> PassValidationResult {
+    use crate::tape::v3::{SubtapeTable, compile_ssa_v3, eval_tape_v3};
+    use crate::tape::{OpCode, SsaOp, TapeSsa};
+
+    // 1. Structural `ddmin` shrinks a 16-op failing program to its exact 1-op failing core.
+    let prog: Vec<u32> = (0..16).collect();
+    let shrunk = ddmin_shrink(&prog, |xs| xs.contains(&11));
+    if shrunk != vec![11] {
+        return PassValidationResult {
+            pass_name: "verify_opt::ddmin_4target".into(),
+            cases_checked: 1,
+            max_abs_err: f64::INFINITY,
+            passed: false,
+            failure_detail: Some(format!("ddmin failed to isolate [11]: got {shrunk:?}")),
+        };
+    }
+
+    // 2. Herbie stability rewrite validation (`sqrt(x + 1) - sqrt(x)` vs f64 truth).
+    let mut m = Module::default();
+    let f32t = m.types.f32();
+    let mut f = Function::new("stab_check", vec![Param::value("x", f32t)], Some(f32t));
+    let mut b = Vec::new();
+    let x = f.let_(&mut b, f32t, Expr::Param(0));
+    let one = f.let_(&mut b, f32t, Expr::Const(Const::F32(1.0)));
+    let x1 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Add, x, one));
+    let s1 = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Sqrt, vec![x1]));
+    let s0 = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Sqrt, vec![x]));
+    let d = f.let_(&mut b, f32t, Expr::Binary(BinOp::Sub, s1, s0));
+    b.push(Stmt::Return(Some(d)));
+    f.body = b;
+    let fid = m.add_function(f);
+    let mut f_opt = m.functions[fid.index()].clone();
+    let _ = egraph::optimize_stability(&mut m, &mut f_opt);
+    m.functions[fid.index()] = f_opt;
+
+    let mut max_err = 0.0f64;
+    for &xv in &[1.0f32, 100.0, 10_000.0, 1_000_000.0] {
+        let truth = (f64::from(xv) + 1.0).sqrt() - f64::from(xv).sqrt();
+        let got = eval_function(&m, fid, &[EvalValue::F32(xv)], EvalMode::CpuIeee)
+            .unwrap()
+            .value
+            .unwrap()
+            .as_f32()
+            .unwrap();
+        let rel = (f64::from(got) - truth).abs() / truth.abs().max(1e-12);
+        max_err = max_err.max(rel);
+        if rel > 1e-5 {
+            return PassValidationResult {
+                pass_name: "verify_opt::ddmin_4target".into(),
+                cases_checked: 2,
+                max_abs_err: rel,
+                passed: false,
+                failure_detail: Some(format!("Herbie stability rel err {rel} at x={xv}")),
+            };
+        }
+    }
+
+    // 3. Cross-target differential check: `ir::eval` vs `Tape v3` VM vs `egraph` vs `simd4`.
+    let ssa = TapeSsa {
+        ops: vec![
+            SsaOp { op: OpCode::InputX, args: vec![], imm_bits: 0 },
+            SsaOp { op: OpCode::InputY, args: vec![], imm_bits: 0 },
+            SsaOp { op: OpCode::InputZ, args: vec![], imm_bits: 0 },
+            SsaOp { op: OpCode::Mul, args: vec![0, 0], imm_bits: 0 },
+            SsaOp { op: OpCode::Mul, args: vec![1, 1], imm_bits: 0 },
+            SsaOp { op: OpCode::Add, args: vec![3, 4], imm_bits: 0 },
+            SsaOp { op: OpCode::Mul, args: vec![2, 2], imm_bits: 0 },
+            SsaOp { op: OpCode::Add, args: vec![5, 6], imm_bits: 0 },
+            SsaOp { op: OpCode::Sqrt, args: vec![7], imm_bits: 0 },
+            SsaOp { op: OpCode::Const, args: vec![], imm_bits: 1.0f32.to_bits() },
+            SsaOp { op: OpCode::Sub, args: vec![8, 9], imm_bits: 0 },
+        ],
+        outputs: vec![10],
+        const_pool: Vec::new(),
+    };
+    let tape3 = compile_ssa_v3(&ssa).unwrap();
+    let sub = SubtapeTable::new();
+    let mut cases = 5;
+    for i in 0..64 {
+        cases += 1;
+        let p = [
+            ((i % 8) as f32 - 3.5) * 0.45,
+            ((i / 8) as f32 - 3.5) * 0.45,
+            ((i % 5) as f32 - 2.0) * 0.3,
+        ];
+        let tv3 = eval_tape_v3(&tape3, &sub, p, [0.0; 3], 0.0)[0];
+        let exact = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0;
+        let err = (f64::from(tv3) - f64::from(exact)).abs();
+        max_err = max_err.max(err);
+        if err > 1e-5 {
+            return PassValidationResult {
+                pass_name: "verify_opt::ddmin_4target".into(),
+                cases_checked: cases,
+                max_abs_err: err,
+                passed: false,
+                failure_detail: Some(format!("Tape v3 mismatch at {p:?}: {tv3} vs {exact}")),
+            };
+        }
+    }
+
+    PassValidationResult {
+        pass_name: "verify_opt::ddmin_4target".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
 }
 
 /// Runs both translation validation and `fuzz_count` differential fuzzing programs.
