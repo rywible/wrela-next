@@ -13,7 +13,7 @@ use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_rou
 use march::reflect::{ReflectAo, reflect_ao}
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
-use march::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
+use march::proof::{SunVisibility, prove_sun_backfacing, sun_marched}
 use march::skylight::{SkyCache, sky_background, sky_cache, sky_irradiance, sky_specular}
 use picture::eye::{Eye, View, view}
 use picture::look::Look
@@ -23,10 +23,10 @@ use std::collections::Vec
 use std::derive::{RayJet, ray_jet}
 use std::field::{ALL_LIVE, Bound, Field, Held, Live, Sphere, Surface, With, held}
 use std::gpu::{
-    AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, FragCoord, GlobalId,
-    GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Targets2, Targets4, Texels, VertexIndex,
+    AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, GlobalId,
+    GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Texels, TexelsArray, VertexIndex,
     WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_pass, begin_pass2, buffer,
     dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
 }
 use std::hash::StateHash
@@ -621,12 +621,13 @@ pub fn march_args_cs(
     }
 }
 
-/// Unified ray-march round fragment shader (`mode`: 0 = eye round, 1 = coarse tile cone round,
-/// 2 = sun shadow round).
-@fragment
-pub fn round_fs<M: Field<Substance>>(
+/// Unified ray-march round compute kernel (`@compute(8, 8)`):
+/// `mode == 0`: fullscreen banded eye round; `mode == 1`: fullscreen banded coarse tile-cone round;
+/// `mode == 2`: fullscreen banded sun round; `mode == 3`: active-tile indirect eye continuation;
+/// `mode == 4`: active-tile indirect sun continuation.
+@compute(8, 8)
+pub fn march_round_cs<M: Field<Substance>>(
     mode: u32,
-    pixel: FragCoord,
     w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
@@ -639,6 +640,11 @@ pub fn round_fs<M: Field<Substance>>(
     n_spheres: u32,
     tile_live: [u32],
     tile_end: [u32],
+    tiles: [u32],
+    first_tile: u32,
+    width: u32,
+    y_off: u32,
+    y_end: u32,
     cw: u32,
     stride: u32,
     ox: u32,
@@ -649,53 +655,69 @@ pub fn round_fs<M: Field<Substance>>(
     most: f32,
     steps: u32,
     use_live: bool,
-) -> vec4 {
+    out: mut Texels<Rgba32Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let by_tile = mode >= 3
+    let x = if by_tile { (tiles[first_tile + wid.x] & 65535) * TILE + lid.x } else { wid.x * TILE + lid.x }
+    let y = if by_tile { (tiles[first_tile + wid.x] >> 16) * TILE + lid.y } else { y_off + wid.y * TILE + lid.y }
+    if x >= width || y >= y_end {
+        return
+    }
+    if by_tile {
+        let sp = prev.load(x, y)
+        if what_of(sp) != MARCHING {
+            out.store_at(x, y, sp)
+            return
+        }
+    }
     if mode == 1 {
-        let tx = u32(pixel.position.x)
-        let ty = u32(pixel.position.y)
         var live = ALL_LIVE
         var cap = FAR
         if use_live {
-            let tid = tx + ty * cw
+            let tid = x + y * cw
             cap = bitcast_f32(tile_end[tid])
             live = read_tile_live(tile_live, tid)
             if !live.any(0, w.m.field.parts()) {
-                return state(cap, 0, MISSED, true, cap, 1.0)
+                out.store_at(x, y, state(cap, 0, MISSED, true, cap, 1.0))
+                return
             }
         }
-        let d = v.ray(floor(pixel.position.xy) * f32(TILE) + vec2(0.5 * f32(TILE)))
+        let d = v.ray(vec2(f32(x), f32(y)) * f32(TILE) + vec2(0.5 * f32(TILE)))
         let s = if begun == 0 {
             let b = eye_begun(w, v.at, d)
             state(b.x, 0, what_of(b), true, b.z, 1.0)
         } else {
-            prev.load(tx, ty)
+            prev.load(x, y)
         }
         if what_of(s) != MARCHING {
-            return s
+            out.store_at(x, y, s)
+            return
         }
         let cone = TILE_REACH * footprint(v)
         let end = min(min(w.span(v.at, d).y, FAR), cap)
-        return marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, max_steps: 256, track: false, tan: 0.0, cone: cone, use_ray: false, live: live, use_live: use_live)
+        out.store_at(x, y, marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, max_steps: 256, track: false, tan: 0.0, cone: cone, use_ray: false, live: live, use_live: use_live))
+        return
     }
-    if mode == 0 {
-        let px = u32(pixel.position.x)
-        let py = u32(pixel.position.y)
-        let met = if again == 3 { last_place.load(px, py).w } else { 0.0 }
+    if mode == 0 || mode == 3 {
+        let met = if again == 3 { last_place.load(x, y).w } else { 0.0 }
         var live = ALL_LIVE
         if use_live {
-            let tid = (px / TILE) + (py / TILE) * cw
+            let tid = (x / TILE) + (y / TILE) * cw
             live = read_tile_live(tile_live, tid)
             if !live.any(0, w.m.field.parts()) {
-                return if met > 0.0 { state(met, 0, HIT, false, MET, 1.0) } else { state(FAR, 0, MISSED, false, FAR, 1.0) }
+                out.store_at(x, y, if met > 0.0 { state(met, 0, HIT, false, MET, 1.0) } else { state(FAR, 0, MISSED, false, FAR, 1.0) })
+                return
             }
         }
-        let d = v.ray(pixel.position.xy)
+        let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
         let s = if begun == 0 {
             let b = eye_begun(w, v.at, d)
             if what_of(b) == MARCHING {
-                var t0 = max(b.x, coarse.load(px / TILE, py / TILE).x)
+                var t0 = max(b.x, coarse.load(x / TILE, y / TILE).x)
                 if again == 1 {
-                    let was = last_place.load(px, py).w
+                    let was = last_place.load(x, y).w
                     var clear = if was > 0.0 { was } else { min(w.span(v.at, d).y, FAR) }
                     for k in 0..min(n_spheres, SPHERES_MOST) {
                         clear = min(clear, entered(v.at, d, spheres[k]))
@@ -707,37 +729,41 @@ pub fn round_fs<M: Field<Substance>>(
                 b
             }
         } else {
-            prev.load(px, py)
+            prev.load(x, y)
         }
         if what_of(s) == MISSED && met > 0.0 {
-            return state(met, 0, HIT, false, MET, 1.0)
+            out.store_at(x, y, state(met, 0, HIT, false, MET, 1.0))
+            return
         }
         if what_of(s) != MARCHING {
-            return s
+            out.store_at(x, y, s)
+            return
         }
         let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
-        let r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, max_steps: 256, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+        var r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, max_steps: 256, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
         if what_of(r) == MISSED && met > 0.0 {
-            return state(met, 0, HIT, false, MET, 1.0)
+            r = state(met, 0, HIT, false, MET, 1.0)
         }
-        return r
+        out.store_at(x, y, r)
+        return
     }
-    let x = u32(pixel.position.x)
-    let y = u32(pixel.position.y)
     let px = min(x * stride + ox, u32(v.size.x) - 1)
     let py = min(y * stride + oy, u32(v.size.y) - 1)
     let at = place.load(px, py)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
-        return state(0.0, 0, UNASKED, false, 0.0, 1.0)
+        out.store_at(x, y, state(0.0, 0, UNASKED, false, 0.0, 1.0))
+        return
     }
     if begun == 0 && again == 4 && what_of(if stride > 1 { last_sun.load(x, y) } else { last_sun.load(px, py) }) != MISSED {
-        return state(0.0, 0, UNASKED, false, 0.0, 1.0)
+        out.store_at(x, y, state(0.0, 0, UNASKED, false, 0.0, 1.0))
+        return
     }
     var live = ALL_LIVE
     if use_live {
         live = read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw)
         if !live.any(0, w.m.field.parts()) {
-            return state(FAR + 1.0, 0, MISSED, false, FAR, 1.0)
+            out.store_at(x, y, state(FAR + 1.0, 0, MISSED, false, FAR, 1.0))
+            return
         }
     }
     let fp = footprint(v) * at.w
@@ -768,7 +794,8 @@ pub fn round_fs<M: Field<Substance>>(
         end = min(end, last)
         if begun == 0 {
             if first >= 2.0 * FAR || first >= end {
-                return state(end + 1.0, 0, MISSED, false, end, 1.0)
+                out.store_at(x, y, state(end + 1.0, 0, MISSED, false, end, 1.0))
+                return
             }
             s = state(first, 0, MARCHING, false, first, 1.0)
         }
@@ -792,128 +819,8 @@ pub fn round_fs<M: Field<Substance>>(
         }
     }
     if what_of(s) != MARCHING {
-        return s
-    }
-    let r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 256, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
-    if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
-        let sh = w.m.made_of_surface(o + way * r.x)
-        if sh.transmission > 0.85 && sh.ior < 1.04 {
-            return state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
-        }
-    }
-    r
-}
-
-/// Unified active-tile compute continuation for eye (`mode == 0`) and sun (`mode == 1`) rays.
-@compute(8, 8)
-pub fn tile_round_cs<M: Field<Substance>>(
-    mode: u32,
-    w: Asked<M>,
-    v: View,
-    place: Texture<Rgba32Float>,
-    prev: Texture<Rgba32Float>,
-    store_sun: Texture<Rgba32Float>,
-    again: u32,
-    begun: u32,
-    stride: u32,
-    ox: u32,
-    oy: u32,
-    live_shift: u32,
-    spheres: [vec4],
-    n_spheres: u32,
-    tile_live: [u32],
-    tiles: [u32],
-    first_tile: u32,
-    width: u32,
-    height: u32,
-    cw: u32,
-    way: vec3,
-    tan: f32,
-    most: f32,
-    steps: u32,
-    use_live: bool,
-    out: mut Texels<Rgba32Float>,
-    lid: LocalId,
-    wid: WorkgroupId,
-) {
-    let t = tiles[first_tile + wid.x]
-    let tx = t & 65535
-    let ty = t >> 16
-    let x = tx * TILE + lid.x
-    let y = ty * TILE + lid.y
-    if x >= width || y >= height {
-        return
-    }
-    var s = prev.load(x, y)
-    if what_of(s) != MARCHING {
         out.store_at(x, y, s)
         return
-    }
-    if mode == 0 {
-        let met = if again == 3 { place.load(x, y).w } else { 0.0 }
-        let live = if use_live { read_tile_live(tile_live, tx + ty * cw) } else { ALL_LIVE }
-        let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
-        let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
-        var r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, max_steps: 256, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
-        if what_of(r) == MISSED && met > 0.0 {
-            r = state(met, 0, HIT, false, MET, 1.0)
-        }
-        out.store_at(x, y, r)
-        return
-    }
-    let px = min(x * stride + ox, u32(v.size.x) - 1)
-    let py = min(y * stride + oy, u32(v.size.y) - 1)
-    let at = place.load(px, py)
-    if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
-        out.store_at(x, y, state(0.0, 0, UNASKED, false, 0.0, 1.0))
-        return
-    }
-    if begun == 0 && again == 4 && what_of(store_sun.load(x, y)) != MISSED {
-        out.store_at(x, y, state(0.0, 0, HIT, false, 0.0, -1.0))
-        return
-    }
-    var live = ALL_LIVE
-    if use_live {
-        let ltx = tx >> live_shift
-        let lty = ty >> live_shift
-        live = read_tile_live(tile_live, ltx + lty * cw)
-        if !live.any(0, w.m.field.parts()) {
-            out.store_at(x, y, state(FAR + 1.0, 0, MISSED, false, FAR, 1.0))
-            return
-        }
-    }
-    let fp = footprint(v) * at.w
-    let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
-    var end = min(min(w.span(o, way).y, FAR), most)
-    if again == 4 {
-        var first = 2.0 * FAR
-        var last: f32 = 0.0
-        let inv_way = vec3(
-            if abs(way.x) > 1.0e-8 { 1.0 / way.x } else if way.x >= 0.0 { 1.0e8 } else { -1.0e8 },
-            if abs(way.y) > 1.0e-8 { 1.0 / way.y } else if way.y >= 0.0 { 1.0e8 } else { -1.0e8 },
-            if abs(way.z) > 1.0e-8 { 1.0 / way.z } else if way.z >= 0.0 { 1.0e8 } else { -1.0e8 },
-        )
-        let n_b = min(n_spheres / 2, SPHERES_MOST / 2)
-        var k: u32 = 0
-        while k < n_b {
-            let t0 = (spheres[2 * k].xyz - o) * inv_way
-            let t1 = (spheres[2 * k + 1].xyz - o) * inv_way
-            let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
-            let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
-            if t_in <= t_out {
-                first = min(first, t_in)
-                last = max(last, t_out)
-            }
-            k += 1
-        }
-        end = min(end, last)
-        if begun == 0 {
-            if first >= 2.0 * FAR || first >= end {
-                out.store_at(x, y, state(end + 1.0, 0, MISSED, false, end, 1.0))
-                return
-            }
-            s = state(first, 0, MARCHING, false, first, 1.0)
-        }
     }
     var r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 256, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
     if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
@@ -945,7 +852,7 @@ pub fn entered(o: vec3, d: vec3, s: vec4) -> f32 {
     max(-b - sqrt(h), 0.0)
 }
 
-/// A tile's side (px): the coarse round's rays are one a tile (`round_fs` mode 1).
+/// A tile's side (px): the coarse round's rays are one a tile (`march_round_cs` mode 1).
 pub const TILE: u32 = 8
 
 /// How far a tile's corner pixels' middles are from its middle, in pixels, and a little more: the
@@ -1153,99 +1060,81 @@ pub fn polish_hit<M: Field<Substance>>(w: Asked<M>, o: vec3, d: vec3, t0: f32, f
     (t, dc)
 }
 
-/// Where each pixel's ray met matter (`Picture::place`): the way the matter faces there and how
-/// far along the ray (`w`; 0 where it met none). A ray still marching after its last round has
-/// no more steps: it is a hit where it stands.
-@fragment
-pub fn surfaced<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Texture<Rgba32Float>) -> vec4 {
-    let s = eye.load(u32(pixel.position.x), u32(pixel.position.y))
-    if what_of(s) == HIT {
-        // Drawn already, by another way (`MarchSight::over`): it stands.
-        match prove_met(s.z, MET) {
-            Some(proof) => discard_proven(proof),
-            None => {},
-        }
-    }
-    if what_of(s) == MISSED {
-        return vec4(0.0)
-    }
-    let d = v.ray(pixel.position.xy)
-    let t0 = max(s.x, 1.0e-6)
-    let fp = footprint(v) * t0
-    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
-    vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t)
-}
-
-/// As `surfaced` when marching moving fields beside stored samples (`beside_met`): writes `which = 0`
-/// on moving hits so `lit` can skip calling `w.within(p)` on every surviving store pixel (`which != 0`).
-@fragment
-pub fn surfaced_beside<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Texture<Rgba32Float>, tile_live: [u32], cw: u32) -> Targets2<vec4, u32> {
-    let px = u32(pixel.position.x)
-    let py = u32(pixel.position.y)
-    let s = eye.load(px, py)
-    if what_of(s) == HIT {
-        match prove_met(s.z, MET) {
-            Some(proof) => discard_proven(proof),
-            None => {},
-        }
-    }
-    if what_of(s) == MISSED {
-        match prove_met(MET, MET) {
-            Some(proof) => discard_proven(proof),
-            None => {},
-        }
-        return Targets2 { first: vec4(0.0), second: 0 }
-    }
-    let d = v.ray(pixel.position.xy)
-    let t0 = max(s.x, 1.0e-6)
-    let fp = footprint(v) * t0
-    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
-    let live = read_tile_live(tile_live, (px / TILE) + (py / TILE) * cw)
-    Targets2 { first: vec4(w.facing_over_live(v.at + d * t, -d, 0.25 * fp, live), t), second: 0 }
-}
-
-/// Evaluates filtered surface materials for moving-field hits (`beside_met`) into the unified
-/// G-buffer `(stuff_a, stuff_b, stuff_c, shade_n)`, discarding stored, grain, and sky pixels so
-/// `lit`, `reflect_trace`, `reflect_apply`, and `refract_glass` never link or evaluate `w`'s
-/// channels on the full screen.
-@fragment
-pub fn moving_finish<M: Field<Substance>>(
-    pixel: FragCoord,
+/// Unified surface-hit polishing and moving-field material evaluation (`@compute(8, 8)`):
+/// `mode == 0`: full-screen banded pure-field hit polishing into `place_out`;
+/// `mode == 1`: active-tile `beside_met` fused hit polishing + `which_out = 0` + filtered material
+/// G-buffer (`GBUF_A/B/C/N`) evaluation in one compute pass with zero render-pass overhead.
+@compute(8, 8)
+pub fn moving_surface_cs<M: Field<Substance>>(
+    mode: u32,
     w: Asked<M>,
     v: View,
     eye: Texture<Rgba32Float>,
-    place: Texture<Rgba32Float>,
     occ_lo: vec3,
     occ_hi: vec3,
     tile_live: [u32],
+    tiles: [u32],
+    width: u32,
+    height: u32,
+    y_off: u32,
+    y_end: u32,
     cw: u32,
-) -> Targets4<vec4, vec4, vec4, vec4> {
-    let px = u32(pixel.position.x)
-    let py = u32(pixel.position.y)
+    place_out: mut Texels<Rgba32Float>,
+    which_out: mut Texels<R32Uint>,
+    gbuf_out: mut TexelsArray<Rgba16Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if mode == 0 {
+        let px = wid.x * TILE + lid.x
+        let py = y_off + wid.y * TILE + lid.y
+        if px >= width || py >= y_end {
+            return
+        }
+        let s = eye.load(px, py)
+        let ws = what_of(s)
+        if ws == HIT && s.z == MET {
+            return
+        }
+        if ws == MISSED {
+            place_out.store_at(px, py, vec4(0.0))
+            return
+        }
+        let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
+        let t0 = max(s.x, 1.0e-6)
+        let fp = footprint(v) * t0
+        let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
+        place_out.store_at(px, py, vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t))
+        return
+    }
+    let tile = tiles[wid.x]
+    let tx = tile & 65535
+    let ty = tile >> 16
+    let px = tx * TILE + lid.x
+    let py = ty * TILE + lid.y
+    if px >= width || py >= height {
+        return
+    }
     let es = eye.load(px, py)
-    if what_of(es) == HIT {
-        match prove_met(es.z, MET) {
-            Some(proof) => discard_proven(proof),
-            None => {},
-        }
+    let ws = what_of(es)
+    if ws == MISSED || (ws == HIT && es.z == MET) {
+        return
     }
-    if what_of(es) == MISSED {
-        match prove_met(MET, MET) {
-            Some(proof) => discard_proven(proof),
-            None => {},
-        }
-    }
-    let at = place.load(px, py)
-    let d = v.ray(pixel.position.xy)
-    let n = at.xyz
-    let p = v.at + d * at.w
-    let fp = footprint(v) * max(at.w, 0.0)
+    let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
+    let t0 = max(es.x, 1.0e-6)
+    let fp0 = footprint(v) * t0
+    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp0).0 } else { t0 }
+    let live = read_tile_live(tile_live, tx + ty * cw)
+    let p = v.at + d * t
+    let n = w.facing_over_live(p, -d, 0.25 * fp0, live)
+    place_out.store_at(px, py, vec4(n, t))
+    which_out.store_at(px, py, 0)
+    let fp = footprint(v) * max(t, 0.0)
     let nd = max(abs(dot(d, n)), 0.15)
     let dp_x = (v.right - d * (dot(v.right, n) / nd)) * fp
     let dp_y = (v.up - d * (dot(v.up, n) / nd)) * fp
-    let width = sqrt(dp_x * dp_x + dp_y * dp_y)
-    let live = read_tile_live(tile_live, (px / TILE) + (py / TILE) * cw)
-    var s = w.m.made_of_surface_filtered_live(p, width, live)
+    let fwidth = sqrt(dp_x * dp_x + dp_y * dp_y)
+    var s = w.m.made_of_surface_filtered_live(p, fwidth, live)
     var m_tilt = vec2(0.0)
     if s.micro > 0.01 {
         m_tilt = pack_tilt(n, micro_grad(p, s.micro, fp))
@@ -1279,12 +1168,10 @@ pub fn moving_finish<M: Field<Substance>>(
     } else {
         vec4(s.bump, m_tilt.x, m_tilt.y, if deep_bulk > 0.5 { -1.0 } else { s.film_nm })
     }
-    Targets4 {
-        first: vec4(s.albedo, s.roughness),
-        second: vec4(s.given_off(), s.metallic),
-        third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
-        fourth: gbuf_n,
-    }
+    gbuf_out.store_at(px, py, GBUF_A, vec4(s.albedo, s.roughness))
+    gbuf_out.store_at(px, py, GBUF_B, vec4(s.given_off(), s.metallic))
+    gbuf_out.store_at(px, py, GBUF_C, vec4(s.ior, s.transmission, s.subsurface, s.coat))
+    gbuf_out.store_at(px, py, GBUF_N, gbuf_n)
 }
 
 /// A round of the rays toward the sun (`way`, unit; its disc `tan` wide), one from each pixel's

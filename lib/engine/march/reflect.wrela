@@ -470,47 +470,11 @@ fn reflect_offscreen_trace<O: Field<Substance>>(
     vec4(hit_col, hit_alpha)
 }
 
-fn reflect_trace_core<O: Field<Substance>>(
-    pixel: FragCoord,
-    occ: O,
-    v: View,
-    hdr: Texture<Rgba16Float>,
-    place: Texture<Rgba32Float>,
-    half_depth: Texture<R32Float>,
-    star: Sun,
-    lights: [Light],
-    lights_n: u32,
-    sky_maps: Texture<Rgba16Float>,
-    rc: RadianceField,
-    smp: Sampler,
-    hw: u32,
-    hh: u32,
-    p: vec3,
-    n: vec3,
-    to: vec3,
-    at_w: f32,
-    s: Substance,
-    tilt: vec2,
-) -> vec4 {
-    let eff_rough = if s.coat > 0.05 { min(s.roughness, 0.12) } else { s.roughness }
-    let has_spec = (s.spec_weight() > 1.0e-4 && eff_rough < 0.42) || s.coat > 0.08
-    if !has_spec || s.transmission > 0.5 {
-        return vec4(0.0)
-    }
-    let ns_raw = apply_tilt(n, tilt, to)
-    let ns = normalize(mix(n, ns_raw, 0.45))
-    let refl = ns * (2.0 * dot(ns, to)) - to
-    let ssr = reflect_ssr_march(pixel.position.xy, v, hdr, half_depth, smp, hw, hh, p, n, refl, at_w, eff_rough)
-    if ssr.w >= 0.85 {
-        return ssr
-    }
-    reflect_offscreen_trace(occ, v, star, lights, lights_n, sky_maps, rc, smp, p, n, refl, at_w, eff_rough, ssr)
-}
-
 /// Wavefront-compacted half-resolution hybrid glossy reflections (`@compute(8, 8)`, Laine et al.
-/// HPG 2013) with temporal checkerboard reuse: Stage 1 reuses static-camera odd pixels and runs
-/// fast SSR, compacting ONLY SSR misses into `SharedAtomics<65>` so Stage 2 traces off-screen
-/// coarse SDF + emitter + RC rays densely in Warp 0 with zero divergent idle lanes.
+/// HPG 2013) with temporal checkerboard reuse: Stage 1 reuses static-camera odd pixels, caches
+/// `(refl, eff_r)` in `sh_refl`, and runs fast SSR, compacting ONLY SSR misses into
+/// `SharedAtomics<65>` so Stage 2 traces off-screen coarse SDF + emitter + RC rays densely in
+/// Warp 0 with zero G-buffer reloads.
 @compute(8, 8)
 fn reflect_trace_wf_cs<O: Field<Substance>>(
     occ: O,
@@ -536,17 +500,20 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
     smp: Sampler,
     sh: mut SharedAtomics<65>,
     sh_ssr: mut Shared<vec4, 64>,
+    sh_refl: mut Shared<vec4, 64>,
     refl_out: mut Texels<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
     let tid = lid.y * 8 + lid.x
     let ch = sh_ssr.chunk(lid)
+    let ch_r = sh_refl.chunk(lid)
     if tid == 0 {
         sh.store(0, 0)
     }
     sh.barrier()
     var ssr_val = vec4(0.0)
+    var refl_pack = vec4(0.0, 1.0, 0.0, 1.0)
     let hx = wid.x * 8 + lid.x
     let hy = y_off + wid.y * 8 + lid.y
     if hx < hw && hy < hh {
@@ -582,6 +549,7 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
                         let ns_raw = apply_tilt(n, tilt, -d)
                         let ns = normalize(mix(n, ns_raw, 0.45))
                         let refl = ns * (2.0 * dot(ns, -d)) + d
+                        refl_pack = vec4(refl, eff_r)
                         ssr_val = reflect_ssr_march(vec2(f32(hx) + 0.5, f32(hy) + 0.5), v, hdr, half_depth, smp, hw, hh, p, n, refl, at.w, eff_r)
                         if ssr_val.w >= 0.85 {
                             refl_out.store_at(hx, hy, ssr_val)
@@ -597,7 +565,9 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
         }
     }
     sh_ssr.write(ch, 0, ssr_val)
+    sh_refl.write(ch_r, 0, refl_pack)
     barrier(mut sh_ssr)
+    barrier(mut sh_refl)
     sh.barrier()
     let n_miss = sh.load(0)
     if n_miss == 0 || tid >= n_miss {
@@ -616,19 +586,14 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
     let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let n = at.xyz
     let p = v.at + d * at.w
-    let rough_g = gbuf.load(x, y, GBUF_A).w
-    let coat_g = gbuf.load(x, y, GBUF_C).w
-    let eff_r = if coat_g > 0.05 { min(rough_g, 0.12) } else { rough_g }
-    let tilt = if two && which.load(x, y) == 0xFFFFFFFF { vec2(0.0) } else { gbuf.load(x, y, GBUF_N).yz }
-    let ns_raw = apply_tilt(n, tilt, -d)
-    let ns = normalize(mix(n, ns_raw, 0.45))
-    let refl = ns * (2.0 * dot(ns, -d)) + d
-    let ssr_saved = sh_ssr.get(ly * 8 + lx)
-    let out_c = reflect_offscreen_trace(occ, v, star, lights, lights_n, sky_maps, rc, smp, p, n, refl, at.w, eff_r, ssr_saved)
+    let slot = ly * 8 + lx
+    let rpk = sh_refl.get(slot)
+    let ssr_saved = sh_ssr.get(slot)
+    let out_c = reflect_offscreen_trace(occ, v, star, lights, lights_n, sky_maps, rc, smp, p, n, rpk.xyz, at.w, rpk.w, ssr_saved)
     refl_out.store_at(hx, hy, out_c)
 }
 
-/// Half-resolution hybrid glossy reflections for direct-field (`given == false`) scenes.
+/// Half-resolution hybrid glossy reflections for direct-field (`given == false`) reference scenes.
 @fragment
 fn reflect_trace_field<W: Field<Substance>, O: Field<Substance>>(
     pixel: FragCoord,
@@ -665,10 +630,23 @@ fn reflect_trace_field<W: Field<Substance>, O: Field<Substance>>(
     }
     let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let n = at.xyz
+    let to = -d
     let p = v.at + d * at.w
     let s = w.nearer_channels(p, 1.0, lambert(vec3(0.0))).1
+    let eff_rough = if s.coat > 0.05 { min(s.roughness, 0.12) } else { s.roughness }
+    let has_spec = (s.spec_weight() > 1.0e-4 && eff_rough < 0.42) || s.coat > 0.08
+    if !has_spec || s.transmission > 0.5 {
+        return vec4(0.0)
+    }
     let tilt = if s.micro > 0.01 { pack_tilt(n, micro_grad(p, s.micro, v.pixel() * at.w)) } else { vec2(0.0) }
-    reflect_trace_core(pixel, occ, v, hdr, place, half_depth, star, lights, lights_n, sky_maps, rc, smp, hw, hh, p, n, -d, at.w, s, tilt)
+    let ns_raw = apply_tilt(n, tilt, to)
+    let ns = normalize(mix(n, ns_raw, 0.45))
+    let refl = ns * (2.0 * dot(ns, to)) - to
+    let ssr = reflect_ssr_march(pixel.position.xy, v, hdr, half_depth, smp, hw, hh, p, n, refl, at.w, eff_rough)
+    if ssr.w >= 0.85 {
+        return ssr
+    }
+    reflect_offscreen_trace(occ, v, star, lights, lights_n, sky_maps, rc, smp, p, n, refl, at.w, eff_rough, ssr)
 }
 
 /// Full-resolution 2x2 sub-pixel depth-aware joint-bilateral upsample and energy-conserving
@@ -884,8 +862,8 @@ impl ReflectAo {
     }
 
     /// Runs wavefront-compacted half-res hybrid SSR + coarse SDF/emitter off-screen reflections
-    /// after `lit` and composites into `self.out`.
-    pub fn apply<W: Field<Substance>, O: Field<Substance>>(
+    /// for G-buffer (`given == true`) scenes and composites into `self.out`.
+    pub fn apply_gbuf<W: Field<Substance>, O: Field<Substance>>(
         mut self,
         w: W,
         occ: O,
@@ -897,7 +875,6 @@ impl ReflectAo {
         star: Sun,
         lights: GpuSpan<Light>,
         lights_n: u32,
-        given: bool,
         two: bool,
         sky_maps: Texture<Rgba16Float>,
         smp: Sampler,
@@ -907,33 +884,56 @@ impl ReflectAo {
         let same_cam_b = self.refl_warm && self.prev_v.at == v.at && self.prev_v.forward == v.forward && self.prev_v.right == v.right && self.prev_v.up == v.up && self.prev_v.focal == v.focal
         let same_cam: u32 = if same_cam_b { 1 } else { 0 }
         label("march_reflect")
-        if given {
-            let tw = (self.half_w + 7) / 8
-            let kw = kernel_work(reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: 0, smp: smp, refl_out: mut self.raw_refl))
-            let max_inv = max(u32(f32(limits().step_work) * 1000.0 * 0.40 / (f32(kw) + 250.0)), tw * 64)
-            let band_h = max(max_inv / max(tw * 64, 1), 1) * 8
-            var ry0: u32 = 0
-            while ry0 < self.half_h {
-                let bh = min(band_h, self.half_h - ry0)
-                let th = (bh + 7) / 8
-                dispatch(
-                    reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: ry0, smp: smp, refl_out: mut self.raw_refl),
-                    groups: (tw, th, 1),
-                )
-                ry0 += bh
-            }
-            copy_texture(from: self.raw_refl.level(0), to: self.raw_refl_prev.level_mut(0))
-            copy_texture(from: self.half_depth.level(0), to: self.half_depth_prev.level_mut(0))
-            self.refl_warm = true
-        } else {
-            let p0 = begin_pass(mut self.raw_refl, keep: false)
-            draw(p0, cover, reflect_trace_field.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, smp: smp), vertices: 3)
-            p0.end()
-            self.refl_warm = false
+        let tw = (self.half_w + 7) / 8
+        let kw = kernel_work(reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: 0, smp: smp, refl_out: mut self.raw_refl))
+        let max_inv = max(u32(f32(limits().step_work) * 1000.0 * 0.40 / (f32(kw) + 250.0)), tw * 64)
+        let band_h = max(max_inv / max(tw * 64, 1), 1) * 8
+        var ry0: u32 = 0
+        while ry0 < self.half_h {
+            let bh = min(band_h, self.half_h - ry0)
+            let th = (bh + 7) / 8
+            dispatch(
+                reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: ry0, smp: smp, refl_out: mut self.raw_refl),
+                groups: (tw, th, 1),
+            )
+            ry0 += bh
         }
+        copy_texture(from: self.raw_refl.level(0), to: self.raw_refl_prev.level_mut(0))
+        copy_texture(from: self.half_depth.level(0), to: self.half_depth_prev.level_mut(0))
+        self.refl_warm = true
         self.prev_v = v
         let p1 = begin_pass(mut self.out, keep: false)
-        draw(p1, cover, reflect_apply.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, gbuf: gbuf, which: which, given: given, two: given && two, sky_maps: sky_maps, smp: smp), vertices: 3)
+        draw(p1, cover, reflect_apply.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, gbuf: gbuf, which: which, given: true, two: two, sky_maps: sky_maps, smp: smp), vertices: 3)
+        p1.end()
+    }
+
+    /// Runs half-res hybrid glossy reflections for direct-field (`given == false`) reference scenes
+    /// and composites into `self.out`.
+    pub fn apply_field<W: Field<Substance>, O: Field<Substance>>(
+        mut self,
+        w: W,
+        occ: O,
+        v: View,
+        hdr_in: Texture<Rgba16Float>,
+        place: Texture<Rgba32Float>,
+        gbuf: TextureArray<Rgba16Float>,
+        which: Texture<R32Uint>,
+        star: Sun,
+        lights: GpuSpan<Light>,
+        lights_n: u32,
+        sky_maps: Texture<Rgba16Float>,
+        smp: Sampler,
+        rc: RadianceField,
+    ) {
+        self.ensure(hdr_in.width(), hdr_in.height())
+        label("march_reflect")
+        let p0 = begin_pass(mut self.raw_refl, keep: false)
+        draw(p0, cover, reflect_trace_field.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, smp: smp), vertices: 3)
+        p0.end()
+        self.refl_warm = false
+        self.prev_v = v
+        let p1 = begin_pass(mut self.out, keep: false)
+        draw(p1, cover, reflect_apply.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, gbuf: gbuf, which: which, given: false, two: false, sky_maps: sky_maps, smp: smp), vertices: 3)
         p1.end()
     }
 }

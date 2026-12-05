@@ -80,10 +80,14 @@ fn caustic_normal<F: Field<Substance>>(f: F, p: vec3, d0: f32, h: f32) -> vec3 {
     if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
 }
 
-/// Fused caustic prep kernel: clears the half-res fixed-point RGB accumulator & tile flags while
-/// thread 0 computes the uniform photon-source direction, flux, and box-projected tangent frame.
-@compute(64)
-fn caustic_prep_cs(
+/// Unified caustic admin kernel (`@compute(8, 8)`):
+/// `op == 0`: clears the half-res fixed-point RGB accumulator & tile flags while thread 0 computes
+/// the uniform photon-source direction, flux, and box-projected tangent frame;
+/// `op == 1`: depth-aware 3x3 tent filter resolving splatted caustic RGB irradiance into `out.rgb`
+/// and computing capillary contact dampness around water-solid borders into `out.w`.
+@compute(8, 8)
+fn caustic_admin_cs(
+    op: u32,
     total: u32,
     do_setup: u32,
     star: Sun,
@@ -91,67 +95,181 @@ fn caustic_prep_cs(
     lights_n: u32,
     box_lo: vec3,
     box_hi: vec3,
+    v: View,
+    place: Texture<Rgba32Float>,
+    gbuf: TextureArray<Rgba16Float>,
+    tile_off: u32,
+    hw: u32,
+    hh: u32,
+    tw: u32,
+    th: u32,
+    flags_sh: mut SharedAtomics<2>,
     accum: mut Atomics<u32>,
-    out: mut Slots<CausticFrame>,
+    cf_out: mut Slots<CausticFrame>,
+    out: mut Texels<Rgba16Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
     id: GlobalId,
 ) {
-    if id.x < total {
-        accum.store(i: id.x, value: 0)
-    }
-    if id.x == 0 && do_setup != 0 {
-        let centre = 0.5 * (box_lo + box_hi)
-        let half = max(0.5 * (box_hi - box_lo), vec3(0.05))
-        let rad = length(half)
-        if rad > 40.0 || box_lo.x > box_hi.x {
-            out[id] = CausticFrame {
-                dir_act: vec4(0.0, -1.0, 0.0, 0.0),
-                rad_area: vec4(0.0),
-                u_span: vec4(0.0),
-                v_span: vec4(0.0),
-                centre: vec4(centre, 0.0),
-            }
-        } else {
-            var ray_dir = -star.way
-            var src_rad = star.light
-            var has_src = star.way.y > 0.02 && luminance(star.light) > 0.04
-            var best_e: f32 = if has_src { luminance(star.light) } else { 0.0 }
-            if lights_n > 0 {
-                // Compare dynamic local emitters (lightning, molten spells, lanterns) against sun
-                // irradiance at the transmissive cluster so close bright spells dynamically cast
-                // Weingarten curvature-guided caustics even in daylight!
-                for j in 0..LIGHTS_MOST {
-                    if j < lights_n {
-                        let l = lights[j]
-                        let dv = centre - l.at
-                        let d2 = dot(dv, dv)
-                        if d2 > max(l.radius * l.radius, 0.04) {
-                            let e_l = luminance(l.power) / max(d2, 0.25)
-                            if e_l > best_e {
-                                best_e = e_l
-                                ray_dir = normalize(dv)
-                                src_rad = l.power / max(d2, 0.25)
-                                has_src = true
+    if op == 0 {
+        let gidx = wid.x * 64 + lid.y * 8 + lid.x
+        if gidx < total {
+            accum.store(i: gidx, value: 0)
+        }
+        if wid.x == 0 && lid.x == 0 && lid.y == 0 && do_setup != 0 {
+            let centre = 0.5 * (box_lo + box_hi)
+            let half = max(0.5 * (box_hi - box_lo), vec3(0.05))
+            let rad = length(half)
+            if rad > 40.0 || box_lo.x > box_hi.x {
+                cf_out[id] = CausticFrame {
+                    dir_act: vec4(0.0, -1.0, 0.0, 0.0),
+                    rad_area: vec4(0.0),
+                    u_span: vec4(0.0),
+                    v_span: vec4(0.0),
+                    centre: vec4(centre, 0.0),
+                }
+            } else {
+                var ray_dir = -star.way
+                var src_rad = star.light
+                var has_src = star.way.y > 0.02 && luminance(star.light) > 0.04
+                var best_e: f32 = if has_src { luminance(star.light) } else { 0.0 }
+                if lights_n > 0 {
+                    for j in 0..LIGHTS_MOST {
+                        if j < lights_n {
+                            let l = lights[j]
+                            let dv = centre - l.at
+                            let d2 = dot(dv, dv)
+                            if d2 > max(l.radius * l.radius, 0.04) {
+                                let e_l = luminance(l.power) / max(d2, 0.25)
+                                if e_l > best_e {
+                                    best_e = e_l
+                                    ray_dir = normalize(dv)
+                                    src_rad = l.power / max(d2, 0.25)
+                                    has_src = true
+                                }
                             }
                         }
                     }
                 }
+                let ref_v = if abs(ray_dir.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+                let u_ax = normalize(cross(ref_v, ray_dir))
+                let v_ax = cross(ray_dir, u_ax)
+                let span_u = abs(u_ax.x) * half.x + abs(u_ax.y) * half.y + abs(u_ax.z) * half.z
+                let span_v = abs(v_ax.x) * half.x + abs(v_ax.y) * half.y + abs(v_ax.z) * half.z
+                let span_w = abs(ray_dir.x) * half.x + abs(ray_dir.y) * half.y + abs(ray_dir.z) * half.z
+                let cell_area = (2.0 * span_u / f32(CAUSTIC_GRID)) * (2.0 * span_v / f32(CAUSTIC_GRID))
+                cf_out[id] = CausticFrame {
+                    dir_act: vec4(ray_dir, if has_src { 1.0 } else { 0.0 }),
+                    rad_area: vec4(src_rad, cell_area),
+                    u_span: vec4(u_ax * span_u, span_w),
+                    v_span: vec4(v_ax * span_v, 0.0),
+                    centre: vec4(centre, 0.0),
+                }
             }
-            let ref_v = if abs(ray_dir.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
-            let u_ax = normalize(cross(ref_v, ray_dir))
-            let v_ax = cross(ray_dir, u_ax)
-            let span_u = abs(u_ax.x) * half.x + abs(u_ax.y) * half.y + abs(u_ax.z) * half.z
-            let span_v = abs(v_ax.x) * half.x + abs(v_ax.y) * half.y + abs(v_ax.z) * half.z
-            let span_w = abs(ray_dir.x) * half.x + abs(ray_dir.y) * half.y + abs(ray_dir.z) * half.z
-            let cell_area = (2.0 * span_u / f32(CAUSTIC_GRID)) * (2.0 * span_v / f32(CAUSTIC_GRID))
-            out[id] = CausticFrame {
-                dir_act: vec4(ray_dir, if has_src { 1.0 } else { 0.0 }),
-                rad_area: vec4(src_rad, cell_area),
-                u_span: vec4(u_ax * span_u, span_w),
-                v_span: vec4(v_ax * span_v, 0.0),
-                centre: vec4(centre, 0.0),
+        }
+        return
+    }
+    if lid.x == 0 && lid.y == 0 {
+        var has_c: u32 = 0
+        for ty in -1..2 {
+            let cy = clamp(i32(wid.y) + ty, 0, i32(th) - 1)
+            for tx in -1..2 {
+                let cx = clamp(i32(wid.x) + tx, 0, i32(tw) - 1)
+                if accum.load(tile_off + u32(cy) * tw + u32(cx)) != 0 {
+                    has_c = 1
+                }
+            }
+        }
+        flags_sh.store(i: 0, value: has_c)
+        flags_sh.store(i: 1, value: 0)
+    }
+    flags_sh.barrier()
+    let fw = place.width()
+    let fh = place.height()
+    let in_bounds = id.x < hw && id.y < hh
+    var sc_c = vec4(0.0)
+    var local_water = false
+    if in_bounds {
+        let px = min(id.x * 2, fw - 1)
+        let py = min(id.y * 2, fh - 1)
+        sc_c = gbuf.load(px, py, GBUF_C)
+        local_water = is_water_stuff(sc_c)
+        // Check 1-texel apron on tile borders so shore dampness never clips across 8x8 tile edges.
+        if !local_water && (lid.x == 0 || lid.x == 7 || lid.y == 0 || lid.y == 7) {
+            let ox = if lid.x == 0 { -1 } else if lid.x == 7 { 1 } else { 0 }
+            let oy = if lid.y == 0 { -1 } else if lid.y == 7 { 1 } else { 0 }
+            let ax = u32(clamp(i32(id.x) + ox, 0, i32(hw) - 1))
+            let ay = u32(clamp(i32(id.y) + oy, 0, i32(hh) - 1))
+            if is_water_stuff(gbuf.load(min(ax * 2, fw - 1), min(ay * 2, fh - 1), GBUF_C)) {
+                local_water = true
+            }
+        }
+        if local_water {
+            let _ = flags_sh.or(i: 1, value: 1)
+        }
+    }
+    flags_sh.barrier()
+    if !in_bounds {
+        return
+    }
+    let has_c_tile = flags_sh.load(0) != 0
+    let has_w_tile = flags_sh.load(1) != 0
+    if !has_c_tile && !has_w_tile {
+        out.store_at(id.x, id.y, vec4(0.0))
+        return
+    }
+    let px = min(id.x * 2, fw - 1)
+    let py = min(id.y * 2, fh - 1)
+    let at = place.load(px, py)
+    if at.w <= 0.0 {
+        out.store_at(id.x, id.y, vec4(0.0))
+        return
+    }
+    let inv_t = 1.0 / max(at.w, 0.15)
+    let p_c = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w
+    let is_solid = sc_c.y < 0.5
+
+    var sum_c = vec3(0.0)
+    var sum_w: f32 = 0.0
+    var min_water_d: f32 = 1.0
+    for dy in -1..2 {
+        let ny = clamp(i32(id.y) + dy, 0, i32(hh) - 1)
+        let wy = if dy == 0 { 2.0 } else { 1.0 }
+        for dx in -1..2 {
+            let nx = clamp(i32(id.x) + dx, 0, i32(hw) - 1)
+            let wx = if dx == 0 { 2.0 } else { 1.0 }
+            let npx = min(u32(nx) * 2, fw - 1)
+            let npy = min(u32(ny) * 2, fh - 1)
+            let nat = place.load(npx, npy)
+            if nat.w > 0.0 {
+                if has_c_tile {
+                    let dz = abs(nat.w - at.w) * inv_t
+                    let dw = exp2(-dz * 16.0)
+                    let wt = wx * wy * dw
+                    let base = (u32(ny) * hw + u32(nx)) * 3
+                    let c = vec3(f32(accum.load(base)), f32(accum.load(base + 1)), f32(accum.load(base + 2))) * (1.0 / CAUSTIC_FIXED)
+                    sum_c += c * wt
+                    sum_w += wt
+                }
+                if has_w_tile && is_solid {
+                    let nsc = gbuf.load(npx, npy, GBUF_C)
+                    if is_water_stuff(nsc) {
+                        let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat.w
+                        min_water_d = min(min_water_d, length(n_p - p_c))
+                    }
+                }
             }
         }
     }
+    let caustic_rgb = if sum_w > 1.0e-5 { min(sum_c / sum_w, vec3(40.0)) } else { vec3(0.0) }
+    // Smooth capillary contact dampness within 0.16 m of a water-solid interface.
+    let damp = if is_solid && min_water_d < 0.16 {
+        let u = 1.0 - min_water_d / 0.16
+        u * u * (3.0 - 2.0 * u)
+    } else {
+        0.0
+    }
+    out.store_at(id.x, id.y, vec4(caustic_rgb, damp))
 }
 
 /// Traces a slice of `CAUSTIC_GRID x CAUSTIC_GRID` refracted photon bundles through `caster`
@@ -409,129 +527,6 @@ fn is_water_stuff(sc: vec4) -> bool {
     sc.y > 0.5 && sc.x > 1.25 && sc.x < 1.38
 }
 
-/// Depth-aware 3x3 tent filter resolving splatted caustic RGB irradiance into `out.rgb` and
-/// computing capillary contact dampness around water-solid borders into `out.w`.
-/// Fast-skips 95%+ of screen tiles with zero splatted caustics and zero nearby water.
-@compute(8, 8)
-fn caustic_resolve(
-    v: View,
-    place: Texture<Rgba32Float>,
-    gbuf: TextureArray<Rgba16Float>,
-    accum: [u32],
-    tile_off: u32,
-    hw: u32,
-    hh: u32,
-    tw: u32,
-    th: u32,
-    flags_sh: mut SharedAtomics<2>,
-    out: mut Texels<Rgba16Float>,
-    lid: LocalId,
-    wid: WorkgroupId,
-    id: GlobalId,
-) {
-    if lid.x == 0 && lid.y == 0 {
-        var has_c: u32 = 0
-        for ty in -1..2 {
-            let cy = clamp(i32(wid.y) + ty, 0, i32(th) - 1)
-            for tx in -1..2 {
-                let cx = clamp(i32(wid.x) + tx, 0, i32(tw) - 1)
-                if accum[tile_off + u32(cy) * tw + u32(cx)] != 0 {
-                    has_c = 1
-                }
-            }
-        }
-        flags_sh.store(i: 0, value: has_c)
-        flags_sh.store(i: 1, value: 0)
-    }
-    flags_sh.barrier()
-    let fw = place.width()
-    let fh = place.height()
-    let in_bounds = id.x < hw && id.y < hh
-    var sc_c = vec4(0.0)
-    var local_water = false
-    if in_bounds {
-        let px = min(id.x * 2, fw - 1)
-        let py = min(id.y * 2, fh - 1)
-        sc_c = gbuf.load(px, py, GBUF_C)
-        local_water = is_water_stuff(sc_c)
-        // Check 1-texel apron on tile borders so shore dampness never clips across 8x8 tile edges.
-        if !local_water && (lid.x == 0 || lid.x == 7 || lid.y == 0 || lid.y == 7) {
-            let ox = if lid.x == 0 { -1 } else if lid.x == 7 { 1 } else { 0 }
-            let oy = if lid.y == 0 { -1 } else if lid.y == 7 { 1 } else { 0 }
-            let ax = u32(clamp(i32(id.x) + ox, 0, i32(hw) - 1))
-            let ay = u32(clamp(i32(id.y) + oy, 0, i32(hh) - 1))
-            if is_water_stuff(gbuf.load(min(ax * 2, fw - 1), min(ay * 2, fh - 1), GBUF_C)) {
-                local_water = true
-            }
-        }
-        if local_water {
-            let _ = flags_sh.or(i: 1, value: 1)
-        }
-    }
-    flags_sh.barrier()
-    if !in_bounds {
-        return
-    }
-    let has_c_tile = flags_sh.load(0) != 0
-    let has_w_tile = flags_sh.load(1) != 0
-    if !has_c_tile && !has_w_tile {
-        out.store_at(id.x, id.y, vec4(0.0))
-        return
-    }
-    let px = min(id.x * 2, fw - 1)
-    let py = min(id.y * 2, fh - 1)
-    let at = place.load(px, py)
-    if at.w <= 0.0 {
-        out.store_at(id.x, id.y, vec4(0.0))
-        return
-    }
-    let inv_t = 1.0 / max(at.w, 0.15)
-    let p_c = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w
-    let is_solid = sc_c.y < 0.5
-
-    var sum_c = vec3(0.0)
-    var sum_w: f32 = 0.0
-    var min_water_d: f32 = 1.0
-    for dy in -1..2 {
-        let ny = clamp(i32(id.y) + dy, 0, i32(hh) - 1)
-        let wy = if dy == 0 { 2.0 } else { 1.0 }
-        for dx in -1..2 {
-            let nx = clamp(i32(id.x) + dx, 0, i32(hw) - 1)
-            let wx = if dx == 0 { 2.0 } else { 1.0 }
-            let npx = min(u32(nx) * 2, fw - 1)
-            let npy = min(u32(ny) * 2, fh - 1)
-            let nat = place.load(npx, npy)
-            if nat.w > 0.0 {
-                if has_c_tile {
-                    let dz = abs(nat.w - at.w) * inv_t
-                    let dw = exp2(-dz * 16.0)
-                    let wt = wx * wy * dw
-                    let base = (u32(ny) * hw + u32(nx)) * 3
-                    let c = vec3(f32(accum[base]), f32(accum[base + 1]), f32(accum[base + 2])) * (1.0 / CAUSTIC_FIXED)
-                    sum_c += c * wt
-                    sum_w += wt
-                }
-                if has_w_tile && is_solid {
-                    let nsc = gbuf.load(npx, npy, GBUF_C)
-                    if is_water_stuff(nsc) {
-                        let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat.w
-                        min_water_d = min(min_water_d, length(n_p - p_c))
-                    }
-                }
-            }
-        }
-    }
-    let caustic_rgb = if sum_w > 1.0e-5 { min(sum_c / sum_w, vec3(40.0)) } else { vec3(0.0) }
-    // Smooth capillary contact dampness within 0.16 m of a water-solid interface.
-    let damp = if is_solid && min_water_d < 0.16 {
-        let u = 1.0 - min_water_d / 0.16
-        u * u * (3.0 - 2.0 * u)
-    } else {
-        0.0
-    }
-    out.store_at(id.x, id.y, vec4(caustic_rgb, damp))
-}
-
 /// Real-time refractive caustic splatting & capillary dampness state (lazily sized when active).
 pub struct Caustics {
     accum: GpuBuffer<u32>,
@@ -594,7 +589,8 @@ impl Caustics {
         let total = tile_off + self.tw * self.th
         let has_box = box_lo.x <= box_hi.x
         dispatch(
-            caustic_prep_cs.bind(
+            caustic_admin_cs.bind(
+                op: 0,
                 total: total,
                 do_setup: if has_box { 1 } else { 0 },
                 star: star,
@@ -602,10 +598,19 @@ impl Caustics {
                 lights_n: lights_n,
                 box_lo: box_lo,
                 box_hi: box_hi,
+                v: v,
+                place: place,
+                gbuf: gbuf,
+                tile_off: tile_off,
+                hw: self.hw,
+                hh: self.hh,
+                tw: self.tw,
+                th: self.th,
                 accum: mut self.accum,
-                out: mut self.cf_buf,
+                cf_out: mut self.cf_buf,
+                out: mut self.out,
             ),
-            over: max(total, 1),
+            groups: ((max(total, 1) + 63) / 64, 1, 1),
         )
         if has_box {
             let w = kernel_work(
@@ -652,16 +657,25 @@ impl Caustics {
             }
         }
         dispatch(
-            caustic_resolve.bind(
+            caustic_admin_cs.bind(
+                op: 1,
+                total: total,
+                do_setup: 0,
+                star: star,
+                lights: lights,
+                lights_n: lights_n,
+                box_lo: box_lo,
+                box_hi: box_hi,
                 v: v,
                 place: place,
                 gbuf: gbuf,
-                accum: self.accum.items(),
                 tile_off: tile_off,
                 hw: self.hw,
                 hh: self.hh,
                 tw: self.tw,
                 th: self.th,
+                accum: mut self.accum,
+                cf_out: mut self.cf_buf,
                 out: mut self.out,
             ),
             groups: (self.tw, self.th, 1),

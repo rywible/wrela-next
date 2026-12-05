@@ -58,10 +58,10 @@ pub use march::trace::{
     EYE_OUT, EYE_STEPS, EYE_SUM, FAR, FAR_BINS, FAR_RAYS, FAR_STEPS, HIT, MARCHING, MISSED,
     OVER, PACK_W, SPHERES_MOST, STEP_BINS, SUN_BINS, SUN_HIT, SUN_MISSED, SUN_MOST, SUN_OUT,
     SUN_STEPS, SUN_SUM, SUN_UNASKED, TILE, UNASKED, across, bands, eye_begun, far_bin,
-    footprint, hidden, march_args_cs, march_convex_jet, marched, min_sun, moving_finish, plain_of, polish_hit,
-    read_tile_live, round_fs, round_steps, sample_sun_vis_full, screen_tiles_cs, sky_along,
-    snell, state, step_bin, steps_of, sun_carry_cs, sun_seen, surfaced, surfaced_beside,
-    tile_prune_cs, tile_round_cs, what_of,
+    footprint, hidden, march_args_cs, march_convex_jet, march_round_cs, marched, min_sun,
+    moving_surface_cs, plain_of, polish_hit, read_tile_live, round_steps, sample_sun_vis_full,
+    screen_tiles_cs, sky_along, snell, state, step_bin, steps_of, sun_carry_cs, sun_seen,
+    tile_prune_cs, what_of,
 }
 pub use march::shade::{
     MEDIUM_QUAD_SEGS, MED_SUN_SIZE, MED_SUN_STEPS, MedSun, NoOccluder, lit, lit_surface, med_pass_fs,
@@ -99,6 +99,20 @@ impl LiveMode for NoLive {
 
 struct UseLive {}
 impl LiveMode for UseLive {
+    const ON: bool = true
+}
+
+trait GivenMode {
+    const ON: bool
+}
+
+struct NoGiven {}
+impl GivenMode for NoGiven {
+    const ON: bool = false
+}
+
+struct UseGiven {}
+impl GivenMode for UseGiven {
     const ON: bool = true
 }
 
@@ -235,7 +249,7 @@ pub fn march_sight() -> MarchSight {
     MarchSight {
         drawn: picture(width: 1, height: 1),
         gbuf: writable_texture_array(width: 1, height: 1, layers: GBUF_LAYERS),
-        which: texture(width: 1, height: 1),
+        which: writable_texture(width: 1, height: 1),
         has_motion: false,
         occ_lo: vec3(1.0),
         occ_hi: vec3(-1.0),
@@ -270,8 +284,8 @@ pub fn march_sight() -> MarchSight {
         state_b: writable_texture(width: 1, height: 1),
         sun_a: writable_texture(width: 1, height: 1),
         sun_b: writable_texture(width: 1, height: 1),
-        coarse_a: texture(width: 1, height: 1),
-        coarse_b: texture(width: 1, height: 1),
+        coarse_a: writable_texture(width: 1, height: 1),
+        coarse_b: writable_texture(width: 1, height: 1),
         last_view: view(Eye { at: vec3(0.0), toward: vec3(0.0, 0.0, -1.0), wide: 1.0 }, 1, 1),
         last_things: Vec::new(),
         last_valid: false,
@@ -340,7 +354,7 @@ impl MarchSight {
         self.drawn.placed = true
         self.hdr = texture(width: width, height: height)
         self.gbuf = writable_texture_array(width: width, height: height, layers: GBUF_LAYERS)
-        self.which = texture(width: width, height: height)
+        self.which = writable_texture(width: width, height: height)
         self.state_a = writable_texture(width: width, height: height)
         // Transient lifetime aliasing: keep full-res continuation/sun/history targets at 1x1
         // until a path that actually writes them executes (`ensure_state_b`, `ensure_full_sun`,
@@ -356,8 +370,8 @@ impl MarchSight {
         let carry_h = clamp((width * height / 64 + PACK_W - 1) / PACK_W, 8, 32)
         self.edge_pixels = buffer(PACK_W * carry_h)
         self.carry_out = buffer(PACK_W * carry_h)
-        self.coarse_a = texture(width: cw, height: ch)
-        self.coarse_b = texture(width: cw, height: ch)
+        self.coarse_a = writable_texture(width: cw, height: ch)
+        self.coarse_b = writable_texture(width: cw, height: ch)
         self.tile_eye_live = buffer(n_tiles * 4)
         self.tile_eye_end = buffer(n_tiles)
         self.tile_sun_live = buffer(n_tiles * 4)
@@ -681,9 +695,7 @@ impl MarchSight {
                 groups: (hcw, hch, 1),
             )
         }
-        let pass = begin_pass(mut self.sun_also, keep: false)
-        banded_sun(pass, wm, v, self.drawn.place, self.sun_a, self.coarse_a, self.last_place, self.sun_b, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), hcw, 1, 0, 0, 0, star.way, t_tan, 1.0e9, steps, use_live, b, hw, hh)
-        pass.end()
+        banded_sun(wm, v, self.drawn.place, self.sun_a, self.coarse_a, self.last_place, self.sun_b, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), hcw, 1, 0, 0, 0, star.way, t_tan, 1.0e9, steps, use_live, b, hw, hh, mut self.sun_also)
         let sun_rounds = rounds(SUN_STEPS, steps)
         let rem = if sun_rounds > 1 { sun_rounds - 1 } else { 0 }
         let cont = min(rem + (rem % 2), 2)
@@ -701,9 +713,9 @@ impl MarchSight {
             dispatch(march_args_cs.bind(op: 0, count: self.tiles.count(), per: per, slices: slices, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: slices)
             for r in 0..cont {
                 if r % 2 == 0 {
-                    dispatched_sun(wm, v, self.drawn.place, self.sun_also, self.sun_b, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_a)
+                    dispatched_sun(wm, v, self.drawn.place, self.sun_also, self.coarse_a, self.last_place, self.sun_b, sun_again, 1, 1, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_a)
                 } else {
-                    dispatched_sun(wm, v, self.drawn.place, self.sun_a, self.sun_b, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_also)
+                    dispatched_sun(wm, v, self.drawn.place, self.sun_a, self.coarse_a, self.last_place, self.sun_b, sun_again, 1, 1, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_also)
                 }
             }
         }
@@ -777,7 +789,24 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
-        self.draw_in_shadowed_live::<7, NoLive, W, O, D, S, L>(NoLive {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
+        self.draw_in_shadowed_live::<7, NoLive, NoGiven, W, O, D, S, L>(NoLive {}, NoGiven {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
+    }
+
+    /// As `draw_in_shadowed`, for stored-world light + refraction stage where G-buffer materials
+    /// are already populated (`Sight::draw_stored`, `given == true` at compile time).
+    pub fn draw_given_lit<W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
+        mut self,
+        world: W,
+        occ: O,
+        occ_coarse: O,
+        medium: D,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+    ) {
+        self.draw_in_shadowed_live::<4, NoLive, UseGiven, W, O, D, S, L>(NoLive {}, UseGiven {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
     }
 
     /// As `draw`, with compile-time tile-frustum live-child pruning enabled for moving worlds drawn
@@ -791,7 +820,7 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
-        self.draw_in_shadowed_live::<1, UseLive, W, NoOccluder, NoMedium, S, L>(UseLive {}, world, NoOccluder {}, NoOccluder {}, NoMedium {}, sky, look, eye, width, height)
+        self.draw_in_shadowed_live::<1, UseLive, UseGiven, W, NoOccluder, NoMedium, S, L>(UseLive {}, UseGiven {}, world, NoOccluder {}, NoOccluder {}, NoMedium {}, sky, look, eye, width, height)
     }
 
     /// As `draw_in_shadowed`, with compile-time tile-frustum live-child pruning enabled for moving
@@ -808,12 +837,13 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
-        self.draw_in_shadowed_live::<4, UseLive, W, O, D, S, L>(UseLive {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
+        self.draw_in_shadowed_live::<4, UseLive, UseGiven, W, O, D, S, L>(UseLive {}, UseGiven {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
     }
 
-    fn draw_in_shadowed_live<const STAGES: u32, LM: LiveMode, W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
+    fn draw_in_shadowed_live<const STAGES: u32, LM: LiveMode, GM: GivenMode, W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
         mut self,
         _lm: LM,
+        _gm: GM,
         world: W,
         occ: O,
         occ_coarse: O,
@@ -901,13 +931,9 @@ impl MarchSight {
             let coarse_rounds = if self.beside_met && steps >= 64 { 1 } else { min(rounds(EYE_STEPS, steps), 2) }
             for r in 0..coarse_rounds {
                 if c_into_a {
-                    let pass = begin_pass(mut self.coarse_a, keep: false)
-                    banded_coarse(pass, w, v, self.drawn.place, self.coarse_b, self.last_place, self.last_sun, self.spheres.items(), self.tile_eye_live.items(), self.tile_eye_end.items(), cw, r, coarse_steps, use_eye_live, cb, cw, ch)
-                    pass.end()
+                    banded_coarse(w, v, self.drawn.place, self.coarse_b, self.last_place, self.last_sun, self.spheres.items(), self.tile_eye_live.items(), self.tile_eye_end.items(), self.tiles.items(), cw, r, coarse_steps, use_eye_live, cb, cw, ch, mut self.coarse_a)
                 } else {
-                    let pass = begin_pass(mut self.coarse_b, keep: false)
-                    banded_coarse(pass, w, v, self.drawn.place, self.coarse_a, self.last_place, self.last_sun, self.spheres.items(), self.tile_eye_live.items(), self.tile_eye_end.items(), cw, r, coarse_steps, use_eye_live, cb, cw, ch)
-                    pass.end()
+                    banded_coarse(w, v, self.drawn.place, self.coarse_a, self.last_place, self.last_sun, self.spheres.items(), self.tile_eye_live.items(), self.tile_eye_end.items(), self.tiles.items(), cw, r, coarse_steps, use_eye_live, cb, cw, ch, mut self.coarse_b)
                 }
                 c_into_a = !c_into_a
             }
@@ -923,9 +949,7 @@ impl MarchSight {
         let slices = max(b, 1)
         let per = (cw * ch + slices - 1) / slices
         if marching {
-            let pass = begin_pass(mut self.state_a, keep: false)
-            banded_eye(pass, w, v, self.drawn.place, self.state_b, self.coarse_a, self.drawn.place, self.last_sun, again, self.spheres.items(), n_spheres, self.tile_eye_live.items(), self.tile_eye_end.items(), cw, 0, steps, use_eye_live, b, width, height)
-            pass.end()
+            banded_eye(w, v, self.drawn.place, self.state_b, self.coarse_a, self.drawn.place, self.last_sun, again, self.spheres.items(), n_spheres, self.tile_eye_live.items(), self.tile_eye_end.items(), self.tiles.items(), cw, 0, steps, use_eye_live, b, width, height, mut self.state_a)
             let rem = if eye_rounds > 1 { eye_rounds - 1 } else { 0 }
             let cont_raw = rem + (rem % 2)
             let cont = if self.beside_met { if steps >= 256 { 0 } else { min(cont_raw, 2) } } else { cont_raw }
@@ -937,9 +961,9 @@ impl MarchSight {
                 self.listed_tiles(src_eye: true, src_a: true, width: width, height: height, slices: cont_slices, per: cont_per)
                 for r in 0..cont {
                     if r % 2 == 0 {
-                        dispatched_eye(w, v, self.state_a, self.drawn.place, self.sun_b, again, self.spheres.items(), self.tile_eye_live.items(), self.tiles.items(), self.tile_dispatch, cont_slices, cont_per, width, height, cw, cont_steps, use_eye_live, mut self.state_b)
+                        dispatched_eye(w, v, self.state_a, self.coarse_a, self.drawn.place, self.sun_b, again, self.spheres.items(), self.tile_eye_live.items(), self.tile_eye_end.items(), self.tiles.items(), self.tile_dispatch, cont_slices, cont_per, width, height, cw, cont_steps, use_eye_live, mut self.state_b)
                     } else {
-                        dispatched_eye(w, v, self.state_b, self.drawn.place, self.sun_b, again, self.spheres.items(), self.tile_eye_live.items(), self.tiles.items(), self.tile_dispatch, cont_slices, cont_per, width, height, cw, cont_steps, use_eye_live, mut self.state_a)
+                        dispatched_eye(w, v, self.state_b, self.coarse_a, self.drawn.place, self.sun_b, again, self.spheres.items(), self.tile_eye_live.items(), self.tile_eye_end.items(), self.tiles.items(), self.tile_dispatch, cont_slices, cont_per, width, height, cw, cont_steps, use_eye_live, mut self.state_a)
                     }
                 }
             }
@@ -961,36 +985,23 @@ impl MarchSight {
             } else {
                 dispatch(screen_tiles_cs.bind(op: 1, state: self.state_b, tex_b: self.sun_a, tex_c: self.drawn.place, hdr_in: self.hdr, way: vec3(0.0, 1.0, 0.0), width: width, height: height, full_w: width, full_h: height, ox: 0, oy: 0, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
             }
-            dispatch(march_args_cs.bind(op: 2, count: self.tiles.count(), per: 1, slices: 1, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: 1)
-            let inv_size = vec2(1.0 / f32(width), 1.0 / f32(height))
-            let sp = begin_pass2(mut self.drawn.place, mut self.which, keep: true)
+            dispatch(march_args_cs.bind(op: 0, count: self.tiles.count(), per: cw * ch, slices: 1, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: 1)
             if eye_last_a {
-                draw(sp, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), surfaced_beside.bind(w: w, v: v, eye: self.state_a, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
+                dispatch(moving_surface_cs.bind(mode: 1, w: w, v: v, eye: self.state_a, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: 0, y_end: height, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_out: mut self.gbuf), groups: self.tile_dispatch.at(0))
             } else {
-                draw(sp, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), surfaced_beside.bind(w: w, v: v, eye: self.state_b, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
+                dispatch(moving_surface_cs.bind(mode: 1, w: w, v: v, eye: self.state_b, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: 0, y_end: height, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_out: mut self.gbuf), groups: self.tile_dispatch.at(0))
             }
-            sp.end()
-            let fp_pass = begin_array_pass4(mut self.gbuf, GBUF_A, GBUF_B, GBUF_C, GBUF_N, keep: true)
-            if eye_last_a {
-                draw(fp_pass, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), moving_finish.bind(w: w, v: v, eye: self.state_a, place: self.drawn.place, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
-            } else {
-                draw(fp_pass, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), moving_finish.bind(w: w, v: v, eye: self.state_b, place: self.drawn.place, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
-            }
-            fp_pass.end()
         } else {
-            let sp = begin_pass(mut self.drawn.place, keep: false)
-            if eye_last_a {
-                for k in 0..band_count(sb, height) {
-                    band(sp, k, sb, width, height)
-                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_a), vertices: 3)
-                }
-            } else {
-                for k in 0..band_count(sb, height) {
-                    band(sp, k, sb, width, height)
-                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_b), vertices: 3)
+            let srows = (height + sb - 1) / sb
+            for k in 0..band_count(sb, height) {
+                let y0 = k * srows
+                let bh = min(srows, height - y0)
+                if eye_last_a {
+                    dispatch(moving_surface_cs.bind(mode: 0, w: w, v: v, eye: self.state_a, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: y0, y_end: y0 + bh, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_out: mut self.gbuf), groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1))
+                } else {
+                    dispatch(moving_surface_cs.bind(mode: 0, w: w, v: v, eye: self.state_b, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: y0, y_end: y0 + bh, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_out: mut self.gbuf), groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1))
                 }
             }
-            sp.end()
         }
         }
         if (STAGES & 2) != 0 && sun_stage {
@@ -1031,9 +1042,9 @@ impl MarchSight {
                 self.listed_tiles(src_eye: false, src_a: false, width: width, height: height, slices: carry_slices, per: carry_per)
                 for r in 0..carry_even {
                     if r % 2 == 0 {
-                        dispatched_sun(w, v, self.drawn.place, self.sun_b, self.sun_also, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, carry_slices, carry_per, width, height, cw, star.way, tan, self.sun_to, steps, false, mut self.sun_a)
+                        dispatched_sun(w, v, self.drawn.place, self.sun_b, self.coarse_a, self.last_place, self.sun_also, sun_again, 1, 1, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), self.tile_dispatch, carry_slices, carry_per, width, height, cw, star.way, tan, self.sun_to, steps, false, mut self.sun_a)
                     } else {
-                        dispatched_sun(w, v, self.drawn.place, self.sun_a, self.sun_also, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, carry_slices, carry_per, width, height, cw, star.way, tan, self.sun_to, steps, false, mut self.sun_b)
+                        dispatched_sun(w, v, self.drawn.place, self.sun_a, self.coarse_a, self.last_place, self.sun_also, sun_again, 1, 1, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), self.tile_dispatch, carry_slices, carry_per, width, height, cw, star.way, tan, self.sun_to, steps, false, mut self.sun_b)
                     }
                 }
             }
@@ -1050,22 +1061,20 @@ impl MarchSight {
                 // first round reads it.)
                 copy_texture(from: self.sun_a.level(0), to: self.sun_b.level_mut(0))
             }
-            let pass = begin_pass(mut self.sun_a, keep: false)
             if use_sun_live {
-                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.coarse_a, self.last_place, self.sun_also, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), cw, 1, 0, 0, 0, star.way, tan, self.sun_to, steps, true, b, width, height)
+                banded_sun(w, v, self.drawn.place, self.sun_b, self.coarse_a, self.last_place, self.sun_also, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), cw, 1, 0, 0, 0, star.way, tan, self.sun_to, steps, true, b, width, height, mut self.sun_a)
             } else {
-                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.coarse_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), cw, 1, 0, 0, 0, star.way, tan, self.sun_to, steps, false, b, width, height)
+                banded_sun(w, v, self.drawn.place, self.sun_b, self.coarse_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), cw, 1, 0, 0, 0, star.way, tan, self.sun_to, steps, false, b, width, height, mut self.sun_a)
             }
-            pass.end()
             let rem = if sun_rounds > 1 { sun_rounds - 1 } else { 0 }
             let cont = min(rem + (rem % 2), 6)
             if cont > 0 {
                 self.listed_tiles(src_eye: false, src_a: true, width: width, height: height, slices: slices, per: per)
                 for r in 0..cont {
                     if r % 2 == 0 {
-                        dispatched_sun(w, v, self.drawn.place, self.sun_a, self.sun_also, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, width, height, cw, star.way, tan, self.sun_to, steps, use_sun_live, mut self.sun_b)
+                        dispatched_sun(w, v, self.drawn.place, self.sun_a, self.coarse_a, self.last_place, self.sun_also, sun_again, 1, 1, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), self.tile_dispatch, slices, per, width, height, cw, star.way, tan, self.sun_to, steps, use_sun_live, mut self.sun_b)
                     } else {
-                        dispatched_sun(w, v, self.drawn.place, self.sun_b, self.sun_also, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, width, height, cw, star.way, tan, self.sun_to, steps, use_sun_live, mut self.sun_a)
+                        dispatched_sun(w, v, self.drawn.place, self.sun_b, self.coarse_a, self.last_place, self.sun_also, sun_again, 1, 1, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), self.tiles.items(), self.tile_dispatch, slices, per, width, height, cw, star.way, tan, self.sun_to, steps, use_sun_live, mut self.sun_a)
                     }
                 }
             }
@@ -1151,7 +1160,11 @@ impl MarchSight {
         lp.end()
         self.lights.reset_many_lights()
         if do_reflect {
-            self.reflect.apply(world.field(), occ_coarse, v, self.hdr, self.drawn.place, self.gbuf, self.which, star, self.lights.lights.items(), self.lights.count, self.stuff_given, self.two_suns, c.maps, c.s, pf)
+            if GM::ON {
+                self.reflect.apply_gbuf(world.field(), occ_coarse, v, self.hdr, self.drawn.place, self.gbuf, self.which, star, self.lights.lights.items(), self.lights.count, self.two_suns, c.maps, c.s, pf)
+            } else {
+                self.reflect.apply_field(world.field(), occ_coarse, v, self.hdr, self.drawn.place, self.gbuf, self.which, star, self.lights.lights.items(), self.lights.count, c.maps, c.s, pf)
+            }
         }
         let do_refract = if self.stuff_given && !self.two_suns {
             self.transmissive
@@ -1286,9 +1299,8 @@ fn bands_of(width: u32, height: u32, work: u32) -> u32 {
     bands(width, height, 1, work)
 }
 
-/// A round of the eye's rays drawn in `b` bands of rows, `steps` steps a ray.
+/// A round of the eye's rays dispatched in `b` bands of rows, `steps` steps a ray (`march_round_cs` mode 0).
 fn banded_eye<M: Field<Substance>>(
-    pass: std::gpu::Pass<Rgba32Float>,
     w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
@@ -1301,6 +1313,7 @@ fn banded_eye<M: Field<Substance>>(
     n_spheres: u32,
     tile_live: GpuSpan<u32>,
     tile_end: GpuSpan<u32>,
+    tiles: GpuSpan<u32>,
     cw: u32,
     round: u32,
     steps: u32,
@@ -1308,16 +1321,21 @@ fn banded_eye<M: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
+    out: mut Texture<Rgba32Float>,
 ) {
+    let rows = (height + b - 1) / b
     for k in 0..band_count(b, height) {
-        band(pass, k, b, width, height)
-        draw(pass, cover, round_fs.bind(mode: 0, w: w, v: v, place: place, prev: prev, coarse: coarse, last_place: last, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tile_end: tile_end, cw: cw, stride: 1, ox: 0, oy: 0, begun: round, way: vec3(0.0, 1.0, 0.0), tan: 0.0, most: FAR, steps: steps, use_live: use_live), vertices: 3)
+        let y0 = k * rows
+        let bh = min(rows, height - y0)
+        dispatch(
+            march_round_cs.bind(mode: 0, w: w, v: v, place: place, prev: prev, coarse: coarse, last_place: last, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tile_end: tile_end, tiles: tiles, first_tile: 0, width: width, y_off: y0, y_end: y0 + bh, cw: cw, stride: 1, ox: 0, oy: 0, begun: round, way: vec3(0.0, 1.0, 0.0), tan: 0.0, most: FAR, steps: steps, use_live: use_live, out: mut out),
+            groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1),
+        )
     }
 }
 
-/// A round of the coarse rays drawn in `b` bands of rows, `steps` steps a ray.
+/// A round of the coarse rays dispatched in `b` bands of rows, `steps` steps a ray (`march_round_cs` mode 1).
 fn banded_coarse<M: Field<Substance>>(
-    pass: std::gpu::Pass<Rgba32Float>,
     w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
@@ -1327,6 +1345,7 @@ fn banded_coarse<M: Field<Substance>>(
     spheres: GpuSpan<vec4>,
     tile_live: GpuSpan<u32>,
     tile_end: GpuSpan<u32>,
+    tiles: GpuSpan<u32>,
     cw: u32,
     round: u32,
     steps: u32,
@@ -1334,16 +1353,21 @@ fn banded_coarse<M: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
+    out: mut Texture<Rgba32Float>,
 ) {
+    let rows = (height + b - 1) / b
     for k in 0..band_count(b, height) {
-        band(pass, k, b, width, height)
-        draw(pass, cover, round_fs.bind(mode: 1, w: w, v: v, place: place, prev: prev, coarse: prev, last_place: last_place, last_sun: last_sun, again: 0, spheres: spheres, n_spheres: 0, tile_live: tile_live, tile_end: tile_end, cw: cw, stride: 1, ox: 0, oy: 0, begun: round, way: vec3(0.0, 1.0, 0.0), tan: 0.0, most: FAR, steps: steps, use_live: use_live), vertices: 3)
+        let y0 = k * rows
+        let bh = min(rows, height - y0)
+        dispatch(
+            march_round_cs.bind(mode: 1, w: w, v: v, place: place, prev: prev, coarse: prev, last_place: last_place, last_sun: last_sun, again: 0, spheres: spheres, n_spheres: 0, tile_live: tile_live, tile_end: tile_end, tiles: tiles, first_tile: 0, width: width, y_off: y0, y_end: y0 + bh, cw: cw, stride: 1, ox: 0, oy: 0, begun: round, way: vec3(0.0, 1.0, 0.0), tan: 0.0, most: FAR, steps: steps, use_live: use_live, out: mut out),
+            groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1),
+        )
     }
 }
 
-/// A round of the sun's rays drawn in `b` bands of rows, `steps` steps a ray.
+/// A round of the sun's rays dispatched in `b` bands of rows, `steps` steps a ray (`march_round_cs` mode 2).
 fn banded_sun<M: Field<Substance>>(
-    pass: std::gpu::Pass<Rgba32Float>,
     w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
@@ -1356,6 +1380,7 @@ fn banded_sun<M: Field<Substance>>(
     n_spheres: u32,
     tile_live: GpuSpan<u32>,
     tile_end: GpuSpan<u32>,
+    tiles: GpuSpan<u32>,
     cw: u32,
     stride: u32,
     ox: u32,
@@ -1369,23 +1394,31 @@ fn banded_sun<M: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
+    out: mut Texture<Rgba32Float>,
 ) {
+    let rows = (height + b - 1) / b
     for k in 0..band_count(b, height) {
-        band(pass, k, b, width, height)
-        draw(pass, cover, round_fs.bind(mode: 2, w: w, v: v, place: place, prev: prev, coarse: coarse, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tile_end: tile_end, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: steps, use_live: use_live), vertices: 3)
+        let y0 = k * rows
+        let bh = min(rows, height - y0)
+        dispatch(
+            march_round_cs.bind(mode: 2, w: w, v: v, place: place, prev: prev, coarse: coarse, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tile_end: tile_end, tiles: tiles, first_tile: 0, width: width, y_off: y0, y_end: y0 + bh, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: steps, use_live: use_live, out: mut out),
+            groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1),
+        )
     }
 }
 
-/// Active-tile compute continuation for eye rays (`tile_round_cs` mode 0) over `slices` indirect dispatches.
+/// Active-tile compute continuation for eye rays (`march_round_cs` mode 3) over `slices` indirect dispatches.
 fn dispatched_eye<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
+    coarse: Texture<Rgba32Float>,
     last: Texture<Rgba32Float>,
     store_sun: Texture<Rgba32Float>,
     again: u32,
     spheres: GpuSpan<vec4>,
     tile_live: GpuSpan<u32>,
+    tile_end: GpuSpan<u32>,
     tiles: GpuSpan<u32>,
     args: GpuBuffer<DispatchArgs>,
     slices: u32,
@@ -1399,26 +1432,28 @@ fn dispatched_eye<M: Field<Substance>>(
 ) {
     for k in 0..slices {
         let first_tile = k * per
-        dispatch(tile_round_cs.bind(mode: 0, w: w, v: v, place: last, prev: prev, store_sun: store_sun, again: again, begun: 1, stride: 1, ox: 0, oy: 0, live_shift: 0, spheres: spheres, n_spheres: 0, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: vec3(0.0, 1.0, 0.0), tan: 0.0, most: FAR, steps: steps, use_live: use_live, out: mut out), groups: args.at(k))
+        dispatch(march_round_cs.bind(mode: 3, w: w, v: v, place: last, prev: prev, coarse: coarse, last_place: last, last_sun: store_sun, again: again, spheres: spheres, n_spheres: 0, tile_live: tile_live, tile_end: tile_end, tiles: tiles, first_tile: first_tile, width: width, y_off: 0, y_end: height, cw: cw, stride: 1, ox: 0, oy: 0, begun: 1, way: vec3(0.0, 1.0, 0.0), tan: 0.0, most: FAR, steps: steps, use_live: use_live, out: mut out), groups: args.at(k))
     }
 }
 
-/// Active-tile compute continuation for sun rays (`tile_round_cs` mode 1) over `slices` indirect dispatches.
+/// Active-tile compute continuation for sun rays (`march_round_cs` mode 4) over `slices` indirect dispatches.
 fn dispatched_sun<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
     prev: Texture<Rgba32Float>,
+    coarse: Texture<Rgba32Float>,
+    last_place: Texture<Rgba32Float>,
     store_sun: Texture<Rgba32Float>,
     again: u32,
     begun: u32,
     stride: u32,
     ox: u32,
     oy: u32,
-    live_shift: u32,
     spheres: GpuSpan<vec4>,
     n_spheres: u32,
     tile_live: GpuSpan<u32>,
+    tile_end: GpuSpan<u32>,
     tiles: GpuSpan<u32>,
     args: GpuBuffer<DispatchArgs>,
     slices: u32,
@@ -1435,7 +1470,7 @@ fn dispatched_sun<M: Field<Substance>>(
 ) {
     for k in 0..slices {
         let first_tile = k * per
-        dispatch(tile_round_cs.bind(mode: 1, w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: steps, use_live: use_live, out: mut out), groups: args.at(k))
+        dispatch(march_round_cs.bind(mode: 4, w: w, v: v, place: place, prev: prev, coarse: coarse, last_place: last_place, last_sun: store_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tile_end: tile_end, tiles: tiles, first_tile: first_tile, width: width, y_off: 0, y_end: height, cw: cw, stride: stride, ox: ox, oy: oy, begun: begun, way: way, tan: tan, most: most, steps: steps, use_live: use_live, out: mut out), groups: args.at(k))
     }
 }
 
