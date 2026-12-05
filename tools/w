@@ -1987,6 +1987,147 @@ def cmd_probe(args):
     return 0
 
 
+def cmd_judge(args):
+    """Automated Art Director Judge: grades grayscale value hierarchy, 60-30-10 spatial-frequency
+    rest/detail/hero distribution, chromatic material separation, and contact-grounding score."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError as e:
+        print(f"FAIL judge: missing Python dependency ({e}); install pillow and numpy", file=sys.stderr)
+        return 1
+
+    t_total = time.monotonic()
+    t_build = 0.0
+    if args.image:
+        arr = np.asarray(Image.open(args.image).convert("RGB"), dtype=np.float32)
+        h, w, _ = arr.shape
+    else:
+        touch_activity()
+        ensure_binaries()
+        w, h = parse_size(args.size)
+        extra_sets = parse_set_args(args.set)
+        tmp = os.path.join(WRELA_HOME, f"judge_{os.getpid()}.png")
+        try:
+            gresp, t_build = _render_still(args.scene, args.view, w, h, tmp, extra_sets=extra_sets)
+            if gresp is None:
+                return 1
+            arr = np.asarray(Image.open(tmp).convert("RGB"), dtype=np.float32)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    # 1. Grayscale value hierarchy (dynamic range, sky/mid/ground separation, clip/crush safety).
+    luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+    p05, p50, p95 = [float(np.percentile(luma, q)) for q in (5, 50, 95)]
+    dyn_range = p95 - p05
+    black_pct = float((luma < 4.0).mean() * 100.0)
+    clip_pct = float((luma > 251.0).mean() * 100.0)
+    top_l = float(luma[: max(1, h // 3), :].mean())
+    mid_l = float(luma[h // 3 : max(h // 3 + 1, (2 * h) // 3), :].mean())
+    bot_l = float(luma[(2 * h) // 3 :, :].mean())
+    band_sep = max(abs(top_l - mid_l), abs(mid_l - bot_l), abs(top_l - bot_l))
+    value_ok = dyn_range >= 55.0 and black_pct <= 8.0 and clip_pct <= 12.0
+
+    # 2. 60-30-10 spatial-frequency tile histogram (8x8 blocks by Sobel gradient magnitude).
+    gx = np.abs(luma[:, 2:] - luma[:, :-2])[1:-1, :] * 0.5
+    gy = np.abs(luma[2:, :] - luma[:-2, :])[:, 1:-1] * 0.5
+    grad = np.hypot(gx, gy)
+    th = max(1, grad.shape[0] // 8)
+    tw = max(1, grad.shape[1] // 8)
+    trimmed = grad[: th * 8, : tw * 8].reshape(th, 8, tw, 8).mean(axis=(1, 3))
+    calm_pct = float((trimmed < 4.5).mean() * 100.0)
+    med_pct = float(((trimmed >= 4.5) & (trimmed < 16.0)).mean() * 100.0)
+    hero_pct = float((trimmed >= 16.0).mean() * 100.0)
+    freq_ok = calm_pct >= 25.0 and (med_pct + hero_pct) >= 8.0 and hero_pct <= 45.0
+
+    # 3. Chromatic & material separation (saturation spread + specular highlight contrast).
+    cmax = arr.max(axis=2)
+    cmin = arr.min(axis=2)
+    sat = (cmax - cmin) / np.maximum(cmax, 1.0)
+    sat_p90 = float(np.percentile(sat, 90))
+    sat_std = float(sat.std())
+    mat_sep = sat_p90 * 100.0
+    mat_ok = sat_p90 >= 0.08 or dyn_range >= 75.0
+
+    # 4. Contact-grounding score (local contrast anchoring along lower-half subject contacts).
+    lower_grad = float(grad[grad.shape[0] // 2 :, :].mean())
+    ground_ok = lower_grad >= 1.2
+
+    passed = value_ok and freq_ok and mat_ok and ground_ok
+    if args.out:
+        # Write 4-panel Art Director diagnostic sheet: Original | Grayscale | 60-30-10 Heatmap | Edges.
+        gray_rgb = np.stack([luma, luma, luma], axis=2)
+        heat = np.zeros_like(arr)
+        tile_up = np.repeat(np.repeat(trimmed, 8, axis=0), 8, axis=1)
+        hh, ww = min(h, tile_up.shape[0]), min(w, tile_up.shape[1])
+        t_sub = tile_up[:hh, :ww]
+        # Calm = cool navy, Medium = teal-amber, Hero = warm gold-red.
+        heat[:hh, :ww, 0] = np.clip((t_sub - 4.5) * 14.0, 20.0, 255.0)
+        heat[:hh, :ww, 1] = np.clip(180.0 - np.abs(t_sub - 10.0) * 14.0, 24.0, 220.0)
+        heat[:hh, :ww, 2] = np.clip(210.0 - t_sub * 10.0, 20.0, 220.0)
+        edge_vis = np.zeros_like(arr)
+        eh, ew = min(h, grad.shape[0]), min(w, grad.shape[1])
+        ev = np.clip(grad[:eh, :ew] * 5.0, 0.0, 255.0)
+        edge_vis[:eh, :ew, :] = ev[:, :, None]
+        top_row = np.concatenate([arr, gray_rgb], axis=1)
+        bot_row = np.concatenate([heat, edge_vis], axis=1)
+        sheet = np.concatenate([top_row, bot_row], axis=0).clip(0, 255).astype(np.uint8)
+        Image.fromarray(sheet).save(args.out)
+
+    dt = (time.monotonic() - t_total) * 1000.0
+    result = {
+        "ok": passed,
+        "total_ms": round(dt, 1),
+        "build_ms": round(t_build, 1),
+        "value": {
+            "pass": value_ok,
+            "p05": round(p05, 1),
+            "p50": round(p50, 1),
+            "p95": round(p95, 1),
+            "dynamic_range": round(dyn_range, 1),
+            "band_sep": round(band_sep, 1),
+            "black_pct": round(black_pct, 2),
+            "clip_pct": round(clip_pct, 2),
+        },
+        "freq_60_30_10": {
+            "pass": freq_ok,
+            "calm_pct": round(calm_pct, 1),
+            "medium_pct": round(med_pct, 1),
+            "hero_pct": round(hero_pct, 1),
+        },
+        "material": {
+            "pass": mat_ok,
+            "sat_p90_pct": round(mat_sep, 1),
+            "sat_std": round(sat_std, 4),
+        },
+        "grounding": {
+            "pass": ground_ok,
+            "lower_grad_mean": round(lower_grad, 2),
+        },
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0 if passed else 1
+    tag = "PASS" if passed else "WARN"
+    src = args.image if args.image else f"scene={args.scene} view={args.view}"
+    print(
+        f"{tag} judge ({src}, {w}x{h}, {dt:.0f} ms) | "
+        f"value[{'ok' if value_ok else 'FAIL'}]: dyn={dyn_range:.0f} (p05={p05:.0f} p50={p50:.0f} p95={p95:.0f}) "
+        f"bands=[{top_l:.0f}/{mid_l:.0f}/{bot_l:.0f}] black={black_pct:.1f}% clip={clip_pct:.1f}%"
+    )
+    print(
+        f"  60-30-10[{'ok' if freq_ok else 'FAIL'}]: calm={calm_pct:.1f}% med={med_pct:.1f}% hero={hero_pct:.1f}% | "
+        f"material[{'ok' if mat_ok else 'FAIL'}]: sat_p90={mat_sep:.1f}% | "
+        f"grounding[{'ok' if ground_ok else 'FAIL'}]: lower_edge={lower_grad:.2f}"
+    )
+    if args.out:
+        print(f"  diagnostic sheet saved -> {args.out}")
+    return 0 if passed else 1
+
+
 def cmd_test(args):
     t0 = time.monotonic()
     touch_activity()
@@ -2588,6 +2729,15 @@ def main():
     p_probe.add_argument("--set", action="append", default=[])
     p_probe.add_argument("--json", action="store_true")
 
+    p_judge = sub.add_parser("judge", help="Automated Art Director visual hierarchy & 60-30-10 judge")
+    p_judge.add_argument("scene", nargs="?", type=int, default=21)
+    p_judge.add_argument("view", nargs="?", type=int, default=0)
+    p_judge.add_argument("--image", default=None, help="Judge an existing PNG offline")
+    p_judge.add_argument("-o", "--out", default=None, help="Save 4-panel diagnostic sheet PNG")
+    p_judge.add_argument("--size", default="640x360")
+    p_judge.add_argument("--set", action="append", default=[])
+    p_judge.add_argument("--json", action="store_true")
+
     p_perf = sub.add_parser("perf", help="Measure GPU passes + 9-GPU wrela-sim FPS")
     p_perf.add_argument("scene", nargs="?", type=int, default=21)
     p_perf.add_argument("view", nargs="?", type=int, default=0)
@@ -2652,6 +2802,7 @@ def main():
         "diff": cmd_diff,
         "sheet": cmd_sheet,
         "probe": cmd_probe,
+        "judge": cmd_judge,
         "perf": cmd_perf,
         "pgo": cmd_pgo,
         "test": cmd_test,

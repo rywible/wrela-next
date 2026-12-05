@@ -30,7 +30,7 @@ use matter::matter::{Matter, matter}
 use matter::sky::Sky
 use matter::substance::Substance
 use matter::world::{And, Thing, World, one}
-use picture::eye::{Eye, View, view}
+use picture::eye::{Eye, SECTOR_WIDTH, SectorCoord, View, sector_coord, sector_relative, view}
 use picture::look::Look
 use std::collections::Vec
 use std::field::Field
@@ -97,10 +97,12 @@ pub struct Sight {
     moving_hash: u64,
     last_moving_bounds: Vec<vec3>,
     last_moving_keys: Vec<u32>,
+    /// Active floating-origin world sector (`1,024 m` grid) for endless archipelago sailing.
+    origin_sector: SectorCoord,
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, epoch: std::gpu::device_epoch(), drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new(), last_moving_keys: Vec::new() }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, epoch: std::gpu::device_epoch(), drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new(), last_moving_keys: Vec::new(), origin_sector: sector_coord(0, 0, 0, vec3(0.0)) }
 }
 
 impl Sight {
@@ -368,6 +370,20 @@ impl Sight {
     /// Resets queued dynamic micro-emitters.
     pub fn reset_emitters(mut self) {
         self.march.lights.reset_many_lights()
+    }
+
+    /// Recenters the floating-origin sector to `world_pos`'s sector, shifting temporal upscale
+    /// history seamlessly across `1,024 m` boundaries and returning `world_pos` in camera-local `f32`.
+    pub fn recenter_origin(mut self, world_pos: SectorCoord) -> vec3 {
+        let dsx = world_pos.sx - self.origin_sector.sx
+        let dsy = world_pos.sy - self.origin_sector.sy
+        let dsz = world_pos.sz - self.origin_sector.sz
+        if dsx != 0 || dsy != 0 || dsz != 0 {
+            let delta = vec3(f32(dsx) * SECTOR_WIDTH, f32(dsy) * SECTOR_WIDTH, f32(dsz) * SECTOR_WIDTH)
+            self.march.up.shift_origin(delta)
+            self.origin_sector = sector_coord(world_pos.sx, world_pos.sy, world_pos.sz, vec3(0.0))
+        }
+        sector_relative(world_pos, self.origin_sector)
     }
 
     /// Moves the rays through their pixels a frame at a time at the screen's size too

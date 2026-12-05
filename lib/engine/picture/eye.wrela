@@ -89,4 +89,77 @@ impl View {
         v.jitter = jitter
         v
     }
+
+    /// Shifts a `View`'s local origin by `-delta` when the floating-origin sector recentering fires,
+    /// keeping temporal reprojection (`last_v.pixel_of`) bit-exact across 1,024 m sector boundaries.
+    pub fn shifted(self, delta: vec3) -> View {
+        var v = self
+        v.at = v.at - delta
+        v
+    }
+}
+
+/// Floating-origin sector width in metres (`1,024.0 m`, exact power-of-two float).
+pub const SECTOR_WIDTH: f32 = 1024.0
+
+/// Double-range floating-origin world coordinate (`(sector * 1024 m) + local`, with `local` held in
+/// `[-512, +512) m`) so SDF evaluations, normals, and camera rays preserve `<= 1e-4 m` precision at
+/// 100,000+ m across an endless ocean archipelago.
+pub struct SectorCoord: Copy {
+    pub sx: i64,
+    pub sy: i64,
+    pub sz: i64,
+    pub local: vec3,
+}
+
+/// Normalizes `local` back into `[-512, +512) m` by carrying multiples of `1,024 m` into `(sx, sy, sz)`.
+pub fn sector_normalize(c: SectorCoord) -> SectorCoord {
+    let dx = i64(floor((c.local.x + 512.0) / SECTOR_WIDTH))
+    let dy = i64(floor((c.local.y + 512.0) / SECTOR_WIDTH))
+    let dz = i64(floor((c.local.z + 512.0) / SECTOR_WIDTH))
+    SectorCoord {
+        sx: c.sx + dx,
+        sy: c.sy + dy,
+        sz: c.sz + dz,
+        local: c.local - vec3(f32(dx) * SECTOR_WIDTH, f32(dy) * SECTOR_WIDTH, f32(dz) * SECTOR_WIDTH),
+    }
+}
+
+pub fn sector_coord(sx: i64, sy: i64, sz: i64, local: vec3) -> SectorCoord {
+    sector_normalize(SectorCoord { sx, sy, sz, local })
+}
+
+/// Exact camera-local displacement `target - origin` in `f32`, subtracting integer sector indices
+/// in `i64` first so large coordinates (`100,000+ m`) cancel without losing mantissa precision.
+pub fn sector_relative(target: SectorCoord, origin: SectorCoord) -> vec3 {
+    let d_sec = vec3(
+        f32(target.sx - origin.sx) * SECTOR_WIDTH,
+        f32(target.sy - origin.sy) * SECTOR_WIDTH,
+        f32(target.sz - origin.sz) * SECTOR_WIDTH,
+    )
+    d_sec + (target.local - origin.local)
+}
+
+@test
+fn floating_origin_sector_coord_holds_submillimetre_precision_at_100km() {
+    // Two objects 1.375 m apart at `(100,000 m, 0, 100,000 m)` (sector `(98, 0, 98)`):
+    let a = sector_coord(98, 0, 98, vec3(-352.0, 1.25, -352.0))
+    let b = sector_coord(98, 0, 98, vec3(-350.625, 1.25, -352.0))
+    let rel = sector_relative(b, a)
+    assert(abs(rel.x - 1.375) < 1.0e-5 && abs(rel.y) < 1.0e-5 && abs(rel.z) < 1.0e-5, f"precision lost at 100km: {rel}")
+
+    // Crossing a sector boundary normalizes cleanly and preserves relative projection identically.
+    let cross_a = sector_coord(98, 0, 98, vec3(511.5, 2.0, 0.0))
+    let cross_b = sector_coord(98, 0, 98, vec3(513.25, 2.0, 0.0))
+    assert(cross_b.sx == 99 && abs(cross_b.local.x - (-510.75)) < 1.0e-4, f"sector wrap failed: sx={cross_b.sx} lx={cross_b.local.x}")
+    let d_cross = sector_relative(cross_b, cross_a)
+    assert(abs(d_cross.x - 1.75) < 1.0e-4, f"cross-sector delta drifted: {d_cross}")
+
+    // View shift preserves screen projection `pixel_of` bit-identically across a 1,024 m shift.
+    let v0 = view(Eye { at: vec3(510.0, 2.0, 0.0), toward: vec3(520.0, 2.0, 0.0), wide: 0.7 }, 640, 360)
+    let p_world = vec3(518.0, 2.5, 1.2)
+    let px0 = v0.pixel_of(p_world)
+    let shift = vec3(SECTOR_WIDTH, 0.0, 0.0)
+    let px1 = v0.shifted(shift).pixel_of(p_world - shift)
+    assert(length(px1 - px0) < 1.0e-4, f"temporal view shift drifted: {px0} vs {px1}")
 }

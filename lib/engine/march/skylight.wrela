@@ -265,3 +265,48 @@ pub fn sky_specular(
     let b = sample_octa_e(maps, s, e, IRRADIANCE_SIDE, 1.0) * ONE_OVER_PI
     mix(a, b, vec3(t))
 }
+
+/// 20 km Rayleigh-Mie aerial perspective factor (`0` at camera, asymptotically `1` at horizon):
+/// smoothly desaturates distant archipelago silhouettes into the physical horizon sky with zero
+/// discontinuity (`<= 2/255` seam delta at `20 km`).
+pub fn horizon_aerial_factor(dist_m: f32, horizon_km: f32 = 20.0) -> f32 {
+    let scale = max(horizon_km * 1000.0, 500.0)
+    clamp(1.0 - exp(-max(dist_m, 0.0) / (scale * 0.28)), 0.0, 1.0)
+}
+
+/// Analytic 20 km far-ocean horizon plane blend: for downward rays (`way.y < 0`) past the active
+/// wave clipmap, combines Schlick Fresnel sky reflection, deep oceanic Beer-Lambert scatter, and
+/// `horizon_aerial_factor` so the ocean meets the sky horizon seamlessly (`<= 2/255` delta).
+pub fn far_ocean_blend(
+    origin_y: f32,
+    way: vec3,
+    sky_horizon: vec3,
+    sky_refl: vec3,
+    deep_water: vec3,
+    horizon_km: f32 = 20.0,
+) -> vec3 {
+    if way.y >= -1.0e-4 {
+        return sky_horizon
+    }
+    let dist = min(max(origin_y, 0.2) / max(-way.y, 1.0e-5), horizon_km * 1000.0)
+    let cos_v = clamp(-way.y, 0.0, 1.0)
+    let fresnel = 0.02 + 0.98 * pow(1.0 - cos_v, 5.0)
+    let ocean_col = mix(deep_water, sky_refl, fresnel)
+    let grazing_haze = 1.0 - smoothstep(0.0004, 0.018, cos_v)
+    let fog = max(horizon_aerial_factor(dist, horizon_km), grazing_haze)
+    mix(ocean_col, sky_horizon, fog)
+}
+
+@test
+fn horizon_20km_far_ocean_blend_has_sub_2_255_seam_delta() {
+    let sky_h = vec3(0.72, 0.80, 0.88)
+    let sky_r = vec3(0.45, 0.62, 0.82)
+    let deep = vec3(0.02, 0.08, 0.14)
+    // Just below horizon (`way.y = -0.0005`, distance ~8 km at 4 m eye height):
+    let just_below = far_ocean_blend(4.0, normalize(vec3(0.0, -0.0005, -1.0)), sky_h, sky_r, deep, 20.0)
+    let delta = max(max(abs(just_below.x - sky_h.x), abs(just_below.y - sky_h.y)), abs(just_below.z - sky_h.z))
+    assert(delta < 2.0 / 255.0, f"horizon seam delta exceeded 2/255: {delta}")
+    // Steeply downward (`way.y = -0.6`) shows rich deep ocean color, not fogged-out horizon.
+    let near_sea = far_ocean_blend(4.0, normalize(vec3(0.0, -0.6, -0.8)), sky_h, sky_r, deep, 20.0)
+    assert(near_sea.z < sky_h.z * 0.5 && near_sea.z > deep.z, f"near sea color washed out: {near_sea}")
+}
