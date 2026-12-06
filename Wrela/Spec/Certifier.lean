@@ -120,6 +120,20 @@ def validatePhaseStream (words : List (BitVec 32)) (maxWords : Nat) : Bool :=
                   | .br | .brIf | .brIfZ =>
                     let tgt : Int := (pc : Int) + signExt13Int inst.imm13
                     (depth > 0, depth, tgt :: targets)
+                  | .brFar =>
+                    -- 2-word Format E branch: W1 holds absolute/signed target word; MUST land on valid PC!
+                    match rest with
+                    | w1 :: _ =>
+                      let tgt : Int := (w1.toNat : Int)
+                      (depth > 0, depth, tgt :: targets)
+                    | [] => (false, depth, targets)
+                  | .brTable =>
+                    -- 2-word Format E jump table: W1 holds default target PC; MUST land on valid PC!
+                    match rest with
+                    | w1 :: _ =>
+                      let tgt : Int := (w1.toNat : Int)
+                      (depth > 0, depth, tgt :: targets)
+                    | [] => (false, depth, targets)
                   | .nop | .trap | .mov | .select | .convert | .memCopyR | .memFillR
                   | .i32Add | .i32Sub | .i32Mul | .i32DivS | .i32DivU | .i32RemS | .i32RemU | .i32And | .i32Or
                   | .i32Xor | .i32Shl | .i32ShrS | .i32ShrU | .i32Unary | .i32Cmp
@@ -138,7 +152,7 @@ def validatePhaseStream (words : List (BitVec 32)) (maxWords : Nat) : Bool :=
                   | .st8 | .st16 | .st32 | .st64 | .st128 | .ldIdx | .stIdx
                   | .retOp | .call | .callIndirect | .tailCall | .tailCallIndirect
                   | .capSimOp | .capFluxOp | .capGraphSpatialOp | .capIoOp
-                  | .const64 | .constV128 | .brTable | .brFar | .ldWide | .stWide | .graphPassDesc | .opExt =>
+                  | .const64 | .constV128 | .ldWide | .stWide | .graphPassDesc | .opExt =>
                     (true, depth, targets)
                 if !depthOk then false
                 else pass1 (pc + 1) isWide depth' validPcs' targets' rest
@@ -277,6 +291,11 @@ theorem witness_reject_cert_data_write :
 
 theorem witness_reject_cert_truncated_fmtE :
     certifyWreel { baseInput with phaseWords := [120#32] } = false := by
+  decide
+
+theorem witness_reject_cert_brFar_w1_jump :
+    -- PC 0: BLOCK; PC 1..2: CONST_64 (W1=PC 2); PC 3..4: BR_FAR targeting PC 2 (W1!); PC 5: END
+    certifyWreel { baseInput with phaseWords := [96#32, 120#32, 0#32, 123#32, 2#32, 99#32] } = false := by
   decide
 
 end Wrela.Spec.Certifier

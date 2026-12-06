@@ -244,6 +244,7 @@ structure VerifiedCryptoWreel (impl : CryptoWreelImpl) : Prop where
   ed25519AcceptsVec1 : impl.ed25519Verify rfc8032Vec1Pub [] rfc8032Vec1Sig = true
   ed25519RejectsForged : impl.ed25519Verify rfc8032Vec1Pub [] (0xe4 :: rfc8032Vec1Sig.drop 1) = false
   ed25519RejectsShortPub : ∀ pub msg sig, pub.length ≠ 32 → impl.ed25519Verify pub msg sig = false
+  obsMatchesBytes : ∀ b, (impl.observe b).memImage = impl.serialize b
 
 def verifySignedWreel (impl : CryptoWreelImpl) (pubKey : List UInt8) (b : WreelBundle) : Bool :=
   let payload := wreelSigningPayload b

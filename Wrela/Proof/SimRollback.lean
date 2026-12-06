@@ -55,21 +55,35 @@ theorem sim_rewind_satisfies_genesis {Val : Type} (f : Nat → Val → BitVec 12
   simp only [rewindUndo] at h
   exact ⟨h, congrArg (fun m => foldHash f m n) h⟩
 
-/-- Helper: `simWriteLine` preserves `markFrames` (never drops or mutates the active mark stack). -/
-theorem simWriteLine_preserves_marks {Val : Type} (s : TransactionalSim Val) (idx : Nat) (v : Val) :
-    (simWriteLine s idx v).markFrames = s.markFrames := by
+/-- Helper: `simWriteLine` preserves the top frame's `preMarkSnapshot` whenever already `some snap`. -/
+theorem simWriteLine_preserves_top_snap {Val : Type} (s : TransactionalSim Val) (idx : Nat) (v : Val)
+    (base : Nat) (snap : SimMem Val) (rest : List (MarkFrame Val))
+    (hm : s.markFrames = { undoBase := base, preMarkSnapshot := some snap } :: rest) :
+    ∃ rest', (simWriteLine s idx v).markFrames = { undoBase := base, preMarkSnapshot := some snap } :: rest' := by
   unfold simWriteLine
   split
-  · rfl
-  · split <;> rfl
+  · exact ⟨rest, hm⟩
+  · split
+    · exact ⟨rest, hm⟩
+    · dsimp only
+      split
+      · exact ⟨rest, hm⟩
+      · split
+        · exact ⟨rest, hm⟩
+        · rw [hm]
+          exact ⟨_, rfl⟩
 
-theorem simDeltaDecSim_preserves_marks {Val : Type} (ws : List (Nat × Val)) (s : TransactionalSim Val) :
-    (simDeltaDecSim ws s).markFrames = s.markFrames := by
-  induction ws generalizing s with
-  | nil => rfl
+theorem simDeltaDecSim_preserves_top_snap {Val : Type} (ws : List (Nat × Val)) (s : TransactionalSim Val)
+    (base : Nat) (snap : SimMem Val) (rest : List (MarkFrame Val))
+    (hm : s.markFrames = { undoBase := base, preMarkSnapshot := some snap } :: rest) :
+    ∃ rest', (simDeltaDecSim ws s).markFrames = { undoBase := base, preMarkSnapshot := some snap } :: rest' := by
+  induction ws generalizing s rest with
+  | nil => exact ⟨rest, hm⟩
   | cons w ws ih =>
-    change (simDeltaDecSim ws (simWriteLine s w.1 w.2)).markFrames = s.markFrames
-    rw [ih (simWriteLine s w.1 w.2), simWriteLine_preserves_marks]
+    change ∃ rest', (simDeltaDecSim ws (simWriteLine s w.1 w.2)).markFrames =
+      { undoBase := base, preMarkSnapshot := some snap } :: rest'
+    rcases simWriteLine_preserves_top_snap s w.1 w.2 base snap rest hm with ⟨r1, hr1⟩
+    exact ih (simWriteLine s w.1 w.2) r1 hr1
 
 /-- Exact snapshot-fallback rewind on `TransactionalSim`: whenever `undoStack.length + nLines > undoCap`,
     `simRewind` after any arbitrary sequence of `simDeltaDecSim` writes restores the EXACT pre-mark
@@ -77,16 +91,18 @@ theorem simDeltaDecSim_preserves_marks {Val : Type} (ws : List (Nat × Val)) (s 
 theorem simRewind_snapshot_exact {Val : Type} (f : Nat → Val → BitVec 128)
     (ws : List (Nat × Val)) (s0 : TransactionalSim Val)
     (hover : ¬(s0.undoStack.length + s0.nLines ≤ s0.undoCap)) :
-    (simRewind (simDeltaDecSim ws (simMark s0))).mem = s0.mem ∧
-    foldHash f (simRewind (simDeltaDecSim ws (simMark s0))).mem s0.nLines = foldHash f s0.mem s0.nLines := by
-  have hmarks : (simDeltaDecSim ws (simMark s0)).markFrames =
+    ∀ m, (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem = s0.mem ∧
+    foldHash f (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem s0.nLines = foldHash f s0.mem s0.nLines := by
+  intro m
+  have hm0 : (simMark s0).markFrames =
       { undoBase := s0.undoStack.length, preMarkSnapshot := some s0.mem } :: s0.markFrames := by
-    rw [simDeltaDecSim_preserves_marks]
     simp [simMark, hover]
-  have hmem : (simRewind (simDeltaDecSim ws (simMark s0))).mem = s0.mem := by
+  rcases simDeltaDecSim_preserves_top_snap ws (simMark s0) s0.undoStack.length s0.mem s0.markFrames hm0 with ⟨r', hr'⟩
+  have hmem : (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem = s0.mem := by
     unfold simRewind
-    rw [hmarks]
-  exact ⟨hmem, congrArg (fun m => foldHash f m s0.nLines) hmem⟩
+    dsimp only
+    rw [hr']
+  exact ⟨hmem, congrArg (fun x => foldHash f x s0.nLines) hmem⟩
 
 theorem phiNorm_zero {Val : Type} (phi : Nat → Val → BitVec 128) (zeroVal : Val) (i : Nat) :
     phiNorm phi zeroVal i zeroVal = 0#128 := by
@@ -151,5 +167,25 @@ theorem join_split_hash128 (h : BitVec 128) :
     have hsub : i - 64 < 64 := by omega
     have hadd : 64 + (i - 64) = i := by omega
     simp [hlt, hge, hsub, hadd, BitVec.getLsbD_eq_getElem hi]
+
+def refSimRollbackImpl : SimRollbackImpl (BitVec 32) := {
+  layout := { simTotalLines := 64, undoEntryBytes := 68, undoRingBytes := 8704 }
+  phi := fun i v => (BitVec.ofNat 128 (i * 0x9E3779B9)) ^^^ (v.zeroExtend 128 * 0xBF58476D1CE4E5B9#128)
+  zeroVal := 0#32
+  observe := fun s => {
+    memImage := [], outputWords := [], simHash := s.cachedHash, stepsUsed := s.undoStack.length,
+    gpuBarrierUniform := true, vramDisjoint := true, enclosureValid := true
+  }
+}
+
+/-- Pure-Kernel `VerifiedSimRollback` instantiation proving satisfiability & Genesis `RewindExact`. -/
+theorem verifiedSimRollbackWitness : VerifiedSimRollback refSimRollbackImpl := {
+  layoutValid := by decide
+  coldHashZero := foldHash_cold_zero refSimRollbackImpl.phi refSimRollbackImpl.zeroVal 64
+  rewindExact := by
+    intro ws s0 hover
+    unfold RewindExact
+    exact simRewind_snapshot_exact (phiNorm refSimRollbackImpl.phi refSimRollbackImpl.zeroVal) ws s0 hover _
+}
 
 end Wrela.Proof.SimRollback

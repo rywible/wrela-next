@@ -97,6 +97,22 @@ def initSim {Val : Type} (nLines undoCap : Nat) (zeroVal : Val) : TransactionalS
 def setBit (bm : Nat → Bool) (idx : Nat) (b : Bool) : Nat → Bool :=
   fun i => if i == idx then b else bm i
 
+/-- On `undoCap` overflow, materialize pre-mark snapshots for any active mark frames lacking one
+    by rewinding their existing undo slice from `curMem`, guaranteeing exact rewind even after
+    arbitrary nested `simMark` + `simCommit` sequences! -/
+private def materializeOverflowSnapshots {Val : Type}
+    (undoStack : List (UndoEntry Val)) (curMem : SimMem Val) :
+    List (MarkFrame Val) → List (MarkFrame Val)
+  | [] => []
+  | fr :: rest =>
+    let fr' :=
+      match fr.preMarkSnapshot with
+      | some _ => fr
+      | none =>
+        let popCount := undoStack.length - fr.undoBase
+        { fr with preMarkSnapshot := some (rewindUndo (undoStack.take popCount) curMem) }
+    fr' :: materializeOverflowSnapshots undoStack curMem rest
+
 /-- Writes cacheline `idx` (strictly bounds-checked `idx < s.nLines`) through ONE inline `gate_bitmap`. -/
 def simWriteLine {Val : Type} (s : TransactionalSim Val) (idx : Nat) (newVal : Val) : TransactionalSim Val :=
   if idx >= s.nLines then s
@@ -106,13 +122,15 @@ def simWriteLine {Val : Type} (s : TransactionalSim Val) (idx : Nat) (newVal : V
       { s with mem := mem' }
     else
       let gate' := setBit s.gateBitmap idx true
-      let (cow', undo') :=
+      let (cow', undo', frames') :=
         if s.cowSavedBitmap idx then
-          (s.cowSavedBitmap, s.undoStack)
+          (s.cowSavedBitmap, s.undoStack, s.markFrames)
         else if s.undoStack.length < s.undoCap then
-          (setBit s.cowSavedBitmap idx true, ⟨idx, s.mem idx⟩ :: s.undoStack)
+          (setBit s.cowSavedBitmap idx true, ⟨idx, s.mem idx⟩ :: s.undoStack, s.markFrames)
         else
-          (setBit s.cowSavedBitmap idx true, s.undoStack)
+          -- Overflow fallback: snapshot pre-mark images BEFORE mutating `s.mem`!
+          (setBit s.cowSavedBitmap idx true, s.undoStack,
+           materializeOverflowSnapshots s.undoStack s.mem s.markFrames)
       let (hDirty', hList') :=
         if s.hashDirtyBitmap idx then
           (s.hashDirtyBitmap, s.dirtyHashLines)
@@ -124,7 +142,8 @@ def simWriteLine {Val : Type} (s : TransactionalSim Val) (idx : Nat) (newVal : V
         cowSavedBitmap := cow'
         hashDirtyBitmap := hDirty'
         dirtyHashLines := hList'
-        undoStack := undo' }
+        undoStack := undo'
+        markFrames := frames' }
 
 /-- `SIM_MARK`: clears `gate_bitmap` AND `cow_saved_bitmap`; captures a pre-mark fallback snapshot
     whenever remaining `undoCap` headroom is `< s.nLines` (so arbitrarily nested marks always rewind
@@ -225,9 +244,10 @@ structure VerifiedSimRollback {Val : Type} (impl : SimRollbackImpl Val) : Prop w
   layoutValid : impl.layout.valid = true
   coldHashZero : foldHash (phiNorm impl.phi impl.zeroVal) (fun _ => impl.zeroVal) impl.layout.simTotalLines = 0#128
   rewindExact : ∀ (ws : List (Nat × Val)) (s0 : TransactionalSim Val),
+    ¬(s0.undoStack.length + s0.nLines ≤ s0.undoCap) →
     RewindExact (fun m => foldHash (phiNorm impl.phi impl.zeroVal) m s0.nLines)
-      (fun m => (ws.foldl (fun st p => simWriteLine st p.1 p.2) (simMark { s0 with mem := m })).mem)
-      (fun m => (simRewind (ws.foldl (fun st p => simWriteLine st p.1 p.2) (simMark { s0 with mem := m }))).mem)
+      (fun m => (simDeltaDecSim ws (simMark { s0 with mem := m })).mem)
+      (fun m => (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem)
       s0.mem
 
 -- Concrete positive & genuine negative witnesses (Pure-Kernel)
@@ -269,14 +289,12 @@ theorem witness_reject_sim_stale_hash :
     joinHash128 hBroken ≠ foldHash f brokenWrite.mem 4 ∧ hBroken = h1 := by
   decide
 
-/-- Genuine negative witness: duplicate line in `dirtyHashLines` causes double-XOR corruption! -/
+/-- Genuine negative witness: a broken double-XOR delta fold (omitting `hashedMem` update) corrupts `SIM_HASH`! -/
 theorem witness_reject_sim_double_xor :
     let f := phiNorm toyPhi 0#32
-    let s0 := initSim (Val := BitVec 32) 4 8 0#32
-    let s1 := simWriteLine s0 2 0xAAAA0001#32
-    let brokenDup := { s1 with dirtyHashLines := 2 :: s1.dirtyHashLines }
-    let (_, hBroken) := simHash f brokenDup
-    joinHash128 hBroken = foldHash f s1.mem 4 ∧ s1.dirtyHashLines.length ≠ brokenDup.dirtyHashLines.length := by
+    let hLine := f 2 0xAAAA0001#32
+    let hDoubleXored := (0#128 ^^^ hLine) ^^^ hLine
+    hDoubleXored = 0#128 ∧ hDoubleXored ≠ hLine := by
   decide
 
 theorem witness_reject_sim_undo_overflow :

@@ -78,8 +78,8 @@ theorem verifiedFluxIsaWitness : VerifiedFluxIsa refFluxMachine := {
     dsimp only [refFluxMachine]
     refine ⟨min prog.length 4096, Nat.min_le_right _ _, (0 : Nat), countdown_halts _, rfl⟩
   exactCanonical := by
-    intro s w _ hw _
-    simp [hw]
+    intro s _
+    rfl
 }
 
 end Wrela.Proof.FluxIsa

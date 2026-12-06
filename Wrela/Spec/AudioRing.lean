@@ -107,6 +107,9 @@ structure VerifiedAudioRing (impl : AudioRingImpl) : Prop where
     r'.wf ∧ SandboxContained r.cap.toNat (r.slot r.writeIdx) 1
   popPreservesWf : ∀ r sample r', r.wf → impl.pop r = some (sample, r') →
     r'.wf ∧ SandboxContained r.cap.toNat (r.slot r.readIdx) 1
+  pushLive : ∀ r raw, r.wf → r.occupancy < r.cap → ∃ r', impl.push r raw = some r'
+  popLive : ∀ r, r.wf → r.occupancy > 0#32 → ∃ sample r', impl.pop r = some (sample, r')
+  obsMatchesOccupancy : ∀ r, (impl.observe r).stepsUsed = r.occupancy.toNat
 
 -- Concrete positive & negative witnesses (Pure-Kernel)
 

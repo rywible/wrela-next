@@ -226,6 +226,15 @@ theorem verifiedAudioRingWitness : VerifiedAudioRing refAudioRing := {
   clampNegSat := clampAudioSample_saturates_neg
   pushPreservesWf := spsc_pushSample_wf
   popPreservesWf := spsc_popSample_wf
+  pushLive := by
+    intro r raw _ hlt
+    exact ⟨{ r with writeIdx := r.writeIdx + 1#32, buf := fun i => if i == r.slot r.writeIdx then clampAudioSample raw else r.buf i },
+           by simp [refAudioRing, SpscRingState.pushSample, hlt]⟩
+  popLive := by
+    intro r _ hgt
+    exact ⟨r.buf (r.slot r.readIdx), { r with readIdx := r.readIdx + 1#32 },
+           by simp [refAudioRing, SpscRingState.popSample, hgt]⟩
+  obsMatchesOccupancy := fun _ => rfl
 }
 
 end Wrela.Proof.AudioRing

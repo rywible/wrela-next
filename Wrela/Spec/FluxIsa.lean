@@ -359,8 +359,8 @@ structure VerifiedFluxIsa (impl : FluxMachineImpl) : Prop where
   certifiedHalts : ∀ prog, validateFluxStream prog impl.tierRegCap impl.tierWcetCap = true →
     WcetHalts (impl.step prog) impl.tierWcetCap (impl.initState prog)
   exactCanonical : ∀ s,
-    ∀ w, w ∈ (impl.observe s).outputWords → canonicalizeZero32 w = w →
-    ExactBitDet (fun _ : Unit => [canonicalizeZero32 w]) (fun _ : Unit => [w])
+    ExactBitDet (fun _ : Unit => (impl.observe s).outputWords.map canonicalizeZero32)
+                (fun _ : Unit => (impl.observe s).outputWords)
 
 -- Concrete positive & negative witnesses (Pure-Kernel)
 
