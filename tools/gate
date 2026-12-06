@@ -334,30 +334,44 @@ def step_audit(res, opts):
 
 
 JUDGE = re.compile(r"baked judge: (.*)$")
+_J_BAD_RE = re.compile(r"not a number.*?the samples' (\d+), the field's (\d+)")
+_J_HOLES_RE = re.compile(r"holes [^0-9]*(\d+), extras (\d+)")
+_J_HITS_RE = re.compile(r"hits off.*?under 0.25 (\d+), to 0.5 (\d+), to 1 (\d+), to 2 (\d+), more (\d+)")
+_J_FACING_RE = re.compile(r"facing.*?mean ([\d.]+);")
+_J_COLOURS_RE = re.compile(r"colours apart.*?mean [\d.]+; to 2 (\d+), to 8 (\d+), to 32 (\d+), more (\d+)")
+_LOADED_RE = re.compile(r"store: loaded in [\d.]+ ms and (\d+) frames")
+_SETTLED_AT_RE = re.compile(r"judge: settled at (\d+)")
+_FRAME_PASS_RE = re.compile(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us", re.M)
+_FRAME_SPAN_RE = re.compile(r"^frame\s+(\d+)\s+span ([\d.]+) ms", re.M)
+_STORE_BAKE_RE = re.compile(r"^frame\s+(\d+)\s+store_bake\s+([\d.]+) us", re.M)
+_STORE_MEM_RE = re.compile(r"store: (\d+) bricks of \d+ cells \(([\d.]+) MiB of samples\)")
+_SPAN_BEGIN_RE = re.compile(r"span: begin (\d+)")
 
 
 def judged(text):
     """The judge's numbers from a run's output, or none."""
     out = {}
     for line in text.splitlines():
+        if "baked judge:" not in line:
+            continue
         m = JUDGE.search(line)
         if not m:
             continue
         l = m.group(1)
-        g = re.search(r"not a number.*?the samples' (\d+), the field's (\d+)", l)
+        g = _J_BAD_RE.search(l)
         if g:
             out["bad"] = (int(g.group(1)), int(g.group(2)))
-        g = re.search(r"holes [^0-9]*(\d+), extras (\d+)", l)
+        g = _J_HOLES_RE.search(l)
         if g:
             out["holes"], out["extras"] = int(g.group(1)), int(g.group(2))
-        g = re.search(r"hits off.*?under 0.25 (\d+), to 0.5 (\d+), to 1 (\d+), to 2 (\d+), more (\d+)", l)
+        g = _J_HITS_RE.search(l)
         if g:
             a = [int(x) for x in g.groups()]
             out["hits"] = 100.0 * sum(a[2:]) / max(sum(a), 1)
-        g = re.search(r"facing.*?mean ([\d.]+);", l)
+        g = _J_FACING_RE.search(l)
         if g:
             out["facing"] = float(g.group(1))
-        g = re.search(r"colours apart.*?mean [\d.]+; to 2 (\d+), to 8 (\d+), to 32 (\d+), more (\d+)", l)
+        g = _J_COLOURS_RE.search(l)
         if g:
             a = [int(x) for x in g.groups()]
             out["colours"] = 100.0 * sum(a[2:]) / max(sum(a), 1)
@@ -382,7 +396,7 @@ def judged_batches(text, kind):
 
 
 def loaded_frames(text):
-    m = re.search(r"store: loaded in [\d.]+ ms and (\d+) frames", text)
+    m = _LOADED_RE.search(text)
     return int(m.group(1)) if m else 0
 
 
@@ -407,10 +421,10 @@ def run_samples_built(res, out, ok, note, timed_passes=True):
     res.hold("samples/colours", "samples: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
     if not timed_passes:
         return
-    ms = re.search(r"judge: settled at (\d+)", p.stdout)
+    ms = _SETTLED_AT_RE.search(p.stdout)
     first_f = (loaded_frames(p.stdout) + int(ms.group(1))) if ms else PASSES_FRAME
     per_frame = {}
-    for f, label, us in re.findall(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us", p.stdout, re.M):
+    for f, label, us in _FRAME_PASS_RE.findall(p.stdout):
         fi = int(f)
         if first_f <= fi <= first_f + 2:
             d = per_frame.setdefault(fi, {})
@@ -533,7 +547,7 @@ STORE = re.compile(r"store: frame (\d+): seen (\d+); levels late \(0 to \d+\):((
 
 def settled_spans(text, count=30):
     spans = parse_spans(text)
-    m = re.search(r"span: begin (\d+)", text)
+    m = _SPAN_BEGIN_RE.search(text)
     if not m:
         return []
     first = loaded_frames(text) + int(m.group(1))
@@ -583,7 +597,7 @@ FLICKERED = re.compile(r"flicker: (\d+) frames, (\d+) pixels: .*over 8/255 where
 def passes_of(text):
     """Each frame's passes alone, summed (ms), from a run with --timestamps."""
     frames = {}
-    for f, label, us in re.findall(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us", text, re.M):
+    for f, label, us in _FRAME_PASS_RE.findall(text):
         frames[int(f)] = frames.get(int(f), 0.0) + float(us) / 1000.0
     return frames
 
@@ -671,8 +685,77 @@ def _extract_braced_block(text, open_brace_idx):
     return -1
 
 
+_COMMENT_RE = re.compile(r"//[^\n]*")
+_USE_WORLD_RE = re.compile(r"^\s*use\s+world::([A-Za-z_][A-Za-z0-9_]*)::(\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)", re.M)
+_TOP_FN_RE = re.compile(r"^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.M)
+_PREAMBLE_USE_RE = re.compile(r"^\s*use\s+world::[^\n]*(?:\n(?![^\s}])[^\n]*)*", re.M)
+_BRANCH_RE = re.compile(r"\bif\s+(SCENE\s*==\s*\d+(?:\s*\|\|\s*SCENE\s*==\s*\d+)*)\s*\{")
+_COND_RE = re.compile(r"(?:if|else\s+if)\s+(SCENE\s*==\s*\d+(?:\s*\|\|\s*SCENE\s*==\s*\d+)*)\s*\{")
+_SCENE_NUM_RE = re.compile(r"SCENE\s*==\s*(\d+)")
+_WS_RE = re.compile(r"\s*")
+_ELSE_RE = re.compile(r"else\s*\{")
+_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_MOD_USE_RE = re.compile(r"^\s*use\s+(?:world::)?([A-Za-z_][A-Za-z0-9_]*)::", re.M)
+
+_LIGHT_REF_BASE_CACHE = None
+_MAIN_SLICE_PARSE_CACHE = None
+_WORLD_MOD_TEXT_CACHE = {}
+
+
 def _strip_comments(text):
-    return re.sub(r"//[^\n]*", "", text)
+    return _COMMENT_RE.sub("", text)
+
+
+def _load_main_slice_parsed():
+    """Parses `game/scenes/main.wrela` top-level imports, preamble, and functions once per process."""
+    global _MAIN_SLICE_PARSE_CACHE
+    if _MAIN_SLICE_PARSE_CACHE is not None:
+        return _MAIN_SLICE_PARSE_CACHE
+    main_path = os.path.join(ROOT, "game/scenes/main.wrela")
+    try:
+        src = open(main_path, "r", encoding="utf-8").read()
+    except OSError:
+        return None
+    sym_to_mod = {}
+    for m in _USE_WORLD_RE.finditer(src):
+        mod, rest = m.group(1), m.group(2)
+        if rest.startswith("{"):
+            for item in rest[1:-1].split(","):
+                name = item.strip().split()[-1] if item.strip() else ""
+                if name:
+                    sym_to_mod[name] = mod
+        else:
+            sym_to_mod[rest] = mod
+    fn_spans = []
+    fn_bodies = {}
+    for m in _TOP_FN_RE.finditer(src):
+        brace = src.find("{", m.end())
+        if brace < 0:
+            return None
+        end = _extract_braced_block(src, brace)
+        if end < 0:
+            return None
+        fn_spans.append((m.start(), end, m.group(1)))
+        fn_bodies[m.group(1)] = src[m.start():end]
+    if "frame" not in fn_bodies or "init" not in fn_bodies:
+        return None
+    non_fn_parts = []
+    pos = 0
+    for s, e, _ in fn_spans:
+        if s > pos:
+            non_fn_parts.append(src[pos:s])
+        pos = e
+    if pos < len(src):
+        non_fn_parts.append(src[pos:])
+    preamble = _PREAMBLE_USE_RE.sub("", "".join(non_fn_parts))
+    world_dir = os.path.join(ROOT, "game/world")
+    available_mods = {
+        fn[:-6]
+        for fn in os.listdir(world_dir)
+        if fn.endswith(".wrela") and os.path.isfile(os.path.join(world_dir, fn))
+    } if os.path.isdir(world_dir) else set()
+    _MAIN_SLICE_PARSE_CACHE = (sym_to_mod, fn_bodies, preamble, world_dir, available_mods)
+    return _MAIN_SLICE_PARSE_CACHE
 
 
 def _scene_light_ref_slice(scene):
@@ -682,50 +765,10 @@ def _scene_light_ref_slice(scene):
 
     Falls back to `(None, None)` (meaning: hash all of `game/world` and `main.wrela`) if
     `main.wrela` cannot be parsed cleanly."""
-    main_path = os.path.join(ROOT, "game/scenes/main.wrela")
-    try:
-        src = open(main_path, "r", encoding="utf-8").read()
-    except OSError:
+    parsed = _load_main_slice_parsed()
+    if parsed is None:
         return None, None
-
-    # 1. Map imported symbols from `use world::<mod>::...` to module names.
-    sym_to_mod = {}
-    for m in re.finditer(r"^\s*use\s+world::([A-Za-z_][A-Za-z0-9_]*)::(\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)", src, re.M):
-        mod, rest = m.group(1), m.group(2)
-        if rest.startswith("{"):
-            for item in rest[1:-1].split(","):
-                name = item.strip().split()[-1] if item.strip() else ""
-                if name:
-                    sym_to_mod[name] = mod
-        else:
-            sym_to_mod[rest] = mod
-
-    # 2. Split top-level `fn` / `pub fn` items from non-fn preamble (consts/structs).
-    fn_spans = []
-    fn_bodies = {}
-    for m in re.finditer(r"^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b", src, re.M):
-        brace = src.find("{", m.end())
-        if brace < 0:
-            return None, None
-        end = _extract_braced_block(src, brace)
-        if end < 0:
-            return None, None
-        fn_spans.append((m.start(), end, m.group(1)))
-        fn_bodies[m.group(1)] = src[m.start():end]
-
-    if "frame" not in fn_bodies or "init" not in fn_bodies:
-        return None, None
-
-    # Collect non-fn, non-`use` top-level code (e.g. constants, structs, overrides).
-    non_fn_parts = []
-    pos = 0
-    for s, e, _ in fn_spans:
-        if s > pos:
-            non_fn_parts.append(src[pos:s])
-        pos = e
-    if pos < len(src):
-        non_fn_parts.append(src[pos:])
-    preamble = re.sub(r"^\s*use\s+world::[^\n]*(?:\n(?![^\s}])[^\n]*)*", "", "".join(non_fn_parts), flags=re.M)
+    sym_to_mod, fn_bodies, preamble, world_dir, available_mods = parsed
 
     # 3. Extract the `frame()` body, keeping only branches matching `SCENE == <scene>` (plus
     #    frame prologue/epilogue outside `if SCENE ==` chains).
@@ -736,44 +779,38 @@ def _scene_light_ref_slice(scene):
     kept_frame_parts = []
     cur = 0
     n = len(frame_inner)
-    branch_re = re.compile(r"\bif\s+(SCENE\s*==\s*\d+(?:\s*\|\|\s*SCENE\s*==\s*\d+)*)\s*\{")
     while cur < n:
-        m = branch_re.search(frame_inner, cur)
+        m = _BRANCH_RE.search(frame_inner, cur)
         if not m:
             kept_frame_parts.append(frame_inner[cur:])
             break
-        # Check if this `if` is preceded by `else` (part of an existing chain handled below).
         kept_frame_parts.append(frame_inner[cur:m.start()])
         chain_pos = m.start()
         chain_matched = []
         while True:
-            cond_m = re.match(
-                r"(?:if|else\s+if)\s+(SCENE\s*==\s*\d+(?:\s*\|\|\s*SCENE\s*==\s*\d+)*)\s*\{",
-                frame_inner[chain_pos:],
-            )
+            cond_m = _COND_RE.match(frame_inner, chain_pos)
             if cond_m:
-                open_b = chain_pos + cond_m.end() - 1
+                open_b = cond_m.end() - 1
                 end_b = _extract_braced_block(frame_inner, open_b)
                 if end_b < 0:
                     return None, None
-                nums = [int(x) for x in re.findall(r"SCENE\s*==\s*(\d+)", cond_m.group(1))]
+                nums = [int(x) for x in _SCENE_NUM_RE.findall(cond_m.group(1))]
                 if scene in nums:
                     matched_scene = True
                     chain_matched.append(frame_inner[chain_pos:end_b])
                 chain_pos = end_b
-                ws = re.match(r"\s*", frame_inner[chain_pos:])
-                nxt = chain_pos + (ws.end() if ws else 0)
-                if frame_inner[nxt:].startswith("else"):
+                ws = _WS_RE.match(frame_inner, chain_pos)
+                nxt = ws.end() if ws else chain_pos
+                if frame_inner.startswith("else", nxt):
                     chain_pos = nxt
                     continue
                 break
-            else_m = re.match(r"else\s*\{", frame_inner[chain_pos:])
+            else_m = _ELSE_RE.match(frame_inner, chain_pos)
             if else_m:
-                open_b = chain_pos + else_m.end() - 1
+                open_b = else_m.end() - 1
                 end_b = _extract_braced_block(frame_inner, open_b)
                 if end_b < 0:
                     return None, None
-                # Keep `else` fallback only if no explicit branch in this chain matched `scene`.
                 if not chain_matched:
                     chain_matched.append(frame_inner[chain_pos:end_b])
                 chain_pos = end_b
@@ -792,7 +829,7 @@ def _scene_light_ref_slice(scene):
     worklist = list(kept_blocks)
     while worklist:
         chunk = _strip_comments(worklist.pop())
-        for ident in set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", chunk)):
+        for ident in set(_IDENT_RE.findall(chunk)):
             if ident in fn_bodies and ident not in visited_fns:
                 visited_fns.add(ident)
                 body = fn_bodies[ident]
@@ -802,15 +839,8 @@ def _scene_light_ref_slice(scene):
     scene_slice = "\n".join(kept_blocks)
 
     # 5. Collect directly referenced `game/world` modules and close transitively via `use <mod>::`.
-    world_dir = os.path.join(ROOT, "game/world")
-    available_mods = {
-        fn[:-6]
-        for fn in os.listdir(world_dir)
-        if fn.endswith(".wrela") and os.path.isfile(os.path.join(world_dir, fn))
-    } if os.path.isdir(world_dir) else set()
-
     needed_mods = set()
-    for ident in set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", _strip_comments(scene_slice))):
+    for ident in set(_IDENT_RE.findall(_strip_comments(scene_slice))):
         mod = sym_to_mod.get(ident)
         if mod and mod in available_mods:
             needed_mods.add(mod)
@@ -819,11 +849,14 @@ def _scene_light_ref_slice(scene):
     while mod_queue:
         mod = mod_queue.pop()
         mpath = os.path.join(world_dir, f"{mod}.wrela")
-        try:
-            msrc = open(mpath, "r", encoding="utf-8").read()
-        except OSError:
-            continue
-        for m in re.finditer(r"^\s*use\s+(?:world::)?([A-Za-z_][A-Za-z0-9_]*)::", msrc, re.M):
+        msrc = _WORLD_MOD_TEXT_CACHE.get(mpath)
+        if msrc is None:
+            try:
+                msrc = open(mpath, "r", encoding="utf-8").read()
+            except OSError:
+                continue
+            _WORLD_MOD_TEXT_CACHE[mpath] = msrc
+        for m in _MOD_USE_RE.finditer(msrc):
             dep = m.group(1)
             if dep in available_mods and dep not in needed_mods:
                 needed_mods.add(dep)
@@ -835,27 +868,42 @@ def _scene_light_ref_slice(scene):
     return scene_slice, world_paths
 
 
-def light_ref_source_hash(scene=None):
-    """SHA-256 over all files the brute-force reference depends on for `scene` (excludes
-    `lib/engine/march` and `lib/engine/judge`, and scopes `game/world` + `game/scenes/main.wrela`
-    to the modules/branches reachable by `scene`)."""
-    h = hashlib.sha256(b"light-ref-v2\0")
-    paths = []
+def _base_light_ref_entries():
+    """Walks and reads `LIGHT_REF_BASE_INPUTS` once per process, caching `(rel, bytes)` pairs."""
+    global _LIGHT_REF_BASE_CACHE
+    if _LIGHT_REF_BASE_CACHE is not None:
+        return _LIGHT_REF_BASE_CACHE
+    entries = []
     for rel in LIGHT_REF_BASE_INPUTS:
         full = os.path.join(ROOT, rel)
         if os.path.isfile(full):
-            paths.append((rel, full))
+            with open(full, "rb") as f:
+                entries.append((rel, f.read()))
         elif os.path.isdir(full):
             for dp, dns, fns in os.walk(full):
                 dns.sort()
                 for fn in sorted(fns):
                     if fn.endswith(".wrela"):
                         p = os.path.join(dp, fn)
-                        paths.append((os.path.relpath(p, ROOT), p))
+                        with open(p, "rb") as f:
+                            entries.append((os.path.relpath(p, ROOT), f.read()))
+    _LIGHT_REF_BASE_CACHE = entries
+    return _LIGHT_REF_BASE_CACHE
+
+
+def light_ref_source_hash(scene=None):
+    """SHA-256 over all files the brute-force reference depends on for `scene` (excludes
+    `lib/engine/march` and `lib/engine/judge`, and scopes `game/world` + `game/scenes/main.wrela`
+    to the modules/branches reachable by `scene`)."""
+    h = hashlib.sha256(b"light-ref-v2\0")
+    entries = list(_base_light_ref_entries())
 
     scene_slice, world_paths = _scene_light_ref_slice(scene) if scene is not None else (None, None)
     if scene_slice is not None and world_paths is not None:
-        paths.extend(world_paths)
+        for rel, full in world_paths:
+            raw = _WORLD_MOD_TEXT_CACHE.get(full)
+            data = raw.encode("utf-8") if raw is not None else open(full, "rb").read()
+            entries.append((rel, data))
         h.update(b"main.wrela:slice\0")
         h.update(scene_slice.encode("utf-8"))
         h.update(b"\0")
@@ -863,20 +911,21 @@ def light_ref_source_hash(scene=None):
         for rel in ("game/world", "game/scenes/main.wrela"):
             full = os.path.join(ROOT, rel)
             if os.path.isfile(full):
-                paths.append((rel, full))
+                with open(full, "rb") as f:
+                    entries.append((rel, f.read()))
             elif os.path.isdir(full):
                 for dp, dns, fns in os.walk(full):
                     dns.sort()
                     for fn in sorted(fns):
                         if fn.endswith(".wrela"):
                             p = os.path.join(dp, fn)
-                            paths.append((os.path.relpath(p, ROOT), p))
+                            with open(p, "rb") as f:
+                                entries.append((os.path.relpath(p, ROOT), f.read()))
 
-    for rel, full in sorted(paths):
+    for rel, data in sorted(entries, key=lambda kv: kv[0]):
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
-        with open(full, "rb") as f:
-            h.update(f.read())
+        h.update(data)
         h.update(b"\0")
     return h.hexdigest()[:16]
 
@@ -1014,8 +1063,8 @@ def step_tour(res, opts):
     frames = 60 + TOUR_STILL + TOUR_WALK + 10
     p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(frames), "--timestamps"])
     # (The frames the store takes to load its kinds' coarsest bricks are drawn by no one.)
-    m = re.search(r"store: loaded in [\d.]+ ms and (\d+) frames", p.stdout)
-    spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
+    m = _LOADED_RE.search(p.stdout)
+    spans = {int(a): float(b) for a, b in _FRAME_SPAN_RE.findall(p.stdout)}
     if p.returncode != 0 or not m or not spans:
         res.must("tour: the run", "runs", "fails", False)
         return
@@ -1028,7 +1077,7 @@ def step_tour(res, opts):
     # The bake's share of each timed frame (its passes summed), its median: no more than its
     # budget (docs/plans/samples-engine.md, section 2).
     bakes = {}
-    for f, us in re.findall(r"^frame\s+(\d+)\s+store_bake\s+([\d.]+) us", p.stdout, re.M):
+    for f, us in _STORE_BAKE_RE.findall(p.stdout):
         if first + TOUR_TIMED[0] <= int(f) <= first + TOUR_TIMED[1]:
             bakes[int(f)] = bakes.get(int(f), 0.0) + float(us) / 1000.0
     bake = statistics.median(bakes.values()) if bakes else 0.0
@@ -1044,7 +1093,7 @@ def step_tour(res, opts):
         run_most = max(run_most, run_now)
     res.hold("tour/late", "tour: longest late run", run_most, room=LATE_ROOM, unit=" frames")
     res.must("tour: bricks refused", "0", str(refused), refused == 0)
-    g = re.search(r"store: (\d+) bricks of \d+ cells \(([\d.]+) MiB of samples\)", p.stdout)
+    g = _STORE_MEM_RE.search(p.stdout)
     mib = float(g.group(2)) if g else 1.0e9
     res.must("tour: the store's memory", f"{STORE_MOST:g} MiB at the most", f"{mib:g} MiB", mib <= STORE_MOST)
 
@@ -1063,8 +1112,8 @@ def step_open(res, opts):
         return
     p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(OPEN_FRAMES), "--timestamps"])
     said = [g.groups() for g in OPEN_KINDS.finditer(p.stdout)]
-    m = re.search(r"store: loaded in [\d.]+ ms and (\d+) frames", p.stdout)
-    spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
+    m = _LOADED_RE.search(p.stdout)
+    spans = {int(a): float(b) for a, b in _FRAME_SPAN_RE.findall(p.stdout)}
     ended = p.returncode == 0 and "panic" not in p.stdout and len(spans) >= OPEN_FRAMES
     res.must("open: the walk runs to its end", "no panic", "ends" if ended else "fails", ended,
              "" if ended else (p.stdout.strip().splitlines() or [""])[-1][:120])
@@ -1114,7 +1163,7 @@ def step_open(res, opts):
     res.hold("open/words", "open: the trees' words at the most", words, share=0.1)
     refused = sum(int(g.group(6)) for g in STORE.finditer(p.stdout))
     res.must("open: bricks refused", "0", str(refused), refused == 0)
-    g = re.search(r"store: (\d+) bricks of \d+ cells \(([\d.]+) MiB of samples\)", p.stdout)
+    g = _STORE_MEM_RE.search(p.stdout)
     mib = float(g.group(2)) if g else 1.0e9
     res.must("open: the store's memory", f"{STORE_MOST:g} MiB at the most", f"{mib:g} MiB", mib <= STORE_MOST)
     first = loaded_at
