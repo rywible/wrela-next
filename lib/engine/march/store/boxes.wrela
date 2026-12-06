@@ -146,27 +146,50 @@ fn hiz_occluded(
     if hiz_levels == 0 {
         return false
     }
-    var min_p = vec2(1.0e30)
-    var max_p = vec2(-1.0e30)
-    var max_rz: f32 = 0.0
+    let p0 = turn.rotate(lo) + at - hiz_v.at
+    let ext = hi - lo
+    let q = turn.v
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+    let ex = vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)) * ext.x
+    let ey = vec3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)) * ext.y
+    let ez = vec3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)) * ext.z
+    let c0 = vec3(dot(p0, hiz_v.right), -dot(p0, hiz_v.up), dot(p0, hiz_v.forward))
+    let dx = vec3(dot(ex, hiz_v.right), -dot(ex, hiz_v.up), dot(ex, hiz_v.forward))
+    let dy = vec3(dot(ey, hiz_v.right), -dot(ey, hiz_v.up), dot(ey, hiz_v.forward))
+    let dz = vec3(dot(ez, hiz_v.right), -dot(ez, hiz_v.up), dot(ez, hiz_v.forward))
+    var min_uv = vec2(1.0e30)
+    var max_uv = vec2(-1.0e30)
+    var min_z: f32 = 1.0e30
     for ci in 0..8 {
-        let local = vec3(
-            if (ci & 1) != 0 { hi.x } else { lo.x },
-            if (ci & 2) != 0 { hi.y } else { lo.y },
-            if (ci & 4) != 0 { hi.z } else { lo.z },
-        )
-        let wp = turn.rotate(local) + at
-        let rel = wp - hiz_v.at
-        let z = dot(rel, hiz_v.forward)
-        if z <= NEAR * 2.0 {
+        var cam = c0
+        if (ci & 1) != 0 {
+            cam += dx
+        }
+        if (ci & 2) != 0 {
+            cam += dy
+        }
+        if (ci & 4) != 0 {
+            cam += dz
+        }
+        if cam.z <= NEAR * 2.0 {
             return false
         }
-        let uv = vec2(dot(rel, hiz_v.right), -dot(rel, hiz_v.up)) * (hiz_v.focal / z)
-        let px = (uv * hiz_v.size.y + hiz_v.size) * 0.5
-        min_p = min(min_p, px)
-        max_p = max(max_p, px)
-        max_rz = max(max_rz, NEAR / max(z, NEAR))
+        let uv = cam.xy * (hiz_v.focal / cam.z)
+        min_uv = min(min_uv, uv)
+        max_uv = max(max_uv, uv)
+        min_z = min(min_z, cam.z)
     }
+    let max_rz = NEAR / max(min_z, NEAR)
+    let min_p = (min_uv * hiz_v.size.y + hiz_v.size) * 0.5
+    let max_p = (max_uv * hiz_v.size.y + hiz_v.size) * 0.5
     let raw_lo = min_p - vec2(hiz_pad)
     let raw_hi = max_p + vec2(hiz_pad)
     if raw_hi.x < 0.0 || raw_hi.y < 0.0 || raw_lo.x >= hiz_v.size.x || raw_lo.y >= hiz_v.size.y {
@@ -722,9 +745,10 @@ fn draw_list_b_step(
     let rel = wcentre - v.at
     let dist = length(rel)
     let px = v.pixel()
+    let inv_fine = 1.0 / fine
     let near_dist = max(dist - r, 0.0)
-    var near_asked = log2(max(near_dist * px, 1.0e-9) / fine) + bias
-    var asked = log2(max(dist * px, 1.0e-9) / fine) + bias
+    var near_asked = log2(max(near_dist * px, 1.0e-9) * inv_fine) + bias
+    var asked = log2(max(dist * px, 1.0e-9) * inv_fine) + bias
     var np = vec4(0.0)
     let tw = survey_cell(world, wl, kind, centre)
     if tw != OUTSIDE && cell_what(tw) == SAMPLES {
@@ -740,7 +764,7 @@ fn draw_list_b_step(
         hiz_occluded(hiz, hl, hiz_v, hiz_levels, hiz_pad, blo, bhi, pl.turn, pl.at) {
         return
     }
-    let far_raw = log2(max((dist + r) * px, 1.0e-9) / fine) + bias
+    let far_raw = log2(max((dist + r) * px, 1.0e-9) * inv_fine) + bias
     let far = curv_want(far_raw, (dist + r) * px, np, fine)
     let oct_r = 0.4331 * side
     let min_scale = voxel * (1.0 / 255.0)
@@ -764,7 +788,7 @@ fn draw_list_b_step(
                     let ofar = if far < f32(k) {
                         far
                     } else {
-                        curv_want(log2(max(odist * px, 1.0e-9) / fine) + bias, odist * px, np, fine)
+                        curv_want(log2(max(odist * px, 1.0e-9) * inv_fine) + bias, odist * px, np, fine)
                     }
                     if ofar < f32(k) {
                         let s = found_in(idx, il, mask, k - 1, c * 2 + vec3u(part & 1, (part >> 1) & 1, (part >> 2) & 1))
@@ -948,14 +972,14 @@ fn pack_tight_bounds(idx: [u32], il: IndexLayout, slot: u32, drawn: u32) -> (vec
         }
     }
     let packed = a.x | (a.y << 4) | (a.z << 8) | (b.x << 12) | (b.y << 16) | (b.z << 20)
-    (vec3(a) / f32(BRICK), vec3(b) / f32(BRICK), packed)
+    (vec3(a) * (1.0 / f32(BRICK)), vec3(b) * (1.0 / f32(BRICK)), packed)
 }
 
 /// Unpacks 24-bit tight-box bounds packed by `pack_tight_bounds` into `[0, 1]` brick fractions.
 fn unpack_tight_bounds(packed: u32) -> (vec3, vec3) {
     let a = vec3(f32(packed & 15), f32((packed >> 4) & 15), f32((packed >> 8) & 15))
     let b = vec3(f32((packed >> 12) & 15), f32((packed >> 16) & 15), f32((packed >> 20) & 15))
-    (a / f32(BRICK), b / f32(BRICK))
+    (a * (1.0 / f32(BRICK)), b * (1.0 / f32(BRICK)))
 }
 
 /// A vertex of listed brick `ii`'s box in its instance (reading `[x, y]` pairs from `draw` at
@@ -1031,6 +1055,7 @@ pub(package) fn box_fs(
     origin: vec3,
     fine: f32,
     bias: f32,
+    inv_lod_scale: f32,
     mask: u32,
     ax: u32,
     ay: u32,
@@ -1050,11 +1075,11 @@ pub(package) fn box_fs(
     let simple_samples = (k_flags & FLAG_SIMPLE_SAMPLES) != 0
     let no_child = (k_flags & FLAG_NO_CHILD) != 0
     let which = vary.brick.value.w
-    let voxel = side / f32(BRICK)
+    let voxel = side * (1.0 / f32(BRICK))
     let eo = wl.eyes + which * 8
     let eye = vec3(bitcast_f32(world[eo]), bitcast_f32(world[eo + 1]), bitcast_f32(world[eo + 2]))
     let srel = vary.sp - eye
-    let d = srel / max(length(srel), 1.0e-9)
+    let d = srel * (1.0 / sqrt(max(dot(srel, srel), 1.0e-18)))
     let (ha, hb) = unpack_tight_bounds(vary.brick.value.z)
     let inv = safe_inv(d)
     let a = (lo + ha * side - eye) * inv
@@ -1065,7 +1090,7 @@ pub(package) fn box_fs(
     let px = v.pixel()
     var t_out = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z))
     if k + 1 < LEVELS {
-        let t_lod_max = (fine * f32(1 << (k + 1))) / max(px * exp2(bias), 1.0e-9) * 0.999999
+        let t_lod_max = (fine * f32(1 << (k + 1))) * inv_lod_scale
         t_out = min(t_out, t_lod_max)
     }
     match prove_another_answers(t_in <= t_out) {
@@ -1074,7 +1099,9 @@ pub(package) fn box_fs(
     }
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
     let inv_dims = vec3(1.0) / dims
-    let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+    let row = slot / ax
+    let sz = row / ay
+    let s0 = vec3(f32(slot - row * ax), f32(row - sz * ay), f32(sz)) * f32(TEX) + vec3(0.5)
     let inv_voxel = 1.0 / voxel
     let uv0 = (s0 + (eye - lo) * inv_voxel) * inv_dims
     let uv1 = (d * inv_voxel) * inv_dims
@@ -1157,7 +1184,7 @@ fn brick_ray(vary: BoxVary, world: [u32], wl: WorldLayout) -> (vec3, vec3, f32, 
     let eo = wl.eyes + which * 8
     let eye = vec3(bitcast_f32(world[eo]), bitcast_f32(world[eo + 1]), bitcast_f32(world[eo + 2]))
     let srel = vary.sp - eye
-    let d = srel / max(length(srel), 1.0e-9)
+    let d = srel * (1.0 / sqrt(max(dot(srel, srel), 1.0e-18)))
     let (ha, hb) = unpack_tight_bounds(vary.brick.value.y >> 3)
     let inv = safe_inv(d)
     let a = (lo + ha * side - eye) * inv
@@ -1206,8 +1233,10 @@ fn stands_here(k: u32, t: f32, p: vec3, tw: u32, world: [u32], wl: WorldLayout, 
         return 0.0
     }
     let side = fine * f32(BRICK << fk)
-    let q = clamp((p - (origin + vec3(brick_at(p, origin, fine, fk)) * side)) / (side / f32(BRICK)), vec3(0.0), vec3(f32(BRICK)))
-    let sf = vec3(f32(finest % ax), f32((finest / ax) % ay), f32(finest / (ax * ay))) * f32(TEX) + vec3(0.5)
+    let q = clamp((p - (origin + vec3(brick_at(p, origin, fine, fk)) * side)) * (f32(BRICK) / side), vec3(0.0), vec3(f32(BRICK)))
+    let frow = finest / ax
+    let fsz = frow / ay
+    let sf = vec3(f32(finest - frow * ax), f32(frow - fsz * ay), f32(fsz)) * f32(TEX) + vec3(0.5)
     let df = atlas.sample_level(smp, (sf + q) / dims)
     if df < 0.5 * v.pixel() * t { max(df, 0.0) } else { -1.0 }
 }
@@ -1225,6 +1254,7 @@ pub(package) fn joined_fs(
     origin: vec3,
     fine: f32,
     bias: f32,
+    inv_lod_scale: f32,
     mask: u32,
     ax: u32,
     ay: u32,
@@ -1244,12 +1274,12 @@ pub(package) fn joined_fs(
     let k = vary.brick.value.y & 7
     let which = vary.brick.value.w
     let listed = vary.brick.value.z
-    let voxel = side / f32(BRICK)
+    let voxel = side * (1.0 / f32(BRICK))
     let (eye, d, t_in, t_out_raw) = brick_ray(vary, world, wl)
     let px = v.pixel()
     var t_end = t_out_raw
     if k + 1 < LEVELS {
-        let t_lod_max = (fine * f32(1 << (k + 1))) / max(px * exp2(bias), 1.0e-9) * 0.999999
+        let t_lod_max = (fine * f32(1 << (k + 1))) * inv_lod_scale
         t_end = min(t_end, t_lod_max)
     }
     match prove_another_answers(t_in <= t_end) {
@@ -1258,7 +1288,9 @@ pub(package) fn joined_fs(
     }
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
     let inv_dims = vec3(1.0) / dims
-    let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+    let row = slot / ax
+    let sz = row / ay
+    let s0 = vec3(f32(slot - row * ax), f32(row - sz * ay), f32(sz)) * f32(TEX) + vec3(0.5)
     let pl = placing_of(world, wl, which)
     let (_, join) = joined_of(world, wl, which)
     // Its partners whose matter may join the brick's surface, the four nearest, each read through
@@ -1397,7 +1429,9 @@ fn reach(i: u32, sl: u32, least: f32, e_w: vec3, d_w: vec3, world: [u32], wl: Wo
         r.held = true
         r.l0 = (pj.to_store(e_w) - blo) * inv_voxel
         r.l1 = pj.way_to_store(d_w) * inv_voxel
-        r.s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+        let row = slot / ax
+        let sz = row / ay
+        r.s0 = vec3(f32(slot - row * ax), f32(row - sz * ay), f32(sz)) * f32(TEX) + vec3(0.5)
         r.voxel = voxel
     }
     r
@@ -1426,15 +1460,17 @@ impl Reach {
     /// The partner's facing in the world at `t` along the ray: its brick's slope over four reads
     /// half a cell off, about a point within half a cell of the ray's in the brick. None where it
     /// has no brick there or is a join's width past (`near`).
-    fn slope(self, t: f32, most: f32, world: [u32], wl: WorldLayout, dims: vec3, atlas: Texture3d<R16Float>, smp: Sampler) -> vec3 {
+    fn slope(self, t: f32, most: f32, world: [u32], wl: WorldLayout, inv_dims: vec3, atlas: Texture3d<R16Float>, smp: Sampler) -> vec3 {
         if self.id == NO_CELL || !self.held || self.least >= most {
             return vec3(0.0)
         }
         let m = clamp(self.l0 + self.l1 * t, vec3(0.5), vec3(f32(BRICK) - 0.5))
+        let uv_m = (self.s0 + m) * inv_dims
+        let dh = inv_dims * 0.5
         var g = vec3(0.0)
         for c in 0..4 {
             let o = tetra_corner(c)
-            let fs = atlas.sample_level(smp, (self.s0 + m + o * 0.5) / dims)
+            let fs = atlas.sample_level(smp, uv_m + o * dh)
             g = g + o * fs
         }
         g = placing_of(world, wl, self.id).way_to_world(g)
@@ -1500,9 +1536,12 @@ pub(package) fn brick_read(
     smp: Sampler,
 ) -> f32 {
     let voxel = fine * f32(1 << level)
+    let inv_voxel = 1.0 / voxel
     let lo = origin + vec3(c) * (voxel * f32(BRICK))
-    let s0 = vec3(f32(s % ax), f32((s / ax) % ay), f32(s / (ax * ay))) * f32(TEX) + vec3(0.5)
-    atlas.sample_level(smp, (s0 + clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))) / dims)
+    let row = s / ax
+    let sz = row / ay
+    let s0 = vec3(f32(s - row * ax), f32(row - sz * ay), f32(sz)) * f32(TEX) + vec3(0.5)
+    atlas.sample_level(smp, (s0 + clamp((p - lo) * inv_voxel, vec3(0.0), vec3(f32(BRICK)))) / dims)
 }
 
 /// Whether a kind's survey proves no surface within `reach` m of a point in its cell `tw`
@@ -1667,7 +1706,7 @@ pub(package) fn plane_fs(vary: PlaneVary, v: View) -> WithDepth<Targets2<u32, ve
     let aux = vec2(vary.blo_ax.value.w, vary.bhi_ay.value.w)
     let eye = vary.eye.value.xyz
     let srel = vary.sp - eye
-    let d = srel / max(length(srel), 1.0e-9)
+    let d = srel * (1.0 / sqrt(max(dot(srel, srel), 1.0e-18)))
     let (within, t) = if is_bernstein(what) {
         bernstein_intersect(what, p0, aux, vary.eye.value.w, vary.cubic.value, vary.fwd.value.w, blo, bhi, eye, d)
     } else {
@@ -1729,9 +1768,12 @@ fn fetch_stuff(
         return (world_vec4(world, uo), world_vec4(world, uo + 4), world_vec4(world, uo + 8))
     }
     let qa_s = idx[il.qa_of + slot]
+    let qh = q * 0.5 + vec3(0.5)
     let sa = if is_real(qa_s) {
         let sd = vec3(f32(qa_ax * STUFF_TEX), f32(qa_ay * STUFF_TEX), f32(qa_az * STUFF_TEX))
-        let st = (vec3(f32(qa_s % qa_ax), f32((qa_s / qa_ax) % qa_ay), f32(qa_s / (qa_ax * qa_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / sd
+        let row = qa_s / qa_ax
+        let sz = row / qa_ay
+        let st = (vec3(f32(qa_s - row * qa_ax), f32(row - sz * qa_ay), f32(sz)) * f32(STUFF_TEX) + qh) / sd
         let raw = qa.sample_level(smp, st)
         vec4(raw.xyz * raw.xyz, raw.w)
     } else if kind < KINDS {
@@ -1744,7 +1786,9 @@ fn fetch_stuff(
     let qc_s = qbc >> 16
     let qbc_d = vec3(f32(qbc_ax * STUFF_TEX), f32(qbc_ay * STUFF_TEX), f32(qbc_az * STUFF_TEX))
     let sb = if qb_s != NO_QBC {
-        let st = (vec3(f32(qb_s % qbc_ax), f32((qb_s / qbc_ax) % qbc_ay), f32(qb_s / (qbc_ax * qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
+        let row = qb_s / qbc_ax
+        let sz = row / qbc_ay
+        let st = (vec3(f32(qb_s - row * qbc_ax), f32(row - sz * qbc_ay), f32(sz)) * f32(STUFF_TEX) + qh) / qbc_d
         qb.sample_level(smp, st)
     } else if kind < KINDS {
         world_vec4(world, uo + 4)
@@ -1752,7 +1796,9 @@ fn fetch_stuff(
         vec4(0.0)
     }
     let sc = if qc_s != NO_QBC {
-        let st = (vec3(f32(qc_s % qbc_ax), f32((qc_s / qbc_ax) % qbc_ay), f32(qc_s / (qbc_ax * qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
+        let row = qc_s / qbc_ax
+        let sz = row / qbc_ay
+        let st = (vec3(f32(qc_s - row * qbc_ax), f32(row - sz * qbc_ay), f32(sz)) * f32(STUFF_TEX) + qh) / qbc_d
         qc.sample_level(smp, st)
     } else if kind < KINDS {
         world_vec4(world, uo + 8)
@@ -1866,13 +1912,15 @@ pub(package) fn resolve_cs(
     let key = idx[il.keys + slot * 2] - 1
     let k = (key >> 26) & 7
     let voxel = fine * f32(1 << k)
+    let inv_voxel = 1.0 / voxel
     let side = voxel * f32(BRICK)
     let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(idx[il.keys + slot * 2 + 1])) * side
     let p = pl.to_store(wp)
-    let q_hit = clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
-    let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
-    let inv_dims = vec3(1.0) / dims
-    let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+    let q_hit = clamp((p - lo) * inv_voxel, vec3(0.0), vec3(f32(BRICK)))
+    let inv_dims = vec3(1.0 / f32(ax * TEX), 1.0 / f32(ay * TEX), 1.0 / f32(az * TEX))
+    let row = slot / ax
+    let sz = row / ay
+    let s0 = vec3(f32(slot - row * ax), f32(row - sz * ay), f32(sz)) * f32(TEX) + vec3(0.5)
     let g = brick_slope(s0, q_hit, inv_dims, atlas, smp)
     let n_own = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
     if !is_joined {
@@ -1919,7 +1967,7 @@ pub(package) fn resolve_cs(
             let (a, w_j) = smin_and_weight(acc, ej, join)
             acc = a
             if w_j > 0.0 && ej < 1.0e29 {
-                let gj = rj.slope(t, most, world, wl, dims, atlas, smp)
+                let gj = rj.slope(t, most, world, wl, inv_dims, atlas, smp)
                 g_acc = mix(g_acc, gj, vec3(w_j))
                 pos_acc = mix(pos_acc, move_of(moves, moves_n, pid, wp), vec3(w_j))
             }
