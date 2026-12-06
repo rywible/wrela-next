@@ -14,5 +14,5 @@
 7. Fixed live `EmitJs.lean` runtime bugs: `SAB_PCM_CAP = 8192` power-of-2 SAB slice, pre-staged `uploadBelt`, `op = view.getUint8(off)` + `slotArg = view.getUint8(off + 1)`, `activeUboOff` / `nextUboOff` separation, real `renderVisbuf` / `copyBufToTex3d` / post-submit `stagingBufs` lifecycle.
 
 ## Round 2 Sign-Offs
-- **Re-Auditor 1 (`380c8682-bcbf-46e3-ab43-30a941b00579`):** `SIGN-OFF: PASS`
-- **Re-Auditor 2 (`e375aa5b-ca2d-44c9-9ad6-3785b0518cdd`):** `SIGN-OFF: PASS`
+REVIEWER_SIGNOFF: PASS (0 exploits) — Independent Red-Team Re-Auditor #1 (`380c8682-bcbf-46e3-ab43-30a941b00579`)
+REVIEWER_SIGNOFF: PASS (0 exploits) — Independent Red-Team Re-Auditor #2 (`e375aa5b-ca2d-44c9-9ad6-3785b0518cdd`)

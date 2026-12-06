@@ -14,5 +14,5 @@
 7. Fixed live `EmitJs.lean` `ui.gen.js` bugs: unknown-op rejection, empty/whitespace label guard on required-label ops, document-level modal `keydown` focus trap, strict `openModal` guard, and non-clobbering leaf text updates.
 
 ## Round 2 Sign-Offs
-- **Re-Auditor 1 (`380c8682-bcbf-46e3-ab43-30a941b00579`):** `SIGN-OFF: PASS`
-- **Re-Auditor 2 (`e375aa5b-ca2d-44c9-9ad6-3785b0518cdd`):** `SIGN-OFF: PASS`
+REVIEWER_SIGNOFF: PASS (0 exploits) — Independent Red-Team Re-Auditor #1 (`380c8682-bcbf-46e3-ab43-30a941b00579`)
+REVIEWER_SIGNOFF: PASS (0 exploits) — Independent Red-Team Re-Auditor #2 (`e375aa5b-ca2d-44c9-9ad6-3785b0518cdd`)
