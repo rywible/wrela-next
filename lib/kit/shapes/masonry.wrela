@@ -15,11 +15,18 @@ use materials::LIMESTONE
 use shapes::made::{Finish, Story}
 use std::cmp::Eq
 use std::field::{
-    Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, cylinder_distance,
-    material_into, value_noise,
+    Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, material_into, value_noise,
 }
 use std::hash::StateHash
 use std::math::PI
+
+const INV_PI: f32 = 0.31830989
+
+fn cyl_from_r(r_xz: f32, y: f32, y_lo: f32, y_hi: f32, r: f32) -> f32 {
+    let dr = r_xz - r
+    let dy = max(y - y_hi, y_lo - y)
+    min(max(dr, dy), 0.0) + length(max(vec2(dr, dy), vec2(0.0)))
+}
 
 fn hash01_2(ix: f32, iz: f32, seed: f32) -> f32 {
     clamp(0.5 + 0.5 * value_noise(vec3(ix, iz, seed * 0.37 + 0.5)), 0.0, 1.0)
@@ -85,13 +92,14 @@ pub fn weathered_stone_at(
     }
     let rough = clamp(0.72 + 0.22 * occ + 0.24 * (0.5 - pit) + 0.10 * fine, 0.36, 0.98)
     let bump = -0.028 * occ + 0.026 * pit + 0.013 * fine
+    let alb = clamp(col, vec3(0.035), vec3(0.55))
     Substance {
-        albedo: clamp(col, vec3(0.035), vec3(0.55)),
+        albedo: alb,
         roughness: rough,
         ior: 1.50,
         micro: 0.75,
         bump,
-        ..lambert(clamp(col, vec3(0.035), vec3(0.55)))
+        ..lambert(alb)
     }
 }
 
@@ -144,8 +152,8 @@ pub fn fluted_column(
     }
 }
 
-/// Evaluates classical fluted column `(distance, flute_cavity, exposure)` at local `p`.
-fn column_eval(c: FlutedColumn, p: vec3) -> (f32, f32, f32) {
+/// Evaluates classical fluted column SDF distance at local `p`.
+fn column_distance(c: FlutedColumn, p: vec3) -> f32 {
     let r = c.radius
     let h = c.height
     let base_h = min(0.40, h * 0.16)
@@ -194,16 +202,29 @@ fn column_eval(c: FlutedColumn, p: vec3) -> (f32, f32, f32) {
         1.0e6
     }
 
-    let d = min(min(d_plinth, d_shaft), d_abacus)
+    min(min(d_plinth, d_shaft), d_abacus)
+}
+
+/// Evaluates only `(flute_cavity, exposure)` for `FlutedColumn::channels` without evaluating
+/// plinth/abacus boxes, entasis/base/cap flares, or fracture cuts.
+fn column_cavity_exposure(c: FlutedColumn, p: vec3) -> (f32, f32) {
+    let h = c.height
+    let base_h = min(0.40, h * 0.16)
+    let cap_h = mix(min(0.34, h * 0.14), 0.08, c.broken)
+    let y = p.y
+    let flute_band = smoothstep(base_h + 0.04, base_h + 0.16, y) * (1.0 - smoothstep(h - cap_h - 0.16, h - cap_h - 0.04, y))
+    let ang = atan2(p.z, p.x)
+    let flute_wave = 0.5 + 0.5 * cos(ang * 16.0)
+    let flute_cav = flute_wave * flute_wave * flute_band
     let cavity = clamp(flute_cav * 0.85 + 0.35 * (1.0 - smoothstep(0.0, 0.06, abs(y - base_h * 0.48))), 0.0, 1.0)
     let exp_v = clamp((1.0 - flute_wave) * flute_band * 0.7, 0.0, 1.0)
-    (d, cavity, exp_v)
+    (cavity, exp_v)
 }
 
 impl Surface for FlutedColumn {
     @budget(work: 160)
     fn distance(self, p: vec3) -> f32 {
-        column_eval(self, p).0
+        column_distance(self, p)
     }
 
     fn bound(self) -> Bound {
@@ -229,11 +250,12 @@ impl Physical for FlutedColumn {
 
 impl Field<Substance> for FlutedColumn {
     fn channels(self, p: vec3) -> Substance {
-        let (_, cavity, exp_v) = column_eval(self, p)
+        let (cavity, exp_v) = column_cavity_exposure(self, p)
         // Subtle ashlar drum joint rings every ~0.85 m up the shaft.
-        let drum_j = 1.0 - smoothstep(0.0, 0.018, abs(fract(p.y / 0.85) - 0.5) * 0.85)
+        let dy = p.y * (1.0 / 0.85)
+        let drum_j = 1.0 - smoothstep(0.0, 0.018, abs(fract(dy) - 0.5) * 0.85)
         let cav = clamp(max(cavity, drum_j * 0.85), 0.0, 1.0)
-        let drum_h = fract(floor(p.y / 0.85) * 0.618034 + self.seed * 0.31)
+        let drum_h = fract(floor(dy) * 0.618034 + self.seed * 0.31)
         let s = weathered_stone_at(p, self.albedo, cav, drum_h, self.moss, self.seed)
         let col = clamp(s.albedo * (1.0 + 0.10 * exp_v), vec3(0.05), vec3(0.64))
         Substance { albedo: col, roughness: clamp(s.roughness - 0.08 * exp_v, 0.42, 0.96), ..s }
@@ -277,16 +299,17 @@ pub fn flagstone_paving(
 
 /// Returns `(joint_recess_m, slab_settle_m, slab_hash)` for coursed running-bond flagstones.
 fn flagstone_grid(xz: vec2, slab_size: f32) -> (f32, f32, f32) {
-    let row = floor(xz.y / slab_size)
+    let inv_slab = 1.0 / slab_size
+    let v = xz.y * inv_slab
+    let row = floor(v)
     let stagger = (row - 2.0 * floor(row * 0.5)) * 0.5
-    let u = xz.x / slab_size + stagger
-    let v = xz.y / slab_size
+    let u = xz.x * inv_slab + stagger
     let ix = floor(u)
     let iz = row
     // Continuous periodic distance to stone slab joints (zero discontinuity at integers under
     // Algebra 7 filtering, avoiding double-rail sawtooth artifacts).
-    let dx = abs(sin(3.14159265 * u)) / 3.14159265
-    let dz = abs(sin(3.14159265 * v)) / 3.14159265
+    let dx = abs(sin(3.14159265 * u)) * INV_PI
+    let dz = abs(sin(3.14159265 * v)) * INV_PI
     let d_joint = min(dx, dz)
     // Tight 2.2 cm hand-dressed flagstone chamfer dropping into a crisp 7 mm mortar seam.
     let joint = smoothstep(0.036, 0.006, d_joint)
@@ -299,10 +322,11 @@ fn flagstone_grid(xz: vec2, slab_size: f32) -> (f32, f32, f32) {
 impl Surface for FlagstonePaving {
     @budget(work: 128)
     fn distance(self, p: vec3) -> f32 {
-        let d_top = cylinder_distance(p, vec2(0.0, 0.0), y_lo: -0.36, y_hi: 0.0, r: self.radius)
-        let d_step = cylinder_distance(p, vec2(0.0, 0.0), y_lo: -0.88, y_hi: -0.26, r: self.radius + 1.05)
+        let r_xz = length(p.xz)
+        let d_top = cyl_from_r(r_xz, p.y, y_lo: -0.36, y_hi: 0.0, r: self.radius)
+        let d_step = cyl_from_r(r_xz, p.y, y_lo: -0.88, y_hi: -0.26, r: self.radius + 1.05)
         let d_base = min(d_top, d_step)
-        let near_top = smoothstep(0.28, 0.02, abs(p.y)) * smoothstep(self.radius + 0.15, self.radius - 0.25, length(p.xz))
+        let near_top = smoothstep(0.28, 0.02, abs(p.y)) * smoothstep(self.radius + 0.15, self.radius - 0.25, r_xz)
         let (recess, settle, _) = flagstone_grid(p.xz, self.slab_size)
         let stone_undul = 0.005 * value_noise(vec3(p.x * 3.8, 0.5, p.z * 3.8))
         d_base + (recess - settle + stone_undul) * near_top
@@ -415,7 +439,8 @@ impl Surface for AshlarArch {
             centre: vec3(0.0, spring_y * 0.5, 0.0),
             half: vec3(open_r, spring_y * 0.5, self.thick),
         )
-        let d_semi = max(length(vec2(p.x, p.y - spring_y)) - open_r, abs(p.z) - self.thick)
+        let r_arch = length(vec2(p.x, p.y - spring_y))
+        let d_semi = max(r_arch - open_r, abs(p.z) - self.thick)
         let d_open = min(d_rect, d_semi)
         // Carved impost cornice moulding where the arch springs from the piers.
         let d_impost = box_distance(
@@ -425,24 +450,23 @@ impl Surface for AshlarArch {
         ) - 0.012
         // Flush Romanesque radial voussoir joints around the semicircular arch ring (zero grazing
         // protruding step so weathered stone edges stay clean without jagged outer-ring scallops).
-        let r_arch = length(vec2(p.x, p.y - spring_y))
         let in_vous = p.y >= spring_y && r_arch >= open_r - 0.02 && r_arch <= open_r + 0.30
         // Organic weathered stone chipping along masonry silhouettes (breaks laser-straight CAD edges).
         let erode = 0.010 * value_noise(p * 3.6 + vec3(1.3, 0.7, -2.1)) +
             0.004 * value_noise(p * 9.5 - vec3(2.7))
         // Ashlar block joint grooves along horizontal courses (crisp 1.8 cm mortar joints).
-        let cy = floor(p.y * 2.1)
-        let cx_off = (cy - 2.0 * floor(cy * 0.5)) * 0.5
-        let jx = abs(sin(3.14159265 * (p.x * 1.15 + cx_off))) / 3.14159265
-        let jy = abs(sin(3.14159265 * (p.y * 2.1))) / 3.14159265
-        let j_wall = smoothstep(0.030, 0.005, min(jx, jy)) * 0.004
         let j_vous = if in_vous {
-            let ang = atan2(p.y - spring_y, p.x) * (11.0 / 3.14159265)
-            let dj_ang = abs(sin(3.14159265 * ang)) / 3.14159265
+            let ang = atan2(p.y - spring_y, p.x) * (11.0 * INV_PI)
+            let dj_ang = abs(sin(3.14159265 * ang)) * INV_PI
             let dj_rad = abs(r_arch - (open_r + 0.28))
             max(smoothstep(0.045, 0.008, dj_ang), smoothstep(0.018, 0.003, dj_rad)) * 0.004
         } else {
-            j_wall
+            let uy = p.y * 2.1
+            let cy = floor(uy)
+            let cx_off = (cy - 2.0 * floor(cy * 0.5)) * 0.5
+            let jx = abs(sin(3.14159265 * (p.x * 1.15 + cx_off))) * INV_PI
+            let jy = abs(sin(3.14159265 * uy)) * INV_PI
+            smoothstep(0.030, 0.005, min(jx, jy)) * 0.004
         }
         max(min(d_wall, d_impost), -d_open) + j_vous + erode
     }
@@ -479,25 +503,27 @@ impl Field<Substance> for AshlarArch {
         let spring_y = self.height * 0.54
         let r_arch = length(vec2(p.x, p.y - spring_y))
         let in_vous = p.y >= spring_y && r_arch >= open_r - 0.02 && r_arch <= open_r + 0.30
+        var joint = 0.0
+        var h = 0.0
         if in_vous {
             // Radial voussoir wedge joints around the semicircular Romanesque arch ring.
-            let ang = atan2(p.y - spring_y, p.x) * (11.0 / 3.14159265)
+            let ang = atan2(p.y - spring_y, p.x) * (11.0 * INV_PI)
             let vi = floor(ang)
-            let dj_ang = abs(sin(3.14159265 * ang)) / 3.14159265
+            let dj_ang = abs(sin(3.14159265 * ang)) * INV_PI
             let dj_rad = abs(r_arch - (open_r + 0.28))
-            let j_v = max(smoothstep(0.045, 0.008, dj_ang), smoothstep(0.018, 0.003, dj_rad))
-            let hv = hash01_2(vi, 9.0, 67.0)
-            return weathered_stone_at(p, self.albedo, j_v, hv, self.moss, 7.3)
+            joint = max(smoothstep(0.045, 0.008, dj_ang), smoothstep(0.018, 0.003, dj_rad))
+            h = hash01_2(vi, 9.0, 67.0)
+        } else {
+            let uy = p.y * 2.1
+            let cy = floor(uy)
+            let stagger = (cy - 2.0 * floor(cy * 0.5)) * 0.5
+            let ux = p.x * 1.15 + stagger
+            let cx = floor(ux)
+            let jx = abs(sin(3.14159265 * ux)) * INV_PI
+            let jy = abs(sin(3.14159265 * uy)) * INV_PI
+            joint = smoothstep(0.032, 0.005, min(jx, jy))
+            h = hash01_2(cx, cy, 41.0)
         }
-        let cy = floor(p.y * 2.1)
-        let stagger = (cy - 2.0 * floor(cy * 0.5)) * 0.5
-        let ux = p.x * 1.15 + stagger
-        let uy = p.y * 2.1
-        let cx = floor(ux)
-        let jx = abs(sin(3.14159265 * ux)) / 3.14159265
-        let jy = abs(sin(3.14159265 * uy)) / 3.14159265
-        let joint = smoothstep(0.032, 0.005, min(jx, jy))
-        let h = hash01_2(cx, cy, 41.0)
         weathered_stone_at(p, self.albedo, joint, h, self.moss, 7.3)
     }
 
