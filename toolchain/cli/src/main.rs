@@ -169,8 +169,6 @@ fn version_line() -> String {
 }
 
 fn main() -> ExitCode {
-    // Capture the running binary's SHA-256 eagerly before anything can replace it on disk.
-    let _ = wrela_driver::exe_sha256_hex();
     // A driven build's process (`wrela tool --drive <parent>`), which the tool host starts.
     let mut args = std::env::args().skip(1);
     if let (Some(tool), Some(drive), Some(parent), None) =
@@ -184,6 +182,17 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { return usage() };
     let rest = &args[1..];
+    // Capture the running binary's SHA-256 eagerly (off the startup critical path) only for
+    // commands that read or write binary-keyed persistent caches, so fast CLI commands and
+    // `wrela daemon` RPC clients skip reading and hashing the ~42 MiB executable on every run.
+    if matches!(
+        cmd.as_str(),
+        "build" | "test" | "suite" | "profile" | "same" | "trace" | "bisect" | "tool"
+    ) {
+        let _ = std::thread::Builder::new().name("wrela-exe-hash".into()).spawn(|| {
+            let _ = wrela_driver::exe_sha256_hex();
+        });
+    }
     match cmd.as_str() {
         "check" => match package_args(rest, false) {
             Ok(a) => check(&a.dir, a.json),

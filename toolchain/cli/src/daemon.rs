@@ -5,12 +5,13 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -95,19 +96,22 @@ fn std_tree_stamp() -> String {
                 }
             } else if (ft.is_file() || ft.is_symlink())
                 && p.extension().and_then(|x| x.to_str()) == Some("wrela")
-                && let Ok(meta) = std::fs::metadata(&p)
-                && meta.is_file()
             {
-                entries.push((p, meta.len(), meta_mtime_ns(&meta), meta_ino(&meta)));
+                let meta = if ft.is_symlink() { std::fs::metadata(&p) } else { ent.metadata() };
+                if let Ok(meta) = meta
+                    && meta.is_file()
+                {
+                    entries.push((p, meta.len(), meta_mtime_ns(&meta), meta_ino(&meta)));
+                }
             }
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = Sha256::new();
     for (p, len, mtime, ino) in entries {
-        let s = p.to_string_lossy();
+        let s = p.as_os_str().as_encoded_bytes();
         h.update((s.len() as u32).to_le_bytes());
-        h.update(s.as_bytes());
+        h.update(s);
         h.update(len.to_le_bytes());
         h.update(mtime.to_le_bytes());
         h.update(ino.to_le_bytes());
@@ -151,7 +155,13 @@ fn rpc_call(sock: &Path, req: &serde_json::Value) -> std::io::Result<serde_json:
 }
 
 fn ping_matches_exe(sock: &Path) -> bool {
-    let Ok(v) = rpc_call(sock, &serde_json::json!({"op": "ping"})) else {
+    let want_stamp = exe_stat_stamp();
+    let req = if want_stamp.is_some() {
+        serde_json::json!({"op": "ping", "fast": true})
+    } else {
+        serde_json::json!({"op": "ping"})
+    };
+    let Ok(v) = rpc_call(sock, &req) else {
         return false;
     };
     if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
@@ -161,7 +171,7 @@ fn ping_matches_exe(sock: &Path) -> bool {
     if v.get("std_stamp").and_then(|x| x.as_str()) != Some(want_std.as_str()) {
         return false;
     }
-    if let Some(want_stamp) = exe_stat_stamp()
+    if let Some(want_stamp) = want_stamp
         && let Some(got_stamp) = v.get("exe_stamp").and_then(|x| x.as_str())
     {
         return want_stamp == got_stamp;
@@ -221,13 +231,13 @@ fn ensure_running(sock: &Path, idle_mins: u64) -> Result<(), String> {
         return Ok(());
     }
     // If a stale daemon from an older binary is still running, shut it down cleanly first.
-    if rpc_call(sock, &serde_json::json!({"op": "ping"})).is_ok() {
+    if rpc_call(sock, &serde_json::json!({"op": "ping", "fast": true})).is_ok() {
         let _ = rpc_call(sock, &serde_json::json!({"op": "shutdown"}));
-        for _ in 0..40 {
+        for _ in 0..200 {
             if !sock.exists() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     if let Some(parent) = sock.parent() {
@@ -278,11 +288,14 @@ fn ensure_running(sock: &Path, idle_mins: u64) -> Result<(), String> {
     }
     cmd.spawn().map_err(|e| format!("failed to spawn wrela daemon: {e}"))?;
 
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(25));
+    let mut wait_ms = 2u64;
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(wait_ms));
         if ping_matches_exe(sock) {
             return Ok(());
         }
+        wait_ms = (wait_ms * 2).min(20);
     }
     Err(format!("wrela daemon did not become ready at {}", sock.display()))
 }
@@ -575,11 +588,11 @@ fn package_stat_roots(pkg_dir: &Path) -> Vec<PathBuf> {
     visited
 }
 
-/// Fast recursive stat fingerprint of all source and embedded/test asset files under `pkg_dir`
-/// and its transitive package dependencies (excluding hidden and output directories).
-fn stat_tree_digest(pkg_dir: &Path) -> [u8; 32] {
-    let mut entries: Vec<(PathBuf, u64, u128, u64)> = Vec::new();
-    let mut stack = package_stat_roots(pkg_dir);
+type StatEntry = (PathBuf, u64, u128, u64);
+
+fn collect_root_stat_entries(root: &Path) -> Vec<StatEntry> {
+    let mut entries: Vec<StatEntry> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for ent in rd.flatten() {
@@ -599,7 +612,8 @@ fn stat_tree_digest(pkg_dir: &Path) -> [u8; 32] {
                 if p.file_name().and_then(|x| x.to_str()).is_some_and(|n| n.starts_with('.')) {
                     continue;
                 }
-                if let Ok(meta) = std::fs::metadata(&p)
+                let meta = if ft.is_symlink() { std::fs::metadata(&p) } else { ent.metadata() };
+                if let Ok(meta) = meta
                     && meta.is_file()
                 {
                     entries.push((p, meta.len(), meta_mtime_ns(&meta), meta_ino(&meta)));
@@ -607,13 +621,37 @@ fn stat_tree_digest(pkg_dir: &Path) -> [u8; 32] {
             }
         }
     }
+    entries
+}
+
+/// Fast recursive stat fingerprint of all source and embedded/test asset files under `pkg_dir`
+/// and its transitive package dependencies (excluding hidden and output directories).
+fn stat_tree_digest(pkg_dir: &Path) -> [u8; 32] {
+    let mut cache = HashMap::new();
+    stat_tree_digest_cached(pkg_dir, &mut cache)
+}
+
+fn stat_tree_digest_cached(
+    pkg_dir: &Path,
+    root_cache: &mut HashMap<PathBuf, Vec<StatEntry>>,
+) -> [u8; 32] {
+    let roots = package_stat_roots(pkg_dir);
+    let mut entries: Vec<&StatEntry> = Vec::new();
+    for root in &roots {
+        root_cache.entry(root.clone()).or_insert_with(|| collect_root_stat_entries(root));
+    }
+    for root in &roots {
+        if let Some(list) = root_cache.get(root) {
+            entries.extend(list.iter());
+        }
+    }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = Sha256::new();
     h.update(b"wrelatree\x00\x02");
     for (p, len, mtime, ino) in entries {
-        let s = p.to_string_lossy();
+        let s = p.as_os_str().as_encoded_bytes();
         h.update((s.len() as u32).to_le_bytes());
-        h.update(s.as_bytes());
+        h.update(s);
         h.update(len.to_le_bytes());
         h.update(mtime.to_le_bytes());
         h.update(ino.to_le_bytes());
@@ -656,7 +694,6 @@ struct DaemonMemo {
 fn hex_encode_32(b: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for byte in b {
-        use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
     out
@@ -822,10 +859,14 @@ fn save_disk_memo(
     }
 }
 
+const NO_RSS: u64 = u64::MAX;
+
 struct DaemonState {
     started: Instant,
+    sock: PathBuf,
     exe_stamp: Option<String>,
     std_stamp: String,
+    exe_hash: OnceLock<Option<String>>,
     memo_path: PathBuf,
     soft_rss_mb: u64,
     requests: AtomicU64,
@@ -833,9 +874,42 @@ struct DaemonState {
     cached_builds: AtomicUsize,
     cached_tests: AtomicUsize,
     last_activity_ms: AtomicU64,
+    cached_rss_mb: AtomicU64,
+    cached_mem_total_mb: AtomicU64,
+    cached_mem_avail_mb: AtomicU64,
     trimmed_level: AtomicU8,
     shutdown: AtomicBool,
     memo: Mutex<DaemonMemo>,
+}
+
+impl DaemonState {
+    fn refresh_mem_stats(&self) -> (u64, u64) {
+        let rss = wrela_host::process_rss_mb();
+        self.cached_rss_mb.store(rss.unwrap_or(NO_RSS), Ordering::Relaxed);
+        let mem = wrela_host::system_memory_mb();
+        self.cached_mem_total_mb.store(mem.map_or(NO_RSS, |(t, _)| t), Ordering::Relaxed);
+        self.cached_mem_avail_mb.store(mem.map_or(NO_RSS, |(_, a)| a), Ordering::Relaxed);
+        (rss.unwrap_or(0), mem.map_or(u64::MAX, |(_, a)| a))
+    }
+
+    fn rss_opt(&self) -> Option<u64> {
+        let v = self.cached_rss_mb.load(Ordering::Relaxed);
+        (v != NO_RSS).then_some(v)
+    }
+
+    fn mem_total_opt(&self) -> Option<u64> {
+        let v = self.cached_mem_total_mb.load(Ordering::Relaxed);
+        (v != NO_RSS).then_some(v)
+    }
+
+    fn mem_avail_opt(&self) -> Option<u64> {
+        let v = self.cached_mem_avail_mb.load(Ordering::Relaxed);
+        (v != NO_RSS).then_some(v)
+    }
+
+    fn wake_accept(&self) {
+        let _ = UnixStream::connect(&self.sock);
+    }
 }
 
 fn cache_counts_json() -> serde_json::Value {
@@ -853,22 +927,23 @@ fn cache_counts_json() -> serde_json::Value {
     })
 }
 
-fn maybe_trim_after_job(soft_rss_mb: u64, trimmed_level: &AtomicU8) {
-    let rss = wrela_host::process_rss_mb().unwrap_or(0);
-    let avail = wrela_host::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
+fn maybe_trim_after_job(state: &DaemonState) {
+    let soft_rss_mb = state.soft_rss_mb;
+    let (rss, avail) = state.refresh_mem_stats();
     if rss > soft_rss_mb || avail < 2_560 {
         // Tier 1: drop disk-backed/redundant caches and LRU-trim sema_fn while keeping the
         // active build's cpu_phase, pre_lower, consts, and wasm hot for fast shader edits.
         wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::KeepHotEdit);
-        trimmed_level.store(1, Ordering::Relaxed);
-        let rss_after = wrela_host::process_rss_mb().unwrap_or(0);
+        state.trimmed_level.store(1, Ordering::Relaxed);
+        let (rss_after, _) = state.refresh_mem_stats();
         if rss_after > soft_rss_mb.saturating_mul(115) / 100 || avail < 2_048 {
             wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::DropHeavy);
-            trimmed_level.store(2, Ordering::Relaxed);
-            let rss_after2 = wrela_host::process_rss_mb().unwrap_or(0);
+            state.trimmed_level.store(2, Ordering::Relaxed);
+            let (rss_after2, _) = state.refresh_mem_stats();
             if rss_after2 > soft_rss_mb.saturating_mul(135) / 100 || avail < 1_536 {
                 wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::All);
-                trimmed_level.store(3, Ordering::Relaxed);
+                state.trimmed_level.store(3, Ordering::Relaxed);
+                let _ = state.refresh_mem_stats();
             }
         }
     }
@@ -888,7 +963,6 @@ fn serve_internal(args: &[String]) -> ExitCode {
         }
     };
     let my_sock_ino = std::fs::symlink_metadata(&sock).ok().map(|m| meta_ino(&m));
-    let _ = listener.set_nonblocking(true);
 
     let low_ram = wrela_host::low_ram_machine();
     let default_soft_rss = if low_ram { 300u64 } else { 512u64 };
@@ -913,8 +987,10 @@ fn serve_internal(args: &[String]) -> ExitCode {
 
     let state = Arc::new(DaemonState {
         started: Instant::now(),
+        sock: sock.clone(),
         exe_stamp,
         std_stamp,
+        exe_hash: OnceLock::new(),
         memo_path,
         soft_rss_mb,
         requests: AtomicU64::new(0),
@@ -922,12 +998,59 @@ fn serve_internal(args: &[String]) -> ExitCode {
         cached_builds: AtomicUsize::new(initial_builds),
         cached_tests: AtomicUsize::new(initial_tests),
         last_activity_ms: AtomicU64::new(0),
+        cached_rss_mb: AtomicU64::new(NO_RSS),
+        cached_mem_total_mb: AtomicU64::new(NO_RSS),
+        cached_mem_avail_mb: AtomicU64::new(NO_RSS),
         trimmed_level: AtomicU8::new(0),
         shutdown: AtomicBool::new(false),
         memo: Mutex::new(initial_memo),
     });
     let idle_limit_ms = idle_mins.max(1) * 60 * 1000;
-    let mut last_mem_check = Instant::now();
+
+    // Warm exe_hash and initial RSS/memory stats in the background so startup and pings never
+    // block on 42 MiB SHA-256 hashing or macOS `footprint -p`.
+    let bg = Arc::clone(&state);
+    let _ = std::thread::Builder::new().name("wrela-watchdog".into()).spawn(move || {
+        let _ = bg.exe_hash.set(wrela_driver::exe_sha256_hex());
+        let _ = bg.refresh_mem_stats();
+        let mut last_mem_check = Instant::now();
+        while !bg.shutdown.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_secs(1));
+            if bg.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let now_ms = bg.started.elapsed().as_millis() as u64;
+            let last_ms = bg.last_activity_ms.load(Ordering::Relaxed);
+            let idle_ms = now_ms.saturating_sub(last_ms);
+            if bg.active_jobs.load(Ordering::Acquire) == 0 && idle_ms >= idle_limit_ms {
+                bg.shutdown.store(true, Ordering::Release);
+                bg.wake_accept();
+                break;
+            }
+            if bg.active_jobs.load(Ordering::Acquire) == 0
+                && last_mem_check.elapsed() >= Duration::from_secs(5)
+            {
+                last_mem_check = Instant::now();
+                let (_, avail) = bg.refresh_mem_stats();
+                let lvl = bg.trimmed_level.load(Ordering::Relaxed);
+                let want_all =
+                    (idle_ms >= trim_idle_ms.saturating_mul(2) || avail < 2_048) && lvl < 3;
+                let want_drop_heavy = !want_all && idle_ms >= trim_idle_ms && lvl < 2;
+                if (want_all || want_drop_heavy)
+                    && let Ok(_guard) = bg.memo.try_lock()
+                {
+                    let target = if want_all {
+                        wrela_driver::TrimLevel::All
+                    } else {
+                        wrela_driver::TrimLevel::DropHeavy
+                    };
+                    wrela_driver::trim_ram_caches_level(target);
+                    bg.trimmed_level.store(if want_all { 3 } else { 2 }, Ordering::Relaxed);
+                    let _ = bg.refresh_mem_stats();
+                }
+            }
+        }
+    });
 
     loop {
         if state.shutdown.load(Ordering::Acquire) {
@@ -935,7 +1058,9 @@ fn serve_internal(args: &[String]) -> ExitCode {
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
+                if state.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                 let now_ms = state.started.elapsed().as_millis() as u64;
                 state.last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -945,39 +1070,11 @@ fn serve_internal(args: &[String]) -> ExitCode {
                     handle_conn(stream, &st);
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let now_ms = state.started.elapsed().as_millis() as u64;
-                let last_ms = state.last_activity_ms.load(Ordering::Relaxed);
-                let idle_ms = now_ms.saturating_sub(last_ms);
-                if state.active_jobs.load(Ordering::Acquire) == 0 && idle_ms >= idle_limit_ms {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if state.shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if state.active_jobs.load(Ordering::Acquire) == 0
-                    && last_mem_check.elapsed() >= Duration::from_secs(5)
-                {
-                    last_mem_check = Instant::now();
-                    let lvl = state.trimmed_level.load(Ordering::Relaxed);
-                    let avail = wrela_host::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
-                    let want_all =
-                        (idle_ms >= trim_idle_ms.saturating_mul(2) || avail < 2_048) && lvl < 3;
-                    let want_drop_heavy = !want_all && idle_ms >= trim_idle_ms && lvl < 2;
-                    if (want_all || want_drop_heavy)
-                        && let Ok(_guard) = state.memo.try_lock()
-                    {
-                        let target = if want_all {
-                            wrela_driver::TrimLevel::All
-                        } else {
-                            wrela_driver::TrimLevel::DropHeavy
-                        };
-                        wrela_driver::trim_ram_caches_level(target);
-                        state
-                            .trimmed_level
-                            .store(if want_all { 3 } else { 2 }, Ordering::Relaxed);
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -1009,26 +1106,36 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
     };
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
     // Answer `ping` and `shutdown` immediately without waiting behind active worktree builds!
-    let resp = match op {
+    match op {
         "ping" => {
-            let (mem_total_mb, mem_avail_mb) =
-                wrela_host::system_memory_mb().map_or((None, None), |(t, a)| (Some(t), Some(a)));
-            serde_json::json!({
-                "ok": true,
-                "pid": std::process::id(),
-                "exe_stamp": state.exe_stamp,
-                "std_stamp": state.std_stamp,
-                "exe_hash": wrela_driver::exe_sha256_hex(),
-                "uptime_s": state.started.elapsed().as_secs_f64(),
-                "requests": state.requests.load(Ordering::Relaxed),
-                "active_jobs": state.active_jobs.load(Ordering::Relaxed),
-                "cached_builds": state.cached_builds.load(Ordering::Relaxed),
-                "cached_tests": state.cached_tests.load(Ordering::Relaxed),
-                "rss_mb": wrela_host::process_rss_mb(),
-                "mem_avail_mb": mem_avail_mb,
-                "mem_total_mb": mem_total_mb,
-                "cache_counts": cache_counts_json(),
-            })
+            let fast = req.get("fast").and_then(|v| v.as_bool()) == Some(true);
+            let resp = if fast {
+                serde_json::json!({
+                    "ok": true,
+                    "pid": std::process::id(),
+                    "exe_stamp": state.exe_stamp,
+                    "std_stamp": state.std_stamp,
+                })
+            } else {
+                serde_json::json!({
+                    "ok": true,
+                    "pid": std::process::id(),
+                    "exe_stamp": state.exe_stamp,
+                    "std_stamp": state.std_stamp,
+                    "exe_hash": state.exe_hash.get().and_then(|o| o.as_deref()),
+                    "uptime_s": state.started.elapsed().as_secs_f64(),
+                    "requests": state.requests.load(Ordering::Relaxed),
+                    "active_jobs": state.active_jobs.load(Ordering::Relaxed),
+                    "cached_builds": state.cached_builds.load(Ordering::Relaxed),
+                    "cached_tests": state.cached_tests.load(Ordering::Relaxed),
+                    "rss_mb": state.rss_opt(),
+                    "mem_avail_mb": state.mem_avail_opt(),
+                    "mem_total_mb": state.mem_total_opt(),
+                    "cache_counts": cache_counts_json(),
+                })
+            };
+            let _ = writeln!(stream, "{resp}");
+            let _ = stream.flush();
         }
         "trim" => {
             let aggressive = req.get("aggressive").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -1040,16 +1147,22 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
             });
             state.trimmed_level.store(if aggressive { 3 } else { 2 }, Ordering::Relaxed);
             drop(_memo);
-            serde_json::json!({
+            let _ = state.refresh_mem_stats();
+            let resp = serde_json::json!({
                 "ok": true,
                 "aggressive": aggressive,
-                "rss_mb": wrela_host::process_rss_mb(),
+                "rss_mb": state.rss_opt(),
                 "cache_counts": cache_counts_json(),
-            })
+            });
+            let _ = writeln!(stream, "{resp}");
+            let _ = stream.flush();
         }
         "shutdown" => {
             state.shutdown.store(true, Ordering::Release);
-            serde_json::json!({"ok": true})
+            let _ = writeln!(stream, "{}", serde_json::json!({"ok": true}));
+            let _ = stream.flush();
+            drop(stream);
+            state.wake_accept();
         }
         "check" | "test" | "test_many" | "build" => {
             state.active_jobs.fetch_add(1, Ordering::AcqRel);
@@ -1058,8 +1171,17 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
                 "check" => handle_check(&req, &mut memo.checks),
                 "test" => handle_test(&req, &mut memo.tests),
                 "test_many" => handle_test_many(&req, &mut memo.tests),
-                "build" => handle_build(&req, &mut memo.builds),
+                "build" => handle_build(&req, &mut memo.builds, state),
                 _ => unreachable!(),
+            };
+            let any_work = match op {
+                "test_many" => r
+                    .get("results")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|x| x.get("fast_hit").and_then(|b| b.as_bool()) != Some(true))
+                    }),
+                _ => r.get("fast_hit").and_then(|b| b.as_bool()) != Some(true),
             };
             let mutated = match op {
                 "test_many" => r
@@ -1076,6 +1198,13 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
                         && r.get("fast_hit").and_then(|b| b.as_bool()) != Some(true)
                 }
             };
+            state.cached_builds.store(memo.builds.len(), Ordering::Relaxed);
+            state.cached_tests.store(memo.tests.len(), Ordering::Relaxed);
+            // Flush the RPC reply to the client before writing the disk memo or checking RSS,
+            // keeping the client off the disk-write and macOS `footprint -p` critical path.
+            let _ = writeln!(stream, "{r}");
+            let _ = stream.flush();
+            drop(stream);
             if mutated {
                 save_disk_memo(
                     &state.memo_path,
@@ -1084,20 +1213,21 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
                     &memo,
                 );
             }
-            state.cached_builds.store(memo.builds.len(), Ordering::Relaxed);
-            state.cached_tests.store(memo.tests.len(), Ordering::Relaxed);
-            state.trimmed_level.store(0, Ordering::Relaxed);
-            maybe_trim_after_job(state.soft_rss_mb, &state.trimmed_level);
+            if any_work {
+                state.trimmed_level.store(0, Ordering::Relaxed);
+                maybe_trim_after_job(state);
+            }
             drop(memo);
             let now_ms = state.started.elapsed().as_millis() as u64;
             state.last_activity_ms.store(now_ms, Ordering::Relaxed);
             state.active_jobs.fetch_sub(1, Ordering::AcqRel);
-            r
         }
-        _ => serde_json::json!({"ok": false, "error": format!("unknown op `{op}`")}),
-    };
-    let _ = writeln!(stream, "{resp}");
-    let _ = stream.flush();
+        _ => {
+            let resp = serde_json::json!({"ok": false, "error": format!("unknown op `{op}`")});
+            let _ = writeln!(stream, "{resp}");
+            let _ = stream.flush();
+        }
+    }
 }
 
 fn handle_check(
@@ -1173,10 +1303,10 @@ fn handle_test(
     for r in &out.results {
         if r.failure.is_none() {
             passed += 1;
-            stdout.push_str(&format!("ok {}\n", r.name));
+            let _ = writeln!(stdout, "ok {}", r.name);
         } else {
             failed += 1;
-            stdout.push_str(&format!("FAILED {}\n", r.name));
+            let _ = writeln!(stdout, "FAILED {}", r.name);
             if let Some(f) = &r.failure {
                 err_diags.push(f.clone());
             }
@@ -1185,10 +1315,11 @@ fn handle_test(
     let stderr = wrela_diag::render::render_all(&out.sources, &err_diags);
     let has_err = out.diagnostics.iter().any(|d| d.is_error());
     let ok = !has_err && failed == 0;
-    stdout.push_str(&format!(
-        "{passed} passed, {failed} failed ({:.1} ms)\n",
+    let _ = writeln!(
+        stdout,
+        "{passed} passed, {failed} failed ({:.1} ms)",
         t0.elapsed().as_secs_f64() * 1e3
-    ));
+    );
     if ok && !no_cache {
         if test_memo.len() >= MAX_MEMO_ENTRIES {
             test_memo.clear();
@@ -1231,8 +1362,9 @@ fn handle_test_many(
 
     let mut cached_results: Vec<Option<serde_json::Value>> = vec![None; dirs.len()];
     let mut dirty: Vec<(usize, PathBuf, String, [u8; 32])> = Vec::new();
+    let mut root_cache: HashMap<PathBuf, Vec<StatEntry>> = HashMap::new();
     for (i, dir) in dirs.iter().enumerate() {
-        let tree_hash = stat_tree_digest(dir);
+        let tree_hash = stat_tree_digest_cached(dir, &mut root_cache);
         let key = format!("{}|{:?}", dir.display(), filter.as_deref());
         if !no_cache
             && let Some(prev) = test_memo.get(&key)
@@ -1273,10 +1405,10 @@ fn handle_test_many(
                     for r in &out.results {
                         if r.failure.is_none() {
                             passed += 1;
-                            stdout.push_str(&format!("ok {}\n", r.name));
+                            let _ = writeln!(stdout, "ok {}", r.name);
                         } else {
                             failed += 1;
-                            stdout.push_str(&format!("FAILED {}\n", r.name));
+                            let _ = writeln!(stdout, "FAILED {}", r.name);
                             if let Some(f) = &r.failure {
                                 err_diags.push(f.clone());
                             }
@@ -1307,10 +1439,10 @@ fn handle_test_many(
                             for r in &out.results {
                                 if r.failure.is_none() {
                                     passed += 1;
-                                    stdout.push_str(&format!("ok {}\n", r.name));
+                                    let _ = writeln!(stdout, "ok {}", r.name);
                                 } else {
                                     failed += 1;
-                                    stdout.push_str(&format!("FAILED {}\n", r.name));
+                                    let _ = writeln!(stdout, "FAILED {}", r.name);
                                     if let Some(f) = &r.failure {
                                         err_diags.push(f.clone());
                                     }
@@ -1410,6 +1542,7 @@ fn build_outputs_stamp(out: &Path) -> Option<[u8; 32]> {
 fn handle_build(
     req: &serde_json::Value,
     build_memo: &mut HashMap<String, CachedBuildRecord>,
+    state: &DaemonState,
 ) -> serde_json::Value {
     let t0 = Instant::now();
     let dir = PathBuf::from(req.get("dir").and_then(|v| v.as_str()).unwrap_or(""));
@@ -1455,7 +1588,7 @@ fn handle_build(
             })
         })
         .unwrap_or_default();
-    let exe_tag = wrela_driver::exe_sha256_hex().unwrap_or_default();
+    let exe_tag = state.exe_stamp.as_deref().unwrap_or("");
     let memo_key = format!(
         "{exe_tag}|{}|{}|{:?}|{debug}|{testing}|{optimize:?}|{relaxed_simd}|{exact}|{tally}|{trusted_shaders}|{lift:?}|{set:?}|{budget_stamp}",
         dir.display(),
