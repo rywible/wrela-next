@@ -48,7 +48,7 @@ use wrela_sema::Checked;
 use wrela_sema::builtins::BuiltinFn;
 use wrela_sema::defs::{Entry, Lang, TraitRef};
 use wrela_sema::program::Program;
-use wrela_sema::ty::{FnId, TyId, TyKind};
+use wrela_sema::ty::{FnId, FxHashMap, FxHashSet, TyId, TyKind};
 
 /// The program, lowered: the CPU module and one module per GPU pipeline.
 #[derive(Debug)]
@@ -326,7 +326,7 @@ pub(crate) struct Cx<'a> {
     /// Computed constants whose values were needed but aren't in `values` yet.
     pub missing: std::collections::BTreeSet<wrela_sema::ty::ConstId>,
     /// The `GpuData` structs whose padding is checked (W0007), once each.
-    pub padded: std::collections::HashSet<wrela_sema::ty::AdtId>,
+    pub padded: FxHashSet<wrela_sema::ty::AdtId>,
     /// Whether GPU modules will be emitted; only then are they flattened and instrumented.
     pub emit: bool,
     pub diags: Vec<Diagnostic>,
@@ -349,7 +349,7 @@ pub(crate) struct Cx<'a> {
     pub hoist: bool,
     /// `std::derive::work`'s count of each callable it was asked of (`None`: it can't be GPU
     /// code), once a build.
-    pub works: HashMap<(InstanceKey, bool), Option<u32>>,
+    pub works: FxHashMap<(InstanceKey, bool), Option<u32>>,
     /// Optional persistent cache for GPU pipelines and `std::derive::work` counts.
     pub pipeline_cache: Option<&'a dyn gpu::PipelineCache>,
 }
@@ -358,18 +358,18 @@ pub(crate) struct Cx<'a> {
 #[derive(Default)]
 pub(crate) struct ModuleBuilder {
     pub m: ir::Module,
-    pub instances: HashMap<InstanceKey, ir::FuncId>,
+    pub instances: FxHashMap<InstanceKey, ir::FuncId>,
     pub queue: VecDeque<(InstanceKey, ir::FuncId)>,
-    pub type_cache: HashMap<TyId, Option<ir::TypeId>>,
+    pub type_cache: FxHashMap<TyId, Option<ir::TypeId>>,
     /// A GPU module: what it's for, to check effects with context.
     pub gpu: Option<gpu::GpuCx>,
     /// The first caller of each instance, for call chains in diagnostics.
-    pub callers: HashMap<ir::FuncId, (ir::FuncId, Span)>,
+    pub callers: FxHashMap<ir::FuncId, (ir::FuncId, Span)>,
     /// Each instance's source name (`Sphere::distance`, `main`'s closure), for diagnostics.
-    pub source_names: HashMap<ir::FuncId, String>,
+    pub source_names: FxHashMap<ir::FuncId, String>,
     /// How many instantiations each instance is from a root (an export or entry point),
     /// counting only those that specialize a function ([`InstanceKey::specializes`]).
-    pub depth: HashMap<ir::FuncId, u32>,
+    pub depth: FxHashMap<ir::FuncId, u32>,
     /// Whether the instantiation limit has been reported in this module.
     pub too_deep: bool,
     /// Every call between instances, for finding recursion on the GPU.
@@ -378,19 +378,19 @@ pub(crate) struct ModuleBuilder {
     pub derived: ir::derive::DeriveCache,
     /// Where each derivative (`dpdx`, `dpdy`, `fwidth`) is in the source, by the value it
     /// defines, for E0608.
-    pub derivatives: HashMap<(ir::FuncId, ir::ValueId), Span>,
+    pub derivatives: FxHashMap<(ir::FuncId, ir::ValueId), Span>,
     /// The constant data holding each table (CPU only).
-    pub data: HashMap<wrela_sema::ty::ConstId, Option<ir::DataId>>,
+    pub data: FxHashMap<wrela_sema::ty::ConstId, Option<ir::DataId>>,
     /// Derived instances waiting for what they derive from to be lowered.
     pub deriving: Vec<derive::Pending>,
     /// Build-time Tape ISA v3 programs awaiting module-wide SHA-256 subtape deduplication.
     pub tape_v3_pool: ir::derive::tape_v3::TapeV3Pool,
     /// The constant data holding each text (CPU only).
-    pub texts: HashMap<String, ir::DataId>,
+    pub texts: FxHashMap<String, ir::DataId>,
     /// A lifted build's table of literals, and what keeps its GPU copy (CPU only).
     pub lift: Option<lift::CpuTable>,
     /// Each job's value, as laid out (§16.3), by the job and its generics.
-    pub jobs: HashMap<(FnId, Vec<TyId>), job::JobLayout>,
+    pub jobs: FxHashMap<(FnId, Vec<TyId>), job::JobLayout>,
     /// The files `embed` read into this module's data, by path, in the order first read.
     pub embeds: Vec<std::sync::Arc<str>>,
 }
@@ -1491,7 +1491,7 @@ impl<'a> Cx<'a> {
             uncounted: Vec::new(),
             lift: None,
             hoist: false,
-            works: HashMap::new(),
+            works: FxHashMap::default(),
             pipeline_cache: None,
         }
     }

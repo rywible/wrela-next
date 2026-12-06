@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 
 /// Fast, deterministic, zero-`unsafe` 64-bit FxHash hasher for internal type/inference maps.
 #[derive(Default)]
-pub(crate) struct FxHasher(u64);
+pub struct FxHasher(u64);
 
 impl FxHasher {
     const K: u64 = 0x517cc1b727220a95;
@@ -67,8 +67,8 @@ impl Hasher for FxHasher {
     }
 }
 
-pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 const SHARDS: usize = 16;
 

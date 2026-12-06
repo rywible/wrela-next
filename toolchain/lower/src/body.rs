@@ -11,7 +11,6 @@
 
 use crate::instance::{Bound, Callable, InstanceKey};
 use crate::{Cx, ModuleBuilder};
-use std::collections::HashMap;
 use std::sync::Arc;
 use wrela_diag::{Diagnostic, Span, codes};
 use wrela_ir as ir;
@@ -76,22 +75,22 @@ pub(crate) struct Fl<'c, 'a> {
     pub locals: Vec<Repr>,
     /// The block being emitted is the last; enclosing ones before it.
     pub(crate) blocks: Vec<Open>,
-    /// The open block each value was defined in, by [`Open::id`].
-    defined: HashMap<ir::ValueId, u32>,
+    /// The open block each value was defined in, by [`Open::id`] (`u32::MAX` if unset).
+    defined: Vec<u32>,
     /// The values known at lowering: constants, and what's computed from them (`folded`). An
     /// `if` on one lowers only its taken branch, so a branch an instance's associated constants
     /// rule out instantiates nothing (§3.4).
-    known: HashMap<ir::ValueId, ir::Const>,
+    known: FxHashMap<ir::ValueId, ir::Const>,
     /// The id of the next block opened.
     next_block: u32,
     /// How many reachable blocks go to each block.
     preds: Vec<u32>,
     /// Each `Match` block's flag: whether an arm has matched.
-    matched: HashMap<BlockId, ir::LocalId>,
+    matched: FxHashMap<BlockId, ir::LocalId>,
     /// Each `Match` block whose last arm can fail: the block after it (no arm matched).
-    unmatched: HashMap<BlockId, BlockId>,
+    unmatched: FxHashMap<BlockId, BlockId>,
     /// The projections bound in more than one place: in each branch of an `if` (§6.3).
-    rebound: std::collections::HashSet<Local>,
+    rebound: Vec<bool>,
     /// Lowering a job's `resume` (§16.3, `crate::job`): its blocks aren't nested, so nothing
     /// may flow between them in IR values. Every owned local is an IR local, every projection
     /// a pointer in one, and a closure's captures are found where it's called.
@@ -99,14 +98,14 @@ pub(crate) struct Fl<'c, 'a> {
 }
 
 /// The projections `code` binds in more than one place: in each branch of an `if` (§6.3).
-fn rebound(code: &mir::FnBody) -> std::collections::HashSet<Local> {
-    let mut seen = std::collections::HashSet::new();
-    let mut twice = std::collections::HashSet::new();
+fn rebound(code: &mir::FnBody) -> Vec<bool> {
+    let (mut seen, mut twice) = (Vec::new(), Vec::new());
     for s in code.blocks.iter().flat_map(|b| &b.stmts) {
-        if let StatementKind::Bind { local, .. } = &s.kind
-            && !seen.insert(*local)
-        {
-            twice.insert(*local);
+        if let StatementKind::Bind { local, .. } = &s.kind {
+            let i = local.index();
+            if seen.len() <= i { seen.resize(i + 1, false); }
+            if seen[i] { if twice.len() <= i { twice.resize(i + 1, false); } twice[i] = true; }
+            else { seen[i] = true; }
         }
     }
     twice
@@ -133,7 +132,7 @@ impl Open {
         if self.spills.is_empty() {
             return self.stmts;
         }
-        let mut after: HashMap<ir::ValueId, Vec<ir::Stmt>> = HashMap::new();
+        let mut after: FxHashMap<ir::ValueId, Vec<ir::Stmt>> = FxHashMap::default();
         for (v, s) in self.spills.into_iter().rev() {
             after.entry(v).or_default().push(s);
         }
@@ -307,8 +306,8 @@ fn reachable_preds(code: &mir::FnBody) -> Vec<u32> {
 }
 
 /// For each `Match` whose last arm can fail (reachably), the block control goes to then.
-fn unmatched(code: &mir::FnBody, preds: &[u32]) -> HashMap<BlockId, BlockId> {
-    let mut out = HashMap::new();
+fn unmatched(code: &mir::FnBody, preds: &[u32]) -> FxHashMap<BlockId, BlockId> {
+    let mut out = FxHashMap::default();
     for (i, b) in code.blocks.iter().enumerate() {
         let reachable = i == mir::FnBody::ENTRY.index() || preds[i] > 0;
         if let (true, TerminatorKind::ArmFailed { match_, next }) = (reachable, &b.term.kind)
@@ -346,12 +345,12 @@ impl<'c, 'a> Fl<'c, 'a> {
             subst,
             locals: vec![Repr::Unbound; mir.locals.len()],
             blocks: vec![Open::new(0)],
-            defined: HashMap::new(),
-            known: HashMap::new(),
+            defined: Vec::new(),
+            known: FxHashMap::default(),
             next_block: 1,
             preds: reachable_preds(code),
-            matched: HashMap::new(),
-            unmatched: HashMap::new(),
+            matched: FxHashMap::default(),
+            unmatched: FxHashMap::default(),
             rebound: rebound(code),
             job,
         };
@@ -382,7 +381,9 @@ impl<'c, 'a> Fl<'c, 'a> {
             ir::Stmt::Break(_) | ir::Stmt::Continue(_) | ir::Stmt::Return(_) | ir::Stmt::Trap
         );
         if let ir::Stmt::Let(v, _) = s {
-            self.defined.insert(v, b.id);
+            let i = v.0 as usize;
+            if self.defined.len() <= i { self.defined.resize(i + 1, u32::MAX); }
+            self.defined[i] = b.id;
         }
         b.stmts.push(s);
         if ends {
@@ -986,7 +987,7 @@ impl<'c, 'a> Fl<'c, 'a> {
                 let _ = self.rvalue(r, None, s.span);
             }
             StatementKind::Bind { local, place, .. }
-                if self.rebound.contains(local)
+                if self.rebound.get(local.index()).copied().unwrap_or(false)
                     || (self.job && self.callable_of(place).is_none() && self.has_value(place)) =>
             {
                 self.bind_chosen(*local, place, s.span);
@@ -1484,7 +1485,8 @@ impl<'c, 'a> Fl<'c, 'a> {
     fn spill(&mut self, l: Local, v: ir::ValueId) -> ir::Place {
         let var = self.new_local("tmp", self.f.value_ty(v));
         let store = ir::Stmt::Store(ir::Place::local(var), v);
-        let open = self.defined.get(&v).and_then(|id| self.blocks.iter_mut().find(|b| b.id == *id));
+        let open = self.defined.get(v.0 as usize).copied().filter(|&id| id != u32::MAX)
+            .and_then(|id| self.blocks.iter_mut().find(|b| b.id == id));
         match open {
             Some(b) => b.spills.push((v, store)),
             None => self.emit(store),
@@ -3147,7 +3149,7 @@ pub(crate) fn builtin_ir(b: BuiltinFn) -> BuiltinIr {
 /// `e`'s value where its operands are `known` (`Fl::known`): a constant, a comparison of known
 /// integers or `f32`s, a logical operation of known booleans, a bitwise one of known `u32`s or `i32`s
 /// (a look's mask: `Y::SUBSTANCE & FORM`), or a known boolean's negation.
-fn folded(known: &HashMap<ir::ValueId, ir::Const>, e: &ir::Expr) -> Option<ir::Const> {
+fn folded(known: &FxHashMap<ir::ValueId, ir::Const>, e: &ir::Expr) -> Option<ir::Const> {
     use ir::{BinOp, Const};
     match e {
         ir::Expr::Const(c) => Some(c.clone()),
