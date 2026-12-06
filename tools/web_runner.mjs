@@ -154,21 +154,31 @@ function measureColdBootPayload(buildDir) {
   };
 }
 
-function sendCompressed(req, res, buf, ext) {
+function sendCompressed(req, res, buf, ext, cacheKey = null, mtimeMs = 0, compCache = null) {
   const ae = String(req.headers["accept-encoding"] || "");
   const skipCompress = ext === ".wtape" || ext === ".png";
   res.setHeader("Vary", "Accept-Encoding");
   if (!skipCompress && ae.includes("zstd") && typeof zlib.zstdCompressSync === "function") {
-    const out = zlib.zstdCompressSync(buf);
+    const ck = cacheKey ? `${cacheKey}:zstd` : null;
+    let out = ck && compCache?.get(ck)?.mtimeMs === mtimeMs ? compCache.get(ck).buf : null;
+    if (!out) {
+      out = zlib.zstdCompressSync(buf);
+      if (ck && compCache) compCache.set(ck, { mtimeMs, buf: out });
+    }
     res.setHeader("Content-Encoding", "zstd");
     res.writeHead(200);
     res.end(out);
     return;
   }
   if (!skipCompress && ae.includes("br")) {
-    const out = zlib.brotliCompressSync(buf, {
-      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
-    });
+    const ck = cacheKey ? `${cacheKey}:br` : null;
+    let out = ck && compCache?.get(ck)?.mtimeMs === mtimeMs ? compCache.get(ck).buf : null;
+    if (!out) {
+      out = zlib.brotliCompressSync(buf, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+      });
+      if (ck && compCache) compCache.set(ck, { mtimeMs, buf: out });
+    }
     res.setHeader("Content-Encoding", "br");
     res.writeHead(200);
     res.end(out);
@@ -180,6 +190,7 @@ function sendCompressed(req, res, buf, ext) {
 
 function startCoopCoepServer(buildDir, port = 0) {
   const tsCache = new Map();
+  const compCache = new Map();
   const earlyHintLinks = [
     "</engine.wasm>; rel=preload; as=fetch; crossorigin",
     "</build/boot.wtape>; rel=preload; as=fetch; crossorigin",
@@ -231,7 +242,13 @@ function startCoopCoepServer(buildDir, port = 0) {
       }
     }
 
-    if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    let st;
+    try {
+      st = filePath ? fs.statSync(filePath) : null;
+    } catch {
+      st = null;
+    }
+    if (!st || !st.isFile()) {
       res.writeHead(404);
       res.end("not found");
       return;
@@ -246,7 +263,6 @@ function startCoopCoepServer(buildDir, port = 0) {
     const ext = stripTs ? ".js" : path.extname(filePath);
     res.setHeader("Content-Type", MIME[ext] || "application/octet-stream");
     if (stripTs) {
-      const st = fs.statSync(filePath);
       const cached = tsCache.get(filePath);
       let jsBuf;
       if (cached && cached.mtimeMs === st.mtimeMs) {
@@ -256,10 +272,10 @@ function startCoopCoepServer(buildDir, port = 0) {
         jsBuf = Buffer.from(stripAndCompactHostTs(src), "utf8");
         tsCache.set(filePath, { mtimeMs: st.mtimeMs, jsBuf });
       }
-      sendCompressed(req, res, jsBuf, ".js");
+      sendCompressed(req, res, jsBuf, ".js", filePath, st.mtimeMs, compCache);
       return;
     }
-    sendCompressed(req, res, fs.readFileSync(filePath), ext);
+    sendCompressed(req, res, fs.readFileSync(filePath), ext, filePath, st.mtimeMs, compCache);
   });
 
   return new Promise((resolve, reject) => {
@@ -409,6 +425,7 @@ async function ensureWarmChrome() {
   proc.unref();
 
   const deadline = Date.now() + 12000;
+  let attempt = 0;
   while (Date.now() < deadline) {
     try {
       const ver = await fetchJson(`http://127.0.0.1:${debugPort}/json/version`);
@@ -425,7 +442,8 @@ async function ensureWarmChrome() {
         return debugPort;
       }
     } catch {
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, attempt < 25 ? 20 : 50));
+      attempt++;
     }
   }
   throw new Error("Timed out waiting for headless Chromium CDP endpoint");
@@ -448,7 +466,10 @@ class CdpClient {
         this.pending.delete(msg.id);
         if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
         else resolve(msg.result);
-      } else if (msg.method) {
+      } else if (
+        msg.method === "Runtime.exceptionThrown" ||
+        (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error")
+      ) {
         this.events.push(msg);
       }
     });
@@ -487,39 +508,44 @@ class CdpClient {
 
 async function runInBrowser(opts) {
   const t0 = performance.now();
-  const payload = measureColdBootPayload(opts.buildDir);
-  if (!payload.hasEngineWasm) {
-    throw new Error(`Missing engine.wasm at ${ENGINE_WASM}`);
-  }
-  if (!payload.hasBootWtape) {
-    throw new Error(`Missing boot.wtape in ${opts.buildDir}`);
-  }
-  if (payload.indexRawKib > INDEX_HTML_BUDGET_KIB) {
-    throw new Error(
-      `index.html ${payload.indexRawKib.toFixed(2)} KiB exceeds ${INDEX_HTML_BUDGET_KIB.toFixed(1)} KiB budget`,
-    );
-  }
-  if (payload.engineWasmRawKib > ENGINE_WASM_BUDGET_KIB) {
-    throw new Error(
-      `engine.wasm ${payload.engineWasmRawKib.toFixed(1)} KiB exceeds ${ENGINE_WASM_BUDGET_KIB.toFixed(1)} KiB budget`,
-    );
-  }
-  if (payload.bootWtapeKib > BOOT_WTAPE_BUDGET_KIB) {
-    throw new Error(
-      `boot.wtape ${payload.bootWtapeKib.toFixed(1)} KiB exceeds ${BOOT_WTAPE_BUDGET_KIB.toFixed(1)} KiB budget`,
-    );
-  }
-  if (payload.brKib > COLD_BOOT_BUDGET_KIB || payload.zstdKib > COLD_BOOT_BUDGET_KIB) {
-    throw new Error(
-      `Streamed cold-boot payload (${payload.brKib.toFixed(1)} KiB br / ${payload.zstdKib.toFixed(1)} KiB zstd) exceeds ${COLD_BOOT_BUDGET_KIB.toFixed(0)} KiB budget`,
-    );
-  }
-
-  const { server, port } = await startCoopCoepServer(opts.buildDir, 0);
+  // Overlap Chrome startup and HTTP server bind with synchronous cold-boot payload measurement.
+  const serverPromise = startCoopCoepServer(opts.buildDir, 0);
+  const chromePromise = ensureWarmChrome();
+  let server = null;
   let targetId = null;
   let cdp = null;
   try {
-    const chromePort = await ensureWarmChrome();
+    const payload = measureColdBootPayload(opts.buildDir);
+    if (!payload.hasEngineWasm) {
+      throw new Error(`Missing engine.wasm at ${ENGINE_WASM}`);
+    }
+    if (!payload.hasBootWtape) {
+      throw new Error(`Missing boot.wtape in ${opts.buildDir}`);
+    }
+    if (payload.indexRawKib > INDEX_HTML_BUDGET_KIB) {
+      throw new Error(
+        `index.html ${payload.indexRawKib.toFixed(2)} KiB exceeds ${INDEX_HTML_BUDGET_KIB.toFixed(1)} KiB budget`,
+      );
+    }
+    if (payload.engineWasmRawKib > ENGINE_WASM_BUDGET_KIB) {
+      throw new Error(
+        `engine.wasm ${payload.engineWasmRawKib.toFixed(1)} KiB exceeds ${ENGINE_WASM_BUDGET_KIB.toFixed(1)} KiB budget`,
+      );
+    }
+    if (payload.bootWtapeKib > BOOT_WTAPE_BUDGET_KIB) {
+      throw new Error(
+        `boot.wtape ${payload.bootWtapeKib.toFixed(1)} KiB exceeds ${BOOT_WTAPE_BUDGET_KIB.toFixed(1)} KiB budget`,
+      );
+    }
+    if (payload.brKib > COLD_BOOT_BUDGET_KIB || payload.zstdKib > COLD_BOOT_BUDGET_KIB) {
+      throw new Error(
+        `Streamed cold-boot payload (${payload.brKib.toFixed(1)} KiB br / ${payload.zstdKib.toFixed(1)} KiB zstd) exceeds ${COLD_BOOT_BUDGET_KIB.toFixed(0)} KiB budget`,
+      );
+    }
+
+    const [srv, chromePort] = await Promise.all([serverPromise, chromePromise]);
+    server = srv.server;
+    const port = srv.port;
     const target = await fetchJson(`http://127.0.0.1:${chromePort}/json/new?about:blank`).catch(async () => {
       const r = await fetch(`http://127.0.0.1:${chromePort}/json/new?about:blank`, { method: "PUT" });
       return r.json();
@@ -527,53 +553,47 @@ async function runInBrowser(opts) {
     targetId = target.id;
     cdp = new CdpClient(target.webSocketDebuggerUrl);
 
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
-    await cdp.send("Log.enable");
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: 1280,
-      height: 720,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
+    await Promise.all([
+      cdp.send("Page.enable"),
+      cdp.send("Runtime.enable"),
+      cdp.send("Log.enable"),
+      cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: 1280,
+        height: 720,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }),
+    ]);
 
     const url = `http://127.0.0.1:${port}/${opts.urlSuffix}`;
     await cdp.send("Page.navigate", { url });
 
     // Wait for page load + host boot (or clean SwiftShader WebGPU check).
     const deadline = Date.now() + opts.timeoutMs;
-    let diag = null;
     while (Date.now() < deadline) {
       const ev = await cdp.send("Runtime.evaluate", {
         expression: `(() => {
           const h = window.__wrelaHost;
           const err = window.__wrelaBootError || null;
-          const panels = ["wheel", "grimoire", "replay", "shell"].map(p => !!document.getElementById("panel-" + p));
-          const wedges = document.querySelectorAll(".wheel-wedge").length;
           return {
             readyState: document.readyState,
-            crossOriginIsolated: self.crossOriginIsolated,
-            hasGpu: Boolean(navigator.gpu),
             bootError: err,
-            diag: h ? h.getDiagnostics() : null,
-            panelsOk: panels.every(Boolean),
-            wedges,
+            frameCount: h ? h.frameCount || h.getDiagnostics()?.frameCount || 0 : 0,
           };
         })()`,
         returnByValue: true,
       });
       const val = ev?.result?.value;
       // Require at least 2 rendered frames so steady-state frame loop + async GPU errors are tested.
-      if (val && val.readyState === "complete" && (val.diag?.frameCount >= 2 || val.bootError)) {
-        diag = val;
+      if (val && val.readyState === "complete" && (val.frameCount >= 2 || val.bootError)) {
         break;
       }
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 25));
     }
     // Pause further rAF submissions once 2 frames have rendered so software WebGPU
-    // (SwiftShader) can drain submitted work without an unbounded backlog, then flush
-    // async uncapturederror microtasks.
-    await cdp.send(
+    // (SwiftShader) can drain submitted work without an unbounded backlog, flush
+    // async uncapturederror microtasks, and read final diagnostics in a single CDP round-trip.
+    const diagEv = await cdp.send(
       "Runtime.evaluate",
       {
         expression: `(async () => {
@@ -586,30 +606,25 @@ async function runInBrowser(opts) {
             ]);
           }
           await new Promise((r) => setTimeout(r, 60));
+          return {
+            readyState: document.readyState,
+            crossOriginIsolated: self.crossOriginIsolated,
+            hasGpu: Boolean(navigator.gpu),
+            bootError: window.__wrelaBootError || null,
+            diag: window.__wrelaHost ? window.__wrelaHost.getDiagnostics() : null,
+            cal: window.__wrelaCal || null,
+            bootWtape: window.__wrelaBootWtape || null,
+            spellTreeCount: window.__wrelaSpellTree?.root?.length || 0,
+            panelsOk: ["wheel","grimoire","replay","shell"].every(p => !!document.getElementById("panel-"+p)),
+            wedges: document.querySelectorAll(".wheel-wedge").length,
+          };
         })()`,
         awaitPromise: true,
         returnByValue: true,
       },
       20000,
     );
-    {
-      const ev = await cdp.send("Runtime.evaluate", {
-        expression: `({
-          readyState: document.readyState,
-          crossOriginIsolated: self.crossOriginIsolated,
-          hasGpu: Boolean(navigator.gpu),
-          bootError: window.__wrelaBootError || null,
-          diag: window.__wrelaHost ? window.__wrelaHost.getDiagnostics() : null,
-          cal: window.__wrelaCal || null,
-          bootWtape: window.__wrelaBootWtape || null,
-          spellTreeCount: window.__wrelaSpellTree?.root?.length || 0,
-          panelsOk: ["wheel","grimoire","replay","shell"].every(p => !!document.getElementById("panel-"+p)),
-          wedges: document.querySelectorAll(".wheel-wedge").length,
-        })`,
-        returnByValue: true,
-      });
-      diag = ev?.result?.value;
-    }
+    const diag = diagEv?.result?.value;
 
     // Exercise UI overlay interactions, wired `engine.wasm` Spell Workbench, XSS sanitization,
     // Grimoire schema validation, zero backdrop-filter rules, offline shell guards, and replay codec.
@@ -646,11 +661,13 @@ async function runInBrowser(opts) {
 
         const wasReplay = !document.getElementById("panel-replay")?.hidden;
         document.querySelector('.hud-btn[data-panel="grimoire"]')?.click();
-        await new Promise((r) => setTimeout(r, 40));
+        await Promise.resolve();
         const grimOpen = !document.getElementById("panel-grimoire")?.hidden;
         const grimInertWheel = Boolean(document.getElementById("panel-wheel")?.inert);
         document.querySelector('.hud-btn[data-panel="replay"]')?.click();
-        await new Promise((r) => setTimeout(r, 40));
+        for (let t = 0; t < 40 && !document.getElementById("rep-offline"); t++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
         const repOpen = !document.getElementById("panel-replay")?.hidden;
 
         // M14 Replay "Play Offline" must release replay time control back to live simulation.
@@ -792,7 +809,12 @@ async function runInBrowser(opts) {
         await fetch(`http://127.0.0.1:${st.port}/json/close/${targetId}`).catch(() => {});
       } catch {}
     }
-    server.close();
+    if (server) {
+      server.close();
+    } else {
+      await serverPromise.then((s) => s.server.close()).catch(() => {});
+    }
+    await chromePromise.catch(() => {});
     // Stop headless SwiftShader Chromium immediately after one-shot check/shot so software
     // WebGPU never keeps burning CPU cores in the background between turns.
     stopWarmChrome();
