@@ -89,6 +89,9 @@ impl Surface for VolcanoIsle {
             self.center + vec3(0.0, (self.peak_h - 0.8) * 0.5, 0.0),
             sqrt(r_xy * r_xy + h_half * h_half) + 0.4,
             0.90,
+        ).within(
+            self.center + vec3(-r_xy, -3.2, -r_xy),
+            self.center + vec3(r_xy, self.peak_h + 2.4, r_xy),
         )
     }
 
@@ -114,11 +117,15 @@ impl Field<Substance> for VolcanoIsle {
         // Glowing 1,280 K pahoehoe magma inside the caldera floor + glowing fissure down the
         // seaward slope facing the player skiff (`+z`).
         let in_caldera = 1.0 - smoothstep(self.caldera_r * 0.65, self.caldera_r * 1.12, r)
-        let chute_x = abs(rel.x + 0.65 * sin(rel.z * 0.32))
-        let in_chute = (1.0 - smoothstep(0.55, 1.45, chute_x)) *
-            smoothstep(0.0, self.caldera_r * 0.9, rel.z) *
-            (1.0 - smoothstep(self.radius * 0.68, self.radius * 0.86, rel.z)) *
-            smoothstep(1.2, 2.8, rel.y)
+        let in_chute = if rel.z > 0.0 && rel.z < self.radius * 0.86 && rel.y > 1.2 {
+            let chute_x = abs(rel.x + 0.65 * sin(rel.z * 0.32))
+            (1.0 - smoothstep(0.55, 1.45, chute_x)) *
+                smoothstep(0.0, self.caldera_r * 0.9, rel.z) *
+                (1.0 - smoothstep(self.radius * 0.68, self.radius * 0.86, rel.z)) *
+                smoothstep(1.2, 2.8, rel.y)
+        } else {
+            0.0
+        }
         let lava_mask = clamp(max(in_caldera, in_chute * 0.92), 0.0, 1.0)
         let wet = shoreline_wetness(p.y, 0.0, 1.45)
         pahoehoe_lava_substance(p, lava_mask, wet)
@@ -188,10 +195,14 @@ impl Surface for ObservatoryIsle {
     fn bound(self) -> Bound {
         let top_h = self.height * 1.28
         let h_half = (top_h + 2.4) * 0.5
+        let rx = self.radius + 0.25
         Bound::round(
             self.center + vec3(0.0, (top_h - 2.2) * 0.5, 0.0),
             sqrt(self.radius * self.radius + h_half * h_half) + 0.25,
             0.94,
+        ).within(
+            self.center + vec3(-rx, -2.4, -rx),
+            self.center + vec3(rx, top_h + 0.25, rx),
         )
     }
 
@@ -213,15 +224,25 @@ impl Physical for ObservatoryIsle {
 impl Field<Substance> for ObservatoryIsle {
     fn channels(self, p: vec3) -> Substance {
         let rel = p - self.center
-        let r = length(rel.xz)
         let wet = shoreline_wetness(p.y, 0.0, 1.35)
         let silica = dune_silica_substance(p, self.wind_dir, wet)
-        let cliff = fluted_sandstone_substance(p)
-        // Exposed stratified sandstone along the windward cliff edge & upper terrace plinth.
-        let rock_w = smoothstep(self.radius * 0.52, self.radius * 0.78, r) *
-            smoothstep(0.6, 2.2, rel.y) *
-            (0.5 + 0.5 * sin(rel.x * 0.24 - rel.z * 0.19))
-        silica.blend(cliff, clamp(rock_w * 0.65, 0.0, 0.65))
+        // Exposed stratified sandstone along the windward cliff edge & upper terrace plinth:
+        // skip 6-trig `fluted_sandstone_substance` when outside its height/radius band.
+        if rel.y > 0.6 {
+            let r2 = dot(rel.xz, rel.xz)
+            let r_lo = self.radius * 0.52
+            if r2 > r_lo * r_lo {
+                let r = sqrt(r2)
+                let rock_w = smoothstep(r_lo, self.radius * 0.78, r) *
+                    smoothstep(0.6, 2.2, rel.y) *
+                    (0.5 + 0.5 * sin(rel.x * 0.24 - rel.z * 0.19))
+                if rock_w > 0.0 {
+                    let cliff = fluted_sandstone_substance(p)
+                    return silica.blend(cliff, clamp(rock_w * 0.65, 0.0, 0.65))
+                }
+            }
+        }
+        silica
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -277,10 +298,14 @@ impl Surface for ForestIsle {
     fn bound(self) -> Bound {
         let top_h = self.height + 5.8
         let h_half = (top_h + 2.4) * 0.5
+        let rx = self.radius + 0.3
         Bound::round(
             self.center + vec3(0.0, (top_h - 2.2) * 0.5, 0.0),
             sqrt(self.radius * self.radius + h_half * h_half) + 0.3,
             0.94,
+        ).within(
+            self.center + vec3(-rx, -2.4, -rx),
+            self.center + vec3(rx, top_h + 0.3, rx),
         )
     }
 
@@ -303,12 +328,21 @@ impl Field<Substance> for ForestIsle {
     fn channels(self, p: vec3) -> Substance {
         let rel = p - self.center
         let wet = shoreline_wetness(p.y, 0.0, 1.35)
-        let in_arch = smoothstep(self.height - 0.1, self.height + 0.5, rel.y)
-        let stone_s = monument_stone_substance(p, false, 0.55)
-        let moss = dielectric(vec3(0.16, 0.31, 0.14), roughness: 0.86, micro: 0.22)
         let coastal = dielectric(vec3(0.30, 0.31, 0.29), roughness: mix(0.84, 0.24, wet), micro: 0.18)
-        let rock_moss = coastal.blend(moss, smoothstep(1.3, 3.2, rel.y) * 0.85)
-        let sub = rock_moss.blend(stone_s, in_arch)
+        let rock_moss = if rel.y > 1.3 {
+            let moss = dielectric(vec3(0.16, 0.31, 0.14), roughness: 0.86, micro: 0.22)
+            coastal.blend(moss, smoothstep(1.3, 3.2, rel.y) * 0.85)
+        } else {
+            coastal
+        }
+        // Only evaluate multi-octave `monument_stone_substance` on the summit archway band.
+        let sub = if rel.y > self.height - 0.1 {
+            let in_arch = smoothstep(self.height - 0.1, self.height + 0.5, rel.y)
+            let stone_s = monument_stone_substance(p, false, 0.55)
+            rock_moss.blend(stone_s, in_arch)
+        } else {
+            rock_moss
+        }
         Substance { coat: max(sub.coat, 0.52 * wet), ..sub }
     }
 
@@ -394,7 +428,10 @@ impl Surface for CataclysmTempest {
 
     fn bound(self) -> Bound {
         let r_max = sqrt((self.span + 2.0) * (self.span + 2.0) + (self.height * 0.6) * (self.height * 0.6) + 324.0)
-        Bound::round(self.center + vec3(0.0, self.height * 0.48, 4.5), r_max + 0.5, 0.90)
+        Bound::round(self.center + vec3(0.0, self.height * 0.48, 4.5), r_max + 0.5, 0.90).within(
+            self.center + vec3(-(self.span + 1.5), -2.2, -12.5),
+            self.center + vec3(self.span + 1.5, self.height + 1.5, 21.5),
+        )
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
@@ -415,15 +452,19 @@ impl Physical for CataclysmTempest {
 impl Field<Substance> for CataclysmTempest {
     fn channels(self, p: vec3) -> Substance {
         let rel = p - self.center
-        // Delicate jagged vertical lightning filaments inside brooding slate-indigo storm towers.
-        let warp = 2.4 * sin(rel.y * 0.24 - self.t * 0.55) + 0.9 * cos(rel.y * 0.58 + rel.x * 0.17)
-        let ridge = abs(sin((rel.x + warp) * 0.34))
-        let vein = pow(max(1.0 - ridge, 0.0), 18.0)
         let alt = clamp(rel.y / self.height, 0.0, 1.0)
         let dark_cloud = mix(vec3(0.09, 0.12, 0.18), vec3(0.24, 0.27, 0.34), alt * 0.7)
         let calm_cloud = mix(vec3(0.18, 0.29, 0.38), vec3(0.45, 0.54, 0.62), alt * 0.7)
-        // 2,950 K ionized amber-gold lightning filaments shifting to calm turquoise when pacified.
-        let storm_emit = mix(vec3(3.4, 1.85, 0.72), vec3(0.45, 0.92, 1.25) * 2.0, self.stability) * vein * smoothstep(0.08, 0.55, alt)
+        // Delicate jagged vertical lightning filaments inside brooding slate-indigo storm towers.
+        let storm_emit = if alt > 0.08 {
+            let warp = 2.4 * sin(rel.y * 0.24 - self.t * 0.55) + 0.9 * cos(rel.y * 0.58 + rel.x * 0.17)
+            let ridge = abs(sin((rel.x + warp) * 0.34))
+            let vein = pow(max(1.0 - ridge, 0.0), 18.0)
+            // 2,950 K ionized amber-gold lightning filaments shifting to calm turquoise when pacified.
+            mix(vec3(3.4, 1.85, 0.72), vec3(0.45, 0.92, 1.25) * 2.0, self.stability) * vein * smoothstep(0.08, 0.55, alt)
+        } else {
+            vec3(0.0)
+        }
         Substance {
             albedo: mix(dark_cloud, calm_cloud, self.stability),
             roughness: 0.88,
@@ -444,11 +485,12 @@ const CATACLYSM_TEMPEST_FACTS: FieldFacts = prove_field_facts(
 )
 
 /// Multi-scattering volumetric ash column rising from `VolcanoIsle` + warm volcanic caldera glow.
+/// Fields ordered for 32-byte WGSL packing (down from 48 bytes).
 pub struct TempestHaze: Copy + GpuData {
     pub volcano_top: vec3,
     pub plume_r: f32,
-    pub density: f32,
     pub wind_xz: vec2,
+    pub density: f32,
     pub t: f32,
 }
 
@@ -579,33 +621,38 @@ pub struct AtollChart: Copy + GpuData {
 pub fn stream_atoll_chart(origin_sx: i32, origin_sz: i32, local_pos: vec3, cipher_seed: u32) -> AtollChart {
     let world_x = f32(origin_sx) * 1024.0 + local_pos.x
     let world_z = f32(origin_sz) * 1024.0 + local_pos.z
-    let cur_px = i32(floor(world_x / PARCEL_SIZE_M))
-    let cur_pz = i32(floor(world_z / PARCEL_SIZE_M))
-    var s0 = parcel_descriptor(cur_px, cur_pz, origin_sx, origin_sz, cipher_seed)
-    var s1 = parcel_descriptor(cur_px + 1, cur_pz, origin_sx, origin_sz, cipher_seed)
-    var s2 = parcel_descriptor(cur_px, cur_pz - 1, origin_sx, origin_sz, cipher_seed)
-    var d0 = length(s0.center_local.xz - local_pos.xz)
-    var d1 = length(s1.center_local.xz - local_pos.xz)
-    var d2 = length(s2.center_local.xz - local_pos.xz)
+    let cur_px = i32(floor(world_x * (1.0 / PARCEL_SIZE_M)))
+    let cur_pz = i32(floor(world_z * (1.0 / PARCEL_SIZE_M)))
+    let empty = AtollParcel {
+        px: 0,
+        pz: 0,
+        biome: 0,
+        center_local: vec3(0.0),
+        radius: 0.0,
+        height: 0.0,
+        active: false,
+    }
+    var s0 = empty
+    var s1 = empty
+    var s2 = empty
+    var d0: f32 = 1.0e30
+    var d1: f32 = 1.0e30
+    var d2: f32 = 1.0e30
 
     for ox in -1..2 {
         for oz in -1..2 {
             let cand = parcel_descriptor(cur_px + ox, cur_pz + oz, origin_sx, origin_sz, cipher_seed)
-            let dc = length(cand.center_local.xz - local_pos.xz)
-            let dup = (cand.px == s0.px && cand.pz == s0.pz) ||
-                (cand.px == s1.px && cand.pz == s1.pz) ||
-                (cand.px == s2.px && cand.pz == s2.pz)
-            if !dup {
-                if dc < d0 {
-                    s2 = s1; d2 = d1
-                    s1 = s0; d1 = d0
-                    s0 = cand; d0 = dc
-                } else if dc < d1 {
-                    s2 = s1; d2 = d1
-                    s1 = cand; d1 = dc
-                } else if dc < d2 {
-                    s2 = cand; d2 = dc
-                }
+            let dv = cand.center_local.xz - local_pos.xz
+            let dc = dot(dv, dv)
+            if dc < d0 {
+                s2 = s1; d2 = d1
+                s1 = s0; d1 = d0
+                s0 = cand; d0 = dc
+            } else if dc < d1 {
+                s2 = s1; d2 = d1
+                s1 = cand; d1 = dc
+            } else if dc < d2 {
+                s2 = cand; d2 = dc
             }
         }
     }
