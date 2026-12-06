@@ -1,6 +1,6 @@
 # Non-Tape frame bandwidth and occupancy plan (Pure Core WebGPU)
 
-Status: active companion plan to `docs/plans/tape-compact-isa.md` (reconciled with `88207ff` and Tape v4-C on `2026-12-05`).
+Status: completed on `2026-12-05` (`002a0cc` through `c779e8b` on `t3/cutting-edge-compiler-ideas`).
 
 This document uses ASD-STE100. Each sentence gives one instruction or one fact.
 
