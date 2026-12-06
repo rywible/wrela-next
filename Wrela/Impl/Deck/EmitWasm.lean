@@ -338,12 +338,13 @@ def emitDeckWasm : ByteArray :=
     localGet 0 ++ i32Const 4 ++ op 0x6C ++ localGet 2 ++ i32Store 2 memLruGenBase ++
     localGet 2 ++ i32Const 8 ++ op 0x74 ++ localGet 0 ++ i32Const 64 ++ op 0x6A ++ op 0x72
   )
-  -- Body 12: deck_lru_valid(handle: 0) -> 1 iff slot in 64..127 && gen == liveGen[slot - 64]
+  -- Body 12: deck_lru_valid(handle: 0) -> 1 iff slot in 64..127 && gen != 0 && gen == liveGen[slot - 64]
   let b12 := encCodeBody [(2, tyI32)] (
     localGet 0 ++ i32Const 255 ++ op 0x71 ++ localSet 1 ++ -- slot
     localGet 0 ++ i32Const 8 ++ op 0x76 ++ localSet 2 ++   -- gen
     localGet 1 ++ i32Const 64 ++ op 0x4F ++ -- slot >= 64 (u)
     localGet 1 ++ i32Const 128 ++ op 0x49 ++ op 0x71 ++ -- slot < 128 (u)
+    localGet 2 ++ i32Const 0 ++ op 0x47 ++ op 0x71 ++ -- gen != 0
     op 0x04 ++ op 0x7F ++
       localGet 1 ++ i32Const 64 ++ op 0x6B ++ i32Const 4 ++ op 0x6C ++ i32Load 2 memLruGenBase ++
       localGet 2 ++ op 0x46 ++

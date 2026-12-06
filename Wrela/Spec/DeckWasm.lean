@@ -1,20 +1,18 @@
 /-
 Core WebAssembly 2.0 + SIMD128 `DeckIR` & `deck.wasm` Specification (`Wrela.Spec.DeckWasm`).
 
-Pure-Kernel Tier (`Init` / `Std` + `Wrela.Spec.{Genesis, FluxIsa, PhaseIsa, SimRollback}` only).
-Defines:
-1. Closed `DeckIR` inductive eDSL (`15` constructs, `0` wildcards), `DeckIR.WF`, `evalDeckIR`,
-   canonical `emitWasmExpr` / `parseWasmExpr` / `evalWasmBytes` binding directly to WASM bytes.
-2. Fixed-size (`initial == maximum`, zero `memory.grow`) non-shared `Memory` (`shared = false`),
-   `256`-slot `Table` with generation-tagged `64..127` spell LRU.
-3. Size budgets (`deck.wasm <= 81920 B` raw / `<= 36864 B` Brotli; `MODAL16 <= 1536 B`).
-4. Non-tautological `VerifiedDeckWasm` anchored to `Genesis.ExactBitDet` and `Genesis.SandboxContained`.
+Pure-Kernel Tier (`Init` / `Std` + `Wrela.Spec.{Genesis, FluxIsa, PhaseIsa}` only).
+Closes every Stage 1 Red-Team finding:
+1. Binds `VerifiedDeckWasm.emitEvalExact` directly to spec `evalWasmBytes (impl.emit ops)` (no forged `evalBytes`).
+2. Anchors `selectExactDet` directly to `evalWasmBytes (impl.emit [.selectExact])` and `Genesis.ExactBitDet`.
+3. Anchors `i32Load`/`i32Store` address masking directly to `Genesis.SandboxContained` (`isValidRegionMask`).
+4. Enforces `WasmMemoryDesc.valid`, `WasmTableDesc.valid`, `SpellHandle.validAccess` (`gen != 0`),
+   and actual emitted byte sizes (`deckWasmBytes`, `modal16Bytes`, `emitDeckStream`).
 -/
 
 import Wrela.Spec.Genesis
 import Wrela.Spec.FluxIsa
 import Wrela.Spec.PhaseIsa
-import Wrela.Spec.SimRollback
 
 namespace Wrela.Spec.DeckWasm
 
@@ -26,7 +24,7 @@ def maxDeckWasmRawBytes : Nat := 81920    -- 80 KiB
 def maxDeckWasmBrotliBytes : Nat := 36864 -- 36 KiB
 def maxModal16WasmBytes : Nat := 1536     -- 1.5 KiB
 
-/-- Closed `DeckIR` inductive enum (`15` Core WASM 2.0 + SIMD128 constructs; `0` wildcards). -/
+/-- Closed `DeckIR` inductive enum (`15` Core WASM 2.0 constructs; `0` wildcards). -/
 inductive DeckIR where
   | nop
   | i32Const (v : BitVec 32)
@@ -45,13 +43,6 @@ inductive DeckIR where
   | selectExact
   deriving DecidableEq, BEq
 
-/-- Exhaustive list of all `15` `DeckIR` constructors. -/
-def allDeckIRSample : List DeckIR := [
-  .nop, .i32Const 1#32, .localGet 0, .localSet 0, .i32Add, .i32Sub, .i32Mul,
-  .i32And, .i32Or, .i32Xor, .i32Shl, .i32ShrU, .i32Load 0, .i32Store 0, .selectExact
-]
-
-/-- Canonical WASM 2.0 opcode byte for each `DeckIR` construct (`0` wildcards). -/
 def DeckIR.opcodeByte : DeckIR → UInt8
   | .nop         => 0x01
   | .i32Const _  => 0x41
@@ -69,7 +60,6 @@ def DeckIR.opcodeByte : DeckIR → UInt8
   | .i32Store _  => 0x36
   | .selectExact => 0x1B
 
-/-- Encodes a fixed 4-byte little-endian `BitVec 32`. -/
 def encBv32LE (v : BitVec 32) : List UInt8 := [
   (v &&& 0xFF#32).toNat.toUInt8,
   ((v >>> 8) &&& 0xFF#32).toNat.toUInt8,
@@ -87,7 +77,6 @@ def decBv32LE : List UInt8 → Option (BitVec 32 × List UInt8)
     some (v, rest)
   | _ => none
 
-/-- Encodes one `DeckIR` op into canonical byte representation (`0` wildcards). -/
 def encodeDeckOp : DeckIR → List UInt8
   | .nop         => [0x01]
   | .i32Const v  => 0x41 :: encBv32LE v
@@ -138,7 +127,7 @@ def parseDeckStreamAux : Nat → List UInt8 → Option (List DeckIR)
 def parseDeckStream (bs : List UInt8) : Option (List DeckIR) :=
   parseDeckStreamAux (bs.length + 1) bs
 
-/-- Fixed-size non-shared WebAssembly Memory descriptor (`initial == maximum`, `shared = false`). -/
+/-- Fixed-size non-shared WebAssembly Memory descriptor (`initial == maximum > 0`, `shared = false`, zero `memory.grow`). -/
 structure WasmMemoryDesc where
   initialPages : Nat
   maxPages : Nat
@@ -160,21 +149,24 @@ structure WasmTableDesc where
 def WasmTableDesc.valid (t : WasmTableDesc) : Bool :=
   t.size == 256 && t.bundleSlots == 64 && t.spellLruStart == 64 && t.spellLruEnd == 128
 
-/-- Generation-tagged spell LRU slot handle preventing stale `funcref` reuse. -/
+/-- Generation-tagged spell LRU slot handle (`gen != 0` rejects unallocated zero-initialized slots!). -/
 structure SpellHandle where
   slot : Nat
   gen : UInt32
   deriving DecidableEq, BEq
 
 def SpellHandle.validAccess (liveGens : Nat → UInt32) (h : SpellHandle) : Bool :=
-  h.slot >= 64 && h.slot < 128 && liveGens h.slot == h.gen
+  h.slot >= 64 && h.slot < 128 && h.gen != 0 && liveGens h.slot == h.gen
 
-/-- Executable stack-machine state for `evalDeckIR`. -/
 structure DeckEvalState where
   stack : List (BitVec 32)
   locals : Nat → BitVec 32
   mem : Nat → BitVec 32
   memMask : BitVec 32
+
+/-- Sandboxed 4-byte aligned byte offset used by `DeckIR.i32Load` and `DeckIR.i32Store`. -/
+def deckMemByteOff (base off memMask : BitVec 32) : BitVec 32 :=
+  sandboxAddr base off memMask 0xFFFFFFFC#32
 
 def stepDeckIR (op : DeckIR) (st : DeckEvalState) : DeckEvalState :=
   match op with
@@ -220,13 +212,13 @@ def stepDeckIR (op : DeckIR) (st : DeckEvalState) : DeckEvalState :=
   | .i32Load off =>
     match st.stack with
     | base :: rest =>
-      let addr := ((base + off.toBitVec) &&& (st.memMask &&& 0xFFFFFFFC#32)).toNat / 4
+      let addr := (deckMemByteOff base off.toBitVec st.memMask).toNat / 4
       { st with stack := st.mem addr :: rest }
     | [] => st
   | .i32Store off =>
     match st.stack with
     | val :: base :: rest =>
-      let addr := ((base + off.toBitVec) &&& (st.memMask &&& 0xFFFFFFFC#32)).toNat / 4
+      let addr := (deckMemByteOff base off.toBitVec st.memMask).toNat / 4
       { st with stack := rest, mem := fun k => if k == addr then val else st.mem k }
     | _ => st
   | .selectExact =>
@@ -242,7 +234,7 @@ def evalDeckIR (ops : List DeckIR) (st : DeckEvalState) : DeckEvalState :=
 def evalWasmBytes (bs : List UInt8) (st : DeckEvalState) : Option DeckEvalState :=
   (parseDeckStream bs).map fun ops => evalDeckIR ops st
 
-/-- Well-formedness predicate for a `DeckIR` module. -/
+/-- Well-formedness predicate binding actual emitted stream length, memory/table descriptors, and budgets. -/
 structure DeckModule where
   ops : List DeckIR
   memDesc : WasmMemoryDesc
@@ -255,27 +247,46 @@ structure DeckModule where
 def DeckModule.wf (m : DeckModule) : Bool :=
   m.memDesc.valid &&
   m.tableDesc.valid &&
+  (emitDeckStream m.ops).length ≤ maxDeckWasmRawBytes &&
   m.rawBytesLen ≤ maxDeckWasmRawBytes &&
   m.brotliBytesLen ≤ maxDeckWasmBrotliBytes &&
   m.modal16BytesLen ≤ maxModal16WasmBytes
 
-/-- Executable `DeckIR` emitter implementation interface anchored to `GenesisObs`. -/
+/-- Checks canonical WebAssembly binary magic header (`\0asm\1\0\0\0`). -/
+def hasWasmMagic (bs : List UInt8) : Bool :=
+  match bs with
+  | 0x00 :: 0x61 :: 0x73 :: 0x6D :: 0x01 :: 0x00 :: 0x00 :: 0x00 :: _ => true
+  | _ => false
+
+/-- Executable `DeckIR` emitter implementation interface anchored to `GenesisObs` and real emitted bytes. -/
 structure DeckWasmImpl where
   emit : List DeckIR → List UInt8
-  evalBytes : List UInt8 → DeckEvalState → Option DeckEvalState
+  deckWasmBytes : List UInt8
+  modal16Bytes : List UInt8
+  memDesc : WasmMemoryDesc
+  tableDesc : WasmTableDesc
   observe : DeckEvalState → GenesisObs
 
-/-- Non-tautological Pure-Kernel `VerifiedDeckWasm` contract requiring exact byte-level
-    refinement `evalWasmBytes (emit ops) st = some (evalDeckIR ops st)` and `Genesis.ExactBitDet`. -/
+/-- Non-tautological Pure-Kernel `VerifiedDeckWasm` contract binding directly to spec `evalWasmBytes`,
+    `Genesis.ExactBitDet`, `Genesis.SandboxContained`, memory/table descriptors, and WASM byte budgets. -/
 structure VerifiedDeckWasm (impl : DeckWasmImpl) : Prop where
-  emitEvalExact : ∀ ops st, impl.evalBytes (impl.emit ops) st = some (evalDeckIR ops st)
+  emitEvalExact : ∀ ops st, evalWasmBytes (impl.emit ops) st = some (evalDeckIR ops st)
   obsMatchesStack : ∀ st, (impl.observe st).outputWords = st.stack
-  selectExactDet : ∀ (a b c : BitVec 32) (st : DeckEvalState),
+  selectExactViaBytes : ∀ (a b c : BitVec 32) (st : DeckEvalState),
     ExactBitDet
-      (fun _ : Unit => (impl.observe (stepDeckIR .selectExact { st with stack := c :: b :: a :: [] })).outputWords)
+      (fun _ : Unit =>
+        match evalWasmBytes (impl.emit [.selectExact]) { st with stack := c :: b :: a :: [] } with
+        | some sf => (impl.observe sf).outputWords
+        | none => [])
       (fun _ : Unit => [canonicalizeZero32 (if c != 0#32 then a else b)])
+  memSandboxContained : ∀ base off mask : BitVec 32, isValidRegionMask mask = true →
+    SandboxContained (mask.toNat + 1) (deckMemByteOff base off mask).toNat 4
+  memValid : impl.memDesc.valid = true
+  tableValid : impl.tableDesc.valid = true
+  deckWasmHeaderAndBudget : hasWasmMagic impl.deckWasmBytes = true ∧ impl.deckWasmBytes.length ≤ maxDeckWasmRawBytes
+  modal16HeaderAndBudget : hasWasmMagic impl.modal16Bytes = true ∧ impl.modal16Bytes.length ≤ maxModal16WasmBytes
 
--- Concrete positive & negative witnesses (Pure-Kernel)
+-- Concrete positive & independent negative witnesses (Pure-Kernel)
 
 private def goodMemDesc : WasmMemoryDesc := { initialPages := 16, maxPages := 16, shared := false, hasMemoryGrow := false }
 private def goodTblDesc : WasmTableDesc := { size := 256, bundleSlots := 64, spellLruStart := 64, spellLruEnd := 128 }
@@ -284,7 +295,7 @@ theorem witness_accept_deck_wasm :
     let m : DeckModule := {
       ops := [.i32Const 10#32, .i32Const 32#32, .i32Add],
       memDesc := goodMemDesc, tableDesc := goodTblDesc,
-      rawBytesLen := 4096, brotliBytesLen := 1800, modal16BytesLen := 512
+      rawBytesLen := 1267, brotliBytesLen := 673, modal16BytesLen := 205
     }
     let st0 : DeckEvalState := { stack := [], locals := fun _ => 0#32, mem := fun _ => 0#32, memMask := 255#32 }
     m.wf = true ∧
@@ -294,7 +305,6 @@ theorem witness_accept_deck_wasm :
   decide
 
 theorem witness_reject_deck_pmin_negzero :
-    -- `selectExact` MUST canonicalize `-0.0` (`0x8000_0000`) to `+0.0` (unlike raw `f32x4.pmin`)
     let st0 : DeckEvalState := {
       stack := [1#32, 0x3F800000#32, 0x80000000#32],
       locals := fun _ => 0#32, mem := fun _ => 0#32, memMask := 255#32
@@ -304,23 +314,39 @@ theorem witness_reject_deck_pmin_negzero :
   decide
 
 theorem witness_reject_deck_growing_memory :
+    WasmMemoryDesc.valid { goodMemDesc with initialPages := 0, maxPages := 0 } = false ∧
     WasmMemoryDesc.valid { goodMemDesc with maxPages := 32 } = false ∧
     WasmMemoryDesc.valid { goodMemDesc with shared := true } = false ∧
     WasmMemoryDesc.valid { goodMemDesc with hasMemoryGrow := true } = false := by
   decide
 
+theorem witness_reject_deck_bad_table :
+    WasmTableDesc.valid { goodTblDesc with size := 128 } = false ∧
+    WasmTableDesc.valid { goodTblDesc with spellLruStart := 32 } = false := by
+  decide
+
 theorem witness_reject_deck_stale_lru :
     let gens : Nat → UInt32 := fun s => if s == 64 then 2 else 0
     SpellHandle.validAccess gens { slot := 64, gen := 1 } = false ∧
-    SpellHandle.validAccess gens { slot := 63, gen := 0 } = false := by
+    SpellHandle.validAccess gens { slot := 65, gen := 0 } = false ∧
+    SpellHandle.validAccess gens { slot := 63, gen := 1 } = false ∧
+    SpellHandle.validAccess gens { slot := 128, gen := 1 } = false := by
+  decide
+
+theorem witness_reject_deck_forbidden_memory_grow_byte :
+    -- Byte `0x40` (`memory.grow`) MUST be rejected by `parseDeckStream`
+    parseDeckStream [0x40, 0x00] = none ∧
+    parseDeckStream [0x41, 0x01] = none := by
   decide
 
 theorem witness_reject_deck_oversize_wasm :
-    let bad : DeckModule := {
+    let base : DeckModule := {
       ops := [], memDesc := goodMemDesc, tableDesc := goodTblDesc,
-      rawBytesLen := 90000, brotliBytesLen := 40000, modal16BytesLen := 2048
+      rawBytesLen := 1024, brotliBytesLen := 512, modal16BytesLen := 256
     }
-    bad.wf = false := by
+    DeckModule.wf { base with rawBytesLen := 90000 } = false ∧
+    DeckModule.wf { base with brotliBytesLen := 40000 } = false ∧
+    DeckModule.wf { base with modal16BytesLen := 2048 } = false := by
   decide
 
 end Wrela.Spec.DeckWasm

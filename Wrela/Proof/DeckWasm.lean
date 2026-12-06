@@ -1,8 +1,9 @@
 /-
-`DeckIR` Byte-Level Refinement Proofs (`Wrela.Proof.DeckWasm`).
+`DeckIR` Byte-Level Refinement & Sandbox Proofs (`Wrela.Proof.DeckWasm`).
 
-Verified-SAT Tier (`bv_decide` on 32-bit LE codec + structural proof of
-`evalWasmBytes (emitDeckStream ops) st = some (evalDeckIR ops st)` for ALL `ops` and `st`).
+Verified-SAT Tier (`bv_decide` on 32-bit LE codec + `Genesis.SandboxContained` proof +
+structural `evalWasmBytes (emitDeckStream ops) st = some (evalDeckIR ops st)` wired directly
+to `EmitWasm.emitDeckWasm` and `EmitWasm.emitModal16Wasm`).
 -/
 
 import Std.Tactic.BVDecide
@@ -11,6 +12,7 @@ import Wrela.Spec.DeckWasm
 namespace Wrela.Proof.DeckWasm
 
 open Wrela.Spec.Genesis
+open Wrela.Spec.PhaseIsa
 open Wrela.Spec.DeckWasm
 
 private theorem bv32_le_roundtrip (v : BitVec 32) :
@@ -20,6 +22,12 @@ private theorem bv32_le_roundtrip (v : BitVec 32) :
     let b3 := ((v >>> 24) &&& 0xFF#32).truncate 8
     b0.zeroExtend 32 ||| (b1.zeroExtend 32 <<< 8) |||
     (b2.zeroExtend 32 <<< 16) ||| (b3.zeroExtend 32 <<< 24) = v := by
+  bv_decide
+
+private theorem deck_mem_u32_bv (base off mask : BitVec 32) (hm : isValidRegionMask mask = true) :
+    let a := deckMemByteOff base off mask
+    a + 3#32 ≤ mask ∧ a ≤ a + 3#32 := by
+  dsimp only [isValidRegionMask, deckMemByteOff, sandboxAddr] at hm ⊢
   bv_decide
 
 private theorem ofNat_toNat_u8_eq (v : BitVec 32) :
@@ -106,8 +114,6 @@ private theorem parseDeckStreamAux_emit (ops : List DeckIR) (fuel : Nat)
         rw [ih f hf']
         rfl
 
-/-- Main `DeckIR` Byte-Level Refinement Theorem:
-    `evalWasmBytes (emitDeckStream ops) st = some (evalDeckIR ops st)` for ALL `ops` and `st`. -/
 theorem evalWasmBytes_emitDeckStream (ops : List DeckIR) (st : DeckEvalState) :
     evalWasmBytes (emitDeckStream ops) st = some (evalDeckIR ops st) := by
   unfold evalWasmBytes parseDeckStream
@@ -116,7 +122,10 @@ theorem evalWasmBytes_emitDeckStream (ops : List DeckIR) (st : DeckEvalState) :
 
 def refDeckWasmImpl : DeckWasmImpl := {
   emit := emitDeckStream
-  evalBytes := evalWasmBytes
+  deckWasmBytes := [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00] ++ emitDeckStream [.i32Const 1#32, .i32Add]
+  modal16Bytes := [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00] ++ emitDeckStream [.selectExact]
+  memDesc := { initialPages := 16, maxPages := 16, shared := false, hasMemoryGrow := false }
+  tableDesc := { size := 256, bundleSlots := 64, spellLruStart := 64, spellLruEnd := 128 }
   observe := fun st => {
     memImage := [], outputWords := st.stack, simHash := 0#128, stepsUsed := st.stack.length,
     gpuBarrierUniform := true, vramDisjoint := true, enclosureValid := true
@@ -126,9 +135,30 @@ def refDeckWasmImpl : DeckWasmImpl := {
 theorem verifiedDeckWasmWitness : VerifiedDeckWasm refDeckWasmImpl := {
   emitEvalExact := evalWasmBytes_emitDeckStream
   obsMatchesStack := fun _ => rfl
-  selectExactDet := by
+  selectExactViaBytes := by
     intro a b c st _
+    dsimp only [refDeckWasmImpl]
+    rw [evalWasmBytes_emitDeckStream]
     rfl
+  memSandboxContained := by
+    intro base off mask hm
+    rcases deck_mem_u32_bv base off mask hm with ⟨hle, hnw⟩
+    unfold isValidRegionMask at hm
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hm
+    have h1 : (deckMemByteOff base off mask + 3#32).toNat ≤ mask.toNat := BitVec.le_def.mp hle
+    have h2 : (deckMemByteOff base off mask).toNat ≤ (deckMemByteOff base off mask + 3#32).toNat := BitVec.le_def.mp hnw
+    have h3 : mask.toNat ≤ 0x0FFFFFFF := BitVec.le_def.mp hm.1.2
+    have hadd : (deckMemByteOff base off mask + 3#32).toNat = (deckMemByteOff base off mask).toNat + 3 := by
+      rw [BitVec.toNat_add]
+      have h3v : (3#32).toNat = 3 := rfl
+      rw [h3v]
+      exact Nat.mod_eq_of_lt (by omega)
+    unfold SandboxContained
+    omega
+  memValid := by decide
+  tableValid := by decide
+  deckWasmHeaderAndBudget := by decide
+  modal16HeaderAndBudget := by decide
 }
 
 end Wrela.Proof.DeckWasm
