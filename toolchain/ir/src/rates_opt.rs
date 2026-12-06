@@ -107,6 +107,15 @@ pub fn plan_warp_compaction(
         .map(|e| e.inputs.as_slice())
         .unwrap_or(&[]);
     let facts = ValueFactMap::analyze(m, f, inputs);
+    plan_warp_compaction_with_facts(f, &facts, enable_subgroups, min_body_cost)
+}
+
+fn plan_warp_compaction_with_facts(
+    f: &Function,
+    facts: &ValueFactMap,
+    enable_subgroups: bool,
+    min_body_cost: u64,
+) -> Vec<WarpCompactionSite> {
     let mut sites = Vec::new();
 
     fn block_cost(b: &Block) -> u64 {
@@ -289,6 +298,20 @@ pub fn audit_module(m: &Module) -> Vec<RateAudit> {
     }
 }
 
+/// Runs Structured SSA Loop-Invariant Code Motion (`Rate::RayInvariant`) on `f` without running
+/// optional rate analyses when neither subgroup broadcast nor quad coarsening is requested.
+pub(crate) fn hoist_loop_invariants_fn(m: &Module, f: &mut Function) -> usize {
+    if m.exact || !block_has_loop(&f.body) {
+        return 0;
+    }
+    let mut body = std::mem::take(&mut f.body);
+    let mut outer_defined = vec![false; f.values.len()];
+    let mut trail = Vec::new();
+    let hoisted = hoist_loop_invariants(&mut body, &mut outer_defined, &mut trail);
+    f.body = body;
+    hoisted
+}
+
 /// Runs the unified 7-rate optimization pass on function `f`:
 /// 1. Full Structured SSA Loop-Invariant Code Motion (`Rate::RayInvariant`).
 /// 2. Workgroup-uniform subgraph detection (`Rate::Workgroup`).
@@ -301,10 +324,7 @@ pub fn optimize_rates(m: &mut Module, f: &mut Function, cfg: &RateOptConfig) -> 
     let mut stats = RateOptStats::default();
 
     // 1. Structured SSA LICM (always safe on non-exact GPU modules).
-    let mut body = std::mem::take(&mut f.body);
-    let mut outer_defined: HashSet<ValueId> = HashSet::new();
-    stats.licm_hoisted = hoist_loop_invariants(&mut body, &mut outer_defined);
-    f.body = body;
+    stats.licm_hoisted = hoist_loop_invariants_fn(m, f);
 
     // 2. Analyze unified value facts after LICM.
     let inputs = m
@@ -337,7 +357,12 @@ pub fn optimize_rates(m: &mut Module, f: &mut Function, cfg: &RateOptConfig) -> 
     }
 
     // 5. Phase 11 (§18): Divergence lattice & warp lane-compaction site planning.
-    stats.warp_compaction_sites = plan_warp_compaction(m, f, cfg.enable_subgroups, 16).len();
+    // Reuse `facts` whenever steps 3-4 left `f` unmodified to avoid a duplicate `ValueFactMap` walk.
+    stats.warp_compaction_sites = if stats.subgroup_broadcasts == 0 && stats.quad_coarsened == 0 {
+        plan_warp_compaction_with_facts(f, &facts, cfg.enable_subgroups, 16).len()
+    } else {
+        plan_warp_compaction(m, f, cfg.enable_subgroups, 16).len()
+    };
 
     stats
 }
@@ -368,22 +393,62 @@ fn is_hoistable_pure(e: &Expr) -> bool {
     }
 }
 
-fn hoist_loop_invariants(b: &mut Block, outer_defined: &mut HashSet<ValueId>) -> usize {
+fn block_has_loop(b: &[Stmt]) -> bool {
+    for s in b {
+        match s {
+            Stmt::Loop { .. } => return true,
+            Stmt::If { then, else_, .. } => {
+                if block_has_loop(then) || block_has_loop(else_) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn mark_defined(v: ValueId, outer_defined: &mut [bool], trail: &mut Vec<usize>) {
+    let i = v.index();
+    if let Some(slot) = outer_defined.get_mut(i)
+        && !*slot
+    {
+        *slot = true;
+        trail.push(i);
+    }
+}
+
+#[inline]
+fn unwind_defined(outer_defined: &mut [bool], trail: &mut Vec<usize>, mark: usize) {
+    while trail.len() > mark {
+        if let Some(i) = trail.pop() {
+            outer_defined[i] = false;
+        }
+    }
+}
+
+fn hoist_loop_invariants(
+    b: &mut Block,
+    outer_defined: &mut [bool],
+    trail: &mut Vec<usize>,
+) -> usize {
     let mut hoisted_count = 0usize;
     let mut new_b = Vec::with_capacity(b.len());
     for s in b.drain(..) {
         match s {
             Stmt::Let(v, e) => {
-                outer_defined.insert(v);
+                mark_defined(v, outer_defined, trail);
                 new_b.push(Stmt::Let(v, e));
             }
             Stmt::If { cond, mut then, mut else_, results } => {
-                let mut t_def = outer_defined.clone();
-                hoisted_count += hoist_loop_invariants(&mut then, &mut t_def);
-                let mut e_def = outer_defined.clone();
-                hoisted_count += hoist_loop_invariants(&mut else_, &mut e_def);
+                let mark = trail.len();
+                hoisted_count += hoist_loop_invariants(&mut then, outer_defined, trail);
+                unwind_defined(outer_defined, trail, mark);
+                hoisted_count += hoist_loop_invariants(&mut else_, outer_defined, trail);
+                unwind_defined(outer_defined, trail, mark);
                 for &r in &results {
-                    outer_defined.insert(r);
+                    mark_defined(r, outer_defined, trail);
                 }
                 new_b.push(Stmt::If { cond, then, else_, results });
             }
@@ -400,12 +465,12 @@ fn hoist_loop_invariants(b: &mut Block, outer_defined: &mut HashSet<ValueId>) ->
                         {
                             let mut all_outer = true;
                             e.for_each_value(&mut |op| {
-                                if !outer_defined.contains(&op) {
+                                if !outer_defined.get(op.index()).copied().unwrap_or(false) {
                                     all_outer = false;
                                 }
                             });
                             if all_outer {
-                                outer_defined.insert(v);
+                                mark_defined(v, outer_defined, trail);
                                 pre_loop.push(st);
                                 hoisted_count += 1;
                                 moved_any = true;
@@ -419,14 +484,15 @@ fn hoist_loop_invariants(b: &mut Block, outer_defined: &mut HashSet<ValueId>) ->
                         break;
                     }
                 }
-                let mut inner_def = outer_defined.clone();
+                let mark = trail.len();
                 for &(_, p) in &iter_args {
-                    inner_def.insert(p);
+                    mark_defined(p, outer_defined, trail);
                 }
-                hoisted_count += hoist_loop_invariants(&mut body, &mut inner_def);
-                hoisted_count += hoist_loop_invariants(&mut continuing, &mut inner_def);
+                hoisted_count += hoist_loop_invariants(&mut body, outer_defined, trail);
+                hoisted_count += hoist_loop_invariants(&mut continuing, outer_defined, trail);
+                unwind_defined(outer_defined, trail, mark);
                 for &r in &results {
-                    outer_defined.insert(r);
+                    mark_defined(r, outer_defined, trail);
                 }
                 new_b.extend(pre_loop);
                 new_b.push(Stmt::Loop { iter_args, body, continuing, results });

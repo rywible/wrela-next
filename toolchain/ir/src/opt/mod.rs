@@ -47,7 +47,6 @@ use locals::{
 use range_simplify::range_simplify;
 
 use crate::*;
-use std::collections::HashMap;
 /// Flattens a GPU module (see the module docs).
 pub fn flatten_gpu(m: &mut Module) -> Result<()> {
     flatten_gpu_folded(m).map(|_| ())
@@ -146,13 +145,13 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
             .as_deref()
             .map(|p| p.egraph_iters_for(&f.name))
             .unwrap_or(crate::egraph::MAX_ITERS);
-        let ro_stats = crate::rates_opt::optimize_rates(m, &mut f, &crate::rates_opt::RateOptConfig::default());
+        let licm_hoisted = crate::rates_opt::hoist_loop_invariants_fn(m, &mut f);
         let rl_stats = crate::ray_lift::lift_ray_invariants(m, &mut f);
         let stab_stats = crate::egraph::optimize_stability(m, &mut f);
         let eg_stats = crate::egraph::optimize_execution_with_iters(m, &mut f, eg_iters);
         let erased_guards = erase_proven_refinement_guards(m, &mut f);
         if ssa_changed
-            || ro_stats.licm_hoisted > 0
+            || licm_hoisted > 0
             || rl_stats.dots_lifted > 0
             || rl_stats.mats_lifted > 0
             || stab_stats.blocks_rewritten > 0
@@ -184,6 +183,23 @@ fn erase_proven_refinement_guards(m: &Module, f: &mut Function) -> usize {
     if m.exact {
         return 0;
     }
+    let mut has_candidate = false;
+    let mut has_clamp = false;
+    visit::walk(&f.body, &mut |s| {
+        if let Stmt::Let(_, Expr::Builtin(b, _)) = s {
+            match b {
+                Builtin::Normalize | Builtin::Saturate => has_candidate = true,
+                Builtin::Clamp => {
+                    has_candidate = true;
+                    has_clamp = true;
+                }
+                _ => {}
+            }
+        }
+    });
+    if !has_candidate {
+        return 0;
+    }
     let inputs = m
         .entry_points
         .iter()
@@ -191,52 +207,65 @@ fn erase_proven_refinement_guards(m: &Module, f: &mut Function) -> usize {
         .map(|e| e.inputs.as_slice())
         .unwrap_or(&[]);
     let facts = crate::facts::ValueFactMap::analyze(m, f, inputs);
-    let mut const_f: HashMap<ValueId, f64> = HashMap::new();
-    visit::walk(&f.body, &mut |s| {
-        if let Stmt::Let(v, Expr::Const(Const::F32(x))) = s
-            && x.is_finite()
-        {
-            const_f.insert(*v, f64::from(*x));
-        }
-    });
+    let const_f: Vec<Option<f64>> = if has_clamp {
+        let mut cf = vec![None; f.values.len()];
+        visit::walk(&f.body, &mut |s| {
+            if let Stmt::Let(v, Expr::Const(Const::F32(x))) = s
+                && x.is_finite()
+            {
+                cf[v.index()] = Some(f64::from(*x));
+            }
+        });
+        cf
+    } else {
+        Vec::new()
+    };
 
-    let mut rename: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut rename: Vec<Option<ValueId>> = vec![None; f.values.len()];
+    let mut count = 0usize;
     visit::walk(&f.body, &mut |s| {
         let Stmt::Let(v, Expr::Builtin(b, args)) = s else { return };
         match (b, args.as_slice()) {
             (Builtin::Normalize, [x]) if facts.get(*x).float_domain.unit_norm => {
-                rename.insert(*v, *x);
+                if rename[v.index()].replace(*x).is_none() {
+                    count += 1;
+                }
             }
             (Builtin::Saturate, [x]) => {
                 let fd = facts.get(*x).float_domain;
                 if fd.non_nan && fd.non_inf && fd.lo >= 0.0 && fd.hi <= 1.0 {
-                    rename.insert(*v, *x);
+                    if rename[v.index()].replace(*x).is_none() {
+                        count += 1;
+                    }
                 }
             }
             (Builtin::Clamp, [x, lo_v, hi_v]) => {
                 let fd = facts.get(*x).float_domain;
                 if fd.non_nan
                     && fd.non_inf
-                    && let (Some(&lo), Some(&hi)) = (const_f.get(lo_v), const_f.get(hi_v))
+                    && let (Some(lo), Some(hi)) = (
+                        const_f.get(lo_v.index()).copied().flatten(),
+                        const_f.get(hi_v.index()).copied().flatten(),
+                    )
                     && lo <= hi
                     && fd.lo >= lo
                     && fd.hi <= hi
                 {
-                    rename.insert(*v, *x);
+                    if rename[v.index()].replace(*x).is_none() {
+                        count += 1;
+                    }
                 }
             }
             _ => {}
         }
     });
-
-    if rename.is_empty() {
+    if count == 0 {
         return 0;
     }
-    let count = rename.len();
     let resolve = |mut v: ValueId| -> ValueId {
         for _ in 0..32 {
-            match rename.get(&v) {
-                Some(&next) if next != v => v = next,
+            match rename.get(v.index()).copied().flatten() {
+                Some(next) if next != v => v = next,
                 _ => break,
             }
         }
@@ -271,6 +300,7 @@ mod tests {
     use super::*;
     use super::dce::retain_by_index;
     use super::inline::{CPU_SPREAD, CPU_SPREAD_LEAST, specialize_uniform_calls};
+    use std::collections::HashMap;
 
     #[test]
     fn codegen_perf_compaction_keeps_order_indices_and_storage() {
