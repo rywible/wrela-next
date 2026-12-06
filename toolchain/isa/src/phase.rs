@@ -400,6 +400,8 @@ pub mod sub {
 }
 
 /// Returns the capability bit(s) required by a `PHASE` opcode (`0..=127`).
+/// Note: `CAP_GRAPH_SPATIAL_OP` depends on its sub-op (`sym_or_sub >= 16 => CAP_SPATIAL`,
+/// else `CAP_GRAPH`); use [`phase_op_cap_with_sub`] when the sub-op is available.
 #[inline]
 pub const fn phase_op_cap(code: u8) -> PhaseCapBits {
     match code {
@@ -411,6 +413,20 @@ pub const fn phase_op_cap(code: u8) -> PhaseCapBits {
         op::CAP_GRAPH_SPATIAL_OP | op::GRAPH_PASS_DESC => PhaseCapBits::CAP_GRAPH,
         op::CAP_IO_OP => PhaseCapBits::CAP_IO,
         _ => PhaseCapBits::NONE,
+    }
+}
+
+/// Returns the exact capability bit(s) required by a decoded `PHASE` opcode + sub-op.
+#[inline]
+pub const fn phase_op_cap_with_sub(code: u8, sym_or_sub: u16) -> PhaseCapBits {
+    if code == op::CAP_GRAPH_SPATIAL_OP {
+        if sym_or_sub >= sub::SPATIAL_UPDATE {
+            PhaseCapBits::CAP_SPATIAL
+        } else {
+            PhaseCapBits::CAP_GRAPH
+        }
+    } else {
+        phase_op_cap(code)
     }
 }
 
@@ -684,6 +700,7 @@ pub enum PhaseCertError {
     InvalidArgOrRetCount,
     NonCanonicalWord { pc: usize },
     RegisterOutOfBounds { pc: usize, reg: u8 },
+    TypeMismatch { pc: usize, reg: u8, expected: PhaseType, got: PhaseType },
     DataRegionWrite { pc: usize },
     MissingCapability { pc: usize, required: u32 },
     UnbalancedBlock { pc: usize },
@@ -715,14 +732,21 @@ pub fn certify_phase_fn(
     if (header.argc as usize) > n_regs || (header.retc as usize) > n_regs {
         return Err(PhaseCertError::InvalidArgOrRetCount);
     }
-    let check_r = |pc: usize, r: u8| -> Result<(), PhaseCertError> {
+    let check_r = |pc: usize, r: u8| -> Result<PhaseType, PhaseCertError> {
         if (r as usize) >= n_regs || header.reg_types[r as usize] == PhaseType::Unused {
             return Err(PhaseCertError::RegisterOutOfBounds { pc, reg: r });
+        }
+        Ok(header.reg_types[r as usize])
+    };
+    let check_ty = |pc: usize, r: u8, expected: PhaseType| -> Result<(), PhaseCertError> {
+        let got = check_r(pc, r)?;
+        if got != expected {
+            return Err(PhaseCertError::TypeMismatch { pc, reg: r, expected, got });
         }
         Ok(())
     };
 
-    // Pass 1: Build instruction-boundary bitmap and validate canonical words + caps + regs.
+    // Pass 1: Build instruction-boundary bitmap and validate canonical words + caps + regs + types.
     let n = words.len();
     let mut is_head = vec![false; n + 1];
     is_head[n] = true;
@@ -732,10 +756,6 @@ pub fn certify_phase_fn(
         is_head[pc] = true;
         let w0 = words[pc];
         let code = (w0 & 0x7F) as u8;
-        let req_cap = phase_op_cap(code);
-        if req_cap.0 != 0 && !allowed_caps.contains(req_cap) {
-            return Err(PhaseCertError::MissingCapability { pc, required: req_cap.0 });
-        }
         let is_ext = PhaseFormat::of_code(code) == PhaseFormat::E;
         let dec = if is_ext {
             if pc + 1 >= n {
@@ -746,23 +766,159 @@ pub fn certify_phase_fn(
         } else {
             decode_phase_word(w0, None).ok_or(PhaseCertError::NonCanonicalWord { pc })?
         };
+        let req_cap = match dec {
+            DecodedPhase::C { code, sym_or_sub, .. } => phase_op_cap_with_sub(code, sym_or_sub),
+            _ => phase_op_cap(code),
+        };
+        if req_cap.0 != 0 && !allowed_caps.contains(req_cap) {
+            return Err(PhaseCertError::MissingCapability { pc, required: req_cap.0 });
+        }
 
         match dec {
-            DecodedPhase::R { code, rd, ra, rb, .. } => {
-                if code != op::NOP && code != op::TRAP {
-                    check_r(pc, rd)?;
-                    check_r(pc, ra)?;
-                    if !matches!(
-                        code,
-                        op::MOV | op::CONVERT | op::I32_UNARY | op::F32_UNARY | op::F64_UNARY
-                    ) {
-                        check_r(pc, rb)?;
+            DecodedPhase::R { code, rd, ra, rb, rc_or_sub } => match code {
+                op::NOP | op::TRAP => {}
+                op::MOV => {
+                    let td = check_r(pc, rd)?;
+                    check_ty(pc, ra, td)?;
+                }
+                op::SELECT => {
+                    let td = check_r(pc, rd)?;
+                    check_ty(pc, ra, td)?;
+                    check_ty(pc, rb, td)?;
+                    check_ty(pc, rc_or_sub, PhaseType::I32)?;
+                }
+                op::CONVERT => {
+                    let (ea, ed) = match rc_or_sub {
+                        sub::CVT_I32_TO_F32_S | sub::CVT_I32_TO_F32_U | sub::CVT_I32_BITS_TO_F32 => {
+                            (PhaseType::I32, PhaseType::F32)
+                        }
+                        sub::CVT_F32_TO_I32_S | sub::CVT_F32_TO_I32_U | sub::CVT_F32_BITS_TO_I32 => {
+                            (PhaseType::F32, PhaseType::I32)
+                        }
+                        sub::CVT_I32_TO_I64_S | sub::CVT_I32_TO_I64_U => {
+                            (PhaseType::I32, PhaseType::I64)
+                        }
+                        sub::CVT_I64_TO_I32 => (PhaseType::I64, PhaseType::I32),
+                        sub::CVT_F32_TO_F64 => (PhaseType::F32, PhaseType::F64),
+                        sub::CVT_F64_TO_F32 => (PhaseType::F64, PhaseType::F32),
+                        _ => return Err(PhaseCertError::NonCanonicalWord { pc }),
+                    };
+                    check_ty(pc, ra, ea)?;
+                    check_ty(pc, rd, ed)?;
+                }
+                op::I32_UNARY => {
+                    check_ty(pc, rd, PhaseType::I32)?;
+                    check_ty(pc, ra, PhaseType::I32)?;
+                }
+                op::I32_ADD
+                | op::I32_SUB
+                | op::I32_MUL
+                | op::I32_DIV_S
+                | op::I32_DIV_U
+                | op::I32_REM_S
+                | op::I32_REM_U
+                | op::I32_AND
+                | op::I32_OR
+                | op::I32_XOR
+                | op::I32_SHL
+                | op::I32_SHR_S
+                | op::I32_SHR_U
+                | op::I32_CMP => {
+                    check_ty(pc, rd, PhaseType::I32)?;
+                    check_ty(pc, ra, PhaseType::I32)?;
+                    check_ty(pc, rb, PhaseType::I32)?;
+                }
+                op::I64_ADD
+                | op::I64_SUB
+                | op::I64_MUL
+                | op::I64_DIV_S
+                | op::I64_DIV_U
+                | op::I64_REM_S
+                | op::I64_REM_U
+                | op::I64_AND
+                | op::I64_OR
+                | op::I64_XOR => {
+                    check_ty(pc, rd, PhaseType::I64)?;
+                    check_ty(pc, ra, PhaseType::I64)?;
+                    check_ty(pc, rb, PhaseType::I64)?;
+                }
+                op::I64_SHL | op::I64_SHR_S | op::I64_SHR_U => {
+                    check_ty(pc, rd, PhaseType::I64)?;
+                    check_ty(pc, ra, PhaseType::I64)?;
+                    let tb = check_r(pc, rb)?;
+                    if !matches!(tb, PhaseType::I32 | PhaseType::I64) {
+                        return Err(PhaseCertError::TypeMismatch {
+                            pc,
+                            reg: rb,
+                            expected: PhaseType::I32,
+                            got: tb,
+                        });
                     }
                 }
-            }
-            DecodedPhase::I { code, rd, ra, .. } => {
-                if code != op::SCRATCH_RESET {
+                op::I64_CMP => {
+                    check_ty(pc, rd, PhaseType::I32)?;
+                    check_ty(pc, ra, PhaseType::I64)?;
+                    check_ty(pc, rb, PhaseType::I64)?;
+                }
+                op::F32_UNARY => {
+                    check_ty(pc, rd, PhaseType::F32)?;
+                    check_ty(pc, ra, PhaseType::F32)?;
+                }
+                op::F32_ADD
+                | op::F32_SUB
+                | op::F32_MUL
+                | op::F32_DIV
+                | op::F32_MIN
+                | op::F32_MAX => {
+                    check_ty(pc, rd, PhaseType::F32)?;
+                    check_ty(pc, ra, PhaseType::F32)?;
+                    check_ty(pc, rb, PhaseType::F32)?;
+                }
+                op::F32_CMP => {
+                    check_ty(pc, rd, PhaseType::I32)?;
+                    check_ty(pc, ra, PhaseType::F32)?;
+                    check_ty(pc, rb, PhaseType::F32)?;
+                }
+                op::F64_UNARY => {
+                    check_ty(pc, rd, PhaseType::F64)?;
+                    check_ty(pc, ra, PhaseType::F64)?;
+                }
+                op::F64_ADD
+                | op::F64_SUB
+                | op::F64_MUL
+                | op::F64_DIV
+                | op::F64_MIN
+                | op::F64_MAX => {
+                    check_ty(pc, rd, PhaseType::F64)?;
+                    check_ty(pc, ra, PhaseType::F64)?;
+                    check_ty(pc, rb, PhaseType::F64)?;
+                }
+                op::F64_CMP => {
+                    check_ty(pc, rd, PhaseType::I32)?;
+                    check_ty(pc, ra, PhaseType::F64)?;
+                    check_ty(pc, rb, PhaseType::F64)?;
+                }
+                op::V128_F32X4_ADD
+                | op::V128_F32X4_SUB
+                | op::V128_F32X4_MUL
+                | op::V128_F32X4_DIV
+                | op::V128_F32X4_MISC
+                | op::V128_I32X4_BIT => {
+                    check_ty(pc, rd, PhaseType::V128)?;
+                    check_ty(pc, ra, PhaseType::V128)?;
+                    check_ty(pc, rb, PhaseType::V128)?;
+                }
+                _ => {
                     check_r(pc, rd)?;
+                    check_r(pc, ra)?;
+                    check_r(pc, rb)?;
+                }
+            },
+            DecodedPhase::I { code, rd, ra, .. } => {
+                if code == op::CONST_POOL {
+                    check_r(pc, rd)?;
+                } else if code != op::SCRATCH_RESET {
+                    check_ty(pc, rd, PhaseType::I32)?;
                 }
                 if matches!(
                     code,
@@ -778,63 +934,163 @@ pub fn certify_phase_fn(
                         | op::I32_CMPI_LT_U
                         | op::SCRATCH_ALLOC
                 ) {
-                    check_r(pc, ra)?;
+                    check_ty(pc, ra, PhaseType::I32)?;
                 }
             }
             DecodedPhase::M { code, rd, base, region, .. } => {
-                let (is_store, _, _) =
+                let (is_store, width, _) =
                     mem_op_info(code).ok_or(PhaseCertError::NonCanonicalWord { pc })?;
                 if is_store && !region.is_writable() {
                     return Err(PhaseCertError::DataRegionWrite { pc });
                 }
-                if is_store && region == PhaseRegion::Sim && !allowed_caps.contains(PhaseCapBits::CAP_SIM) {
+                if is_store
+                    && region == PhaseRegion::Sim
+                    && !allowed_caps.contains(PhaseCapBits::CAP_SIM)
+                {
                     return Err(PhaseCertError::MissingCapability {
                         pc,
                         required: PhaseCapBits::CAP_SIM.0,
                     });
                 }
-                check_r(pc, rd)?;
-                check_r(pc, base)?;
+                let td = check_r(pc, rd)?;
+                check_ty(pc, base, PhaseType::I32)?;
+                let ok_ty = match width {
+                    1 | 2 => td == PhaseType::I32,
+                    4 => matches!(td, PhaseType::I32 | PhaseType::F32),
+                    8 => matches!(td, PhaseType::I64 | PhaseType::F64),
+                    12 | 16 => td == PhaseType::V128,
+                    _ => false,
+                };
+                if !ok_ty {
+                    let expected = match width {
+                        1 | 2 | 4 => PhaseType::I32,
+                        8 => PhaseType::I64,
+                        _ => PhaseType::V128,
+                    };
+                    return Err(PhaseCertError::TypeMismatch { pc, reg: rd, expected, got: td });
+                }
             }
-            DecodedPhase::MIdx { code, rd, base, idx, region, .. } => {
+            DecodedPhase::MIdx { code, rd, base, idx, region, scale } => {
                 let is_store = code == op::ST_IDX;
                 if is_store && !region.is_writable() {
                     return Err(PhaseCertError::DataRegionWrite { pc });
                 }
-                if is_store && region == PhaseRegion::Sim && !allowed_caps.contains(PhaseCapBits::CAP_SIM) {
+                if is_store
+                    && region == PhaseRegion::Sim
+                    && !allowed_caps.contains(PhaseCapBits::CAP_SIM)
+                {
                     return Err(PhaseCertError::MissingCapability {
                         pc,
                         required: PhaseCapBits::CAP_SIM.0,
                     });
                 }
-                check_r(pc, rd)?;
-                check_r(pc, base)?;
-                check_r(pc, idx)?;
-            }
-            DecodedPhase::BIf { r_cond, .. } => {
-                check_r(pc, r_cond)?;
-            }
-            DecodedPhase::BBr { code, r_cond, .. } => {
-                if code != op::BR {
-                    check_r(pc, r_cond)?;
-                }
-            }
-            DecodedPhase::BBlock { .. } => {}
-            DecodedPhase::C { code, .. } => {
-                if code == op::CAP_GRAPH_SPATIAL_OP
-                    && !allowed_caps.contains(PhaseCapBits::CAP_GRAPH)
-                    && !allowed_caps.contains(PhaseCapBits::CAP_SPATIAL)
-                {
-                    return Err(PhaseCertError::MissingCapability {
+                let td = check_r(pc, rd)?;
+                check_ty(pc, base, PhaseType::I32)?;
+                check_ty(pc, idx, PhaseType::I32)?;
+                let ok_ty = match scale & 3 {
+                    0 | 1 => td == PhaseType::I32,
+                    2 => matches!(td, PhaseType::I32 | PhaseType::F32),
+                    _ => matches!(td, PhaseType::I64 | PhaseType::F64),
+                };
+                if !ok_ty {
+                    return Err(PhaseCertError::TypeMismatch {
                         pc,
-                        required: PhaseCapBits::CAP_GRAPH.0,
+                        reg: rd,
+                        expected: PhaseType::I32,
+                        got: td,
                     });
                 }
             }
-            DecodedPhase::CInd { r_fn, .. } => {
-                check_r(pc, r_fn)?;
+            DecodedPhase::BIf { r_cond, .. } => {
+                check_ty(pc, r_cond, PhaseType::I32)?;
             }
-            DecodedPhase::E { .. } => {}
+            DecodedPhase::BBr { code, r_cond, .. } => {
+                if code != op::BR {
+                    check_ty(pc, r_cond, PhaseType::I32)?;
+                }
+            }
+            DecodedPhase::BBlock { .. } => {}
+            DecodedPhase::C { code, rd, arg_base, sym_or_sub } => {
+                if code == op::CAP_SIM_OP {
+                    match sym_or_sub {
+                        sub::SIM_MARK => {
+                            check_ty(pc, rd, PhaseType::I32)?;
+                        }
+                        sub::SIM_REWIND => {
+                            check_ty(pc, rd, PhaseType::I32)?;
+                            check_ty(pc, arg_base, PhaseType::I32)?;
+                        }
+                        sub::SIM_COMMIT | sub::SIM_HASH => {
+                            check_r(pc, rd)?;
+                        }
+                        sub::SIM_DELTA_ENC | sub::SIM_DELTA_DEC => {
+                            check_ty(pc, rd, PhaseType::I32)?;
+                            check_ty(pc, arg_base, PhaseType::I32)?;
+                        }
+                        _ => return Err(PhaseCertError::NonCanonicalWord { pc }),
+                    }
+                } else if n_regs > 0 && (rd as usize) >= n_regs {
+                    return Err(PhaseCertError::RegisterOutOfBounds { pc, reg: rd });
+                }
+            }
+            DecodedPhase::CInd { rd, r_fn, .. } => {
+                check_ty(pc, r_fn, PhaseType::I32)?;
+                if n_regs > 0 && (rd as usize) >= n_regs {
+                    return Err(PhaseCertError::RegisterOutOfBounds { pc, reg: rd });
+                }
+            }
+            DecodedPhase::E { code, ext_op, rd, ra, rb, rc, .. } => match code {
+                op::CONST_64 => {
+                    let td = check_r(pc, rd)?;
+                    if !matches!(td, PhaseType::I64 | PhaseType::F64) {
+                        return Err(PhaseCertError::TypeMismatch {
+                            pc,
+                            reg: rd,
+                            expected: PhaseType::I64,
+                            got: td,
+                        });
+                    }
+                }
+                op::CONST_V128 => {
+                    check_ty(pc, rd, PhaseType::V128)?;
+                }
+                op::LD_WIDE => {
+                    check_r(pc, rd)?;
+                    check_ty(pc, ra, PhaseType::I32)?;
+                }
+                op::ST_WIDE => {
+                    let region = PhaseRegion::from_u8((ext_op & 3) as u8);
+                    if !region.is_writable() {
+                        return Err(PhaseCertError::DataRegionWrite { pc });
+                    }
+                    if region == PhaseRegion::Sim && !allowed_caps.contains(PhaseCapBits::CAP_SIM) {
+                        return Err(PhaseCertError::MissingCapability {
+                            pc,
+                            required: PhaseCapBits::CAP_SIM.0,
+                        });
+                    }
+                    check_r(pc, rd)?;
+                    check_ty(pc, ra, PhaseType::I32)?;
+                }
+                op::BR_TABLE | op::BR_FAR => {
+                    check_ty(pc, ra, PhaseType::I32)?;
+                }
+                op::GRAPH_PASS_DESC => {
+                    check_r(pc, rd)?;
+                    check_r(pc, ra)?;
+                }
+                op::OP_EXT => {
+                    check_r(pc, rd)?;
+                    check_r(pc, ra)?;
+                    if rb != 0 {
+                        check_r(pc, rb)?;
+                    }
+                    if rc != 0 {
+                        check_r(pc, rc)?;
+                    }
+                }
+                _ => return Err(PhaseCertError::NonCanonicalWord { pc }),
+            },
         }
 
         insts.push((pc, dec));
@@ -968,6 +1224,15 @@ pub fn certify_phase_fn(
                     });
                 }
             }
+            DecodedPhase::E { code: op::BR_FAR | op::BR_TABLE, imm20, .. } => {
+                let tgt = imm20 as usize;
+                if tgt > n {
+                    return Err(PhaseCertError::InvalidBranchTarget { pc: ipc, target: tgt as isize });
+                }
+                if !is_head[tgt] {
+                    return Err(PhaseCertError::MidInstructionBranch { pc: ipc, target: tgt });
+                }
+            }
             _ => {}
         }
     }
@@ -1064,11 +1329,15 @@ pub struct PhaseMemory {
     pub persist_mask: u32,
     pub data: Vec<u8>,
     pub data_mask: u32,
+    /// Total `64 B` cachelines tracked in `SIM`, including the `64 B` trailing guard cacheline
+    /// so 4-byte-aligned `ST_VEC3` at `sim_size - 4` / `sim_size - 8` is covered by CoW & `SIM_HASH`.
+    sim_total_lines: usize,
     dirty_bitmap: Vec<u64>,
     undo_ring: Vec<UndoEntry>,
     marks: Vec<SimMark>,
+    hash_dirty_bitmap: Vec<u64>,
+    hash_dirty_lines: Vec<UndoEntry>,
     sim_hash: [u64; 2],
-    hashed_up_to: usize,
 }
 
 impl PhaseMemory {
@@ -1080,8 +1349,8 @@ impl PhaseMemory {
         let d_sz = data.len().max(SIM_LINE_BYTES).next_power_of_two();
         let mut data_buf = vec![0u8; d_sz + REGION_GUARD_BYTES];
         data_buf[..data.len()].copy_from_slice(data);
-        let n_lines = sim_p2 / SIM_LINE_BYTES;
-        let bitmap_words = n_lines.div_ceil(64);
+        let sim_total_lines = (sim_p2 / SIM_LINE_BYTES) + 1; // +1 for the 64 B guard cacheline
+        let bitmap_words = sim_total_lines.div_ceil(64);
         Self {
             scratch: vec![0u8; s_sz + REGION_GUARD_BYTES],
             scratch_mask: (s_sz - 1) as u32,
@@ -1092,11 +1361,13 @@ impl PhaseMemory {
             persist_mask: (p_sz - 1) as u32,
             data: data_buf,
             data_mask: (d_sz - 1) as u32,
+            sim_total_lines,
             dirty_bitmap: vec![0u64; bitmap_words],
             undo_ring: Vec::new(),
             marks: Vec::new(),
+            hash_dirty_bitmap: vec![0u64; bitmap_words],
+            hash_dirty_lines: Vec::new(),
             sim_hash: [0u64; 2],
-            hashed_up_to: 0,
         }
     }
 
@@ -1110,25 +1381,43 @@ impl PhaseMemory {
         }
     }
 
-    /// Marks `SIM` cacheline `line_idx` dirty and saves its `64 B` pre-image on first touch.
+    /// Marks `SIM` cacheline `line_idx` dirty and saves its `64 B` pre-image on first touch
+    /// for both CoW rollback (`dirty_bitmap`/`undo_ring`) and incremental `SIM_HASH`
+    /// (`hash_dirty_bitmap`/`hash_dirty_lines`).
     #[inline]
     pub fn sim_touch_line(&mut self, line_idx: u32) {
         let idx = line_idx as usize;
+        if idx >= self.sim_total_lines {
+            return;
+        }
         let w = idx >> 6;
         let bit = 1u64 << (idx & 63);
-        if w < self.dirty_bitmap.len() && (self.dirty_bitmap[w] & bit) == 0 {
+        let need_undo = (self.dirty_bitmap[w] & bit) == 0;
+        let need_hash = (self.hash_dirty_bitmap[w] & bit) == 0;
+        if !need_undo && !need_hash {
+            return;
+        }
+        let off = idx * SIM_LINE_BYTES;
+        let mut pre = [0u8; SIM_LINE_BYTES];
+        pre.copy_from_slice(&self.sim[off..off + SIM_LINE_BYTES]);
+        if need_undo {
             self.dirty_bitmap[w] |= bit;
-            let off = idx * SIM_LINE_BYTES;
-            let mut pre = [0u8; SIM_LINE_BYTES];
-            pre.copy_from_slice(&self.sim[off..off + SIM_LINE_BYTES]);
             self.undo_ring.push(UndoEntry { line_idx, pre_image: pre });
+        }
+        if need_hash {
+            self.hash_dirty_bitmap[w] |= bit;
+            self.hash_dirty_lines.push(UndoEntry { line_idx, pre_image: pre });
         }
     }
 
-    /// Folds all newly dirtied cachelines `[hashed_up_to..undo_ring.len())` into `sim_hash`.
+    /// Folds all cachelines modified since the last `sim_hash()` / `sim_mark()` / `sim_rewind()`
+    /// into `sim_hash`, clearing `hash_dirty_bitmap` so subsequent writes to the same cacheline
+    /// are re-tracked independently of CoW rollback `dirty_bitmap`.
     pub fn sim_hash(&mut self) -> [u64; 2] {
-        for entry in &self.undo_ring[self.hashed_up_to..] {
-            let off = (entry.line_idx as usize) * SIM_LINE_BYTES;
+        for entry in self.hash_dirty_lines.drain(..) {
+            let idx = entry.line_idx as usize;
+            self.hash_dirty_bitmap[idx >> 6] &= !(1u64 << (idx & 63));
+            let off = idx * SIM_LINE_BYTES;
             let mut cur = [0u8; SIM_LINE_BYTES];
             cur.copy_from_slice(&self.sim[off..off + SIM_LINE_BYTES]);
             let old_h = phi_norm_128(entry.line_idx, &entry.pre_image);
@@ -1136,15 +1425,13 @@ impl PhaseMemory {
             self.sim_hash[0] ^= old_h[0] ^ new_h[0];
             self.sim_hash[1] ^= old_h[1] ^ new_h[1];
         }
-        self.hashed_up_to = self.undo_ring.len();
         self.sim_hash
     }
 
-    /// Recomputes `H(SIM)` from scratch across all `64 B` lines (ground-truth reference check).
+    /// Recomputes `H(SIM)` from scratch across all `64 B` lines including the guard cacheline.
     pub fn sim_hash_full_recompute(&self) -> [u64; 2] {
-        let n_lines = (self.sim_mask as usize + 1) / SIM_LINE_BYTES;
         let mut h = [0u64; 2];
-        for i in 0..n_lines {
+        for i in 0..self.sim_total_lines {
             let off = i * SIM_LINE_BYTES;
             let mut line = [0u8; SIM_LINE_BYTES];
             line.copy_from_slice(&self.sim[off..off + SIM_LINE_BYTES]);
@@ -1157,7 +1444,6 @@ impl PhaseMemory {
 
     /// Pushes a rollback checkpoint (`SIM_MARK`), returning the mark ID.
     pub fn sim_mark(&mut self) -> u32 {
-        // Flush any dirty lines before mark so pre-images in subsequent undo entries match mark state.
         let h = self.sim_hash();
         for entry in &self.undo_ring {
             let idx = entry.line_idx as usize;
@@ -1183,9 +1469,12 @@ impl PhaseMemory {
                 self.dirty_bitmap[li >> 6] &= !(1u64 << (li & 63));
             }
         }
+        for entry in self.hash_dirty_lines.drain(..) {
+            let li = entry.line_idx as usize;
+            self.hash_dirty_bitmap[li >> 6] &= !(1u64 << (li & 63));
+        }
         self.marks.truncate(idx);
         self.sim_hash = mark.hash_at_mark;
-        self.hashed_up_to = self.undo_ring.len();
         true
     }
 
@@ -1198,35 +1487,48 @@ impl PhaseMemory {
         }
         self.undo_ring.clear();
         self.marks.clear();
-        self.hashed_up_to = 0;
         h
     }
 
-    /// Encodes all dirty cachelines since the last commit/mark as `(line_idx, 64B)` delta bytes.
+    /// Encodes all unique dirty cachelines since the last commit as `(line_idx, 64B)` delta bytes.
     pub fn sim_delta_encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + self.undo_ring.len() * (4 + SIM_LINE_BYTES));
-        out.extend_from_slice(&(self.undo_ring.len() as u32).to_le_bytes());
+        let mut seen = vec![0u64; self.dirty_bitmap.len()];
+        let mut unique_lines: Vec<u32> = Vec::with_capacity(self.undo_ring.len());
         for entry in &self.undo_ring {
-            let off = (entry.line_idx as usize) * SIM_LINE_BYTES;
-            out.extend_from_slice(&entry.line_idx.to_le_bytes());
+            let li = entry.line_idx as usize;
+            let w = li >> 6;
+            let bit = 1u64 << (li & 63);
+            if w < seen.len() && (seen[w] & bit) == 0 {
+                seen[w] |= bit;
+                unique_lines.push(entry.line_idx);
+            }
+        }
+        let mut out = Vec::with_capacity(4 + unique_lines.len() * (4 + SIM_LINE_BYTES));
+        out.extend_from_slice(&(unique_lines.len() as u32).to_le_bytes());
+        for line_idx in unique_lines {
+            let off = (line_idx as usize) * SIM_LINE_BYTES;
+            out.extend_from_slice(&line_idx.to_le_bytes());
             out.extend_from_slice(&self.sim[off..off + SIM_LINE_BYTES]);
         }
         out
     }
 
-    /// Applies an encoded `(line_idx, 64B)` delta directly to `SIM`, incrementally updating
-    /// `sim_hash` in `O(K)` time without re-hashing untouched lines.
+    /// Applies an encoded `(line_idx, 64B)` delta directly to `SIM` with full CoW tracking and
+    /// incremental `sim_hash` update in `O(K)` time without re-hashing untouched lines.
     pub fn sim_delta_decode(&mut self, delta: &[u8]) -> bool {
         if delta.len() < 4 {
             return false;
         }
         let count = u32::from_le_bytes([delta[0], delta[1], delta[2], delta[3]]) as usize;
         let stride = 4 + SIM_LINE_BYTES;
-        if delta.len() != 4 + count * stride {
+        let expected_len = match count.checked_mul(stride).and_then(|n| n.checked_add(4)) {
+            Some(v) => v,
+            None => return false,
+        };
+        if delta.len() != expected_len {
             return false;
         }
-        let n_lines = (self.sim_mask as usize + 1) / SIM_LINE_BYTES;
-        let _ = self.sim_hash();
+        // Validate every line index before mutating SIM so invalid deltas are atomic no-ops.
         for i in 0..count {
             let base = 4 + i * stride;
             let line_idx = u32::from_le_bytes([
@@ -1235,24 +1537,27 @@ impl PhaseMemory {
                 delta[base + 2],
                 delta[base + 3],
             ]);
-            if (line_idx as usize) >= n_lines {
+            if (line_idx as usize) >= self.sim_total_lines {
                 return false;
             }
-            let off = (line_idx as usize) * SIM_LINE_BYTES;
-            let mut old_line = [0u8; SIM_LINE_BYTES];
-            old_line.copy_from_slice(&self.sim[off..off + SIM_LINE_BYTES]);
-            let mut new_line = [0u8; SIM_LINE_BYTES];
-            new_line.copy_from_slice(&delta[base + 4..base + stride]);
-            let old_h = phi_norm_128(line_idx, &old_line);
-            let new_h = phi_norm_128(line_idx, &new_line);
-            self.sim[off..off + SIM_LINE_BYTES].copy_from_slice(&new_line);
-            self.sim_hash[0] ^= old_h[0] ^ new_h[0];
-            self.sim_hash[1] ^= old_h[1] ^ new_h[1];
         }
+        for i in 0..count {
+            let base = 4 + i * stride;
+            let line_idx = u32::from_le_bytes([
+                delta[base],
+                delta[base + 1],
+                delta[base + 2],
+                delta[base + 3],
+            ]);
+            self.sim_touch_line(line_idx);
+            let off = (line_idx as usize) * SIM_LINE_BYTES;
+            self.sim[off..off + SIM_LINE_BYTES].copy_from_slice(&delta[base + 4..base + stride]);
+        }
+        let _ = self.sim_hash();
         true
     }
 
-    /// Sandboxed store to a writable region with automatic `SIM` CoW tracking.
+    /// Sandboxed store to a writable region with automatic `SIM` CoW tracking (including guard line).
     pub fn store_bytes(&mut self, region: PhaseRegion, base: u32, off: u32, bytes: &[u8]) {
         if !region.is_writable() || bytes.is_empty() {
             return;
@@ -1269,7 +1574,7 @@ impl PhaseMemory {
             let line0 = (addr / SIM_LINE_BYTES) as u32;
             self.sim_touch_line(line0);
             let end_line = ((addr + bytes.len() - 1) / SIM_LINE_BYTES) as u32;
-            if end_line != line0 && (end_line as usize) * SIM_LINE_BYTES <= self.sim_mask as usize {
+            if end_line != line0 {
                 self.sim_touch_line(end_line);
             }
         }
@@ -1349,8 +1654,437 @@ pub fn canon_f32(x: f32) -> f32 {
     if x == 0.0 { 0.0 } else { x }
 }
 
+/// Bit-exact `f32` sqrt without `libm` (`f64` 5-step Newton converges to `< 0.5` ULP of `f32` -> 0 ULP).
+#[inline]
+pub fn exact_f32_sqrt(fa: f32) -> f32 {
+    if fa <= 0.0 {
+        return 0.0;
+    }
+    #[cfg(feature = "std")]
+    {
+        fa.sqrt()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let x = fa as f64;
+        let mut y = f64::from_bits((x.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
+        for _ in 0..5 {
+            y = 0.5 * (y + x / y);
+        }
+        y as f32
+    }
+}
+
+#[inline]
+fn f32_trunc_no_std(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() >= 8_388_608.0 {
+        return x;
+    }
+    let t = (x as i32) as f32;
+    if t == 0.0 && x.is_sign_negative() { -0.0 } else { t }
+}
+
+#[inline]
+fn f32_floor_no_std(x: f32) -> f32 {
+    let t = f32_trunc_no_std(x);
+    if x < t { t - 1.0 } else { t }
+}
+
+#[inline]
+fn f32_ceil_no_std(x: f32) -> f32 {
+    let t = f32_trunc_no_std(x);
+    if x > t { t + 1.0 } else { t }
+}
+
+#[inline]
+fn f32_nearest_no_std(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() >= 8_388_608.0 {
+        return x;
+    }
+    let f = f32_floor_no_std(x);
+    let frac = x - f;
+    if frac > 0.5 {
+        f + 1.0
+    } else if frac < 0.5 {
+        f
+    } else {
+        // Ties to even
+        let fi = f as i32;
+        if (fi & 1) != 0 { f + 1.0 } else { f }
+    }
+}
+
+#[inline]
+fn f64_min_strict(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() || b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a < b { a } else { b }
+}
+
+#[inline]
+fn f64_max_strict(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_positive() || b.is_sign_positive() { 0.0 } else { -0.0 };
+    }
+    if a > b { a } else { b }
+}
+
+/// Executes one decoded `PHASE` instruction in place on `regs` and `mem`, returning
+/// `Ok(Some(next_pc))` to continue or `Ok(None)` on `RETURN`.
+/// Shared by `eval_phase_ref` and `wrela-deck::phase_vm` so zero 1 KiB register copies occur.
+pub fn step_phase_ref_inplace(
+    dec: DecodedPhase,
+    pc: usize,
+    next_pc: usize,
+    pool: &[u128],
+    mem: &mut PhaseMemory,
+    regs: &mut [u128; MAX_PHASE_REGS],
+) -> Result<Option<usize>, &'static str> {
+    match dec {
+        DecodedPhase::R { code, rd, ra, rb, rc_or_sub } => {
+            let a = regs[ra as usize];
+            let b = regs[rb as usize];
+            let c = regs[rc_or_sub as usize];
+            match code {
+                op::NOP => {}
+                op::TRAP => return Err("phase_ref: trap"),
+                op::MOV => regs[rd as usize] = a,
+                op::SELECT => regs[rd as usize] = if (c as u32) != 0 { a } else { b },
+                op::CONVERT => {
+                    let out: u128 = match rc_or_sub {
+                        sub::CVT_I32_TO_F32_S => ((a as i32) as f32).to_bits() as u128,
+                        sub::CVT_I32_TO_F32_U => ((a as u32) as f32).to_bits() as u128,
+                        sub::CVT_F32_TO_I32_S => (f32::from_bits(a as u32) as i32) as u32 as u128,
+                        sub::CVT_F32_TO_I32_U => (f32::from_bits(a as u32) as u32) as u128,
+                        sub::CVT_I32_TO_I64_S => (a as i32 as i64) as u64 as u128,
+                        sub::CVT_I32_TO_I64_U => (a as u32 as u64) as u128,
+                        sub::CVT_I64_TO_I32 => (a as u32) as u128,
+                        sub::CVT_F32_TO_F64 => (f32::from_bits(a as u32) as f64).to_bits() as u128,
+                        sub::CVT_F64_TO_F32 => (f64::from_bits(a as u64) as f32).to_bits() as u128,
+                        sub::CVT_F32_BITS_TO_I32 => canon_f32(f32::from_bits(a as u32)).to_bits() as u128,
+                        sub::CVT_I32_BITS_TO_F32 => (a as u32) as u128,
+                        _ => a,
+                    };
+                    regs[rd as usize] = out;
+                }
+                op::I32_ADD => regs[rd as usize] = (a as u32).wrapping_add(b as u32) as u128,
+                op::I32_SUB => regs[rd as usize] = (a as u32).wrapping_sub(b as u32) as u128,
+                op::I32_MUL => regs[rd as usize] = (a as u32).wrapping_mul(b as u32) as u128,
+                op::I32_DIV_S => regs[rd as usize] = trap_free_i32_div_s(a as i32, b as i32) as u32 as u128,
+                op::I32_DIV_U => regs[rd as usize] = trap_free_i32_div_u(a as u32, b as u32) as u128,
+                op::I32_REM_S => regs[rd as usize] = trap_free_i32_rem_s(a as i32, b as i32) as u32 as u128,
+                op::I32_REM_U => regs[rd as usize] = trap_free_i32_rem_u(a as u32, b as u32) as u128,
+                op::I32_AND => regs[rd as usize] = ((a as u32) & (b as u32)) as u128,
+                op::I32_OR => regs[rd as usize] = ((a as u32) | (b as u32)) as u128,
+                op::I32_XOR => regs[rd as usize] = ((a as u32) ^ (b as u32)) as u128,
+                op::I32_SHL => regs[rd as usize] = (a as u32).wrapping_shl(b as u32) as u128,
+                op::I32_SHR_S => regs[rd as usize] = ((a as i32).wrapping_shr(b as u32) as u32) as u128,
+                op::I32_SHR_U => regs[rd as usize] = (a as u32).wrapping_shr(b as u32) as u128,
+                op::I32_UNARY => {
+                    let u = a as u32;
+                    let r = match rc_or_sub {
+                        sub::IUN_CLZ => u.leading_zeros(),
+                        sub::IUN_CTZ => u.trailing_zeros(),
+                        sub::IUN_POPCNT => u.count_ones(),
+                        sub::IUN_EQZ => u32::from(u == 0),
+                        sub::IUN_NOT => !u,
+                        _ => u,
+                    };
+                    regs[rd as usize] = r as u128;
+                }
+                op::I32_CMP => {
+                    let (au, bu) = (a as u32, b as u32);
+                    let (ai, bi) = (au as i32, bu as i32);
+                    let cond = match rc_or_sub {
+                        sub::CMP_EQ => au == bu,
+                        sub::CMP_NE => au != bu,
+                        sub::CMP_LT_S => ai < bi,
+                        sub::CMP_LE_S => ai <= bi,
+                        sub::CMP_GT_S => ai > bi,
+                        sub::CMP_GE_S => ai >= bi,
+                        sub::CMP_LT_U => au < bu,
+                        sub::CMP_LE_U => au <= bu,
+                        sub::CMP_GT_U => au > bu,
+                        sub::CMP_GE_U => au >= bu,
+                        _ => false,
+                    };
+                    regs[rd as usize] = u128::from(cond);
+                }
+                op::I64_ADD => regs[rd as usize] = (a as u64).wrapping_add(b as u64) as u128,
+                op::I64_SUB => regs[rd as usize] = (a as u64).wrapping_sub(b as u64) as u128,
+                op::I64_MUL => regs[rd as usize] = (a as u64).wrapping_mul(b as u64) as u128,
+                op::I64_DIV_S => regs[rd as usize] = trap_free_i64_div_s(a as i64, b as i64) as u64 as u128,
+                op::I64_DIV_U => regs[rd as usize] = trap_free_i64_div_u(a as u64, b as u64) as u128,
+                op::I64_REM_S => regs[rd as usize] = trap_free_i64_rem_s(a as i64, b as i64) as u64 as u128,
+                op::I64_REM_U => regs[rd as usize] = trap_free_i64_rem_u(a as u64, b as u64) as u128,
+                op::I64_AND => regs[rd as usize] = ((a as u64) & (b as u64)) as u128,
+                op::I64_OR => regs[rd as usize] = ((a as u64) | (b as u64)) as u128,
+                op::I64_XOR => regs[rd as usize] = ((a as u64) ^ (b as u64)) as u128,
+                op::I64_SHL => regs[rd as usize] = (a as u64).wrapping_shl(b as u32) as u128,
+                op::I64_SHR_S => regs[rd as usize] = ((a as i64).wrapping_shr(b as u32) as u64) as u128,
+                op::I64_SHR_U => regs[rd as usize] = (a as u64).wrapping_shr(b as u32) as u128,
+                op::I64_CMP => {
+                    let (au, bu) = (a as u64, b as u64);
+                    let (ai, bi) = (au as i64, bu as i64);
+                    let cond = match rc_or_sub {
+                        sub::CMP_EQ => au == bu,
+                        sub::CMP_NE => au != bu,
+                        sub::CMP_LT_S => ai < bi,
+                        sub::CMP_LE_S => ai <= bi,
+                        sub::CMP_GT_S => ai > bi,
+                        sub::CMP_GE_S => ai >= bi,
+                        sub::CMP_LT_U => au < bu,
+                        sub::CMP_LE_U => au <= bu,
+                        sub::CMP_GT_U => au > bu,
+                        sub::CMP_GE_U => au >= bu,
+                        _ => false,
+                    };
+                    regs[rd as usize] = u128::from(cond);
+                }
+                op::F32_ADD => regs[rd as usize] = (f32::from_bits(a as u32) + f32::from_bits(b as u32)).to_bits() as u128,
+                op::F32_SUB => regs[rd as usize] = (f32::from_bits(a as u32) - f32::from_bits(b as u32)).to_bits() as u128,
+                op::F32_MUL => regs[rd as usize] = (f32::from_bits(a as u32) * f32::from_bits(b as u32)).to_bits() as u128,
+                op::F32_DIV => {
+                    let fa = f32::from_bits(a as u32);
+                    let fb = f32::from_bits(b as u32);
+                    regs[rd as usize] = crate::semantics::tape_div(fa, fb).to_bits() as u128;
+                }
+                op::F32_MIN => {
+                    let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                    regs[rd as usize] = crate::semantics::tape_min_strict(fa, fb).to_bits() as u128;
+                }
+                op::F32_MAX => {
+                    let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                    regs[rd as usize] = crate::semantics::tape_max_strict(fa, fb).to_bits() as u128;
+                }
+                op::F32_UNARY => {
+                    let fa = f32::from_bits(a as u32);
+                    let r = match rc_or_sub {
+                        sub::FUN_NEG => -fa,
+                        sub::FUN_ABS => fa.abs(),
+                        sub::FUN_SQRT => exact_f32_sqrt(fa),
+                        sub::FUN_FLOOR => f32_floor_no_std(fa),
+                        sub::FUN_CEIL => f32_ceil_no_std(fa),
+                        sub::FUN_TRUNC => f32_trunc_no_std(fa),
+                        sub::FUN_NEAREST => f32_nearest_no_std(fa),
+                        sub::FUN_CANON_ZERO => canon_f32(fa),
+                        _ => fa,
+                    };
+                    regs[rd as usize] = r.to_bits() as u128;
+                }
+                op::F32_CMP => {
+                    let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                    let cond = match rc_or_sub {
+                        sub::CMP_EQ => fa == fb,
+                        sub::CMP_NE => fa != fb,
+                        sub::CMP_LT_S => fa < fb,
+                        sub::CMP_LE_S => fa <= fb,
+                        sub::CMP_GT_S => fa > fb,
+                        sub::CMP_GE_S => fa >= fb,
+                        _ => false,
+                    };
+                    regs[rd as usize] = u128::from(cond);
+                }
+                op::F64_ADD => regs[rd as usize] = (f64::from_bits(a as u64) + f64::from_bits(b as u64)).to_bits() as u128,
+                op::F64_SUB => regs[rd as usize] = (f64::from_bits(a as u64) - f64::from_bits(b as u64)).to_bits() as u128,
+                op::F64_MUL => regs[rd as usize] = (f64::from_bits(a as u64) * f64::from_bits(b as u64)).to_bits() as u128,
+                op::F64_DIV => {
+                    let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
+                    let out = if fb.abs() < 1e-300 { 0.0 } else { fa / fb };
+                    regs[rd as usize] = out.to_bits() as u128;
+                }
+                op::F64_MIN => {
+                    let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
+                    regs[rd as usize] = f64_min_strict(fa, fb).to_bits() as u128;
+                }
+                op::F64_MAX => {
+                    let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
+                    regs[rd as usize] = f64_max_strict(fa, fb).to_bits() as u128;
+                }
+                op::F64_UNARY => {
+                    let fa = f64::from_bits(a as u64);
+                    let r = match rc_or_sub {
+                        sub::FUN_NEG => -fa,
+                        sub::FUN_ABS => fa.abs(),
+                        sub::FUN_CANON_ZERO => if fa == 0.0 { 0.0 } else { fa },
+                        _ => fa,
+                    };
+                    regs[rd as usize] = r.to_bits() as u128;
+                }
+                op::F64_CMP => {
+                    let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
+                    let cond = match rc_or_sub {
+                        sub::CMP_EQ => fa == fb,
+                        sub::CMP_NE => fa != fb,
+                        sub::CMP_LT_S => fa < fb,
+                        sub::CMP_LE_S => fa <= fb,
+                        sub::CMP_GT_S => fa > fb,
+                        sub::CMP_GE_S => fa >= fb,
+                        _ => false,
+                    };
+                    regs[rd as usize] = u128::from(cond);
+                }
+                op::V128_F32X4_ADD | op::V128_F32X4_SUB | op::V128_F32X4_MUL | op::V128_F32X4_DIV => {
+                    let mut out = [0u8; 16];
+                    let ab = a.to_le_bytes();
+                    let bb = b.to_le_bytes();
+                    for lane in 0..4 {
+                        let o = lane * 4;
+                        let fa = f32::from_le_bytes([ab[o], ab[o + 1], ab[o + 2], ab[o + 3]]);
+                        let fb = f32::from_le_bytes([bb[o], bb[o + 1], bb[o + 2], bb[o + 3]]);
+                        let fr = match code {
+                            op::V128_F32X4_ADD => fa + fb,
+                            op::V128_F32X4_SUB => fa - fb,
+                            op::V128_F32X4_MUL => fa * fb,
+                            _ => crate::semantics::tape_div(fa, fb),
+                        };
+                        out[o..o + 4].copy_from_slice(&fr.to_le_bytes());
+                    }
+                    regs[rd as usize] = u128::from_le_bytes(out);
+                }
+                _ => {}
+            }
+            Ok(Some(next_pc))
+        }
+        DecodedPhase::I { code, rd, ra, imm13 } => {
+            let simm = sign_extend_13(imm13);
+            let a = regs[ra as usize] as u32;
+            match code {
+                op::CONST_I13 => regs[rd as usize] = (simm as u32) as u128,
+                op::CONST_POOL => regs[rd as usize] = pool.get(imm13 as usize).copied().unwrap_or(0),
+                op::I32_ADDI => regs[rd as usize] = a.wrapping_add(simm as u32) as u128,
+                op::I32_ANDI => regs[rd as usize] = (a & (simm as u32)) as u128,
+                op::I32_ORI => regs[rd as usize] = (a | (simm as u32)) as u128,
+                op::I32_XORI => regs[rd as usize] = (a ^ (simm as u32)) as u128,
+                op::I32_SHLI => regs[rd as usize] = a.wrapping_shl(imm13 as u32) as u128,
+                op::I32_SHRI_S => regs[rd as usize] = ((a as i32).wrapping_shr(imm13 as u32) as u32) as u128,
+                op::I32_SHRI_U => regs[rd as usize] = a.wrapping_shr(imm13 as u32) as u128,
+                op::I32_CMPI_EQ => regs[rd as usize] = u128::from(a == (simm as u32)),
+                op::I32_CMPI_LT_S => regs[rd as usize] = u128::from((a as i32) < simm),
+                op::I32_CMPI_LT_U => regs[rd as usize] = u128::from(a < (imm13 as u32)),
+                op::SCRATCH_ALLOC => {
+                    let ptr = mem.scratch_top;
+                    let sz = a.max(1).saturating_add(7) & !7;
+                    mem.scratch_top = mem.scratch_top.wrapping_add(sz) & mem.scratch_mask;
+                    regs[rd as usize] = ptr as u128;
+                }
+                op::SCRATCH_RESET => mem.scratch_top = 0,
+                op::REGION_SIZE => {
+                    let (_, mask) = mem.region_slice(PhaseRegion::from_u8(imm13 as u8));
+                    regs[rd as usize] = (mask as u128) + 1;
+                }
+                _ => {}
+            }
+            Ok(Some(next_pc))
+        }
+        DecodedPhase::M { code, rd, base, region, uoff11 } => {
+            let (is_store, width, scale) = mem_op_info(code).ok_or("phase_ref: bad mem op")?;
+            let b = regs[base as usize] as u32;
+            let off = (uoff11 as u32).wrapping_mul(scale);
+            if is_store {
+                let v = regs[rd as usize].to_le_bytes();
+                mem.store_bytes(region, b, off, &v[..width as usize]);
+            } else {
+                let mut buf = [0u8; 16];
+                mem.load_bytes(region, b, off, &mut buf[..width as usize]);
+                let val: u128 = match code {
+                    op::LD_U8 => buf[0] as u128,
+                    op::LD_I8 => (buf[0] as i8 as i32) as u32 as u128,
+                    op::LD_U16 => u16::from_le_bytes([buf[0], buf[1]]) as u128,
+                    op::LD_I16 => (i16::from_le_bytes([buf[0], buf[1]]) as i32) as u32 as u128,
+                    op::LD_32 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u128,
+                    op::LD_64 => u64::from_le_bytes([
+                        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                    ]) as u128,
+                    op::LD_VEC3 => {
+                        buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+                        u128::from_le_bytes(buf)
+                    }
+                    op::LD_128 => u128::from_le_bytes(buf),
+                    _ => 0,
+                };
+                regs[rd as usize] = val;
+            }
+            Ok(Some(next_pc))
+        }
+        DecodedPhase::MIdx { code, rd, base, idx, region, scale } => {
+            let b = regs[base as usize] as u32;
+            let i = regs[idx as usize] as u32;
+            let width = 1u32 << (scale & 3);
+            let off = i.wrapping_shl((scale & 3) as u32);
+            if code == op::ST_IDX {
+                let v = regs[rd as usize].to_le_bytes();
+                mem.store_bytes(region, b, off, &v[..width as usize]);
+            } else {
+                let mut buf = [0u8; 16];
+                mem.load_bytes(region, b, off, &mut buf[..width as usize]);
+                regs[rd as usize] = u128::from_le_bytes(buf);
+            }
+            Ok(Some(next_pc))
+        }
+        DecodedPhase::BBlock { code, rel_end } => match code {
+            op::RETURN => Ok(None),
+            op::ELSE => Ok(Some(pc + rel_end as usize + 1)),
+            _ => Ok(Some(next_pc)),
+        },
+        DecodedPhase::BIf { r_cond, rel_target } => {
+            if (regs[r_cond as usize] as u32) != 0 {
+                Ok(Some(next_pc))
+            } else {
+                Ok(Some(pc + rel_target as usize + 1))
+            }
+        }
+        DecodedPhase::BBr { code, r_cond, signed_rel, .. } => {
+            let take = match code {
+                op::BR => true,
+                op::BR_IF => (regs[r_cond as usize] as u32) != 0,
+                op::BR_IF_Z => (regs[r_cond as usize] as u32) == 0,
+                _ => false,
+            };
+            if take {
+                Ok(Some((pc as isize + signed_rel as isize) as usize))
+            } else {
+                Ok(Some(next_pc))
+            }
+        }
+        DecodedPhase::C { code: op::CAP_SIM_OP, rd, arg_base, sym_or_sub } => {
+            match sym_or_sub {
+                sub::SIM_MARK => regs[rd as usize] = mem.sim_mark() as u128,
+                sub::SIM_REWIND => {
+                    let mark = regs[arg_base as usize] as u32;
+                    regs[rd as usize] = u128::from(mem.sim_rewind(mark));
+                }
+                sub::SIM_COMMIT => {
+                    let h = mem.sim_commit();
+                    regs[rd as usize] = (h[0] as u128) | ((h[1] as u128) << 64);
+                }
+                sub::SIM_HASH => {
+                    let h = mem.sim_hash();
+                    regs[rd as usize] = (h[0] as u128) | ((h[1] as u128) << 64);
+                }
+                _ => {}
+            }
+            Ok(Some(next_pc))
+        }
+        _ => Ok(Some(next_pc)),
+    }
+}
+
 /// Evaluates a certified `PHASE` function on `PhaseMemory` (reference oracle matching `phase_vm`,
-/// `phase_jit`, and Lean `deck-oracle`). Returns register `0` (`u128` bit-container) on completion.
+/// `phase_jit`, and Lean `deck-oracle`). Returns register bank on completion.
 pub fn eval_phase_ref(
     words: &[u32],
     pool: &[u128],
@@ -1380,332 +2114,9 @@ pub fn eval_phase_ref(
             decode_phase_word(w0, None).ok_or("phase_ref: invalid word")?
         };
         let next_pc = pc + if is_ext { 2 } else { 1 };
-
-        match dec {
-            DecodedPhase::R { code, rd, ra, rb, rc_or_sub } => {
-                let a = regs[ra as usize];
-                let b = regs[rb as usize];
-                let c = regs[rc_or_sub as usize];
-                match code {
-                    op::NOP => {}
-                    op::TRAP => return Err("phase_ref: trap"),
-                    op::MOV => regs[rd as usize] = a,
-                    op::SELECT => regs[rd as usize] = if (c as u32) != 0 { a } else { b },
-                    op::CONVERT => {
-                        let out: u128 = match rc_or_sub {
-                            sub::CVT_I32_TO_F32_S => ((a as i32) as f32).to_bits() as u128,
-                            sub::CVT_I32_TO_F32_U => ((a as u32) as f32).to_bits() as u128,
-                            sub::CVT_F32_TO_I32_S => (f32::from_bits(a as u32) as i32) as u32 as u128,
-                            sub::CVT_F32_TO_I32_U => (f32::from_bits(a as u32) as u32) as u128,
-                            sub::CVT_I32_TO_I64_S => (a as i32 as i64) as u64 as u128,
-                            sub::CVT_I32_TO_I64_U => (a as u32 as u64) as u128,
-                            sub::CVT_I64_TO_I32 => (a as u32) as u128,
-                            sub::CVT_F32_TO_F64 => (f32::from_bits(a as u32) as f64).to_bits() as u128,
-                            sub::CVT_F64_TO_F32 => (f64::from_bits(a as u64) as f32).to_bits() as u128,
-                            sub::CVT_F32_BITS_TO_I32 => canon_f32(f32::from_bits(a as u32)).to_bits() as u128,
-                            sub::CVT_I32_BITS_TO_F32 => (a as u32) as u128,
-                            _ => a,
-                        };
-                        regs[rd as usize] = out;
-                    }
-                    op::I32_ADD => regs[rd as usize] = (a as u32).wrapping_add(b as u32) as u128,
-                    op::I32_SUB => regs[rd as usize] = (a as u32).wrapping_sub(b as u32) as u128,
-                    op::I32_MUL => regs[rd as usize] = (a as u32).wrapping_mul(b as u32) as u128,
-                    op::I32_DIV_S => regs[rd as usize] = trap_free_i32_div_s(a as i32, b as i32) as u32 as u128,
-                    op::I32_DIV_U => regs[rd as usize] = trap_free_i32_div_u(a as u32, b as u32) as u128,
-                    op::I32_REM_S => regs[rd as usize] = trap_free_i32_rem_s(a as i32, b as i32) as u32 as u128,
-                    op::I32_REM_U => regs[rd as usize] = trap_free_i32_rem_u(a as u32, b as u32) as u128,
-                    op::I32_AND => regs[rd as usize] = ((a as u32) & (b as u32)) as u128,
-                    op::I32_OR => regs[rd as usize] = ((a as u32) | (b as u32)) as u128,
-                    op::I32_XOR => regs[rd as usize] = ((a as u32) ^ (b as u32)) as u128,
-                    op::I32_SHL => regs[rd as usize] = (a as u32).wrapping_shl(b as u32) as u128,
-                    op::I32_SHR_S => regs[rd as usize] = ((a as i32).wrapping_shr(b as u32) as u32) as u128,
-                    op::I32_SHR_U => regs[rd as usize] = (a as u32).wrapping_shr(b as u32) as u128,
-                    op::I32_UNARY => {
-                        let u = a as u32;
-                        let r = match rc_or_sub {
-                            sub::IUN_CLZ => u.leading_zeros(),
-                            sub::IUN_CTZ => u.trailing_zeros(),
-                            sub::IUN_POPCNT => u.count_ones(),
-                            sub::IUN_EQZ => u32::from(u == 0),
-                            sub::IUN_NOT => !u,
-                            _ => u,
-                        };
-                        regs[rd as usize] = r as u128;
-                    }
-                    op::I32_CMP => {
-                        let (au, bu) = (a as u32, b as u32);
-                        let (ai, bi) = (au as i32, bu as i32);
-                        let cond = match rc_or_sub {
-                            sub::CMP_EQ => au == bu,
-                            sub::CMP_NE => au != bu,
-                            sub::CMP_LT_S => ai < bi,
-                            sub::CMP_LE_S => ai <= bi,
-                            sub::CMP_GT_S => ai > bi,
-                            sub::CMP_GE_S => ai >= bi,
-                            sub::CMP_LT_U => au < bu,
-                            sub::CMP_LE_U => au <= bu,
-                            sub::CMP_GT_U => au > bu,
-                            sub::CMP_GE_U => au >= bu,
-                            _ => false,
-                        };
-                        regs[rd as usize] = u128::from(cond);
-                    }
-                    op::I64_ADD => regs[rd as usize] = (a as u64).wrapping_add(b as u64) as u128,
-                    op::I64_SUB => regs[rd as usize] = (a as u64).wrapping_sub(b as u64) as u128,
-                    op::I64_MUL => regs[rd as usize] = (a as u64).wrapping_mul(b as u64) as u128,
-                    op::I64_DIV_S => regs[rd as usize] = trap_free_i64_div_s(a as i64, b as i64) as u64 as u128,
-                    op::I64_DIV_U => regs[rd as usize] = trap_free_i64_div_u(a as u64, b as u64) as u128,
-                    op::I64_REM_S => regs[rd as usize] = trap_free_i64_rem_s(a as i64, b as i64) as u64 as u128,
-                    op::I64_REM_U => regs[rd as usize] = trap_free_i64_rem_u(a as u64, b as u64) as u128,
-                    op::I64_AND => regs[rd as usize] = ((a as u64) & (b as u64)) as u128,
-                    op::I64_OR => regs[rd as usize] = ((a as u64) | (b as u64)) as u128,
-                    op::I64_XOR => regs[rd as usize] = ((a as u64) ^ (b as u64)) as u128,
-                    op::I64_SHL => regs[rd as usize] = (a as u64).wrapping_shl(b as u32) as u128,
-                    op::I64_SHR_S => regs[rd as usize] = ((a as i64).wrapping_shr(b as u32) as u64) as u128,
-                    op::I64_SHR_U => regs[rd as usize] = (a as u64).wrapping_shr(b as u32) as u128,
-                    op::I64_CMP => {
-                        let (au, bu) = (a as u64, b as u64);
-                        let (ai, bi) = (au as i64, bu as i64);
-                        let cond = match rc_or_sub {
-                            sub::CMP_EQ => au == bu,
-                            sub::CMP_NE => au != bu,
-                            sub::CMP_LT_S => ai < bi,
-                            sub::CMP_LE_S => ai <= bi,
-                            sub::CMP_GT_S => ai > bi,
-                            sub::CMP_GE_S => ai >= bi,
-                            sub::CMP_LT_U => au < bu,
-                            sub::CMP_LE_U => au <= bu,
-                            sub::CMP_GT_U => au > bu,
-                            sub::CMP_GE_U => au >= bu,
-                            _ => false,
-                        };
-                        regs[rd as usize] = u128::from(cond);
-                    }
-                    op::F32_ADD => regs[rd as usize] = (f32::from_bits(a as u32) + f32::from_bits(b as u32)).to_bits() as u128,
-                    op::F32_SUB => regs[rd as usize] = (f32::from_bits(a as u32) - f32::from_bits(b as u32)).to_bits() as u128,
-                    op::F32_MUL => regs[rd as usize] = (f32::from_bits(a as u32) * f32::from_bits(b as u32)).to_bits() as u128,
-                    op::F32_DIV => {
-                        let fa = f32::from_bits(a as u32);
-                        let fb = f32::from_bits(b as u32);
-                        regs[rd as usize] = crate::semantics::tape_div(fa, fb).to_bits() as u128;
-                    }
-                    op::F32_MIN => {
-                        let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
-                        regs[rd as usize] = crate::semantics::tape_min_strict(fa, fb).to_bits() as u128;
-                    }
-                    op::F32_MAX => {
-                        let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
-                        regs[rd as usize] = crate::semantics::tape_max_strict(fa, fb).to_bits() as u128;
-                    }
-                    op::F32_UNARY => {
-                        let fa = f32::from_bits(a as u32);
-                        let r = match rc_or_sub {
-                            sub::FUN_NEG => -fa,
-                            sub::FUN_ABS => fa.abs(),
-                            sub::FUN_SQRT => if fa <= 0.0 { 0.0 } else {
-                                #[cfg(feature = "std")]
-                                { fa.sqrt() }
-                                #[cfg(not(feature = "std"))]
-                                {
-                                    let mut y = f32::from_bits(0x1fbd_1df5 + (fa.to_bits() >> 1));
-                                    for _ in 0..4 { y = 0.5 * (y + fa / y); }
-                                    y
-                                }
-                            },
-                            sub::FUN_CANON_ZERO => canon_f32(fa),
-                            _ => fa,
-                        };
-                        regs[rd as usize] = r.to_bits() as u128;
-                    }
-                    op::F32_CMP => {
-                        let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
-                        let cond = match rc_or_sub {
-                            sub::CMP_EQ => fa == fb,
-                            sub::CMP_NE => fa != fb,
-                            sub::CMP_LT_S => fa < fb,
-                            sub::CMP_LE_S => fa <= fb,
-                            sub::CMP_GT_S => fa > fb,
-                            sub::CMP_GE_S => fa >= fb,
-                            _ => false,
-                        };
-                        regs[rd as usize] = u128::from(cond);
-                    }
-                    op::F64_ADD => regs[rd as usize] = (f64::from_bits(a as u64) + f64::from_bits(b as u64)).to_bits() as u128,
-                    op::F64_SUB => regs[rd as usize] = (f64::from_bits(a as u64) - f64::from_bits(b as u64)).to_bits() as u128,
-                    op::F64_MUL => regs[rd as usize] = (f64::from_bits(a as u64) * f64::from_bits(b as u64)).to_bits() as u128,
-                    op::F64_DIV => {
-                        let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
-                        let out = if fb.abs() < 1e-300 { 0.0 } else { fa / fb };
-                        regs[rd as usize] = out.to_bits() as u128;
-                    }
-                    op::F64_MIN => {
-                        let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
-                        regs[rd as usize] = (if fa < fb { fa } else { fb }).to_bits() as u128;
-                    }
-                    op::F64_MAX => {
-                        let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
-                        regs[rd as usize] = (if fa > fb { fa } else { fb }).to_bits() as u128;
-                    }
-                    op::F64_CMP => {
-                        let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
-                        let cond = match rc_or_sub {
-                            sub::CMP_EQ => fa == fb,
-                            sub::CMP_NE => fa != fb,
-                            sub::CMP_LT_S => fa < fb,
-                            sub::CMP_LE_S => fa <= fb,
-                            sub::CMP_GT_S => fa > fb,
-                            sub::CMP_GE_S => fa >= fb,
-                            _ => false,
-                        };
-                        regs[rd as usize] = u128::from(cond);
-                    }
-                    op::V128_F32X4_ADD | op::V128_F32X4_SUB | op::V128_F32X4_MUL | op::V128_F32X4_DIV => {
-                        let mut out = [0u8; 16];
-                        let ab = a.to_le_bytes();
-                        let bb = b.to_le_bytes();
-                        for lane in 0..4 {
-                            let o = lane * 4;
-                            let fa = f32::from_le_bytes([ab[o], ab[o + 1], ab[o + 2], ab[o + 3]]);
-                            let fb = f32::from_le_bytes([bb[o], bb[o + 1], bb[o + 2], bb[o + 3]]);
-                            let fr = match code {
-                                op::V128_F32X4_ADD => fa + fb,
-                                op::V128_F32X4_SUB => fa - fb,
-                                op::V128_F32X4_MUL => fa * fb,
-                                _ => crate::semantics::tape_div(fa, fb),
-                            };
-                            out[o..o + 4].copy_from_slice(&fr.to_le_bytes());
-                        }
-                        regs[rd as usize] = u128::from_le_bytes(out);
-                    }
-                    _ => {}
-                }
-                pc = next_pc;
-            }
-            DecodedPhase::I { code, rd, ra, imm13 } => {
-                let simm = sign_extend_13(imm13);
-                let a = regs[ra as usize] as u32;
-                match code {
-                    op::CONST_I13 => regs[rd as usize] = (simm as u32) as u128,
-                    op::CONST_POOL => regs[rd as usize] = pool.get(imm13 as usize).copied().unwrap_or(0),
-                    op::I32_ADDI => regs[rd as usize] = a.wrapping_add(simm as u32) as u128,
-                    op::I32_ANDI => regs[rd as usize] = (a & (simm as u32)) as u128,
-                    op::I32_ORI => regs[rd as usize] = (a | (simm as u32)) as u128,
-                    op::I32_XORI => regs[rd as usize] = (a ^ (simm as u32)) as u128,
-                    op::I32_SHLI => regs[rd as usize] = a.wrapping_shl(imm13 as u32) as u128,
-                    op::I32_SHRI_S => regs[rd as usize] = ((a as i32).wrapping_shr(imm13 as u32) as u32) as u128,
-                    op::I32_SHRI_U => regs[rd as usize] = a.wrapping_shr(imm13 as u32) as u128,
-                    op::I32_CMPI_EQ => regs[rd as usize] = u128::from(a == (simm as u32)),
-                    op::I32_CMPI_LT_S => regs[rd as usize] = u128::from((a as i32) < simm),
-                    op::I32_CMPI_LT_U => regs[rd as usize] = u128::from(a < (imm13 as u32)),
-                    op::SCRATCH_ALLOC => {
-                        let ptr = mem.scratch_top;
-                        let sz = (a.max(1) + 7) & !7;
-                        mem.scratch_top = mem.scratch_top.wrapping_add(sz) & mem.scratch_mask;
-                        regs[rd as usize] = ptr as u128;
-                    }
-                    op::SCRATCH_RESET => mem.scratch_top = 0,
-                    op::REGION_SIZE => {
-                        let (_, mask) = mem.region_slice(PhaseRegion::from_u8(imm13 as u8));
-                        regs[rd as usize] = (mask as u128) + 1;
-                    }
-                    _ => {}
-                }
-                pc = next_pc;
-            }
-            DecodedPhase::M { code, rd, base, region, uoff11 } => {
-                let (is_store, width, scale) = mem_op_info(code).ok_or("phase_ref: bad mem op")?;
-                let b = regs[base as usize] as u32;
-                let off = (uoff11 as u32).wrapping_mul(scale);
-                if is_store {
-                    let v = regs[rd as usize].to_le_bytes();
-                    mem.store_bytes(region, b, off, &v[..width as usize]);
-                } else {
-                    let mut buf = [0u8; 16];
-                    mem.load_bytes(region, b, off, &mut buf[..width as usize]);
-                    let val: u128 = match code {
-                        op::LD_U8 => buf[0] as u128,
-                        op::LD_I8 => (buf[0] as i8 as i32) as u32 as u128,
-                        op::LD_U16 => u16::from_le_bytes([buf[0], buf[1]]) as u128,
-                        op::LD_I16 => (i16::from_le_bytes([buf[0], buf[1]]) as i32) as u32 as u128,
-                        op::LD_32 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u128,
-                        op::LD_64 => u64::from_le_bytes([
-                            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-                        ]) as u128,
-                        op::LD_VEC3 => {
-                            // Sets lane 3 = +0.0 (`0u32`).
-                            buf[12..16].copy_from_slice(&0u32.to_le_bytes());
-                            u128::from_le_bytes(buf)
-                        }
-                        op::LD_128 => u128::from_le_bytes(buf),
-                        _ => 0,
-                    };
-                    regs[rd as usize] = val;
-                }
-                pc = next_pc;
-            }
-            DecodedPhase::MIdx { code, rd, base, idx, region, scale } => {
-                let b = regs[base as usize] as u32;
-                let i = regs[idx as usize] as u32;
-                let width = 1u32 << (scale & 3);
-                let off = i.wrapping_shl((scale & 3) as u32);
-                if code == op::ST_IDX {
-                    let v = regs[rd as usize].to_le_bytes();
-                    mem.store_bytes(region, b, off, &v[..width as usize]);
-                } else {
-                    let mut buf = [0u8; 16];
-                    mem.load_bytes(region, b, off, &mut buf[..width as usize]);
-                    regs[rd as usize] = u128::from_le_bytes(buf);
-                }
-                pc = next_pc;
-            }
-            DecodedPhase::BBlock { code, rel_end } => match code {
-                op::RETURN => break,
-                op::ELSE => pc = pc + rel_end as usize + 1,
-                _ => pc = next_pc,
-            },
-            DecodedPhase::BIf { r_cond, rel_target } => {
-                if (regs[r_cond as usize] as u32) != 0 {
-                    pc = next_pc;
-                } else {
-                    pc = pc + rel_target as usize + 1;
-                }
-            }
-            DecodedPhase::BBr { code, r_cond, signed_rel, .. } => {
-                let take = match code {
-                    op::BR => true,
-                    op::BR_IF => (regs[r_cond as usize] as u32) != 0,
-                    op::BR_IF_Z => (regs[r_cond as usize] as u32) == 0,
-                    _ => false,
-                };
-                if take {
-                    pc = (pc as isize + signed_rel as isize) as usize;
-                } else {
-                    pc = next_pc;
-                }
-            }
-            DecodedPhase::C { code: op::CAP_SIM_OP, rd, arg_base, sym_or_sub } => {
-                match sym_or_sub {
-                    sub::SIM_MARK => regs[rd as usize] = mem.sim_mark() as u128,
-                    sub::SIM_REWIND => {
-                        let mark = regs[arg_base as usize] as u32;
-                        regs[rd as usize] = u128::from(mem.sim_rewind(mark));
-                    }
-                    sub::SIM_COMMIT => {
-                        let h = mem.sim_commit();
-                        regs[rd as usize] = (h[0] as u128) | ((h[1] as u128) << 64);
-                    }
-                    sub::SIM_HASH => {
-                        let h = mem.sim_hash();
-                        regs[rd as usize] = (h[0] as u128) | ((h[1] as u128) << 64);
-                    }
-                    _ => {}
-                }
-                pc = next_pc;
-            }
-            _ => {
-                pc = next_pc;
-            }
+        match step_phase_ref_inplace(dec, pc, next_pc, pool, mem, &mut regs)? {
+            Some(npc) => pc = npc,
+            None => break,
         }
     }
 
@@ -1868,5 +2279,76 @@ mod tests {
         let mut stored = [0u8; 4];
         mem.load_bytes(PhaseRegion::Sim, 0, 0, &mut stored);
         assert_eq!(u32::from_le_bytes(stored), 55);
+    }
+
+    #[test]
+    fn phase_sim_hash_rewrite_after_hash_and_vec3_guard_rollback() {
+        let mut mem = PhaseMemory::new(256, 256, 256, &[]);
+        let m0 = mem.sim_mark();
+        // Write line 1, hash, then re-write line 1 BEFORE mark (regression for P0.1 #1).
+        mem.store_bytes(PhaseRegion::Sim, 0, 64, &0x1111_2222u32.to_le_bytes());
+        let h1 = mem.sim_hash();
+        assert_eq!(h1, mem.sim_hash_full_recompute());
+        mem.store_bytes(PhaseRegion::Sim, 0, 68, &0x3333_4444u32.to_le_bytes());
+        let h2 = mem.sim_hash();
+        assert_ne!(h2, h1);
+        assert_eq!(h2, mem.sim_hash_full_recompute());
+        let m1 = mem.sim_mark();
+        // End-of-SIM 12-byte VEC3 straddling into the 64 B guard cacheline (regression for P0.1 #2).
+        let vec3_bytes = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        mem.store_bytes(PhaseRegion::Sim, 252, 0, &vec3_bytes);
+        let h3 = mem.sim_hash();
+        assert_ne!(h3, h2);
+        assert_eq!(h3, mem.sim_hash_full_recompute());
+        // Rewind to m1 must revert the guard-pad bytes too.
+        assert!(mem.sim_rewind(m1));
+        assert_eq!(mem.sim_hash(), h2);
+        assert_eq!(mem.sim_hash(), mem.sim_hash_full_recompute());
+        let mut readback = [0xFFu8; 12];
+        mem.load_bytes(PhaseRegion::Sim, 252, 0, &mut readback);
+        assert_eq!(readback, [0u8; 12]);
+        // Rewind to m0 reverts everything cleanly.
+        assert!(mem.sim_rewind(m0));
+        assert_eq!(mem.sim_hash(), [0, 0]);
+        assert!(mem.sim.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn phase_certifier_rejects_type_mismatch_spatial_cap_and_ext_data_write() {
+        let header = PhaseFnHeader {
+            reg_types: vec![PhaseType::I32, PhaseType::F32, PhaseType::I32],
+            argc: 0,
+            retc: 1,
+            sim_bytes: 256,
+            scratch_bytes: 256,
+            cap_mask: PhaseCapBits::CAP_SPATIAL,
+        };
+        // Type mismatch: I32_ADD with F32 operand r1.
+        let bad_ty = vec![pack_r(op::I32_ADD, 0, 0, 1, 0), pack_b_block(op::RETURN, 0)];
+        assert!(matches!(
+            certify_phase_fn(&header, &bad_ty, PhaseCapBits::ALL),
+            Err(PhaseCertError::TypeMismatch { .. })
+        ));
+        // SPATIAL_UPDATE with CAP_SPATIAL-only bundle must succeed; GRAPH_BEGIN must fail.
+        let spatial_ok = vec![
+            pack_c(op::CAP_GRAPH_SPATIAL_OP, 0, 0, sub::SPATIAL_UPDATE),
+            pack_b_block(op::RETURN, 0),
+        ];
+        certify_phase_fn(&header, &spatial_ok, PhaseCapBits::CAP_SPATIAL)
+            .expect("CAP_SPATIAL allows SPATIAL_UPDATE");
+        let graph_fail = vec![
+            pack_c(op::CAP_GRAPH_SPATIAL_OP, 0, 0, sub::GRAPH_BEGIN),
+            pack_b_block(op::RETURN, 0),
+        ];
+        assert!(matches!(
+            certify_phase_fn(&header, &graph_fail, PhaseCapBits::CAP_SPATIAL),
+            Err(PhaseCertError::MissingCapability { .. })
+        ));
+        // ST_WIDE targeting DATA region (`ext_op & 3 == 3`) must be rejected.
+        let [ew0, ew1] = pack_e(op::ST_WIDE, PhaseRegion::Data as u16, 0, 2, false, 0, 0, 0);
+        assert!(matches!(
+            certify_phase_fn(&header, &[ew0, ew1, pack_b_block(op::RETURN, 0)], PhaseCapBits::ALL),
+            Err(PhaseCertError::DataRegionWrite { .. })
+        ));
     }
 }

@@ -63,7 +63,6 @@ struct VisVertOut {
 struct VisFragOut {
     @location(0) place_rg32u: vec2<u32>,
     @location(1) aux_rg32u: vec2<u32>,
-    @builtin(frag_depth) depth: f32,
 }
 
 fn mul_vp(p: vec3<f32>) -> vec4<f32> {
@@ -71,22 +70,23 @@ fn mul_vp(p: vec3<f32>) -> vec4<f32> {
     return vp * vec4<f32>(p, 1.0);
 }
 
+// 36-vertex unit cube indices packed as zero-spill `const` bitmasks (12 triangles, zero vertex buffer).
+// Sequence: [0,1,2, 2,1,3, 4,6,5, 5,6,7, 0,4,1, 1,4,5, 2,3,6, 6,3,7, 0,2,4, 4,2,6, 1,5,3, 3,5,7]
+const CUBE_X_LO: u32 = 0xC0CACB32u;
+const CUBE_X_HI: u32 = 0x0000000Fu;
+const CUBE_Y_LO: u32 = 0x32FC0CACu;
+const CUBE_Y_HI: u32 = 0x0000000Bu;
+const CUBE_Z_LO: u32 = 0xACB32FC0u;
+const CUBE_Z_HI: u32 = 0x0000000Cu;
+
 fn cube_corner(vid: u32) -> vec3<f32> {
-    // 36-vertex unit cube indices (12 triangles, zero vertex buffer).
-    var idx = array<u32, 36>(
-        0u, 1u, 2u, 2u, 1u, 3u,
-        4u, 6u, 5u, 5u, 6u, 7u,
-        0u, 4u, 1u, 1u, 4u, 5u,
-        2u, 3u, 6u, 6u, 3u, 7u,
-        0u, 2u, 4u, 4u, 2u, 6u,
-        1u, 5u, 3u, 3u, 5u, 7u,
-    );
-    let c = idx[vid % 36u];
-    return vec3<f32>(
-        select(0.0, 1.0, (c & 1u) != 0u),
-        select(0.0, 1.0, (c & 2u) != 0u),
-        select(0.0, 1.0, (c & 4u) != 0u),
-    );
+    let v = vid % 36u;
+    let hi = v >= 32u;
+    let sh = select(v, v - 32u, hi);
+    let bx = (select(CUBE_X_LO, CUBE_X_HI, hi) >> sh) & 1u;
+    let by = (select(CUBE_Y_LO, CUBE_Y_HI, hi) >> sh) & 1u;
+    let bz = (select(CUBE_Z_LO, CUBE_Z_HI, hi) >> sh) & 1u;
+    return vec3<f32>(f32(bx), f32(by), f32(bz));
 }
 
 @vertex
@@ -119,7 +119,6 @@ fn vis_box_fs(in: VisVertOut) -> VisFragOut {
     var out: VisFragOut;
     out.place_rg32u = vec2<u32>(bitcast<u32>(dist), in.inst_id);
     out.aux_rg32u = vec2<u32>(pack2x16float(in.local_uv), dispatch_ubo.pass_param0);
-    out.depth = clamp(in.clip_pos.z, 0.0, 1.0);
     return out;
 }
 
@@ -149,7 +148,6 @@ fn vis_plane_fs(in: VisVertOut) -> VisFragOut {
     var out: VisFragOut;
     out.place_rg32u = vec2<u32>(bitcast<u32>(dist), in.inst_id);
     out.aux_rg32u = vec2<u32>(pack2x16float(in.local_uv), 1u);
-    out.depth = clamp(in.clip_pos.z, 0.0, 1.0);
     return out;
 }
 
@@ -182,6 +180,5 @@ fn vis_grain_fs(in: VisVertOut) -> VisFragOut {
     var out: VisFragOut;
     out.place_rg32u = vec2<u32>(bitcast<u32>(dist), in.inst_id | 0x80000000u);
     out.aux_rg32u = vec2<u32>(pack2x16float(in.local_uv), 2u);
-    out.depth = clamp(in.clip_pos.z, 0.0, 1.0);
     return out;
 }

@@ -365,15 +365,20 @@ fn macro_scratch_sentinels_used(def: &MacroDef) -> (bool, bool) {
 }
 
 /// Computes the highest general-purpose register (`< 32`, or `< 58` excluding ACC `32..=34`) used
-/// by `words`, plus 1 (`peak_regs`), so remapped scratch sentinels (`58`, `59`) never alias live
-/// caller registers.
+/// by `words` across all scalar and multi-register operands (`writes_vec3`, `Vec3Unary`/`Vec3Binary`,
+/// `MOTOR_XFORM`, `OP_EXT` multi-reg widths), plus 1 (`peak_regs`), so remapped scratch sentinels
+/// (`58`, `59`) never alias live caller registers.
 fn scan_peak_gp_regs(words: &[u32]) -> u8 {
+    use crate::spec::{OpArity, ext_spec};
     let mut peak = 0u8;
-    let mut bump = |r: u8| {
-        if r < 32 {
-            peak = peak.max(r + 1);
-        } else if (35..58).contains(&r) {
-            peak = peak.max(r + 1);
+    let mut bump_span = |r: u8, w: u8| {
+        for off in 0..w {
+            let ri = r.saturating_add(off);
+            if ri < 32 {
+                peak = peak.max(ri + 1);
+            } else if (35..58).contains(&ri) {
+                peak = peak.max(ri + 1);
+            }
         }
     };
     let mut pc = 0usize;
@@ -381,40 +386,55 @@ fn scan_peak_gp_regs(words: &[u32]) -> u8 {
         let w0 = words[pc];
         let code = (w0 & 0x7F) as u8;
         if Format::of_v5_code(code) == Format::E {
-            if let Some(DecodedV5::E { dst, a, b, t, .. }) =
+            if let Some(DecodedV5::E { ext_op, dst, a, b, t, .. }) =
                 decode_v5_word(w0, words.get(pc + 1).copied())
             {
-                bump(dst);
-                bump(a);
-                bump(b);
-                bump(t);
+                let writes_v3 = ext_spec(ext_op).is_some_and(|e| e.writes_vec3);
+                let (dw, aw, bw, tw) = crate::certify::ext_operand_widths(ext_op, writes_v3);
+                bump_span(dst, dw);
+                bump_span(a, aw);
+                bump_span(b, bw);
+                bump_span(t, tw);
             }
             pc += 2;
         } else {
+            let spec = v5_spec(code);
+            let dst_w = if spec.writes_vec3 { 3 } else { 1 };
+            let (a_w, b_w) = match spec.arity {
+                OpArity::Vec3Unary => (3, 1),
+                OpArity::Vec3Binary => (3, 3),
+                _ => {
+                    if code == v5::MOTOR_XFORM as u8 || code == v5::NORM3 as u8 {
+                        (3, 1)
+                    } else {
+                        (1, 1)
+                    }
+                }
+            };
             if let Some(dec) = decode_v5_word(w0, None) {
                 match dec {
                     DecodedV5::R { code, dst, a, b, t } if code != v5::NOP as u8 => {
-                        bump(dst);
-                        bump(a);
-                        bump(b);
-                        bump(t);
+                        bump_span(dst, dst_w);
+                        bump_span(a, a_w);
+                        bump_span(b, b_w);
+                        bump_span(t, 1);
                     }
                     DecodedV5::M { dst, idx, .. } => {
-                        bump(dst);
-                        bump(idx);
+                        bump_span(dst, dst_w);
+                        bump_span(idx, 1);
                     }
                     DecodedV5::I { dst, a, .. } => {
-                        bump(dst);
-                        bump(a);
+                        bump_span(dst, dst_w);
+                        bump_span(a, a_w);
                     }
                     DecodedV5::S { dst, a, b, .. } => {
-                        bump(dst);
-                        bump(a);
-                        bump(b);
+                        bump_span(dst, dst_w);
+                        bump_span(a, a_w);
+                        bump_span(b, b_w);
                     }
                     DecodedV5::P { dst, a, .. } => {
-                        bump(dst);
-                        bump(a);
+                        bump_span(dst, dst_w);
+                        bump_span(a, a_w);
                     }
                     _ => {}
                 }
@@ -507,8 +527,14 @@ pub fn expand_ring2_macros_for_tier(
             if uses_s1 && scratch1 >= tier_reg_cap {
                 return Err(MdtError::ScratchOverflow { slot, needed: scratch1 + 1, cap: tier_reg_cap });
             }
-            // Reject fixed scratch_mask writes that exceed tier_reg_cap or alias caller registers < peak_regs.
+            // Reject fixed scratch_mask writes that exceed tier_reg_cap, touch ACC (`32..=34`)
+            // or macro sentinel slots (`>= 58`), or alias caller registers `< peak_regs`.
             if def.scratch_mask != 0 {
+                const RESERVED_MASK: u64 = (0b111u64 << 32) | (!0u64 << 58);
+                if (def.scratch_mask & RESERVED_MASK) != 0 {
+                    let bad = (def.scratch_mask & RESERVED_MASK).trailing_zeros() as u8;
+                    return Err(MdtError::UndeclaredScratchWrite { slot, reg: bad });
+                }
                 let highest = 64 - def.scratch_mask.leading_zeros() as u8;
                 if highest > tier_reg_cap {
                     return Err(MdtError::ScratchOverflow { slot, needed: highest, cap: tier_reg_cap });

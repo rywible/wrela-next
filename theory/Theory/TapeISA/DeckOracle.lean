@@ -70,13 +70,16 @@ def trapFreeRemS32 (a b : UInt32) : UInt32 :=
     let r : Int := Int.tmod ai bi
     UInt32.ofNat (if r < 0 then (r + 4294967296).toNat else r.toNat)
 
-/-- Minimal executable `PHASE` state for differential oracle verification. -/
+/-- Executable `PHASE` state with all 4 sandboxed memory regions (`SCRATCH`, `SIM`, `PERSIST`, `DATA`). -/
 structure PhaseState where
   pc : Nat
   fuel : Nat
   regs : Array UInt32
+  scratch : Array UInt32
   sim : Array UInt32
-  simMask : UInt32
+  persist : Array UInt32
+  data : Array UInt32
+  regionMask : UInt32
   halted : Bool
 
 def pGet (a : Array UInt32) (i : Nat) : UInt32 := a.getD i 0
@@ -119,7 +122,22 @@ def stepPhase (prog : Array UInt32) (s : PhaseState) : PhaseState :=
     | 15 => { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va ||| vb) } -- I32_OR
     | 16 => { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va ^^^ vb) } -- I32_XOR
     | 17 => { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va <<< (vb &&& 31)) } -- I32_SHL
+    | 18 => -- I32_SHR_S
+      let sh := (vb &&& 31).toNat
+      let ai : Int := if va >= 0x80000000 then (va.toNat : Int) - 4294967296 else (va.toNat : Int)
+      let res : Int := ai / (Int.ofNat (1 <<< sh))
+      let resAdj : Int := if ai < 0 && (ai % (Int.ofNat (1 <<< sh))) != 0 then res - 1 else res
+      let u := UInt32.ofNat (if resAdj < 0 then (resAdj + 4294967296).toNat else resAdj.toNat)
+      { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd u }
     | 19 => { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va >>> (vb &&& 31)) } -- I32_SHR_U
+    | 21 => -- I32_CMP
+      let ai : Int := if va >= 0x80000000 then (va.toNat : Int) - 4294967296 else (va.toNat : Int)
+      let bi : Int := if vb >= 0x80000000 then (vb.toNat : Int) - 4294967296 else (vb.toNat : Int)
+      let c := match rc with
+        | 0 => va == vb | 1 => va != vb | 2 => ai < bi | 3 => ai <= bi
+        | 4 => ai > bi | 5 => ai >= bi | 6 => va < vb | 7 => va <= vb
+        | 8 => va > vb | 9 => va >= vb | _ => false
+      { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (if c then 1 else 0) }
     | 64 => -- CONST_I13
       let si := signExt13 imm13
       let u := UInt32.ofNat (if si < 0 then (si + 4294967296).toNat else si.toNat)
@@ -128,6 +146,20 @@ def stepPhase (prog : Array UInt32) (s : PhaseState) : PhaseState :=
       let si := signExt13 imm13
       let u := UInt32.ofNat (if si < 0 then (si + 4294967296).toNat else si.toNat)
       { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va + u) }
+    | 67 => -- I32_ANDI
+      let si := signExt13 imm13
+      let u := UInt32.ofNat (if si < 0 then (si + 4294967296).toNat else si.toNat)
+      { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va &&& u) }
+    | 68 => -- I32_ORI
+      let si := signExt13 imm13
+      let u := UInt32.ofNat (if si < 0 then (si + 4294967296).toNat else si.toNat)
+      { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va ||| u) }
+    | 69 => -- I32_XORI
+      let si := signExt13 imm13
+      let u := UInt32.ofNat (if si < 0 then (si + 4294967296).toNat else si.toNat)
+      { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va ^^^ u) }
+    | 70 => { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va <<< (imm13 &&& 31)) }
+    | 72 => { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (va >>> (imm13 &&& 31)) }
     | 73 => -- I32_CMPI_EQ
       let si := signExt13 imm13
       let u := UInt32.ofNat (if si < 0 then (si + 4294967296).toNat else si.toNat)
@@ -138,14 +170,26 @@ def stepPhase (prog : Array UInt32) (s : PhaseState) : PhaseState :=
       { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (if ai < si then 1 else 0) }
     | 75 => -- I32_CMPI_LT_U
       { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (if va < imm13 then 1 else 0) }
-    | 84 => -- LD_32 (sandboxed natural-aligned SIM load)
+    | 84 => -- LD_32 (sandboxed natural-aligned load across all 4 regions)
+      let region := ((w >>> 19) &&& 3).toNat
       let uoff := (w >>> 21) &&& 0x7FF
-      let addr := ((va + (uoff * 4)) &&& (s.simMask &&& 0xFFFFFFFC)).toNat / 4
-      { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd (pGet s.sim addr) }
-    | 90 => -- ST_32 (sandboxed natural-aligned SIM store)
+      let addr := ((va + (uoff * 4)) &&& (s.regionMask &&& 0xFFFFFFFC)).toNat / 4
+      let v := match region with
+        | 0 => pGet s.scratch addr
+        | 1 => pGet s.sim addr
+        | 2 => pGet s.persist addr
+        | _ => pGet s.data addr
+      { s with pc := s.pc + 1, fuel := fuel', regs := pSet s.regs rd v }
+    | 90 => -- ST_32 (sandboxed natural-aligned store; DATA=3 is read-only)
+      let region := ((w >>> 19) &&& 3).toNat
       let uoff := (w >>> 21) &&& 0x7FF
-      let addr := ((va + (uoff * 4)) &&& (s.simMask &&& 0xFFFFFFFC)).toNat / 4
-      { s with pc := s.pc + 1, fuel := fuel', sim := pSet s.sim addr (pGet s.regs rd) }
+      let addr := ((va + (uoff * 4)) &&& (s.regionMask &&& 0xFFFFFFFC)).toNat / 4
+      let v := pGet s.regs rd
+      match region with
+      | 0 => { s with pc := s.pc + 1, fuel := fuel', scratch := pSet s.scratch addr v }
+      | 1 => { s with pc := s.pc + 1, fuel := fuel', sim := pSet s.sim addr v }
+      | 2 => { s with pc := s.pc + 1, fuel := fuel', persist := pSet s.persist addr v }
+      | _ => { s with pc := s.pc + 1, fuel := fuel' }
     | 96 | 97 | 99 => { s with pc := s.pc + 1, fuel := fuel' } -- BLOCK / LOOP / END
     | 98 => -- ELSE
       let rel := ((w >>> 7) &&& 0x01FFFFFF).toNat
@@ -203,7 +247,9 @@ public def main (args : List String) : IO UInt32 := do
     let words := parseWords csv
     let init : PhaseState := {
       pc := 0, fuel := 4096, regs := Array.replicate 64 0,
-      sim := Array.replicate 64 0, simMask := 255, halted := false
+      scratch := Array.replicate 64 0, sim := Array.replicate 64 0,
+      persist := Array.replicate 64 0, data := Array.replicate 64 0,
+      regionMask := 255, halted := false
     }
     let fin := runPhase words 4096 init
     IO.println s!"0x{fmtHexU32 (pGet fin.regs 0)} 0x{fmtHexU32 (pGet fin.sim 0)}"
@@ -224,7 +270,9 @@ public def main (args : List String) : IO UInt32 := do
     ]
     let init : PhaseState := {
       pc := 0, fuel := 1024, regs := Array.replicate 64 0,
-      sim := Array.replicate 64 0, simMask := 255, halted := false
+      scratch := Array.replicate 64 0, sim := Array.replicate 64 0,
+      persist := Array.replicate 64 0, data := Array.replicate 64 0,
+      regionMask := 255, halted := false
     }
     let fin := runPhase prog 1024 init
     IO.println s!"deck-oracle: ok r0={pGet fin.regs 0} sim0={pGet fin.sim 0}"

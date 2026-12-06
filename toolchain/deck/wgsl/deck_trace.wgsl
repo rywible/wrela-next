@@ -108,9 +108,14 @@ fn trace_march(@builtin(global_invocation_id) gid: vec3<u32>) {
         step = step + 1u;
     }
     if (hit_flag == 0u && t < t_max && dispatch_ubo.pass_param1 != 0u) {
+        // Queue dynamic-Kind misses into disjoint `atomic_slab[1..]` so we never race with
+        // per-pixel hit writes in `pong_out_slab[cap1_base + pix * 2u]`.
         let q_slot = atomicAdd(&atomic_slab[0], 1u);
-        let q_off = cap_idx(dispatch_ubo.cap1_base, dispatch_ubo.cap1_mask, q_slot);
-        pong_out_slab[q_off] = pix;
+        let q_cap = max(arrayLength(&atomic_slab), 2u) - 1u;
+        let q_mask = select(q_cap, min(dispatch_ubo.pass_param2, q_cap), dispatch_ubo.pass_param2 > 0u);
+        if (q_slot < q_mask) {
+            atomicStore(&atomic_slab[1u + q_slot], pix);
+        }
     }
     let out_off = cap_idx(dispatch_ubo.cap1_base, dispatch_ubo.cap1_mask, pix * 2u);
     pong_out_slab[out_off] = bitcast<u32>(t);

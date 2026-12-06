@@ -3,7 +3,7 @@
   (`docs/plans/tape-native-architecture.md` §5.4 & Stage 2).
 
   Single-source specification of the algebraic rewrite obligations used by
-  `toolchain/ir/src/flux/egraph_sat.rs` and `toolchain/ir/src/egraph.rs`:
+  `toolchain/ir/src/flux/mod.rs` and `toolchain/ir/src/egraph.rs`:
   - Exact rules (`ruleExact = true`): bit-preserving under `@exact` (no FMA contraction,
     no associativity re-bracketing, no `-0.0` sign flip without `noNegZero` fact).
   - Relaxed rules (`ruleExact = false`): permitted when `exact = false` and `ValueFacts`
@@ -36,7 +36,7 @@ structure RewriteRule where
   guard : ValueGuard
 deriving DecidableEq, Repr
 
-/-- Canonical FluxIR / E-Graph rewrite table (synced with `toolchain/ir/src/flux/egraph_sat.rs`). -/
+/-- Canonical FluxIR / E-Graph rewrite table (synced with `toolchain/ir/src/flux/mod.rs`). -/
 def canonicalRules : List RewriteRule :=
   [ { id := 0,  name := "add_zero_exact",   guard := { requiresFinite := true, requiresNoNegZero := true, exactSafe := true } }
   , { id := 1,  name := "mul_one_exact",    guard := { requiresFinite := true, exactSafe := true } }
@@ -45,7 +45,7 @@ def canonicalRules : List RewriteRule :=
   , { id := 4,  name := "neg_neg_exact",    guard := { requiresFinite := false, exactSafe := true } }
   , { id := 5,  name := "min_self_exact",   guard := { requiresFinite := true, exactSafe := true } }
   , { id := 6,  name := "max_self_exact",   guard := { requiresFinite := true, exactSafe := true } }
-  , { id := 7,  name := "abs_nonneg_exact", guard := { requiresFinite := true, requiresNonNeg := true, exactSafe := true } }
+  , { id := 7,  name := "abs_nonneg_exact", guard := { requiresFinite := true, requiresNonNeg := true, requiresNoNegZero := true, exactSafe := true } }
   , { id := 8,  name := "fma_fuse_relaxed", guard := { requiresFinite := true, exactSafe := false } }
   , { id := 9,  name := "horner_relaxed",   guard := { requiresFinite := true, exactSafe := false } }
   , { id := 10, name := "smin_comm_exact",  guard := { requiresFinite := true, exactSafe := true } }

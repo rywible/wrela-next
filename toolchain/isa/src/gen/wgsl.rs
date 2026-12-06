@@ -520,16 +520,23 @@ var<workgroup> sh_prog: array<vec4<u32>, 128>;
 var<workgroup> sh_quads_loaded: u32;
 
 fn fetch_prog_word(rel_pc: u32, entry_pc: u32, cached_quads: u32) -> u32 {
-    let q_idx = rel_pc >> 2u;
-    let q = select(ro_slab[(entry_pc >> 2u) + q_idx], sh_prog[q_idx], q_idx < cached_quads);
-    return flux_lane(q, rel_pc & 3u);
+    let abs_pc = entry_pc + rel_pc;
+    let abs_q = abs_pc >> 2u;
+    let rel_q = abs_q - (entry_pc >> 2u);
+    var q: vec4<u32>;
+    if (rel_q < cached_quads) {
+        q = sh_prog[rel_q];
+    } else {
+        q = ro_slab[abs_q];
+    }
+    return flux_lane(q, abs_pc & 3u);
 }
 
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let entry_pc = dispatch_ubo.entry_pc;
     let op_count = dispatch_ubo.op_count;
-    let n_quads = min((op_count + 3u) >> 2u, 128u);
+    let n_quads = select(0u, min(((entry_pc + op_count + 3u) >> 2u) - (entry_pc >> 2u), 128u), op_count > 0u);
     // Cooperative `sh_prog` preload in strictly uniform workgroup control flow.
     var qi = lid;
     loop {
@@ -640,9 +647,16 @@ var<workgroup> sh_scan: array<u32, 256>;
 var<workgroup> sh_quads_loaded: u32;
 
 fn fetch_prog_word(rel_pc: u32, entry_pc: u32, cached_quads: u32) -> u32 {
-    let q_idx = rel_pc >> 2u;
-    let q = select(ro_slab[(entry_pc >> 2u) + q_idx], sh_prog[q_idx], q_idx < cached_quads);
-    return flux_lane(q, rel_pc & 3u);
+    let abs_pc = entry_pc + rel_pc;
+    let abs_q = abs_pc >> 2u;
+    let rel_q = abs_q - (entry_pc >> 2u);
+    var q: vec4<u32>;
+    if (rel_q < cached_quads) {
+        q = sh_prog[rel_q];
+    } else {
+        q = ro_slab[abs_q];
+    }
+    return flux_lane(q, abs_pc & 3u);
 }
 
 fn ggx_d(ndh: f32, rough: f32) -> f32 {
@@ -676,28 +690,55 @@ fn main(
 ) {
     let entry_pc = dispatch_ubo.entry_pc;
     let op_count = dispatch_ubo.op_count;
-    let n_quads = min((op_count + 3u) >> 2u, 128u);
+    let n_quads = select(0u, min(((entry_pc + op_count + 3u) >> 2u) - (entry_pc >> 2u), 128u), op_count > 0u);
     if (lid < n_quads) {
         sh_prog[lid] = ro_slab[(entry_pc >> 2u) + lid];
     }
     if (lid == 0u) {
         sh_quads_loaded = n_quads;
     }
-    // Preload 16x16 interior into 18x18 halo SRAM (uniform workgroup control flow).
+    // Cooperatively preload full 18x18 halo tile (324 texels: 16x16 interior + 68 border halo)
+    // in strictly uniform workgroup control flow.
     let w_img = max(dispatch_ubo.work_w, 1u);
     let h_img = max(dispatch_ubo.work_h, 1u);
+    let origin_x = i32(gid.x - local_id.x) - 1;
+    let origin_y = i32(gid.y - local_id.y) - 1;
+    var ts = lid;
+    loop {
+        if (ts >= 324u) {
+            break;
+        }
+        let tx = i32(ts % 18u);
+        let ty = i32(ts / 18u);
+        let sx = u32(clamp(origin_x + tx, 0, i32(w_img) - 1));
+        let sy = u32(clamp(origin_y + ty, 0, i32(h_img) - 1));
+        let spix = sy * w_img + sx;
+        let in_off = flux_cap_idx(dispatch_ubo.cap0_base, dispatch_ubo.cap0_mask, spix * 4u);
+        sh_tile[ts] = vec4<u32>(
+            ping_in_slab[in_off],
+            ping_in_slab[in_off + 1u],
+            ping_in_slab[in_off + 2u],
+            ping_in_slab[in_off + 3u],
+        );
+        ts = ts + 256u;
+    }
     let px = min(gid.x, w_img - 1u);
     let py = min(gid.y, h_img - 1u);
     let pix = py * w_img + px;
-    let tile_slot = (local_id.y + 1u) * 18u + (local_id.x + 1u);
-    let in_off = flux_cap_idx(dispatch_ubo.cap0_base, dispatch_ubo.cap0_mask, pix * 4u);
-    sh_tile[tile_slot] = vec4<u32>(
-        ping_in_slab[in_off],
-        ping_in_slab[in_off + 1u],
-        ping_in_slab[in_off + 2u],
-        ping_in_slab[in_off + 3u],
-    );
+    // Uniform workgroup inclusive Hillis-Steele prefix scan for WG_SCAN.
     sh_scan[lid] = select(0u, 1u, gid.x < dispatch_ubo.work_w && gid.y < dispatch_ubo.work_h);
+    workgroupBarrier();
+    var stride = 1u;
+    loop {
+        if (stride >= 256u) {
+            break;
+        }
+        let add_val = select(0u, sh_scan[lid - stride], lid >= stride);
+        workgroupBarrier();
+        sh_scan[lid] = sh_scan[lid] + add_val;
+        workgroupBarrier();
+        stride = stride << 1u;
+    }
     let cached_quads = workgroupUniformLoad(&sh_quads_loaded);
 
     let is_active = gid.x < dispatch_ubo.work_w && gid.y < dispatch_ubo.work_h;
@@ -865,9 +906,16 @@ pub fn generate_deck_wide_wgsl() -> String {
 var<workgroup> sh_quads_loaded: u32;
 
 fn fetch_prog_word(rel_pc: u32, entry_pc: u32, cached_quads: u32) -> u32 {
-    let q_idx = rel_pc >> 2u;
-    let q = select(ro_slab[(entry_pc >> 2u) + q_idx], sh_prog[q_idx], q_idx < cached_quads);
-    return flux_lane(q, rel_pc & 3u);
+    let abs_pc = entry_pc + rel_pc;
+    let abs_q = abs_pc >> 2u;
+    let rel_q = abs_q - (entry_pc >> 2u);
+    var q: vec4<u32>;
+    if (rel_q < cached_quads) {
+        q = sh_prog[rel_q];
+    } else {
+        q = ro_slab[abs_q];
+    }
+    return flux_lane(q, abs_pc & 3u);
 }
 
 fn snell_refract_tir(inc: vec3<f32>, nrm: vec3<f32>, eta: f32) -> vec3<f32> {
@@ -883,7 +931,7 @@ fn snell_refract_tir(inc: vec3<f32>, nrm: vec3<f32>, eta: f32) -> vec3<f32> {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let entry_pc = dispatch_ubo.entry_pc;
     let op_count = dispatch_ubo.op_count;
-    let n_quads = min((op_count + 3u) >> 2u, 128u);
+    let n_quads = select(0u, min(((entry_pc + op_count + 3u) >> 2u) - (entry_pc >> 2u), 128u), op_count > 0u);
     var qi = lid;
     loop {
         if (qi >= n_quads) {
@@ -1068,6 +1116,10 @@ pub fn generate_deck_admin_wgsl() -> String {
         r#"// Bernstein-checked 1D super-dispatch scheduler: converts active item counts in `ping_in_slab`
 // into Core WebGPU `DispatchIndirectArgs` (`[wg_x, wg_y, wg_z]`) inside exclusive `indirect_args`
 // (never simultaneously bound as `INDIRECT | STORAGE` in any consumer pass).
+fn flux_cap_idx(base: u32, mask: u32, rel: u32) -> u32 {
+    return base + (rel & mask);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let task_count = dispatch_ubo.work_w;
@@ -1075,18 +1127,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (tid >= task_count) {
         return;
     }
-    let desc_off = dispatch_ubo.cap0_base + tid * 4u;
+    let desc_off = flux_cap_idx(dispatch_ubo.cap0_base, dispatch_ubo.cap0_mask, tid * 4u);
     let count_word = ping_in_slab[desc_off];
     let wg_size = max(ping_in_slab[desc_off + 1u], 1u);
     let max_wg = min(ping_in_slab[desc_off + 2u], 65535u);
     let arg_slot = ping_in_slab[desc_off + 3u];
-    let wg_x = min((count_word + wg_size - 1u) / wg_size, max_wg);
-    let base = arg_slot * 4u;
+    let wg_x = select(0u, min((count_word - 1u) / wg_size + 1u, max_wg), count_word > 0u);
+    let max_slots = max(arrayLength(&indirect_args) >> 2u, 1u);
+    let base = (arg_slot % max_slots) * 4u;
     indirect_args[base] = wg_x;
     indirect_args[base + 1u] = select(0u, 1u, wg_x > 0u);
     indirect_args[base + 2u] = select(0u, 1u, wg_x > 0u);
     indirect_args[base + 3u] = count_word;
-    pong_out_slab[tid] = wg_x;
+    let out_off = flux_cap_idx(dispatch_ubo.cap1_base, dispatch_ubo.cap1_mask, tid);
+    pong_out_slab[out_off] = wg_x;
 }
 "#,
     );

@@ -55,6 +55,10 @@ struct DispatchUbo {
 // Bernstein-checked 1D super-dispatch scheduler: converts active item counts in `ping_in_slab`
 // into Core WebGPU `DispatchIndirectArgs` (`[wg_x, wg_y, wg_z]`) inside exclusive `indirect_args`
 // (never simultaneously bound as `INDIRECT | STORAGE` in any consumer pass).
+fn flux_cap_idx(base: u32, mask: u32, rel: u32) -> u32 {
+    return base + (rel & mask);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let task_count = dispatch_ubo.work_w;
@@ -62,16 +66,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (tid >= task_count) {
         return;
     }
-    let desc_off = dispatch_ubo.cap0_base + tid * 4u;
+    let desc_off = flux_cap_idx(dispatch_ubo.cap0_base, dispatch_ubo.cap0_mask, tid * 4u);
     let count_word = ping_in_slab[desc_off];
     let wg_size = max(ping_in_slab[desc_off + 1u], 1u);
     let max_wg = min(ping_in_slab[desc_off + 2u], 65535u);
     let arg_slot = ping_in_slab[desc_off + 3u];
-    let wg_x = min((count_word + wg_size - 1u) / wg_size, max_wg);
-    let base = arg_slot * 4u;
+    let wg_x = select(0u, min((count_word - 1u) / wg_size + 1u, max_wg), count_word > 0u);
+    let max_slots = max(arrayLength(&indirect_args) >> 2u, 1u);
+    let base = (arg_slot % max_slots) * 4u;
     indirect_args[base] = wg_x;
     indirect_args[base + 1u] = select(0u, 1u, wg_x > 0u);
     indirect_args[base + 2u] = select(0u, 1u, wg_x > 0u);
     indirect_args[base + 3u] = count_word;
-    pong_out_slab[tid] = wg_x;
+    let out_off = flux_cap_idx(dispatch_ubo.cap1_base, dispatch_ubo.cap1_mask, tid);
+    pong_out_slab[out_off] = wg_x;
 }

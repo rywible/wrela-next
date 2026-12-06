@@ -220,16 +220,23 @@ var<workgroup> sh_prog: array<vec4<u32>, 128>;
 var<workgroup> sh_quads_loaded: u32;
 
 fn fetch_prog_word(rel_pc: u32, entry_pc: u32, cached_quads: u32) -> u32 {
-    let q_idx = rel_pc >> 2u;
-    let q = select(ro_slab[(entry_pc >> 2u) + q_idx], sh_prog[q_idx], q_idx < cached_quads);
-    return flux_lane(q, rel_pc & 3u);
+    let abs_pc = entry_pc + rel_pc;
+    let abs_q = abs_pc >> 2u;
+    let rel_q = abs_q - (entry_pc >> 2u);
+    var q: vec4<u32>;
+    if (rel_q < cached_quads) {
+        q = sh_prog[rel_q];
+    } else {
+        q = ro_slab[abs_q];
+    }
+    return flux_lane(q, abs_pc & 3u);
 }
 
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let entry_pc = dispatch_ubo.entry_pc;
     let op_count = dispatch_ubo.op_count;
-    let n_quads = min((op_count + 3u) >> 2u, 128u);
+    let n_quads = select(0u, min(((entry_pc + op_count + 3u) >> 2u) - (entry_pc >> 2u), 128u), op_count > 0u);
     // Cooperative `sh_prog` preload in strictly uniform workgroup control flow.
     var qi = lid;
     loop {

@@ -363,7 +363,7 @@ fn check_reg(pc: usize, r: u8, width: u8, gp_cap: u8, allow_acc: bool) -> Result
     Ok(())
 }
 
-fn ext_operand_widths(ext_op: u16, writes_vec3: bool) -> (u8, u8, u8, u8) {
+pub(crate) fn ext_operand_widths(ext_op: u16, writes_vec3: bool) -> (u8, u8, u8, u8) {
     use crate::spec::ext;
     match ext_op {
         ext::TWO_SUM | ext::DF_ADD | ext::DF_MUL => (2, 2, 2, 1),

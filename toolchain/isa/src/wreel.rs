@@ -17,6 +17,186 @@ pub const WREEL_HEADER_BYTES: usize = 64;
 pub const WREEL_SIG_BYTES: usize = 64;
 pub const WREEL_PREFIX_BYTES: usize = WREEL_HEADER_BYTES + WREEL_SIG_BYTES;
 pub const ENTRY_NONE: u16 = 0xFFFF;
+/// Domain separation tag for Ed25519 signing/verification over `domain(8) || header(64) || sha256(payload)(32)`.
+pub const WREEL_SIGN_DOMAIN: [u8; 8] = *b"WRELv1\0\0";
+pub const WREEL_SIGN_MSG_BYTES: usize = 8 + WREEL_HEADER_BYTES + 32;
+
+/// Canonical decoded `FLUX` function record stored inside `WreelBundle::flux_section`.
+/// Wire layout: `[out_reg: u8, peak_regs: u8, tier: u8, flags: u8, word_len: u32, const_len: u32, words..., consts...]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FluxRecord {
+    pub out_reg: u8,
+    pub peak_regs: u8,
+    pub tier: u8,
+    pub flags: u8,
+    pub words: Vec<u32>,
+    pub consts: Vec<f32>,
+}
+
+impl FluxRecord {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.words.len() * 4 + self.consts.len() * 4);
+        out.push(self.out_reg);
+        out.push(self.peak_regs);
+        out.push(self.tier);
+        out.push(self.flags);
+        out.extend_from_slice(&(self.words.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.consts.len() as u32).to_le_bytes());
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &c in &self.consts {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WreelError> {
+        if bytes.len() < 12 {
+            return Err(WreelError::MalformedSection);
+        }
+        let out_reg = bytes[0];
+        let peak_regs = bytes[1];
+        let tier = bytes[2];
+        let flags = bytes[3];
+        let word_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let const_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let words_bytes = word_len.checked_mul(4).ok_or(WreelError::MalformedSection)?;
+        let consts_bytes = const_len.checked_mul(4).ok_or(WreelError::MalformedSection)?;
+        let total = 12usize
+            .checked_add(words_bytes)
+            .and_then(|n| n.checked_add(consts_bytes))
+            .ok_or(WreelError::MalformedSection)?;
+        if bytes.len() != total {
+            return Err(WreelError::MalformedSection);
+        }
+        let mut words = Vec::with_capacity(word_len);
+        let mut off = 12usize;
+        for _ in 0..word_len {
+            words.push(u32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]));
+            off += 4;
+        }
+        let mut consts = Vec::with_capacity(const_len);
+        for _ in 0..const_len {
+            consts.push(f32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]));
+            off += 4;
+        }
+        Ok(Self { out_reg, peak_regs, tier, flags, words, consts })
+    }
+}
+
+/// Canonical decoded `PHASE` function record stored inside `WreelBundle::phase_section`.
+/// Wire layout: `[n_regs: u8, argc: u8, retc: u8, types_len: u8, cap_mask: u32, word_len: u32, pool_len: u32, types..., words..., pool...]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhaseRecord {
+    pub header: crate::phase::PhaseFnHeader,
+    pub words: Vec<u32>,
+    pub pool: Vec<u128>,
+}
+
+impl PhaseRecord {
+    pub fn encode(&self) -> Vec<u8> {
+        let tbytes = crate::phase::pack_type_table(&self.header.reg_types);
+        let mut out =
+            Vec::with_capacity(16 + tbytes.len() + self.words.len() * 4 + self.pool.len() * 16);
+        out.push(self.header.reg_types.len() as u8);
+        out.push(self.header.argc);
+        out.push(self.header.retc);
+        out.push(tbytes.len() as u8);
+        out.extend_from_slice(&self.header.cap_mask.0.to_le_bytes());
+        out.extend_from_slice(&(self.words.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.pool.len() as u32).to_le_bytes());
+        out.extend_from_slice(&tbytes);
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &v in &self.pool {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WreelError> {
+        if bytes.len() < 16 {
+            return Err(WreelError::MalformedSection);
+        }
+        let n_regs = bytes[0] as usize;
+        let argc = bytes[1];
+        let retc = bytes[2];
+        let types_len = bytes[3] as usize;
+        let cap_mask = crate::phase::PhaseCapBits(u32::from_le_bytes([
+            bytes[4], bytes[5], bytes[6], bytes[7],
+        ]));
+        let word_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let pool_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let words_bytes = word_len.checked_mul(4).ok_or(WreelError::MalformedSection)?;
+        let pool_bytes = pool_len.checked_mul(16).ok_or(WreelError::MalformedSection)?;
+        let total = 16usize
+            .checked_add(types_len)
+            .and_then(|n| n.checked_add(words_bytes))
+            .and_then(|n| n.checked_add(pool_bytes))
+            .ok_or(WreelError::MalformedSection)?;
+        if bytes.len() != total {
+            return Err(WreelError::MalformedSection);
+        }
+        let reg_types = crate::phase::unpack_type_table(&bytes[16..16 + types_len], n_regs)
+            .ok_or(WreelError::MalformedSection)?;
+        let mut off = 16 + types_len;
+        let mut words = Vec::with_capacity(word_len);
+        for _ in 0..word_len {
+            words.push(u32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]));
+            off += 4;
+        }
+        let mut pool = Vec::with_capacity(pool_len);
+        for _ in 0..pool_len {
+            let mut b16 = [0u8; 16];
+            b16.copy_from_slice(&bytes[off..off + 16]);
+            pool.push(u128::from_le_bytes(b16));
+            off += 16;
+        }
+        Ok(Self {
+            header: crate::phase::PhaseFnHeader {
+                reg_types,
+                argc,
+                retc,
+                sim_bytes: 0,
+                scratch_bytes: 0,
+                cap_mask,
+            },
+            words,
+            pool,
+        })
+    }
+}
+
+/// Computes the domain-separated 104-byte Ed25519 signing message over full 256-bit payload SHA-256:
+/// `WREEL_SIGN_DOMAIN (8 B) || header (64 B) || sha256(payload) (32 B)`.
+pub fn wreel_signing_message(bytes: &[u8]) -> Option<[u8; WREEL_SIGN_MSG_BYTES]> {
+    if bytes.len() < WREEL_PREFIX_BYTES {
+        return None;
+    }
+    let payload_sha = sha256(&bytes[WREEL_PREFIX_BYTES..]);
+    let mut msg = [0u8; WREEL_SIGN_MSG_BYTES];
+    msg[0..8].copy_from_slice(&WREEL_SIGN_DOMAIN);
+    msg[8..8 + WREEL_HEADER_BYTES].copy_from_slice(&bytes[0..WREEL_HEADER_BYTES]);
+    msg[8 + WREEL_HEADER_BYTES..].copy_from_slice(&payload_sha);
+    Some(msg)
+}
 
 /// Content-table kind deduplicating shared `FLUX` subtapes and `PHASE` helpers by 128-bit digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +286,7 @@ pub enum WreelError {
     DigestMismatch,
     MalformedContentTable,
     MalformedExports,
+    MalformedSection,
 }
 
 /// Compact `#![no_std]` SHA-256 (FIPS 180-4) for `.wreel` payload & `CONTENT_TABLE` digests.
@@ -206,7 +387,11 @@ fn decode_content_table(bytes: &[u8]) -> Result<Vec<ContentEntry>, WreelError> {
         return Err(WreelError::MalformedContentTable);
     }
     let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if bytes.len() != 4 + count * 28 {
+    let expected = count
+        .checked_mul(28)
+        .and_then(|n| n.checked_add(4))
+        .ok_or(WreelError::MalformedContentTable)?;
+    if bytes.len() != expected {
         return Err(WreelError::MalformedContentTable);
     }
     let mut out = Vec::with_capacity(count);
@@ -245,17 +430,21 @@ fn decode_exports(bytes: &[u8]) -> Result<Vec<ExportEntry>, WreelError> {
         return Err(WreelError::MalformedExports);
     }
     let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let max_possible = (bytes.len() - 4) / 5;
+    if count > max_possible {
+        return Err(WreelError::MalformedExports);
+    }
     let mut off = 4usize;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        if off + 5 > bytes.len() {
+        if off.checked_add(5).is_none_or(|end| end > bytes.len()) {
             return Err(WreelError::MalformedExports);
         }
         let kind = ContentKind::from_u8(bytes[off]).ok_or(WreelError::MalformedExports)?;
         let index = u16::from_le_bytes([bytes[off + 1], bytes[off + 2]]);
         let nlen = u16::from_le_bytes([bytes[off + 3], bytes[off + 4]]) as usize;
         off += 5;
-        if off + nlen > bytes.len() {
+        if off.checked_add(nlen).is_none_or(|end| end > bytes.len()) {
             return Err(WreelError::MalformedExports);
         }
         let name = core::str::from_utf8(&bytes[off..off + nlen])
@@ -336,12 +525,16 @@ impl WreelBundle {
     pub fn decode(bytes: &[u8]) -> Result<Self, WreelError> {
         let hdr = parse_wreel_header(bytes)?;
         let expected_payload = (hdr.flux_len as usize)
-            .saturating_add(hdr.phase_len as usize)
-            .saturating_add(hdr.mdt_len as usize)
-            .saturating_add(hdr.content_table_len as usize)
-            .saturating_add(hdr.data_len as usize)
-            .saturating_add(hdr.exports_len as usize);
-        if bytes.len() != WREEL_PREFIX_BYTES + expected_payload {
+            .checked_add(hdr.phase_len as usize)
+            .and_then(|n| n.checked_add(hdr.mdt_len as usize))
+            .and_then(|n| n.checked_add(hdr.content_table_len as usize))
+            .and_then(|n| n.checked_add(hdr.data_len as usize))
+            .and_then(|n| n.checked_add(hdr.exports_len as usize))
+            .ok_or(WreelError::LengthMismatch)?;
+        let expected_total = WREEL_PREFIX_BYTES
+            .checked_add(expected_payload)
+            .ok_or(WreelError::LengthMismatch)?;
+        if bytes.len() != expected_total {
             return Err(WreelError::LengthMismatch);
         }
         let payload = &bytes[WREEL_PREFIX_BYTES..];
@@ -380,6 +573,44 @@ impl WreelBundle {
             exports: decode_exports(exp_raw)?,
             signature: sig,
         })
+    }
+
+    /// Decodes a `FLUX` function record by content index from `flux_section` using `content_table`
+    /// (or decodes the whole `flux_section` as a single record when `content_table` has no `FluxSubtape` entry).
+    pub fn decode_flux_record(&self, index: u16) -> Result<FluxRecord, WreelError> {
+        if let Some(ce) = self
+            .content_table
+            .iter()
+            .find(|e| e.kind == ContentKind::FluxSubtape && e.index == index)
+        {
+            let start = ce.byte_offset as usize;
+            let end = start.checked_add(ce.byte_len as usize).ok_or(WreelError::MalformedSection)?;
+            let slice = self.flux_section.get(start..end).ok_or(WreelError::MalformedSection)?;
+            return FluxRecord::decode(slice);
+        }
+        if index == 0 && !self.flux_section.is_empty() {
+            return FluxRecord::decode(&self.flux_section);
+        }
+        Err(WreelError::MalformedSection)
+    }
+
+    /// Decodes a `PHASE` function record by content index from `phase_section` using `content_table`
+    /// (or decodes the whole `phase_section` as a single record when `content_table` has no `PhaseFunc` entry).
+    pub fn decode_phase_record(&self, index: u16) -> Result<PhaseRecord, WreelError> {
+        if let Some(ce) = self
+            .content_table
+            .iter()
+            .find(|e| e.kind == ContentKind::PhaseFunc && e.index == index)
+        {
+            let start = ce.byte_offset as usize;
+            let end = start.checked_add(ce.byte_len as usize).ok_or(WreelError::MalformedSection)?;
+            let slice = self.phase_section.get(start..end).ok_or(WreelError::MalformedSection)?;
+            return PhaseRecord::decode(slice);
+        }
+        if index == 0 && !self.phase_section.is_empty() {
+            return PhaseRecord::decode(&self.phase_section);
+        }
+        Err(WreelError::MalformedSection)
     }
 }
 

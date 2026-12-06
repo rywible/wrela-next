@@ -318,6 +318,13 @@ def packPhaseC (code : BitVec 7) (rd argBase : BitVec 6) (sym : BitVec 13) : Bit
   ||| ((argBase.zeroExtend 32) <<< 13)
   ||| ((sym.zeroExtend 32) <<< 19)
 
+def packPhaseCInd (code : BitVec 7) (rd argBase rFn : BitVec 6) (sig : BitVec 7) : BitVec 32 :=
+  (code.zeroExtend 32)
+  ||| ((rd.zeroExtend 32) <<< 7)
+  ||| ((argBase.zeroExtend 32) <<< 13)
+  ||| ((rFn.zeroExtend 32) <<< 19)
+  ||| ((sig.zeroExtend 32) <<< 25)
+
 def packPhaseE0 (code : BitVec 7) (extOp : BitVec 12) (rd ra : BitVec 6) (flag : BitVec 1) : BitVec 32 :=
   (code.zeroExtend 32)
   ||| ((extOp.zeroExtend 32) <<< 7)
@@ -369,6 +376,13 @@ theorem phaseC_roundtrip (code : BitVec 7) (rd argBase : BitVec 6) (sym : BitVec
     let w := packPhaseC code rd argBase sym
     pfield w 0 7 = code ∧ pfield w 7 6 = rd ∧ pfield w 13 6 = argBase ∧ pfield w 19 13 = sym := by
   dsimp only [packPhaseC, pfield]
+  bv_decide
+
+theorem phaseCInd_roundtrip (code : BitVec 7) (rd argBase rFn : BitVec 6) (sig : BitVec 7) :
+    let w := packPhaseCInd code rd argBase rFn sig
+    pfield w 0 7 = code ∧ pfield w 7 6 = rd ∧ pfield w 13 6 = argBase ∧
+    pfield w 19 6 = rFn ∧ pfield w 25 7 = sig := by
+  dsimp only [packPhaseCInd, pfield]
   bv_decide
 
 theorem phaseE_roundtrip (code : BitVec 7) (extOp : BitVec 12) (rd ra rb rc : BitVec 6) (flag : BitVec 1) (imm20 : BitVec 20) :

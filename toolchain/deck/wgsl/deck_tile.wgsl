@@ -223,9 +223,16 @@ var<workgroup> sh_scan: array<u32, 256>;
 var<workgroup> sh_quads_loaded: u32;
 
 fn fetch_prog_word(rel_pc: u32, entry_pc: u32, cached_quads: u32) -> u32 {
-    let q_idx = rel_pc >> 2u;
-    let q = select(ro_slab[(entry_pc >> 2u) + q_idx], sh_prog[q_idx], q_idx < cached_quads);
-    return flux_lane(q, rel_pc & 3u);
+    let abs_pc = entry_pc + rel_pc;
+    let abs_q = abs_pc >> 2u;
+    let rel_q = abs_q - (entry_pc >> 2u);
+    var q: vec4<u32>;
+    if (rel_q < cached_quads) {
+        q = sh_prog[rel_q];
+    } else {
+        q = ro_slab[abs_q];
+    }
+    return flux_lane(q, abs_pc & 3u);
 }
 
 fn ggx_d(ndh: f32, rough: f32) -> f32 {
@@ -259,28 +266,55 @@ fn main(
 ) {
     let entry_pc = dispatch_ubo.entry_pc;
     let op_count = dispatch_ubo.op_count;
-    let n_quads = min((op_count + 3u) >> 2u, 128u);
+    let n_quads = select(0u, min(((entry_pc + op_count + 3u) >> 2u) - (entry_pc >> 2u), 128u), op_count > 0u);
     if (lid < n_quads) {
         sh_prog[lid] = ro_slab[(entry_pc >> 2u) + lid];
     }
     if (lid == 0u) {
         sh_quads_loaded = n_quads;
     }
-    // Preload 16x16 interior into 18x18 halo SRAM (uniform workgroup control flow).
+    // Cooperatively preload full 18x18 halo tile (324 texels: 16x16 interior + 68 border halo)
+    // in strictly uniform workgroup control flow.
     let w_img = max(dispatch_ubo.work_w, 1u);
     let h_img = max(dispatch_ubo.work_h, 1u);
+    let origin_x = i32(gid.x - local_id.x) - 1;
+    let origin_y = i32(gid.y - local_id.y) - 1;
+    var ts = lid;
+    loop {
+        if (ts >= 324u) {
+            break;
+        }
+        let tx = i32(ts % 18u);
+        let ty = i32(ts / 18u);
+        let sx = u32(clamp(origin_x + tx, 0, i32(w_img) - 1));
+        let sy = u32(clamp(origin_y + ty, 0, i32(h_img) - 1));
+        let spix = sy * w_img + sx;
+        let in_off = flux_cap_idx(dispatch_ubo.cap0_base, dispatch_ubo.cap0_mask, spix * 4u);
+        sh_tile[ts] = vec4<u32>(
+            ping_in_slab[in_off],
+            ping_in_slab[in_off + 1u],
+            ping_in_slab[in_off + 2u],
+            ping_in_slab[in_off + 3u],
+        );
+        ts = ts + 256u;
+    }
     let px = min(gid.x, w_img - 1u);
     let py = min(gid.y, h_img - 1u);
     let pix = py * w_img + px;
-    let tile_slot = (local_id.y + 1u) * 18u + (local_id.x + 1u);
-    let in_off = flux_cap_idx(dispatch_ubo.cap0_base, dispatch_ubo.cap0_mask, pix * 4u);
-    sh_tile[tile_slot] = vec4<u32>(
-        ping_in_slab[in_off],
-        ping_in_slab[in_off + 1u],
-        ping_in_slab[in_off + 2u],
-        ping_in_slab[in_off + 3u],
-    );
+    // Uniform workgroup inclusive Hillis-Steele prefix scan for WG_SCAN.
     sh_scan[lid] = select(0u, 1u, gid.x < dispatch_ubo.work_w && gid.y < dispatch_ubo.work_h);
+    workgroupBarrier();
+    var stride = 1u;
+    loop {
+        if (stride >= 256u) {
+            break;
+        }
+        let add_val = select(0u, sh_scan[lid - stride], lid >= stride);
+        workgroupBarrier();
+        sh_scan[lid] = sh_scan[lid] + add_val;
+        workgroupBarrier();
+        stride = stride << 1u;
+    }
     let cached_quads = workgroupUniformLoad(&sh_quads_loaded);
 
     let is_active = gid.x < dispatch_ubo.work_w && gid.y < dispatch_ubo.work_h;
