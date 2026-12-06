@@ -23,6 +23,15 @@ use crate::spec::{AlgebraMask, CapBits, Format, OpArity, Ring, ext_spec, v5, v5_
 
 /// Maximum static `FOR_BOUNDED` loop nesting depth.
 pub const MAX_LOOP_DEPTH: usize = 4;
+
+#[inline]
+fn floor_f32_nostd(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() >= 8_388_608.0 {
+        return x;
+    }
+    let i = x as i32 as f32;
+    if i > x { i - 1.0 } else { i }
+}
 /// Maximum static `CALL_SUBTAPE` call nesting depth.
 pub const MAX_CALL_DEPTH: usize = 4;
 /// Maximum WCET ops permitted for `UntrustedNet` (`WTZ3`) live spells.
@@ -624,8 +633,8 @@ pub fn certify_v5_program(
                     v5::LOG => FiniteInterval { lo: -70.0, hi: 90.0 },
                     v5::COPY => va,
                     v5::FLOOR => FiniteInterval {
-                        lo: clamp_finite(va.lo.floor()),
-                        hi: clamp_finite(va.hi.floor()),
+                        lo: clamp_finite(floor_f32_nostd(va.lo)),
+                        hi: clamp_finite(floor_f32_nostd(va.hi)),
                     },
                     v5::FRACT | v5::CLAMP01 | v5::FADE5 | v5::HERMITE3 | v5::STEP | v5::SAT_FMA => {
                         FiniteInterval { lo: 0.0, hi: 1.0 }

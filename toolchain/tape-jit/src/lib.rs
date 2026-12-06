@@ -18,8 +18,10 @@ extern crate alloc;
 
 pub mod ed25519;
 pub mod simd;
+pub mod simd_chunk;
 #[cfg(all(target_arch = "wasm32", not(test)))]
 pub mod wasm_abi;
+pub mod wasm_jit;
 pub mod workbench;
 pub mod wtape;
 
