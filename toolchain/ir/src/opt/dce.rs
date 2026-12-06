@@ -1,7 +1,7 @@
 use super::inline::retain_reached;
 use super::locals::drop_dead_stores;
+use crate::egraph::{FxHashMap, FxHashSet};
 use crate::*;
-use std::collections::{HashMap, HashSet};
 
 pub const KEEP_BYTES: u32 = 1 << 20;
 
@@ -76,6 +76,7 @@ pub(super) fn drop_dead_values(m: &Module, f: &mut Function) {
     let mut work: Vec<usize> =
         (0..uses.len()).filter(|&i| uses[i] == 0 && defs[i].is_some()).collect();
     let mut used = vec![true; f.values.len()];
+    let mut dead_any = false;
     while let Some(v) = work.pop() {
         let Some(e) = defs[v].take() else { continue };
         let removable = match e {
@@ -84,6 +85,7 @@ pub(super) fn drop_dead_values(m: &Module, f: &mut Function) {
         };
         if removable {
             used[v] = false;
+            dead_any = true;
             e.for_each_value(&mut |operand| {
                 let count = &mut uses[operand.index()];
                 *count -= 1;
@@ -94,7 +96,9 @@ pub(super) fn drop_dead_values(m: &Module, f: &mut Function) {
         }
     }
     // A removable value has no effect, so `sweep` drops it; every store stays.
-    sweep(&mut f.body, &used, &vec![true; f.locals.len()]);
+    if dead_any {
+        sweep(&mut f.body, &used, &vec![true; f.locals.len()]);
+    }
     drop_dead_stores(m, f);
 }
 
@@ -110,7 +114,7 @@ pub(super) fn sink_values(m: &Module, f: &mut Function) {
 
 /// A branch of an `if`, as `sink_block` sees it: the values it uses, and the statements moved
 /// to its start (the last first).
-type Arm = (HashSet<ValueId>, Vec<Stmt>);
+type Arm = (FxHashSet<ValueId>, Vec<Stmt>);
 
 fn sink_block(m: &Module, f: &Function, b: &mut Block) {
     // Fast path: if this block has no `If`, nothing in `b` can sink into one.
@@ -123,7 +127,7 @@ fn sink_block(m: &Module, f: &Function, b: &mut Block) {
         return;
     }
     // Only inert `Stmt::Let(v, e)` defined directly in `b` can ever be sunk into an `If` in `b`.
-    let mut candidates: HashSet<ValueId> = HashSet::new();
+    let mut candidates: FxHashSet<ValueId> = FxHashSet::default();
     for s in b.iter() {
         if let Stmt::Let(v, e) = s
             && inert(m, f, e)
@@ -141,7 +145,8 @@ fn sink_block(m: &Module, f: &Function, b: &mut Block) {
     }
     let n = b.len();
     // Each candidate value's users among the block's statements (counting what's nested in them).
-    let mut users: HashMap<ValueId, Vec<usize>> = HashMap::with_capacity(candidates.len());
+    let mut users: FxHashMap<ValueId, Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(candidates.len(), Default::default());
     for (j, s) in b.iter().enumerate() {
         visit::walk(std::slice::from_ref(s), &mut |st| {
             st.for_each_value(&mut |v| {
@@ -175,7 +180,7 @@ fn sink_block(m: &Module, f: &Function, b: &mut Block) {
             continue;
         }
         let arms = branch[j].get_or_insert_with(|| {
-            let mut u0 = HashSet::new();
+            let mut u0 = FxHashSet::default();
             visit::walk(then, &mut |st| {
                 st.for_each_value(&mut |x| {
                     if candidates.contains(&x) {
@@ -183,7 +188,7 @@ fn sink_block(m: &Module, f: &Function, b: &mut Block) {
                     }
                 });
             });
-            let mut u1 = HashSet::new();
+            let mut u1 = FxHashSet::default();
             visit::walk(else_, &mut |st| {
                 st.for_each_value(&mut |x| {
                     if candidates.contains(&x) {
@@ -198,7 +203,7 @@ fn sink_block(m: &Module, f: &Function, b: &mut Block) {
             (false, true) => 1,
             _ => continue,
         };
-        let s = b[i].clone();
+        let s = std::mem::replace(&mut b[i], Stmt::Trap);
         s.for_each_value(&mut |x| {
             if candidates.contains(&x) {
                 arms[k].0.insert(x);
@@ -310,8 +315,14 @@ fn sweep(b: &mut Block, used: &[bool], read: &[bool]) {
 /// Drops locals nothing mentions any more (a GPU compiler zero-initializes every variable it's
 /// given, whether or not it's used).
 pub(super) fn compact_locals(f: &mut Function) {
+    if f.locals.is_empty() {
+        return;
+    }
     let mut mentions = vec![0u32; f.locals.len()];
     visit::count_local_mentions(&f.body, &mut mentions);
+    if mentions.iter().all(|&m| m > 0) {
+        return;
+    }
     let remap = retain_by_index(&mut f.locals, |i| mentions[i] > 0);
     visit::walk_mut(&mut f.body, &mut |s| {
         s.for_each_place_mut(&mut |p| {
