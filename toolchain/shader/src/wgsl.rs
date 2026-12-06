@@ -76,11 +76,7 @@ pub fn emit_merged(
 /// natively but does not yet parse the `enable subgroups;` directive). Emitted `.wgsl` files keep
 /// the standard W3C directive for Chrome/Dawn, Safari, and future naga releases.
 pub fn strip_naga30_subgroups_enable(wgsl: &str) -> std::borrow::Cow<'_, str> {
-    if wgsl.contains("enable subgroups;\n") {
-        std::borrow::Cow::Owned(wgsl.replace("enable subgroups;\n", ""))
-    } else {
-        std::borrow::Cow::Borrowed(wgsl)
-    }
+    analysis::strip_subgroups_enable_header(wgsl)
 }
 
 // ---- names ---------------------------------------------------------------------------------------
@@ -132,6 +128,9 @@ struct Writer<'m> {
     function_names: Vec<String>,
     data_names: HashMap<ir::DataId, String>,
     entry_names: Vec<String>,
+    used_f32b: bool,
+    used_f16b: bool,
+    wprof: Option<Option<std::sync::Arc<wrela_ir::pgo::Wprof>>>,
 }
 
 impl<'m> Writer<'m> {
@@ -214,6 +213,9 @@ impl<'m> Writer<'m> {
             function_names,
             data_names: HashMap::new(),
             entry_names: Vec::new(),
+            used_f32b: false,
+            used_f16b: false,
+            wprof: None,
         }
     }
 
@@ -223,7 +225,7 @@ impl<'m> Writer<'m> {
             let o = &self.m.overrides[i];
             let name = self.override_names[i].clone();
             let ty = self.ty(o.ty)?;
-            let def = literal(&o.default)?;
+            let def = self.literal(&o.default)?;
             let _ = writeln!(self.overrides_out, "@id({}) override {name}: {ty} = {def};", o.id);
         }
         // Emit module-scope resource declarations (only those actually referenced by reachable code).
@@ -436,7 +438,7 @@ impl<'m> Writer<'m> {
 
     fn const_value(&mut self, t: ir::TypeId, v: &ir::ConstValue) -> R<String> {
         match v {
-            ir::ConstValue::Scalar(c) => literal(c),
+            ir::ConstValue::Scalar(c) => self.literal(c),
             ir::ConstValue::Parts(parts) => {
                 let ty = self.ty(t)?;
                 let mut texts = Vec::with_capacity(parts.len());
@@ -451,7 +453,7 @@ impl<'m> Writer<'m> {
                         let st = self.m.types.lookup(&ir::TypeDef::Scalar(*s));
                         for p in parts {
                             let s_val = match p {
-                                ir::ConstValue::Scalar(c) => literal(c)?,
+                                ir::ConstValue::Scalar(c) => self.literal(c)?,
                                 _ => {
                                     let st = st.ok_or("internal: vector scalar type")?;
                                     self.const_value(st, p)?
@@ -564,7 +566,15 @@ impl<'m> Writer<'m> {
     }
 
     fn finish(self) -> String {
-        let mut out = String::new();
+        let helpers = self.helper_defs();
+        let cap = self.overrides_out.len()
+            + self.type_defs.len()
+            + self.globals.len()
+            + self.constants.len()
+            + helpers.len()
+            + self.functions.len()
+            + 256;
+        let mut out = String::with_capacity(cap);
         if self.enable_f16 {
             out.push_str("enable f16;\n");
         }
@@ -578,49 +588,50 @@ impl<'m> Writer<'m> {
         out.push_str(&self.type_defs);
         out.push_str(&self.globals);
         out.push_str(&self.constants);
-        out.push_str(&self.helper_defs());
-        if self.functions.contains("_w_f32b(") { out.push_str("fn _w_f32b(u: u32) -> f32 { return bitcast<f32>(u); }\n"); }
-        if self.functions.contains("_w_f16b(") { out.push_str("fn _w_f16b(u: u32) -> f16 { return bitcast<vec2<f16>>(u).x; }\n"); }
+        out.push_str(&helpers);
+        if self.used_f32b {
+            out.push_str("fn _w_f32b(u: u32) -> f32 { return bitcast<f32>(u); }\n");
+        }
+        if self.used_f16b {
+            out.push_str("fn _w_f16b(u: u32) -> f16 { return bitcast<vec2<f16>>(u).x; }\n");
+        }
         out.push_str(&self.functions);
         if self.minify { analysis::compact_wgsl(&out) } else { out }
     }
-}
 
-// ---- literals ------------------------------------------------------------------------------------
+    fn preferred_workgroup(&mut self, name: &str, default: [u32; 3]) -> [u32; 3] {
+        let prof = self.wprof.get_or_insert_with(wrela_ir::pgo::Wprof::load_active);
+        prof.as_ref().and_then(|p| p.preferred_workgroup(name, default)).unwrap_or(default)
+    }
 
-fn literal(c: &ir::Const) -> R<String> {
-    Ok(match c {
-        ir::Const::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        ir::Const::I32(x) => {
-            if *x == i32::MIN {
-                "(-2147483647i - 1i)".to_string()
-            } else {
-                format!("{x}i")
+    fn literal(&mut self, c: &ir::Const) -> R<String> {
+        Ok(match c {
+            ir::Const::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            ir::Const::I32(x) => {
+                if *x == i32::MIN {
+                    "(-2147483647i - 1i)".to_string()
+                } else {
+                    format!("{x}i")
+                }
             }
-        }
-        ir::Const::U32(x) => format!("{x}u"),
-        ir::Const::F32(x) => f32_literal(*x),
-        ir::Const::F16(x) => half_literal(half::f16::from_f32(*x)),
-        other => return Err(format!("internal: `{}` constant in GPU code", other.scalar().name())),
-    })
-}
+            ir::Const::U32(x) => format!("{x}u"),
+            ir::Const::F32(x) => self.f32_literal(*x),
+            ir::Const::F16(x) => self.half_literal(half::f16::from_f32(*x)),
+            other => return Err(format!("internal: `{}` constant in GPU code", other.scalar().name())),
+        })
+    }
 
-fn f32_literal(x: f32) -> String {
-    let bits = x.to_bits();
-    if !x.is_finite() { return format!("_w_f32b({bits:#010x}u)"); }
-    if bits == 0x8000_0000 || (bits & 0x7FFF_FFFF) != 0 && x.is_subnormal() { return format!("bitcast<f32>({bits:#010x}u)"); }
-    let s = format!("{x:?}");
-    if s.contains('.') || s.contains('e') || s.contains('E') { format!("{s}f") } else { format!("{s}.0f") }
-}
+    fn f32_literal(&mut self, x: f32) -> String {
+        let (s, used) = analysis::f32_literal(x);
+        self.used_f32b |= used;
+        s
+    }
 
-fn half_literal(h: half::f16) -> String {
-    let bits = h.to_bits();
-    let x = h.to_f32();
-    let is_subnormal = ((bits >> 10) & 0x1F) == 0 && (bits & 0x3FF) != 0;
-    if !x.is_finite() { return format!("_w_f16b({:#010x}u)", u32::from(bits)); }
-    if bits == 0x8000 || is_subnormal { return format!("bitcast<vec2<f16>>({:#010x}u).x", u32::from(bits)); }
-    let s = format!("{x:?}");
-    if s.contains('.') || s.contains('e') || s.contains('E') { format!("{s}h") } else { format!("{s}.0h") }
+    fn half_literal(&mut self, h: half::f16) -> String {
+        let (s, used) = analysis::half_literal(h);
+        self.used_f16b |= used;
+        s
+    }
 }
 
 // ---- function writer -----------------------------------------------------------------------------
@@ -852,9 +863,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         let mut ret = String::new();
         let stage_attr = match &e.stage {
             ir::Stage::Compute { workgroup_size: [x, y, z] } => {
-                let [wx, wy, wz] = wrela_ir::pgo::Wprof::load_active()
-                    .and_then(|prof| prof.preferred_workgroup(&name, [*x, *y, *z]))
-                    .unwrap_or([*x, *y, *z]);
+                let [wx, wy, wz] = self.w.preferred_workgroup(&name, [*x, *y, *z]);
                 format!("@compute @workgroup_size({wx}u, {wy}u, {wz}u)\n")
             }
             ir::Stage::Vertex { varyings } => {
@@ -1648,7 +1657,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         let m = self.w.m;
         Ok(match e {
             ir::Expr::Const(c) => {
-                let text = literal(c)?;
+                let text = self.w.literal(c)?;
                 if text.starts_with('-') || text.starts_with('(') {
                     compound(text)
                 } else {
@@ -2069,7 +2078,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                         _ => unreachable!(),
                     };
                     if !res.is_finite() {
-                        return Ok(atom(f32_literal(res)));
+                        return Ok(atom(self.w.f32_literal(res)));
                     }
                 }
                 (ir::Const::F16(x), ir::Const::F16(y)) => {
@@ -2082,7 +2091,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                         _ => unreachable!(),
                     };
                     if !res.is_finite() {
-                        return Ok(atom(half_literal(half::f16::from_f32(res))));
+                        return Ok(atom(self.w.half_literal(half::f16::from_f32(res))));
                     }
                 }
                 _ => {}

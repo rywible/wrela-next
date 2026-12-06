@@ -1188,3 +1188,49 @@ fn hoisted_tex_queries_bool_select_fold_and_shift_range_elision_validate() {
         offline::check(tool, wgsl.as_bytes()).expect("optimized WGSL must validate");
     }
 }
+
+#[test]
+fn compact_wgsl_and_header_strip_are_exact() {
+    let sample = concat!(
+        "  enable f16;\n",
+        "\n",
+        "  fn f(a: u32, b: u32) -> bool {\n",
+        "    let x: u32 = a + b * 2u;\n",
+        "    if (x == 0u || x != 1u && x <= 4u && x >= 2u) { return true; }\n",
+        "    for (; a < 8u; a += 1u) { let y = a, z = b; }\n",
+        "    return false;\n",
+        "  }\n",
+    );
+    let mut reference = String::new();
+    for line in sample.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let c = t
+            .replace(", ", ",")
+            .replace(": ", ":")
+            .replace(" = ", "=")
+            .replace(" + ", "+")
+            .replace(" * ", "*")
+            .replace(" == ", "==")
+            .replace(" != ", "!=")
+            .replace(" <= ", "<=")
+            .replace(" >= ", ">=")
+            .replace(" && ", "&&")
+            .replace(" || ", "||")
+            .replace(" {", "{")
+            .replace("; ", ";");
+        reference.push_str(&c);
+        reference.push('\n');
+    }
+    assert_eq!(crate::analysis::compact_wgsl(sample), reference);
+
+    let with_sg = "enable f16;\nenable subgroups;\nfn main() {}\n";
+    assert_eq!(crate::wgsl::strip_naga30_subgroups_enable(with_sg), "enable f16;\nfn main() {}\n");
+    let without_sg = "enable f16;\nfn main() {}\n";
+    assert!(matches!(
+        crate::wgsl::strip_naga30_subgroups_enable(without_sg),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}

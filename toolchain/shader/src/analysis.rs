@@ -419,7 +419,7 @@ pub(crate) fn switch_case_labels(keys: &[i64], scalar: ir::Scalar) -> String {
         .join(", ")
 }
 
-/// Safe whitespace compaction for WGSL emitted in minified mode: removes blank lines
+/// Safe single-pass whitespace compaction for WGSL emitted in minified mode: removes blank lines
 /// and whitespace around punctuation/operators that cannot alter WGSL tokenization.
 pub(crate) fn compact_wgsl(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
@@ -428,24 +428,126 @@ pub(crate) fn compact_wgsl(src: &str) -> String {
         if t.is_empty() {
             continue;
         }
-        let compacted = t
-            .replace(", ", ",")
-            .replace(": ", ":")
-            .replace(" = ", "=")
-            .replace(" + ", "+")
-            .replace(" * ", "*")
-            .replace(" == ", "==")
-            .replace(" != ", "!=")
-            .replace(" <= ", "<=")
-            .replace(" >= ", ">=")
-            .replace(" && ", "&&")
-            .replace(" || ", "||")
-            .replace(" {", "{")
-            .replace("; ", ";");
-        out.push_str(&compacted);
+        let b = t.as_bytes();
+        let len = b.len();
+        let mut i = 0usize;
+        let mut chunk_start = 0usize;
+        while i < len {
+            let cur = b[i];
+            if (cur == b',' || cur == b':' || cur == b';') && i + 1 < len && b[i + 1] == b' ' {
+                out.push_str(&t[chunk_start..=i]);
+                i += 2;
+                chunk_start = i;
+                continue;
+            }
+            if cur == b' ' && i + 1 < len {
+                let next = b[i + 1];
+                if next == b'{' {
+                    out.push_str(&t[chunk_start..i]);
+                    out.push('{');
+                    i += 2;
+                    chunk_start = i;
+                    continue;
+                }
+                if i + 2 < len && b[i + 2] == b' ' && matches!(next, b'=' | b'+' | b'*') {
+                    out.push_str(&t[chunk_start..i]);
+                    out.push(next as char);
+                    i += 3;
+                    chunk_start = i;
+                    continue;
+                }
+                if i + 3 < len && b[i + 3] == b' ' {
+                    let pair = [next, b[i + 2]];
+                    if matches!(
+                        pair,
+                        [b'=', b'=']
+                            | [b'!', b'=']
+                            | [b'<', b'=']
+                            | [b'>', b'=']
+                            | [b'&', b'&']
+                            | [b'|', b'|']
+                    ) {
+                        out.push_str(&t[chunk_start..i]);
+                        out.push(pair[0] as char);
+                        out.push(pair[1] as char);
+                        i += 4;
+                        chunk_start = i;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        out.push_str(&t[chunk_start..len]);
         out.push('\n');
     }
     out
+}
+
+/// Formats an `f32` WGSL literal, returning `(text, used_f32b_helper)`.
+pub(crate) fn f32_literal(x: f32) -> (String, bool) {
+    let bits = x.to_bits();
+    if !x.is_finite() {
+        return (format!("_w_f32b({bits:#010x}u)"), true);
+    }
+    if bits == 0x8000_0000 || (bits & 0x7FFF_FFFF) != 0 && x.is_subnormal() {
+        return (format!("bitcast<f32>({bits:#010x}u)"), false);
+    }
+    let s = format!("{x:?}");
+    let lit = if s.contains('.') || s.contains('e') || s.contains('E') {
+        format!("{s}f")
+    } else {
+        format!("{s}.0f")
+    };
+    (lit, false)
+}
+
+/// Formats an `f16` WGSL literal, returning `(text, used_f16b_helper)`.
+pub(crate) fn half_literal(h: half::f16) -> (String, bool) {
+    let bits = h.to_bits();
+    let x = h.to_f32();
+    let is_subnormal = ((bits >> 10) & 0x1F) == 0 && (bits & 0x3FF) != 0;
+    if !x.is_finite() {
+        return (format!("_w_f16b({:#010x}u)", u32::from(bits)), true);
+    }
+    if bits == 0x8000 || is_subnormal {
+        return (format!("bitcast<vec2<f16>>({:#010x}u).x", u32::from(bits)), false);
+    }
+    let s = format!("{x:?}");
+    let lit = if s.contains('.') || s.contains('e') || s.contains('E') {
+        format!("{s}h")
+    } else {
+        format!("{s}.0h")
+    };
+    (lit, false)
+}
+
+/// Strips `enable subgroups;` from the leading WGSL directive header in O(1) header lines.
+pub(crate) fn strip_subgroups_enable_header(wgsl: &str) -> std::borrow::Cow<'_, str> {
+    let mut pos = 0usize;
+    let bytes = wgsl.as_bytes();
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |off| pos + off + 1);
+        let line = wgsl[pos..line_end].trim();
+        if line.is_empty() {
+            pos = line_end;
+            continue;
+        }
+        if !line.starts_with("enable ") {
+            break;
+        }
+        if line == "enable subgroups;" {
+            let mut out = String::with_capacity(wgsl.len() - (line_end - pos));
+            out.push_str(&wgsl[..pos]);
+            out.push_str(&wgsl[line_end..]);
+            return std::borrow::Cow::Owned(out);
+        }
+        pos = line_end;
+    }
+    std::borrow::Cow::Borrowed(wgsl)
 }
 
 /// Recognizes a `>= 3`-arm `if (s == K0) { ... } else if (s == K1) { ... } ...` chain on a scalar
