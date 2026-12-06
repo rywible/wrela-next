@@ -17,8 +17,8 @@ use march::survey::{
 }
 use picture::eye::View
 use std::gpu::{
-    Atomics, LocalId, R16Float, Rg32Uint, Sampler, SharedAtomics, Texels, Texture, Texture3d,
-    WorkgroupId,
+    Atomics, LocalId, R16Float, Rg32Uint, Sampler, Shared, SharedAtomics, Texels, Texture,
+    Texture3d, WorkgroupId, barrier,
 }
 
 // ---- The sun's rays: by each kind's tree and the store's samples --------------------------------
@@ -175,6 +175,10 @@ fn try_reuse_sun(
     last_stride: u32,
     last_ox: u32,
     last_oy: u32,
+    tile_x: u32,
+    tile_y: u32,
+    use_tile_sun: bool,
+    sh_sun: Shared<u32, 128>,
 ) -> (u32, vec2u) {
     let at = load_place(place, px, py)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
@@ -230,12 +234,25 @@ fn try_reuse_sun(
                     if ls_w > 0.005 && ls_w < 0.995 {
                         on_edge = true
                     } else if lsx > 0 && lsy > 0 && lsx + 1 < lsw && lsy + 1 < lsh {
-                        let w0 = ray_state_least(last_sun.load(lsx - 1, lsy))
-                        let w1 = ray_state_least(last_sun.load(lsx + 1, lsy))
-                        let w2 = ray_state_least(last_sun.load(lsx, lsy - 1))
-                        let w3 = ray_state_least(last_sun.load(lsx, lsy + 1))
-                        if abs(ls_w - w0) > 0.02 || abs(ls_w - w1) > 0.02 || abs(ls_w - w2) > 0.02 || abs(ls_w - w3) > 0.02 {
-                            on_edge = true
+                        if use_tile_sun && lsx >= tile_x && lsx < tile_x + 8 && lsy >= tile_y && lsy < tile_y + 8 {
+                            let sx_t = (lsx - tile_x) + 1
+                            let sy_t = (lsy - tile_y) + 1
+                            let c_u = i32(ls.y >> 16)
+                            let w0_u = i32(sh_sun.get(sy_t * 10 + sx_t - 1))
+                            let w1_u = i32(sh_sun.get(sy_t * 10 + sx_t + 1))
+                            let w2_u = i32(sh_sun.get((sy_t - 1) * 10 + sx_t))
+                            let w3_u = i32(sh_sun.get((sy_t + 1) * 10 + sx_t))
+                            if abs(c_u - w0_u) > 1310 || abs(c_u - w1_u) > 1310 || abs(c_u - w2_u) > 1310 || abs(c_u - w3_u) > 1310 {
+                                on_edge = true
+                            }
+                        } else {
+                            let w0 = ray_state_least(last_sun.load(lsx - 1, lsy))
+                            let w1 = ray_state_least(last_sun.load(lsx + 1, lsy))
+                            let w2 = ray_state_least(last_sun.load(lsx, lsy - 1))
+                            let w3 = ray_state_least(last_sun.load(lsx, lsy + 1))
+                            if abs(ls_w - w0) > 0.02 || abs(ls_w - w1) > 0.02 || abs(ls_w - w2) > 0.02 || abs(ls_w - w3) > 0.02 {
+                                on_edge = true
+                            }
                         }
                     }
                 }
@@ -664,6 +681,7 @@ pub(package) fn sun_through_wf_cs(
     atlas: Texture3d<R16Float>,
     smp: Sampler,
     sh: mut SharedAtomics<65>,
+    sh_sun: mut Shared<u32, 128>,
     states_out: mut Texels<Rg32Uint>,
     lid: LocalId,
     wid: WorkgroupId,
@@ -672,15 +690,32 @@ pub(package) fn sun_through_wf_cs(
     if tid == 0 {
         sh.store(0, 0)
     }
+    let tile_x = wid.x * 8
+    let tile_y = y_off + wid.y * 8
+    let use_tile_sun = reuse != 0 && same_view == 0 && last_sun.width() == out_w && last_sun.height() == out_h
+    let ch_sun = sh_sun.chunk(lid)
+    if use_tile_sun {
+        for k in 0..2 {
+            let idx_s = tid + k * 64
+            if idx_s < 100 {
+                let ly = (idx_s * 205) >> 11
+                let lx = idx_s - ly * 10
+                let gx = u32(clamp(i32(tile_x) + i32(lx) - 1, 0, i32(out_w) - 1))
+                let gy = u32(clamp(i32(tile_y) + i32(ly) - 1, 0, i32(out_h) - 1))
+                sh_sun.write(ch_sun, k, last_sun.load(gx, gy).y >> 16)
+            }
+        }
+    }
+    barrier(mut sh_sun)
     sh.barrier()
-    let sx = wid.x * 8 + lid.x
-    let sy = y_off + wid.y * 8 + lid.y
+    let sx = tile_x + lid.x
+    let sy = tile_y + lid.y
     let max_x = u32(v.size.x) - 1
     let max_y = u32(v.size.y) - 1
     if sx < out_w && sy < out_h {
         let px = min(sx * stride + ox, max_x)
         let py = min(sy * stride + oy, max_y)
-        let (status, val) = try_reuse_sun(px, py, v, way, frame, sun, sun_buf, sl, world, wl, place, last_sun, last_place, lv, reuse, same_view, fresh, moved, moved_lo, moved_hi, last_frame, last_stride, last_ox, last_oy)
+        let (status, val) = try_reuse_sun(px, py, v, way, frame, sun, sun_buf, sl, world, wl, place, last_sun, last_place, lv, reuse, same_view, fresh, moved, moved_lo, moved_hi, last_frame, last_stride, last_ox, last_oy, tile_x, tile_y, use_tile_sun, sh_sun)
         if status == 0 {
             states_out.store_at(sx, sy, val)
         } else {

@@ -46,6 +46,7 @@ pub(package) const VIS_JOINED_BIT: u32 = 0x80000000
 /// Per-brick fast-path flags packed into `BoxVary::brick.y` (above the 3-bit level `k`).
 const FLAG_SIMPLE_SAMPLES: u32 = 8
 const FLAG_NO_CHILD: u32 = 16
+const FLAG_JOINED: u32 = 32
 /// Bit 31 of `entry.y` in `listed`/`sorted`/`late`: `stands_here` never needs a finer-child lookup.
 const LIST_NO_CHILD_BIT: u32 = 0x80000000
 
@@ -485,7 +486,8 @@ fn draw_list_a_step(
     let hi = vec3(bitcast_f32(world[b + 20]), bitcast_f32(world[b + 21]), bitcast_f32(world[b + 22]))
     let pad = 0.5 * v.pixel() * (length(0.5 * (lo + hi) - eye) + 0.5 * length(hi - lo))
     let (tlo, thi) = analytic_tight_box(what, world, b, lo, hi, pad)
-    if in_view(v, pl.to_world(0.5 * (tlo + thi)), 0.5 * length(thi - tlo)) {
+    if in_view(v, pl.to_world(0.5 * (tlo + thi)), 0.5 * length(thi - tlo)) &&
+        !hiz_occluded(hiz, hl, hiz_v, hiz_levels, hiz_pad, tlo, thi, pl.turn, pl.at) {
         let dst = draw.add(i: dl.planes_count, value: 1)
         if dst < plane_cap {
             draw.store(dl.planes + dst * 2, packed)
@@ -985,7 +987,7 @@ fn box_corner_entry(ex: u32, ey: u32, idx: [u32], il: IndexLayout, world: [u32],
     let eo = wl.eyes + which * 8
     let eye = vec3(bitcast_f32(world[eo]), bitcast_f32(world[eo + 1]), bitcast_f32(world[eo + 2]))
     let (clip, sp) = aabb_front_vertex(blo, bhi, eye, pl.turn, pl.at, v, vi)
-    var k_flags = k | (if no_child { FLAG_NO_CHILD } else { 0 })
+    var k_flags = k | (if no_child { FLAG_NO_CHILD } else { 0 }) | (if joined_of(world, wl, which).1 > 0.0 { FLAG_JOINED } else { 0 })
     if k <= SUB_LEVEL {
         let tw = survey_cell(world, wl, pl.kind, lo + vec3(0.5 * side))
         if tw != OUTSIDE && cell_what(tw) == SAMPLES && (no_child || node_plane_of(world, wl, cell_node(tw)).w <= 0.5) {
@@ -1100,7 +1102,7 @@ pub(package) fn box_fs(
     }
     // On joined organic limbs, match `joined_fs`'s 1-step hit polish onto `d = 0` so unjoined
     // and blended brick depths never depth-fight along grazing curved silhouettes.
-    if joined_of(world, wl, which).1 > 0.0 && f_hit > 1.0e-5 && t < t_out {
+    if (k_flags & FLAG_JOINED) != 0 && f_hit > 1.0e-5 && t < t_out {
         let t1 = min(t + f_hit, t_out)
         let f1 = atlas.sample_level(smp, clamp(uv0 + uv1 * t1, uv_lo, uv_hi))
         let drop = f_hit - f1
