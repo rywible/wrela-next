@@ -5,7 +5,7 @@ use march::baked::{
     OUTSIDE, PLACE_WORDS, STUFF_TEX, TEX, WorldLayout, box_of, box_turned, brick_at, cell_node,
     cell_what, curv_want, is_real, joined_of, node_plane_of, oct_curv_err, placing_of, survey_cell,
 }
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_MOTION, GBUF_N, NEAR, clip_of, load_place_t, pack_place, safe_inv, tetra_corner}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N, NEAR, clip_of, load_place_t, pack_gbuf_a, pack_gbuf_c, pack_gbuf_motion, pack_place, safe_inv, tetra_corner}
 use march::proof::{
     discard_proven, prove_another_answers, prove_plane_elsewhere, prove_samples_empty,
     prove_surveyed_empty, prove_unjoined,
@@ -1796,7 +1796,9 @@ pub(package) fn resolve_cs(
     smp: Sampler,
     patterned: u32,
     place_out: mut Texels<Rg32Uint>,
-    gbuf_out: mut TexelsArray<Rgba16Float>,
+    gbuf_ac_out: mut TexelsArray<Rgba8>,
+    gbuf_bn_out: mut TexelsArray<Rgba16Float>,
+    gbuf_motion_out: mut Atomics<u32>,
     strain_out: mut Texels<Rgba16Float>,
     id: GlobalId,
 ) {
@@ -1840,18 +1842,19 @@ pub(package) fn resolve_cs(
         }
         place_out.store_at(x, y, pack_place(pl.turn.rotate(n), t))
         if mode == 2 {
-            gbuf_out.store_at(x, y, GBUF_MOTION, vec4(0.0))
+            gbuf_motion_out.store(y * width + x, 0)
         }
         if skip_stuff {
             if mode == 2 {
                 strain_out.store_at(x, y, vec4(0.0))
             }
         } else {
-            gbuf_out.store_at(x, y, GBUF_A, world_vec4(world, b + 4))
-            gbuf_out.store_at(x, y, GBUF_B, world_vec4(world, b + 8))
+            let sa = world_vec4(world, b + 4)
+            gbuf_ac_out.store_at(x, y, GBUF_A, pack_gbuf_a(sa.xyz, sa.w))
+            gbuf_bn_out.store_at(x, y, GBUF_B, world_vec4(world, b + 8))
             let gc = world_vec4(world, b + 12)
-            gbuf_out.store_at(x, y, GBUF_C, if what >= BERNSTEIN_2 && what <= BERNSTEIN_3 { vec4(gc.x, 0.0, gc.z, gc.w) } else { gc })
-            gbuf_out.store_at(x, y, GBUF_N, vec4(0.0))
+            gbuf_ac_out.store_at(x, y, GBUF_C, pack_gbuf_c(gc.x, if what >= BERNSTEIN_2 && what <= BERNSTEIN_3 { 0.0 } else { gc.y }, gc.z, gc.w))
+            gbuf_bn_out.store_at(x, y, GBUF_N, vec4(0.0))
         }
         return
     }
@@ -1873,7 +1876,7 @@ pub(package) fn resolve_cs(
     if !is_joined {
         place_out.store_at(x, y, pack_place(n_own, t))
         if mode == 2 {
-            gbuf_out.store_at(x, y, GBUF_MOTION, vec4(0.0))
+            gbuf_motion_out.store(y * width + x, 0)
         }
         if skip_stuff {
             if mode == 2 {
@@ -1881,10 +1884,10 @@ pub(package) fn resolve_cs(
             }
         } else {
             let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, false, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, il, wl, idx, world, qa, qb, qc, smp)
-            gbuf_out.store_at(x, y, GBUF_A, sa)
-            gbuf_out.store_at(x, y, GBUF_B, sb)
-            gbuf_out.store_at(x, y, GBUF_C, sc)
-            gbuf_out.store_at(x, y, GBUF_N, vec4(0.0))
+            gbuf_ac_out.store_at(x, y, GBUF_A, pack_gbuf_a(sa.xyz, sa.w))
+            gbuf_bn_out.store_at(x, y, GBUF_B, sb)
+            gbuf_ac_out.store_at(x, y, GBUF_C, pack_gbuf_c(sc.x, sc.y, sc.z, sc.w))
+            gbuf_bn_out.store_at(x, y, GBUF_N, vec4(0.0))
         }
         return
     }
@@ -1929,15 +1932,15 @@ pub(package) fn resolve_cs(
     let n = if dot(g_acc, g_acc) > 1.0e-20 { normalize(g_acc) } else { n_own }
     let prev_wp = pos_acc
     place_out.store_at(x, y, pack_place(n, t))
-    gbuf_out.store_at(x, y, GBUF_MOTION, vec4(prev_wp - wp, 1.0))
+    gbuf_motion_out.store(y * width + x, pack_gbuf_motion(prev_wp - wp))
     if skip_stuff {
         strain_out.store_at(x, y, vec4(fold_bump, sub_boost, 0.0, 0.0))
     } else {
         let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, false, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, il, wl, idx, world, qa, qb, qc, smp)
-        gbuf_out.store_at(x, y, GBUF_A, sa)
-        gbuf_out.store_at(x, y, GBUF_B, sb)
-        gbuf_out.store_at(x, y, GBUF_C, vec4(sc.x, sc.y, clamp(sc.z + sub_boost, 0.0, 1.0), sc.w))
-        gbuf_out.store_at(x, y, GBUF_N, vec4(fold_bump, 0.0, 0.0, 0.0))
+        gbuf_ac_out.store_at(x, y, GBUF_A, pack_gbuf_a(sa.xyz, sa.w))
+        gbuf_bn_out.store_at(x, y, GBUF_B, sb)
+        gbuf_ac_out.store_at(x, y, GBUF_C, pack_gbuf_c(sc.x, sc.y, clamp(sc.z + sub_boost, 0.0, 1.0), sc.w))
+        gbuf_bn_out.store_at(x, y, GBUF_N, vec4(fold_bump, 0.0, 0.0, 0.0))
     }
 }
 

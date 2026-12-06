@@ -18,7 +18,7 @@
 // Wet-surface porous darkening: J. Lekner & M. C. Dorf, "Why some things are darker when wet",
 // Applied Optics 27(7), 1988.)
 
-use march::common::{GBUF_C, ign, load_place, load_place_t}
+use march::common::{GBUF_C, ign, load_place, load_place_t, unpack_gbuf_ior}
 use march::lights::{LIGHTS_MOST, Light}
 use matter::sky::Sun
 use matter::substance::{Substance, ior_to_f0, sellmeier_ior, spectral_band_rgb}
@@ -27,7 +27,7 @@ use picture::eye::View
 use std::derive::caustic_focal_gain
 use std::field::Field
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, GpuSpan, LocalId, Rg32Uint, Rgba16Float, SharedAtomics,
+    Atomics, GlobalId, GpuBuffer, GpuSpan, LocalId, Rg32Uint, Rgba8, Rgba16Float, SharedAtomics,
     Slots, Texels, Texture, TextureArray, WorkgroupId, buffer, dispatch, kernel_work, label, limits,
     writable_texture,
 }
@@ -97,7 +97,7 @@ fn caustic_admin_cs(
     box_hi: vec3,
     v: View,
     place: Texture<Rg32Uint>,
-    gbuf: TextureArray<Rgba16Float>,
+    gbuf_ac: TextureArray<Rgba8>,
     tile_off: u32,
     hw: u32,
     hh: u32,
@@ -192,7 +192,7 @@ fn caustic_admin_cs(
     if in_bounds {
         let px = min(id.x * 2, fw - 1)
         let py = min(id.y * 2, fh - 1)
-        sc_c = gbuf.load(px, py, GBUF_C)
+        sc_c = gbuf_ac.load(px, py, GBUF_C)
         local_water = is_water_stuff(sc_c)
         // Check 1-texel apron on tile borders so shore dampness never clips across 8x8 tile edges.
         if !local_water && (lid.x == 0 || lid.x == 7 || lid.y == 0 || lid.y == 7) {
@@ -200,7 +200,7 @@ fn caustic_admin_cs(
             let oy = if lid.y == 0 { -1 } else if lid.y == 7 { 1 } else { 0 }
             let ax = u32(clamp(i32(id.x) + ox, 0, i32(hw) - 1))
             let ay = u32(clamp(i32(id.y) + oy, 0, i32(hh) - 1))
-            if is_water_stuff(gbuf.load(min(ax * 2, fw - 1), min(ay * 2, fh - 1), GBUF_C)) {
+            if is_water_stuff(gbuf_ac.load(min(ax * 2, fw - 1), min(ay * 2, fh - 1), GBUF_C)) {
                 local_water = true
             }
         }
@@ -252,7 +252,7 @@ fn caustic_admin_cs(
                     sum_w += wt
                 }
                 if has_w_tile && is_solid {
-                    let nsc = gbuf.load(npx, npy, GBUF_C)
+                    let nsc = gbuf_ac.load(npx, npy, GBUF_C)
                     if is_water_stuff(nsc) {
                         let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat_w
                         min_water_d = min(min_water_d, length(n_p - p_c))
@@ -524,7 +524,8 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
 }
 
 fn is_water_stuff(sc: vec4) -> bool {
-    sc.y > 0.5 && sc.x > 1.25 && sc.x < 1.38
+    let ior = unpack_gbuf_ior(sc.x)
+    sc.y > 0.5 && ior > 1.25 && ior < 1.38
 }
 
 /// Real-time refractive caustic splatting & capillary dampness state (lazily sized when active).
@@ -575,7 +576,7 @@ impl Caustics {
         occ: O,
         v: View,
         place: Texture<Rg32Uint>,
-        gbuf: TextureArray<Rgba16Float>,
+        gbuf_ac: TextureArray<Rgba8>,
         star: Sun,
         lights: GpuSpan<Light>,
         lights_n: u32,
@@ -600,7 +601,7 @@ impl Caustics {
                 box_hi: box_hi,
                 v: v,
                 place: place,
-                gbuf: gbuf,
+                gbuf_ac: gbuf_ac,
                 tile_off: tile_off,
                 hw: self.hw,
                 hh: self.hh,
@@ -668,7 +669,7 @@ impl Caustics {
                 box_hi: box_hi,
                 v: v,
                 place: place,
-                gbuf: gbuf,
+                gbuf_ac: gbuf_ac,
                 tile_off: tile_off,
                 hw: self.hw,
                 hh: self.hh,

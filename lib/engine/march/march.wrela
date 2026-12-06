@@ -26,7 +26,7 @@ use matter::sky::{Sky, Sun}
 use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt, sellmeier_ior, spectral_band_rgb, wos_sss_thickness}
 use matter::thermal::glow
 use march::caustics::{Caustics, caustics}
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
+use march::common::{GBUF_A, GBUF_AC_LAYERS, GBUF_B, GBUF_BN_LAYERS, GBUF_C, GBUF_N, gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
 use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, Reservoir, light_seen_fast, lights, lights_scattered, restir_hash, restir_next_u01, restir_shaded, restir_vol_ris_many}
 use march::post::{Post, post}
 use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_round_packed}
@@ -147,8 +147,13 @@ pub struct MarchSight {
     sun_within: bool,
     /// What it drew, at its own size (the screen's over `scale`).
     pub drawn: Picture,
-    /// Packed 5-layer `Rgba16Float` G-buffer array (`GBUF_A`, `GBUF_B`, `GBUF_C`, `GBUF_N`, `GBUF_MOTION`).
-    pub gbuf: TextureArray<Rgba16Float>,
+    /// Split G-buffer: `gbuf_ac` (`2 x Rgba8`, 8 B/px: `GBUF_A` + `GBUF_C`), `gbuf_bn`
+    /// (`2 x Rgba16Float`, 16 B/px: `GBUF_B` + `GBUF_N`), and lazily-allocated `gbuf_motion`
+    /// (`GpuBuffer<u32>`, 4 B/px only when joined bodies are present, keeping `resolve_cs` within
+    /// Core WebGPU's 4 storage-texture-per-stage limit).
+    pub gbuf_ac: TextureArray<Rgba8>,
+    pub gbuf_bn: TextureArray<Rgba16Float>,
+    pub gbuf_motion: GpuBuffer<u32>,
     /// Which instance of a store each pixel's surface is (its number and 1; 0 for none: drawn
     /// another way): what its finish is worked out by (`store::Store::finished`).
     pub which: Texture<R32Uint>,
@@ -246,7 +251,9 @@ pub struct MarchSight {
 pub fn march_sight() -> MarchSight {
     MarchSight {
         drawn: picture(width: 1, height: 1),
-        gbuf: writable_texture_array(width: 1, height: 1, layers: GBUF_LAYERS),
+        gbuf_ac: writable_texture_array(width: 1, height: 1, layers: GBUF_AC_LAYERS),
+        gbuf_bn: writable_texture_array(width: 1, height: 1, layers: GBUF_BN_LAYERS),
+        gbuf_motion: buffer(1),
         which: writable_texture(width: 1, height: 1),
         has_motion: false,
         occ_lo: vec3(1.0),
@@ -348,7 +355,9 @@ impl MarchSight {
         self.drawn = picture(width, height)
         self.drawn.placed = true
         self.hdr = texture(width: width, height: height)
-        self.gbuf = writable_texture_array(width: width, height: height, layers: GBUF_LAYERS)
+        self.gbuf_ac = writable_texture_array(width: width, height: height, layers: GBUF_AC_LAYERS)
+        self.gbuf_bn = writable_texture_array(width: width, height: height, layers: GBUF_BN_LAYERS)
+        self.gbuf_motion = buffer(1)
         self.which = writable_texture(width: width, height: height)
         self.state_a = writable_texture(width: width, height: height)
         // Transient lifetime aliasing: keep full-res continuation/sun/history targets at 1x1
@@ -479,10 +488,14 @@ impl MarchSight {
         self.bumped = has
     }
 
-    /// Tells the marcher whether `self.motion` holds smooth-min blended motion vectors for `Joined`
-    /// bodies so the temporal upscale uses blended velocities on seam pixels.
+    /// Tells the marcher whether `self.gbuf_motion` holds smooth-min blended motion vectors for
+    /// `Joined` bodies so the temporal upscale uses blended velocities on seam pixels.
     pub fn set_motion(mut self, has: bool) {
         self.has_motion = has
+        let need = self.width * self.height
+        if has && need > 0 && self.gbuf_motion.len() != need {
+            self.gbuf_motion = buffer(need)
+        }
     }
 
     /// Sets the stored world's conservative axis-aligned bounding box (`lo, hi`) so `moving_finish`
@@ -984,9 +997,9 @@ impl MarchSight {
             }
             dispatch(march_args_cs.bind(op: 0, count: self.tiles.count(), per: cw * ch, slices: 1, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: 1)
             if eye_last_a {
-                dispatch(moving_surface_cs.bind(mode: 1, w: w, v: v, eye: self.state_a, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: 0, y_end: height, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_out: mut self.gbuf), groups: self.tile_dispatch.at(0))
+                dispatch(moving_surface_cs.bind(mode: 1, w: w, v: v, eye: self.state_a, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: 0, y_end: height, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_ac_out: mut self.gbuf_ac, gbuf_bn_out: mut self.gbuf_bn), groups: self.tile_dispatch.at(0))
             } else {
-                dispatch(moving_surface_cs.bind(mode: 1, w: w, v: v, eye: self.state_b, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: 0, y_end: height, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_out: mut self.gbuf), groups: self.tile_dispatch.at(0))
+                dispatch(moving_surface_cs.bind(mode: 1, w: w, v: v, eye: self.state_b, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: 0, y_end: height, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_ac_out: mut self.gbuf_ac, gbuf_bn_out: mut self.gbuf_bn), groups: self.tile_dispatch.at(0))
             }
         } else {
             let srows = (height + sb - 1) / sb
@@ -994,9 +1007,9 @@ impl MarchSight {
                 let y0 = k * srows
                 let bh = min(srows, height - y0)
                 if eye_last_a {
-                    dispatch(moving_surface_cs.bind(mode: 0, w: w, v: v, eye: self.state_a, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: y0, y_end: y0 + bh, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_out: mut self.gbuf), groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1))
+                    dispatch(moving_surface_cs.bind(mode: 0, w: w, v: v, eye: self.state_a, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: y0, y_end: y0 + bh, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_ac_out: mut self.gbuf_ac, gbuf_bn_out: mut self.gbuf_bn), groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1))
                 } else {
-                    dispatch(moving_surface_cs.bind(mode: 0, w: w, v: v, eye: self.state_b, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: y0, y_end: y0 + bh, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_out: mut self.gbuf), groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1))
+                    dispatch(moving_surface_cs.bind(mode: 0, w: w, v: v, eye: self.state_b, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), tiles: self.tiles.items(), width: width, height: height, y_off: y0, y_end: y0 + bh, cw: cw, place_out: mut self.drawn.place, which_out: mut self.which, gbuf_ac_out: mut self.gbuf_ac, gbuf_bn_out: mut self.gbuf_bn), groups: ((width + TILE - 1) / TILE, (bh + TILE - 1) / TILE, 1))
                 }
             }
         }
@@ -1152,16 +1165,26 @@ impl MarchSight {
         let has_caustics_u: u32 = if self.has_caustics && pf.on != 0 { 1 } else { 0 }
         let lp = begin_pass(mut self.hdr, keep: false)
         if GM::ON {
-            if sun_last_a {
-                draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+            if LM::ON {
+                if sun_last_a {
+                    draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.maps, c.s, self.gbuf_ac, self.gbuf_bn, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+                } else {
+                    draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.maps, c.s, self.gbuf_ac, self.gbuf_bn, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+                }
             } else {
-                draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+                let mn = matter(NoOccluder {})
+                let wn = Asked { m: mn, held: mn.held, over: OVER }
+                if sun_last_a {
+                    draw_lit_pass(lp, wn, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.maps, c.s, self.gbuf_ac, self.gbuf_bn, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+                } else {
+                    draw_lit_pass(lp, wn, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.maps, c.s, self.gbuf_ac, self.gbuf_bn, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+                }
             }
         } else {
             if sun_last_a {
-                draw_lit_field_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+                draw_lit_field_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.maps, c.s, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
             } else {
-                draw_lit_field_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+                draw_lit_field_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.maps, c.s, self.which, self.sun_half_vis, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.lights.many_count, self.lights.restir_active(), pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
             }
         }
         lp.end()
@@ -1178,7 +1201,7 @@ impl MarchSight {
         }
         if do_reflect {
             if GM::ON {
-                self.reflect.apply_gbuf(occ_coarse, v, self.hdr, self.drawn.place, self.gbuf, self.which, star, self.lights.lights.items(), self.lights.count, self.two_suns, c.maps, c.s, pf, mut self.hdr_b)
+                self.reflect.apply_gbuf(occ_coarse, v, self.hdr, self.drawn.place, self.gbuf_ac, self.gbuf_bn, self.which, star, self.lights.lights.items(), self.lights.count, self.two_suns, c.maps, c.s, pf, mut self.hdr_b)
             } else {
                 self.reflect.apply_field(world.field(), occ_coarse, v, self.hdr, self.drawn.place, star, self.lights.lights.items(), self.lights.count, c.maps, c.s, pf, mut self.hdr_b)
             }
@@ -1195,23 +1218,23 @@ impl MarchSight {
                 dispatch(screen_tiles_cs.bind(op: 2, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr_b, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
                 dispatch(march_args_cs.bind(op: 2, count: self.tiles.count(), per: 1, slices: 1, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: 1)
                 let rp = begin_pass(mut self.hdr, keep: true)
-                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr_b, self.drawn.place, star, c.maps, c.s, self.gbuf, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
+                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr_b, self.drawn.place, star, c.maps, c.s, self.gbuf_ac, self.gbuf_bn, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
                 rp.end()
             } else {
                 copy_texture(from: self.hdr.level(0), to: self.hdr_b.level_mut(0))
                 dispatch(screen_tiles_cs.bind(op: 2, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
                 dispatch(march_args_cs.bind(op: 2, count: self.tiles.count(), per: 1, slices: 1, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: 1)
                 let rp = begin_pass(mut self.hdr_b, keep: true)
-                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr, self.drawn.place, star, c.maps, c.s, self.gbuf, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
+                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr, self.drawn.place, star, c.maps, c.s, self.gbuf_ac, self.gbuf_bn, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
                 rp.end()
             }
         }
         let hdr_in_b = do_reflect != do_refract
         if self.scale > 1 {
             if hdr_in_b {
-                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf, self.has_motion, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf_motion.items(), self.has_motion, view(eye, screen_w, screen_h), v)
             } else {
-                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf, self.has_motion, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf_motion.items(), self.has_motion, view(eye, screen_w, screen_h), v)
             }
             if self.up.into_a {
                 self.post.apply(look, self.up.hist_b)
@@ -1492,7 +1515,8 @@ fn draw_lit_pass<M: Field<Substance>>(
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    gbuf: TextureArray<Rgba16Float>,
+    gbuf_ac: TextureArray<Rgba8>,
+    gbuf_bn: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     sun_vis: Texture<Rgba8>,
     lights: GpuSpan<Light>,
@@ -1517,7 +1541,7 @@ fn draw_lit_pass<M: Field<Substance>>(
 ) {
     for k in 0..band_count(lb, height) {
         band(lp, k, lb, width, height)
-        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, sun_vis: sun_vis, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, many_n: many_n, restir_res: restir_res, fb_w: width, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med), vertices: 3)
+        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, sun_vis: sun_vis, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, many_n: many_n, restir_res: restir_res, fb_w: width, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med), vertices: 3)
     }
 }
 
@@ -1533,7 +1557,6 @@ fn draw_lit_field_pass<M: Field<Substance>>(
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     sun_vis: Texture<Rgba8>,
     lights: GpuSpan<Light>,
@@ -1559,7 +1582,7 @@ fn draw_lit_field_pass<M: Field<Substance>>(
 ) {
     for k in 0..band_count(lb, height) {
         band(lp, k, lb, width, height)
-        draw(lp, cover, lit_field.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, sun_vis: sun_vis, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, many_n: many_n, restir_res: restir_res, fb_w: width, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med, use_live: false), vertices: 3)
+        draw(lp, cover, lit_field.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, which: which, sun_vis: sun_vis, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, many_n: many_n, restir_res: restir_res, fb_w: width, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med, use_live: false), vertices: 3)
     }
 }
 
@@ -1576,7 +1599,8 @@ fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    gbuf: TextureArray<Rgba16Float>,
+    gbuf_ac: TextureArray<Rgba8>,
+    gbuf_bn: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     tile_live: GpuSpan<u32>,
     tiles: GpuSpan<u32>,
@@ -1590,7 +1614,7 @@ fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
 ) {
     let use_live = given && two
     let st = given && (!two || store_trans)
-    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_transmissive.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: given, two: two, store_trans: st, tile_live: tile_live, cw: cw, has_med: has_med, use_live: use_live), indirect: args.at(0), cull: Cull::None)
+    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_transmissive.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, given: given, two: two, store_trans: st, tile_live: tile_live, cw: cw, has_med: has_med, use_live: use_live), indirect: args.at(0), cull: Cull::None)
 }
 
 @test

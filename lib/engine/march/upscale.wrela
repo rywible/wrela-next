@@ -11,12 +11,12 @@
 // Supersampling", SIGGRAPH 2014 course); the history is held to its neighbours' box in YCoCg (M.
 // Salvi, "An Excursion in Temporal Supersampling", GDC 2016).
 
-use march::common::{GBUF_MOTION, load_place_t}
+use march::common::{load_place_t, unpack_gbuf_motion}
 use picture::eye::View
 use std::derive::surface_velocity
 use std::gpu::{
     Address, Filter, GlobalId, GpuSpan, R32Uint, Rg32Uint, Rgba16Float, Sampler, Texels,
-    Texture, TextureArray, dispatch, label, sampler, writable_texture,
+    Texture, dispatch, label, sampler, writable_texture,
 }
 use std::quat::Quat
 
@@ -234,7 +234,7 @@ fn upscaled_cs(
     which: Texture<R32Uint>,
     moves: [vec4],
     moves_n: u32,
-    gbuf: TextureArray<Rgba16Float>,
+    gbuf_motion: [u32],
     has_motion: u32,
     same_cam: u32,
     scale_2x: bool,
@@ -351,7 +351,7 @@ fn upscaled_cs(
         let near_t = if best_t < 1.0e29 { best_t } else { center_t }
         let near_w = which.load(best_k.x, best_k.y)
         let is_store = near_w > 0 && near_w != 0xFFFFFFFF
-        let mot = if has_motion != 0 { gbuf.load(best_k.x, best_k.y, GBUF_MOTION) } else { vec4(0.0) }
+        let mot = if has_motion != 0 { unpack_gbuf_motion(gbuf_motion[best_k.y * u32(lw) + best_k.x]) } else { vec4(0.0) }
         var static_pixel = false
         if same_cam != 0 && mot.w <= 0.5 {
             if !is_store || near_w - 1 >= moves_n {
@@ -467,7 +467,7 @@ fn upscaled_cs(
     let near_t = if best_t < 1.0e29 { best_t } else { center_t }
     let near_w = which.load(best_k.x, best_k.y)
     let is_store = near_w > 0 && near_w != 0xFFFFFFFF
-    let mot = if has_motion != 0 { gbuf.load(best_k.x, best_k.y, GBUF_MOTION) } else { vec4(0.0) }
+    let mot = if has_motion != 0 { unpack_gbuf_motion(gbuf_motion[best_k.y * u32(lw) + best_k.x]) } else { vec4(0.0) }
     var static_pixel = false
     if same_cam != 0 && mot.w <= 0.5 {
         if !is_store || near_w - 1 >= moves_n {
@@ -530,7 +530,7 @@ impl Upscale {
 
     /// The full picture (`full`, the screen's size, unjittered) from this frame's smaller one
     /// (`low`, drawn through `low_v`, its surfaces `place`) and the history, into `picture`.
-    pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rg32Uint>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, gbuf: TextureArray<Rgba16Float>, has_motion: bool, full: View, low_v: View) {
+    pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rg32Uint>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, gbuf_motion: GpuSpan<u32>, has_motion: bool, full: View, low_v: View) {
         let w = u32(full.size.x)
         let h = u32(full.size.y)
         if self.width != w || self.height != h {
@@ -551,12 +551,12 @@ impl Upscale {
         let (gw, gh) = if is_2x { ((w + 1) / 2, (h + 1) / 2) } else { (w, h) }
         if self.into_a {
             dispatch(
-                upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf: gbuf, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_a),
+                upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_a),
                 over: (gw, gh),
             )
         } else {
             dispatch(
-                upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf: gbuf, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_b),
+                upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_b),
                 over: (gw, gh),
             )
         }

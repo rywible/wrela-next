@@ -6,7 +6,7 @@ use matter::sky::{Sky, Sun}
 use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt, sellmeier_ior, spectral_band_rgb, wos_sss_thickness}
 use matter::thermal::glow
 use march::caustics::{Caustics, caustics}
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, tetra_corner, unpack_ao_depth}
+use march::common::{GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, tetra_corner, unpack_ao_depth}
 use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, Reservoir, light_seen_fast, lights, lights_scattered, restir_hash, restir_next_u01, restir_shaded, restir_vol_ris_many}
 use march::post::{Post, post}
 use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_round_packed}
@@ -43,6 +43,10 @@ pub struct NoOccluder: Copy + GpuData {}
 impl Surface for NoOccluder {
     fn distance(self, _p: vec3) -> f32 {
         1.0e9
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        0.0
     }
 
     fn bound(self) -> Bound {
@@ -112,9 +116,7 @@ pub fn med_sun_cast<O: Surface>(occ: O, ms: MedSun, sun_way: vec3, first_y: u32,
 /// the sky where its ray met nothing (with the sun's disc); else the light leaving its surface
 /// toward the eye: what it gives off, the sun as its ray toward it found it, the frame's other
 /// lights as theirs did, and the light all round it (`Substance::ambient`).
-/// Evaluates a lit pixel's substance, height-bump sample, and micro-normal tilt — reading the
-/// G-buffer when `given` (unless a moving field won in `two` mode) and falling back to evaluating
-/// the field directly otherwise.
+/// Evaluates a direct-field lit pixel's substance, height-bump sample, and micro-normal tilt.
 pub fn lit_surface<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
@@ -124,33 +126,17 @@ pub fn lit_surface<M: Field<Substance>>(
     fp: f32,
     x: u32,
     y: u32,
-    gbuf: TextureArray<Rgba16Float>,
-    which: Texture<R32Uint>,
-    given: bool,
-    two: bool,
     has_bump: bool,
     tile_live: [u32],
     cw: u32,
     use_live: bool,
 ) -> (Substance, f32, vec2) {
     let n = at.xyz
-    if given && (!two || which.load(x, y) != 0) {
-        let bm = gbuf.load(x, y, GBUF_N)
-        return (gbuffer_substance(gbuf, x, y), if has_bump { bm.x } else { 0.0 }, bm.yz)
-    }
     var live = ALL_LIVE
     if use_live {
         live = read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw)
-        if given && !live.any(0, w.m.field.parts()) {
-            return (gbuffer_substance(gbuf, x, y), 0.0, vec2(0.0))
-        }
     }
     let f0 = if use_live { w.within_live(p_raw, live) } else { w.within(p_raw) }
-    if given && f0 > 0.75 * fp {
-        // Foreground grain (`which == 0`, far from `moving` field): read its G-buffer substance
-        // without leaking the occluded store surface's `shade_n` bump/tilt.
-        return (gbuffer_substance(gbuf, x, y), 0.0, vec2(0.0))
-    }
     var pm = p_raw
     let cos_in = -dot(d, n)
     let st = w.steep()
@@ -419,7 +405,8 @@ pub fn lit<M: Field<Substance>>(
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    gbuf: TextureArray<Rgba16Float>,
+    gbuf_ac: TextureArray<Rgba8>,
+    gbuf_bn: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     sun_vis: Texture<Rgba8>,
     two: bool,
@@ -453,8 +440,8 @@ pub fn lit<M: Field<Substance>>(
     var s = lambert(vec3(0.0))
     if has_bump {
         if at.w > 0.0 {
-            let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf.load(x, y, GBUF_N) }
-            s = gbuffer_substance(gbuf, x, y)
+            let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf_bn.load(x, y, GBUF_N) }
+            s = gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
             let has_therm = bm.w < -1.5
             s.film_nm = max(bm.w, 0.0)
             h_bump = if has_therm { 0.0 } else { bm.x }
@@ -508,8 +495,8 @@ pub fn lit<M: Field<Substance>>(
             }
             return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
         }
-        let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf.load(x, y, GBUF_N) }
-        s = gbuffer_substance(gbuf, x, y)
+        let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf_bn.load(x, y, GBUF_N) }
+        s = gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
         let has_therm = bm.w < -1.5
         s.film_nm = max(bm.w, 0.0)
         m_tilt = if has_therm { vec2(0.0) } else { bm.yz }
@@ -531,7 +518,6 @@ pub fn lit_field<M: Field<Substance>>(
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     sun_vis: Texture<Rgba8>,
     two: bool,
@@ -566,7 +552,7 @@ pub fn lit_field<M: Field<Substance>>(
     var s = lambert(vec3(0.0))
     if has_bump {
         if at.w > 0.0 {
-            let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, gbuf, which, false, false, true, tile_live, cw, use_live)
+            let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, true, tile_live, cw, use_live)
             s = s0
             h_bump = hb
             m_tilt = mt
@@ -618,7 +604,7 @@ pub fn lit_field<M: Field<Substance>>(
             }
             return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
         }
-        let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, gbuf, which, false, false, false, tile_live, cw, use_live)
+        let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, false, tile_live, cw, use_live)
         s = s0
         m_tilt = mt
     }
@@ -699,7 +685,8 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    gbuf: TextureArray<Rgba16Float>,
+    gbuf_ac: TextureArray<Rgba8>,
+    gbuf_bn: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     given: bool,
     two: bool,
@@ -725,7 +712,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     let live = if use_live { read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw) } else { ALL_LIVE }
     let w_id = if given && two { which.load(x, y) } else { 0 }
     let from_store = given && (!two || (w_id != 0 && w_id != 0xFFFFFFFF))
-    let bm_r = if given { gbuf.load(x, y, GBUF_N) } else { vec4(0.0) }
+    let bm_r = if given { gbuf_bn.load(x, y, GBUF_N) } else { vec4(0.0) }
     let has_therm_gbuf = given && bm_r.w < -1.5
     var n = if !has_therm_gbuf && !(two && w_id == 0xFFFFFFFF) && dot(bm_r.yz, bm_r.yz) > 1.0e-8 {
         apply_tilt(at.xyz, bm_r.yz, -d)
@@ -733,7 +720,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
         at.xyz
     }
     let s = if given {
-        gbuffer_substance(gbuf, x, y)
+        gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
     } else {
         w.m.made_of_surface(p)
     }

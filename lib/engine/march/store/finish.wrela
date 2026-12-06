@@ -3,7 +3,7 @@
 // and zero-level-set surface pull (`docs/plans/compiler-frontier.md` §8).
 
 use march::baked::{BRICK, IndexLayout, PLACE_WORDS, TEX, WorldLayout, placing_of}
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N, load_place}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N, load_place, pack_gbuf_a, pack_gbuf_c}
 use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
 use march::store::cache::KINDS
 use march::store::tape::{FLAG_COMPACT_32, KIND_TAPE_VECS, MAX_FIN_OPS}
@@ -16,7 +16,7 @@ use march::store::tape_v4c::{
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
 use picture::eye::View
 use std::gpu::{
-    LocalId, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Shared, SharedAtomics,
+    LocalId, R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler, Shared, SharedAtomics,
     TexelsArray, Texture, Texture3d, TextureArray, WorkgroupId, barrier,
 }
 
@@ -67,11 +67,13 @@ fn try_reuse_finish(
     lv: View,
     last_place: Texture<Rg32Uint>,
     last_which: Texture<R32Uint>,
-    last_gbuf: TextureArray<Rgba16Float>,
+    last_gbuf_ac: TextureArray<Rgba8>,
+    last_gbuf_bn: TextureArray<Rgba16Float>,
     strain_y: f32,
     same_view: u32,
     fresh: u32,
-    gbuf: mut TexelsArray<Rgba16Float>,
+    gbuf_ac: mut TexelsArray<Rgba8>,
+    gbuf_bn: mut TexelsArray<Rgba16Float>,
 ) -> bool {
     let fp = v.pixel() * at_w
     if reuse == 0 || strain_y > 0.0 || world[wl.places + i * PLACE_WORDS + 23] >= frame || ((x / 8) * 5 + (y / 8) * 3 + frame) % max(fresh, 1) == 0 {
@@ -80,10 +82,10 @@ fn try_reuse_finish(
     if same_view != 0 {
         let was = load_place(last_place, x, y)
         if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at_w) < FINISH_SAME * fp && dot(was.xyz, at_n) > 0.992 {
-            gbuf.store_at(x, y, GBUF_A, last_gbuf.load(x, y, GBUF_A))
-            gbuf.store_at(x, y, GBUF_B, last_gbuf.load(x, y, GBUF_B))
-            gbuf.store_at(x, y, GBUF_C, last_gbuf.load(x, y, GBUF_C))
-            gbuf.store_at(x, y, GBUF_N, last_gbuf.load(x, y, GBUF_N))
+            gbuf_ac.store_at(x, y, GBUF_A, last_gbuf_ac.load(x, y, GBUF_A))
+            gbuf_bn.store_at(x, y, GBUF_B, last_gbuf_bn.load(x, y, GBUF_B))
+            gbuf_ac.store_at(x, y, GBUF_C, last_gbuf_ac.load(x, y, GBUF_C))
+            gbuf_bn.store_at(x, y, GBUF_N, last_gbuf_bn.load(x, y, GBUF_N))
             return true
         }
         return false
@@ -100,10 +102,10 @@ fn try_reuse_finish(
         let dp = p_prev - p0
         let max_d = 1.6 * rfp
         if last_which.load(lx, ly) == w && was.w > 0.0 && abs(dot(dp, at_n)) < 0.35 * rfp && dot(dp, dp) < max_d * max_d && dot(was.xyz, at_n) > 0.992 {
-            gbuf.store_at(x, y, GBUF_A, last_gbuf.load(lx, ly, GBUF_A))
-            gbuf.store_at(x, y, GBUF_B, last_gbuf.load(lx, ly, GBUF_B))
-            gbuf.store_at(x, y, GBUF_C, last_gbuf.load(lx, ly, GBUF_C))
-            gbuf.store_at(x, y, GBUF_N, last_gbuf.load(lx, ly, GBUF_N))
+            gbuf_ac.store_at(x, y, GBUF_A, last_gbuf_ac.load(lx, ly, GBUF_A))
+            gbuf_bn.store_at(x, y, GBUF_B, last_gbuf_bn.load(lx, ly, GBUF_B))
+            gbuf_ac.store_at(x, y, GBUF_C, last_gbuf_ac.load(lx, ly, GBUF_C))
+            gbuf_bn.store_at(x, y, GBUF_N, last_gbuf_bn.load(lx, ly, GBUF_N))
             return true
         }
     }
@@ -199,7 +201,8 @@ fn finish_write_gbuf(
     place: Texture<Rg32Uint>,
     strain: Texture<Rgba16Float>,
     has_strain: u32,
-    gbuf: mut TexelsArray<Rgba16Float>,
+    gbuf_ac: mut TexelsArray<Rgba8>,
+    gbuf_bn: mut TexelsArray<Rgba16Float>,
 ) {
     let at = load_place(place, x, y)
     let st = if has_strain != 0 { strain.load(x, y).xy } else { vec2(0.0) }
@@ -213,15 +216,15 @@ fn finish_write_gbuf(
     } else {
         s.roughness
     }
-    gbuf.store_at(x, y, GBUF_A, vec4(s.albedo, r_filt))
-    gbuf.store_at(x, y, GBUF_B, vec4(s.given_off(), s.metallic))
-    gbuf.store_at(x, y, GBUF_C, vec4(s.ior, s.transmission, clamp(s.subsurface + st.y, 0.0, 1.0), s.coat))
+    gbuf_ac.store_at(x, y, GBUF_A, pack_gbuf_a(s.albedo, r_filt))
+    gbuf_bn.store_at(x, y, GBUF_B, vec4(s.given_off(), s.metallic))
+    gbuf_ac.store_at(x, y, GBUF_C, pack_gbuf_c(s.ior, s.transmission, clamp(s.subsurface + st.y, 0.0, 1.0), s.coat))
     let gbuf_n = if s.transmission > 0.01 && s.core_kelvin > s.kelvin + 1.0 && s.emissivity > 0.0 {
         vec4(s.kelvin, s.core_kelvin, s.emissivity, -2.0)
     } else {
         vec4(s.bump + st.x, m_tilt.x, m_tilt.y, s.film_nm)
     }
-    gbuf.store_at(x, y, GBUF_N, gbuf_n)
+    gbuf_bn.store_at(x, y, GBUF_N, gbuf_n)
 }
 
 /// Unified 1-pass `var<workgroup>` warp-binned + cooperative SRAM Tape v4-C deferred finish pass:
@@ -245,7 +248,8 @@ fn finish_binned_body(
     lv: View,
     last_place: Texture<Rg32Uint>,
     last_which: Texture<R32Uint>,
-    last_gbuf: TextureArray<Rgba16Float>,
+    last_gbuf_ac: TextureArray<Rgba8>,
+    last_gbuf_bn: TextureArray<Rgba16Float>,
     origin: vec3,
     fine: f32,
     ax: u32,
@@ -263,7 +267,8 @@ fn finish_binned_body(
     tier: u32,
     sh: mut SharedAtomics<98>,
     sh_mem: mut Shared<vec4u, 128>,
-    gbuf: mut TexelsArray<Rgba16Float>,
+    gbuf_ac: mut TexelsArray<Rgba8>,
+    gbuf_bn: mut TexelsArray<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
@@ -288,7 +293,7 @@ fn finish_binned_body(
                 let at = load_place(place, x, y)
                 if at.w > 0.0 {
                     let st_y = if has_strain != 0 { strain.load(x, y).y } else { 0.0 }
-                    if !try_reuse_finish(x, y, w, at.xyz, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, st_y, same_view, fresh, mut gbuf) {
+                    if !try_reuse_finish(x, y, w, at.xyz, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, st_y, same_view, fresh, mut gbuf_ac, mut gbuf_bn) {
                         kind = k
                         let _ = sh.or(0, 1 << k)
                         let _ = sh.add(1, 1)
@@ -385,7 +390,7 @@ fn finish_binned_body(
             eval_finish_filtered_tape_32_v3_into(tapes, shdr.x, shdr.y, shdr.z, sq, swidth, mut r, mut acc, mut tos, mut nos)
         }
         let s = unpack_substance_32h(mut r, shdr.w, shdr.y >> 16, swidth)
-        finish_write_gbuf(ex, ey, s, spull, v, place, strain, has_strain, mut gbuf)
+        finish_write_gbuf(ex, ey, s, spull, v, place, strain, has_strain, mut gbuf_ac, mut gbuf_bn)
     } else {
         var r = [vec2(0.0); 64]
         for chunk in 0..4 {
@@ -416,7 +421,7 @@ fn finish_binned_body(
             eval_finish_filtered_tape_v3_into(tapes, shdr.x, shdr.y, shdr.z, sq, swidth, mut r)
         }
         let s = unpack_substance_64h(mut r, shdr.w, shdr.y >> 16, swidth)
-        finish_write_gbuf(ex, ey, s, spull, v, place, strain, has_strain, mut gbuf)
+        finish_write_gbuf(ex, ey, s, spull, v, place, strain, has_strain, mut gbuf_ac, mut gbuf_bn)
     }
 }
 
@@ -438,7 +443,8 @@ pub(package) fn finish_binned_cs(
     lv: View,
     last_place: Texture<Rg32Uint>,
     last_which: Texture<R32Uint>,
-    last_gbuf: TextureArray<Rgba16Float>,
+    last_gbuf_ac: TextureArray<Rgba8>,
+    last_gbuf_bn: TextureArray<Rgba16Float>,
     origin: vec3,
     fine: f32,
     ax: u32,
@@ -455,11 +461,12 @@ pub(package) fn finish_binned_cs(
     fresh: u32,
     sh: mut SharedAtomics<98>,
     sh_mem: mut Shared<vec4u, 128>,
-    gbuf: mut TexelsArray<Rgba16Float>,
+    gbuf_ac: mut TexelsArray<Rgba8>,
+    gbuf_bn: mut TexelsArray<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32, mut sh, mut sh_mem, mut gbuf, lid, wid)
+    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32, mut sh, mut sh_mem, mut gbuf_ac, mut gbuf_bn, lid, wid)
 }
 
 /// Compact `tape_64` (`[u32; 64]` Half2 = `256 B`, cooperative SRAM) 1-pass warp-binned finish kernel for >32-reg kinds.
@@ -480,7 +487,8 @@ pub(package) fn finish_binned_128_cs(
     lv: View,
     last_place: Texture<Rg32Uint>,
     last_which: Texture<R32Uint>,
-    last_gbuf: TextureArray<Rgba16Float>,
+    last_gbuf_ac: TextureArray<Rgba8>,
+    last_gbuf_bn: TextureArray<Rgba16Float>,
     origin: vec3,
     fine: f32,
     ax: u32,
@@ -497,9 +505,10 @@ pub(package) fn finish_binned_128_cs(
     fresh: u32,
     sh: mut SharedAtomics<98>,
     sh_mem: mut Shared<vec4u, 128>,
-    gbuf: mut TexelsArray<Rgba16Float>,
+    gbuf_ac: mut TexelsArray<Rgba8>,
+    gbuf_bn: mut TexelsArray<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 128, mut sh, mut sh_mem, mut gbuf, lid, wid)
+    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 128, mut sh, mut sh_mem, mut gbuf_ac, mut gbuf_bn, lid, wid)
 }

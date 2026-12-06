@@ -487,7 +487,8 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
     half_depth: Texture<R32Float>,
     prev_depth: Texture<R32Float>,
     prev_refl: Texture<Rgba16Float>,
-    gbuf: TextureArray<Rgba16Float>,
+    gbuf_ac: TextureArray<Rgba8>,
+    gbuf_bn: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     star: Sun,
     lights: [Light],
@@ -530,8 +531,8 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
             let fh = u32(v.size.y)
             let x = min(hx * 2, fw - 1)
             let y = min(hy * 2, fh - 1)
-            let rough_g = gbuf.load(x, y, GBUF_A).w
-            let vc_g = gbuf.load(x, y, GBUF_C)
+            let rough_g = gbuf_ac.load(x, y, GBUF_A).w
+            let vc_g = gbuf_ac.load(x, y, GBUF_C)
             let eff_r = if vc_g.w > 0.05 { min(rough_g, 0.12) } else { rough_g }
             if vc_g.y > 0.5 || (eff_r >= 0.42 && vc_g.w <= 0.08) || hdr.load(x, y).w > 0.5 {
                 refl_out.store_at(hx, hy, vec4(0.0))
@@ -540,7 +541,7 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
                 if at.w <= 0.0 {
                     refl_out.store_at(hx, hy, vec4(0.0))
                 } else {
-                    let s = gbuffer_substance(gbuf, x, y)
+                    let s = gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
                     let has_spec = (s.spec_weight() > 1.0e-4 && eff_r < 0.42) || s.coat > 0.08
                     if !has_spec || s.transmission > 0.5 {
                         refl_out.store_at(hx, hy, vec4(0.0))
@@ -548,7 +549,7 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
                         let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
                         let n = at.xyz
                         let p = v.at + d * at.w
-                        let tilt = if two && which.load(x, y) == 0xFFFFFFFF { vec2(0.0) } else { gbuf.load(x, y, GBUF_N).yz }
+                        let tilt = if two && which.load(x, y) == 0xFFFFFFFF { vec2(0.0) } else { gbuf_bn.load(x, y, GBUF_N).yz }
                         let ns_raw = apply_tilt(n, tilt, -d)
                         let ns = normalize(mix(n, ns_raw, 0.45))
                         let refl = ns * (2.0 * dot(ns, -d)) + d
@@ -746,7 +747,8 @@ fn reflect_apply_cs(
     raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
     place: Texture<Rg32Uint>,
-    gbuf: TextureArray<Rgba16Float>,
+    gbuf_ac: TextureArray<Rgba8>,
+    gbuf_bn: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     two: bool,
     sky_maps: Texture<Rgba16Float>,
@@ -777,8 +779,8 @@ fn reflect_apply_cs(
         hdr_out.store_at(x, y, base)
         return
     }
-    var s = gbuffer_substance(gbuf, x, y)
-    let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf.load(x, y, GBUF_N) }
+    var s = gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
+    let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf_bn.load(x, y, GBUF_N) }
     s.film_nm = max(bm.w, 0.0)
     hdr_out.store_at(x, y, reflect_composite(px_f, v, base, at, raw_refl, raw_ao, raw_rc, s, bm.yz, sky_maps, smp))
 }
@@ -906,7 +908,8 @@ impl ReflectAo {
         v: View,
         hdr_in: Texture<Rgba16Float>,
         place: Texture<Rg32Uint>,
-        gbuf: TextureArray<Rgba16Float>,
+        gbuf_ac: TextureArray<Rgba8>,
+        gbuf_bn: TextureArray<Rgba16Float>,
         which: Texture<R32Uint>,
         star: Sun,
         lights: GpuSpan<Light>,
@@ -924,7 +927,7 @@ impl ReflectAo {
         let same_cam: u32 = if same_cam_b { 1 } else { 0 }
         label("march_reflect")
         let tw = (self.half_w + 7) / 8
-        let kw = kernel_work(reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: 0, smp: smp, refl_out: mut self.raw_refl))
+        let kw = kernel_work(reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: 0, smp: smp, refl_out: mut self.raw_refl))
         let max_inv = max(u32(f32(limits().step_work) * 1000.0 * 0.40 / (f32(kw) + 250.0)), tw * 64)
         let band_h = max(max_inv / max(tw * 64, 1), 1) * 8
         var ry0: u32 = 0
@@ -932,7 +935,7 @@ impl ReflectAo {
             let bh = min(band_h, self.half_h - ry0)
             let th = (bh + 7) / 8
             dispatch(
-                reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf: gbuf, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: ry0, smp: smp, refl_out: mut self.raw_refl),
+                reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: ry0, smp: smp, refl_out: mut self.raw_refl),
                 groups: (tw, th, 1),
             )
             ry0 += bh
@@ -942,7 +945,7 @@ impl ReflectAo {
         self.refl_warm = true
         self.prev_v = v
         dispatch(
-            reflect_apply_cs.bind(v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, gbuf: gbuf, which: which, two: two, sky_maps: sky_maps, smp: smp, fw: fw, fh: fh, hdr_out: mut hdr_out),
+            reflect_apply_cs.bind(v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, two: two, sky_maps: sky_maps, smp: smp, fw: fw, fh: fh, hdr_out: mut hdr_out),
             groups: ((fw + 7) / 8, (fh + 7) / 8, 1),
         )
     }

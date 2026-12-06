@@ -4,7 +4,7 @@
 // beside the store's boxes (`Grains::drawn`), what it is made of the swarm's at the grain.
 
 use march::baked::Baked
-use march::common::{BOX_CORNERS, GBUF_A, GBUF_B, GBUF_C, GBUF_N, NEAR, clip_of, pack_place}
+use march::common::{BOX_CORNERS, GBUF_A, GBUF_B, GBUF_C, GBUF_N, NEAR, clip_of, pack_gbuf_a, pack_gbuf_c, pack_place}
 use march::proof::{discard_proven, prove_grain_missed}
 use matter::substance::Substance
 use matter::swarm::{GrainSeed, Swarm, drucker_prager_project, mpm_quadratic_weights, mpm_thermal_cool}
@@ -12,7 +12,7 @@ use matter::thermal::glow
 use picture::eye::View
 use std::gpu::{
     Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, Flat, GlobalId, GpuBuffer,
-    InstanceIndex, R32Uint, Rg32Uint, Rgba16Float, Slots, StoreOp, Targets3,
+    InstanceIndex, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Slots, StoreOp, Targets3,
     TexelsArray, Texture, TextureArray, VertexIndex, WithDepth, begin_pass3_with_depth, buffer,
     dispatch, draw, label,
 }
@@ -432,7 +432,8 @@ fn resolve_grains_cs<SW: Swarm>(
     width: u32,
     height: u32,
     vis_slot: Texture<Rg32Uint>,
-    gbuf_out: mut TexelsArray<Rgba16Float>,
+    gbuf_ac_out: mut TexelsArray<Rgba8>,
+    gbuf_bn_out: mut TexelsArray<Rgba16Float>,
     id: GlobalId,
 ) {
     let x = id.x
@@ -447,10 +448,10 @@ fn resolve_grains_cs<SW: Swarm>(
     let g = grains[v & 0x3FFFFFFF]
     let s: Substance = swarm.substance_at(g.at.xyz, g.way.xyz, g.way.w, g.life.y)
     let therm_emit = if g.life.w > 750.0 { glow(g.life.w) } else { vec3(0.0) }
-    gbuf_out.store_at(x, y, GBUF_A, vec4(s.albedo, s.roughness))
-    gbuf_out.store_at(x, y, GBUF_B, vec4(s.given_off() + therm_emit, s.metallic))
-    gbuf_out.store_at(x, y, GBUF_C, vec4(s.ior, s.transmission, s.subsurface, s.coat))
-    gbuf_out.store_at(x, y, GBUF_N, vec4(0.0))
+    gbuf_ac_out.store_at(x, y, GBUF_A, pack_gbuf_a(s.albedo, s.roughness))
+    gbuf_bn_out.store_at(x, y, GBUF_B, vec4(s.given_off() + therm_emit, s.metallic))
+    gbuf_ac_out.store_at(x, y, GBUF_C, pack_gbuf_c(s.ior, s.transmission, s.subsurface, s.coat))
+    gbuf_bn_out.store_at(x, y, GBUF_N, vec4(0.0))
 }
 
 /// A swarm's grains on the GPU, by turns in one buffer and the other, optional lazy-allocated
@@ -526,7 +527,7 @@ impl Grains {
 
     /// The grains in the air drawn through `v` into a frame's first surfaces (`place`, `which`,
     /// `vis_slot`) against `depth`, then resolved into the packed `gbuf` array.
-    pub fn drawn<SW: Swarm>(self, swarm: SW, v: View, place: mut Texture<Rg32Uint>, gbuf: mut TextureArray<Rgba16Float>, which: mut Texture<R32Uint>, vis_slot: mut Texture<Rg32Uint>, depth: mut DepthTexture) {
+    pub fn drawn<SW: Swarm>(self, swarm: SW, v: View, place: mut Texture<Rg32Uint>, gbuf_ac: mut TextureArray<Rgba8>, gbuf_bn: mut TextureArray<Rgba16Float>, which: mut Texture<R32Uint>, vis_slot: mut Texture<Rg32Uint>, depth: mut DepthTexture) {
         if !SW::ACTIVE || !self.thrown {
             return
         }
@@ -542,9 +543,9 @@ impl Grains {
         }
         pass.end()
         if self.into_a {
-            dispatch(resolve_grains_cs.bind(swarm: swarm, grains: self.b.items(), width: w, height: h, vis_slot: vis_slot, gbuf_out: mut gbuf), over: (w, h))
+            dispatch(resolve_grains_cs.bind(swarm: swarm, grains: self.b.items(), width: w, height: h, vis_slot: vis_slot, gbuf_ac_out: mut gbuf_ac, gbuf_bn_out: mut gbuf_bn), over: (w, h))
         } else {
-            dispatch(resolve_grains_cs.bind(swarm: swarm, grains: self.a.items(), width: w, height: h, vis_slot: vis_slot, gbuf_out: mut gbuf), over: (w, h))
+            dispatch(resolve_grains_cs.bind(swarm: swarm, grains: self.a.items(), width: w, height: h, vis_slot: vis_slot, gbuf_ac_out: mut gbuf_ac, gbuf_bn_out: mut gbuf_bn), over: (w, h))
         }
     }
 }
