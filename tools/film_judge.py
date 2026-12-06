@@ -17,6 +17,7 @@ Self-calibration (`--calibrate`):
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -46,21 +47,45 @@ from PIL import Image, ImageDraw
 
 
 def _box_blur(img, radius):
-    """Fast separable box blur using cumulative sums (pure NumPy, deterministic)."""
+    """Fast separable box blur using preallocated leading-zero cumulative sums (pure NumPy, deterministic)."""
     if radius <= 0:
         return img.copy()
     h, w = img.shape[:2]
     k = 2 * radius + 1
-    # Horizontal pass
-    pad_w = np.pad(img, ((0, 0), (radius, radius)) + ((0, 0),) * (img.ndim - 2), mode="edge")
-    cs = np.cumsum(pad_w, axis=1, dtype=np.float64)
-    cs = np.concatenate([np.zeros_like(cs[:, :1]), cs], axis=1)
-    horiz = (cs[:, k : k + w] - cs[:, :w]) / float(k)
-    # Vertical pass
-    pad_h = np.pad(horiz, ((radius, radius), (0, 0)) + ((0, 0),) * (img.ndim - 2), mode="edge")
-    cs2 = np.cumsum(pad_h, axis=0, dtype=np.float64)
-    cs2 = np.concatenate([np.zeros_like(cs2[:1, :]), cs2], axis=0)
-    out = (cs2[k : k + h, :] - cs2[:h, :]) / float(k)
+    inv_k = 1.0 / float(k)
+    if img.ndim == 2:
+        cs = np.empty((h, w + 2 * radius + 1), dtype=np.float64)
+        cs[:, 0] = 0.0
+        cs[:, 1 : 1 + radius] = img[:, :1]
+        cs[:, 1 + radius : 1 + radius + w] = img
+        cs[:, 1 + radius + w :] = img[:, -1:]
+        np.cumsum(cs[:, 1:], axis=1, out=cs[:, 1:])
+        horiz = (cs[:, k : k + w] - cs[:, :w]) * inv_k
+
+        cs2 = np.empty((h + 2 * radius + 1, w), dtype=np.float64)
+        cs2[0, :] = 0.0
+        cs2[1 : 1 + radius, :] = horiz[:1, :]
+        cs2[1 + radius : 1 + radius + h, :] = horiz
+        cs2[1 + radius + h :, :] = horiz[-1:, :]
+        np.cumsum(cs2[1:, :], axis=0, out=cs2[1:, :])
+        out = (cs2[k : k + h, :] - cs2[:h, :]) * inv_k
+    else:
+        c = img.shape[2]
+        cs = np.empty((h, w + 2 * radius + 1, c), dtype=np.float64)
+        cs[:, 0, :] = 0.0
+        cs[:, 1 : 1 + radius, :] = img[:, :1, :]
+        cs[:, 1 + radius : 1 + radius + w, :] = img
+        cs[:, 1 + radius + w :, :] = img[:, -1:, :]
+        np.cumsum(cs[:, 1:, :], axis=1, out=cs[:, 1:, :])
+        horiz = (cs[:, k : k + w, :] - cs[:, :w, :]) * inv_k
+
+        cs2 = np.empty((h + 2 * radius + 1, w, c), dtype=np.float64)
+        cs2[0, :, :] = 0.0
+        cs2[1 : 1 + radius, :, :] = horiz[:1, :, :]
+        cs2[1 + radius : 1 + radius + h, :, :] = horiz
+        cs2[1 + radius + h :, :, :] = horiz[-1:, :, :]
+        np.cumsum(cs2[1:, :, :], axis=0, out=cs2[1:, :, :])
+        out = (cs2[k : k + h, :, :] - cs2[:h, :, :]) * inv_k
     return out.astype(np.float32)
 
 
@@ -70,19 +95,23 @@ def _laplacian_4band(arr, mask=None):
     b4 = _box_blur(arr, 4)
     b16 = _box_blur(arr, 16)
     b64 = _box_blur(arr, 64)
-    bands = {
-        "1px": arr - b1,
-        "4px": b1 - b4,
-        "16px": b4 - b16,
-        "64px": b16 - b64,
-    }
+    bands = (
+        ("1px", arr - b1),
+        ("4px", b1 - b4),
+        ("16px", b4 - b16),
+        ("64px", b16 - b64),
+    )
+    use_mask = mask is not None and bool(mask.any())
+    is_vec = arr.ndim == 3
     energies = {}
-    for name, diff in bands.items():
-        mag = np.linalg.norm(diff, axis=-1) if diff.ndim == 3 else np.abs(diff)
-        if mask is not None and mask.any():
-            energies[name] = float(np.sqrt(np.mean(mag[mask] ** 2)))
+    for name, diff in bands:
+        sub = diff[mask] if use_mask else diff
+        if is_vec:
+            # Avoid per-pixel sqrt (linalg.norm) followed immediately by squaring.
+            mean_sq = float(np.mean(np.sum(sub * sub, axis=-1)))
         else:
-            energies[name] = float(np.sqrt(np.mean(mag ** 2)))
+            mean_sq = float(np.mean(sub * sub))
+        energies[name] = math.sqrt(mean_sq)
     return energies
 
 
@@ -107,9 +136,11 @@ def _resize_mask_to(arr, target_h, target_w):
     return np.asarray(im.resize((target_w, target_h), Image.Resampling.BILINEAR), dtype=np.float32)
 
 
-def run_tier1(image_path, aov_dir=None, is_night=False):
+def run_tier1(image_path, aov_dir=None, is_night=False, pil_img=None, aovs_out=None):
     """Tier 1: AOV Physics, Multi-Scale Geometry, and Defect Gate."""
-    rgb = np.asarray(Image.open(image_path).convert("RGB"), dtype=np.float32)
+    if pil_img is None:
+        pil_img = Image.open(image_path).convert("RGB")
+    rgb = np.asarray(pil_img, dtype=np.float32)
     h, w, _ = rgb.shape
     luma = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
 
@@ -123,9 +154,11 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
             p = os.path.join(aov_dir, f"{name}.npy")
             if os.path.isfile(p):
                 aovs[name] = np.load(p)
+    if aovs_out is not None:
+        aovs_out.update(aovs)
 
-    # 1. Tonal hierarchy, clip, black, key-to-fill ratio
-    p05, p20, p50, p90, p95 = [float(np.percentile(luma, q)) for q in (5, 20, 50, 90, 95)]
+    # 1. Tonal hierarchy, clip, black, key-to-fill ratio (single percentile pass)
+    p05, p20, p50, p90, p95 = (float(x) for x in np.percentile(luma, (5, 20, 50, 90, 95)))
     clip_pct = float((luma > 251.0).mean() * 100.0)
     black_pct = float((luma < 4.0).mean() * 100.0)
     key_fill = p90 / max(p20, 4.0)
@@ -154,14 +187,17 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
     if key_fill < 1.55:
         faults.append(f"tonal_low_key_fill: p90/p20={key_fill:.2f} (<1.55)")
 
-    # True depth-band tonal hierarchy when depth AOV is available
+    # True depth-band tonal hierarchy when depth AOV is available (resize once, reuse for sky speckle)
     fg_mask = None
+    depth_full = None
     if "depth" in aovs:
-        depth = _resize_mask_to(aovs["depth"], h, w)
-        valid = (depth > 0.05) & (depth < 500.0) & np.isfinite(depth)
-        fg = valid & (depth < 6.0)
-        mid = valid & (depth >= 6.0) & (depth < 25.0)
-        bg = (~valid) | (depth >= 25.0)
+        depth_full = _resize_mask_to(aovs["depth"], h, w)
+        if aovs_out is not None:
+            aovs_out["_depth_full"] = depth_full
+        valid = (depth_full > 0.05) & (depth_full < 500.0) & np.isfinite(depth_full)
+        fg = valid & (depth_full < 6.0)
+        mid = valid & (depth_full >= 6.0) & (depth_full < 25.0)
+        bg = (~valid) | (depth_full >= 25.0)
         fg_mask = fg if fg.sum() > 200 else valid
         fg_l = float(luma[fg].mean()) if fg.any() else p50
         mid_l = float(luma[mid].mean()) if mid.any() else fg_l
@@ -183,7 +219,7 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
             faults.append(f"white_blowout: {bright_wash_pct:.1f}% pixels >235 luma, p50={p50:.0f}")
 
     # 2. Multi-octave Laplacian frequency energy (kills smooth primitive toys!)
-    luma_bands = _laplacian_4band(luma / 255.0, fg_mask)
+    luma_bands = _laplacian_4band(luma * (1.0 / 255.0), fg_mask)
     mid_craft = luma_bands["16px"] + luma_bands["4px"]
     craft_ratio = mid_craft / max(luma_bands["64px"], 0.02)
     metrics["freq_luma"] = {k: round(v, 4) for k, v in luma_bands.items()}
@@ -191,7 +227,6 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
 
     if "world_normal" in aovs:
         wn = aovs["world_normal"]
-        ah, aw = wn.shape[:2]
         d_raw = aovs.get("depth")
         nmask = (d_raw > 0.05) & (d_raw < 15.0) if d_raw is not None else None
         if nmask is not None and nmask.sum() < 100:
@@ -217,14 +252,15 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
             non_emi &= np.max(emi, axis=-1) < 0.05
         if non_emi.sum() > 50:
             alb_max = np.max(alb, axis=-1)
-            over_85 = float((alb_max[non_emi] > 0.85).mean() * 100.0)
-            under_02 = float((alb_max[non_emi] < 0.02).mean() * 100.0)
-            # Local 5x5 albedo + roughness variation (catches flat plastic)
+            alb_ne = alb_max[non_emi]
+            over_85 = float((alb_ne > 0.85).mean() * 100.0)
+            under_02 = float((alb_ne < 0.02).mean() * 100.0)
+            # Local 5x5 albedo + roughness variation (catches flat plastic; single percentile pass)
             alb_luma = 0.2126 * alb[:, :, 0] + 0.7152 * alb[:, :, 1] + 0.0722 * alb[:, :, 2]
             alb_var = np.abs(alb_luma - _box_blur(alb_luma, 2))
             rgh_var = np.abs(rgh - _box_blur(rgh, 2))
-            med_mat_var = float(np.median(alb_var[non_emi] + rgh_var[non_emi]))
-            p75_mat_var = float(np.percentile(alb_var[non_emi] + rgh_var[non_emi], 75))
+            mat_var = alb_var[non_emi] + rgh_var[non_emi]
+            med_mat_var, p75_mat_var = (float(x) for x in np.percentile(mat_var, (50, 75)))
             metrics["materials"] = {
                 "albedo_over_085_pct": round(over_85, 2),
                 "albedo_under_002_pct": round(under_02, 2),
@@ -237,8 +273,6 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
                 faults.append(f"flat_plastic_materials: p75 local albedo+roughness var={p75_mat_var:.4f} (<0.008)")
 
     # 4. Rendering defect detectors (coherent 2x2 shadow stair-stepping + isolated 1px firefly spikes)
-    # On rendered frames with AOVs, detect shadow stair-stepping directly on `direct` illumination
-    # over smooth-normal / continuous-depth surfaces (zero false positives on fine real texture).
     if "direct" in aovs and "world_normal" in aovs and "depth" in aovs:
         dir_l = 0.2126 * aovs["direct"][:, :, 0] + 0.7152 * aovs["direct"][:, :, 1] + 0.0722 * aovs["direct"][:, :, 2]
         wn = aovs["world_normal"]
@@ -250,20 +284,22 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
         dd = np.abs(dp[:-1, 1:] - dp[:-1, :-1]) + np.abs(dp[1:, :-1] - dp[:-1, :-1])
         smooth_surf = (dn[:-1, :-1] < 0.06) & (dd[:-1, :-1] < 0.08) & (dp[:-2, :-2] > 0.05) & (dp[:-2, :-2] < 500.0)
         c2 = dir_n[:-1, :-1] - dir_n[:-1, 1:] - dir_n[1:, :-1] + dir_n[1:, 1:]
+        c2_tl = c2[:-1, :-1]
         coh = (
             smooth_surf
-            & (np.abs(c2[:-1, :-1]) > 18.0)
-            & (c2[:-1, :-1] * c2[:-1, 1:] < -220.0)
-            & (c2[:-1, :-1] * c2[1:, :-1] < -220.0)
+            & (np.abs(c2_tl) > 18.0)
+            & (c2_tl * c2[:-1, 1:] < -220.0)
+            & (c2_tl * c2[1:, :-1] < -220.0)
         )
         chk_bad_pct = float(coh.mean() * 100.0)
         chk_limit = 0.35
     else:
         c2 = luma[:-1, :-1] - luma[:-1, 1:] - luma[1:, :-1] + luma[1:, 1:]
+        c2_tl = c2[:-1, :-1]
         coh = (
-            (np.abs(c2[:-1, :-1]) > 24.0)
-            & (c2[:-1, :-1] * c2[:-1, 1:] < -450.0)
-            & (c2[:-1, :-1] * c2[1:, :-1] < -450.0)
+            (np.abs(c2_tl) > 24.0)
+            & (c2_tl * c2[:-1, 1:] < -450.0)
+            & (c2_tl * c2[1:, :-1] < -450.0)
         )
         chk_bad_pct = float(coh.mean() * 100.0)
         chk_limit = 5.0
@@ -279,9 +315,8 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
     spike_pct = float(((luma - max_nbr) > 45.0).mean() * 100.0)
     # Sky/medium 1px speckle & vertical-streak artifact detector (catches broken volumetric/swarm dithering)
     sky_speckle_pct = 0.0
-    if "depth" in aovs:
-        d_full = _resize_mask_to(aovs["depth"], h, w)
-        sky_m = (d_full <= 0.05) | (d_full >= 400.0) | (~np.isfinite(d_full))
+    if depth_full is not None:
+        sky_m = (depth_full <= 0.05) | (depth_full >= 400.0) | (~np.isfinite(depth_full))
         # Erode sky mask by 2px so silhouette borders are excluded
         sky_inner = (
             sky_m[2:-2, 2:-2]
@@ -291,8 +326,8 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
             & sky_m[2:-2, 3:-1]
         )
         if sky_inner.sum() > 200:
-            dh = np.abs(luma[2:-2, 2:-2] - 0.5 * (luma[2:-2, 1:-3] + luma[2:-2, 3:-1]))
-            sky_speckle_pct = float((dh[sky_inner] > 10.0).mean() * 100.0)
+            dh_v = np.abs(luma[2:-2, 2:-2] - 0.5 * (luma[2:-2, 1:-3] + luma[2:-2, 3:-1]))
+            sky_speckle_pct = float((dh_v[sky_inner] > 10.0).mean() * 100.0)
     metrics["defects"] = {
         "checkerboard_pct": round(chk_bad_pct, 4),
         "spike_pct": round(spike_pct, 4),
@@ -310,6 +345,28 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
         "faults": faults,
         "metrics": metrics,
     }
+
+
+REAL_PROMPTS = [
+    "a real photograph captured on cinema film with natural weathering, realistic light, and fine surface craft",
+    "a detailed naturalistic photograph of real stone, wood, fabric, and daylight",
+]
+TOY_PROMPTS = [
+    "a crude 3D computer graphic toy render with smooth plastic primitives and flat shading",
+    "an amateur video game screenshot with clay mannequin figures and blown-out white lighting",
+]
+
+
+def _load_hf_local_first(loader_cls, model_id):
+    """Loads cached local HF weights with zero network round-trips, falling back online only on miss."""
+    try:
+        return loader_cls.from_pretrained(model_id, local_files_only=True)
+    except OSError:
+        return loader_cls.from_pretrained(model_id)
+
+
+def _tensor_from_feat(out, torch_mod):
+    return out if isinstance(out, torch_mod.Tensor) else out.pooler_output
 
 
 class Tier2Models:
@@ -331,49 +388,78 @@ class Tier2Models:
 
         self.dino_id = "facebook/dinov2-base"
         self.siglip_id = "google/siglip-base-patch16-224"
-        self.dino_proc = AutoImageProcessor.from_pretrained(self.dino_id)
-        self.dino = AutoModel.from_pretrained(self.dino_id).to(self.device).eval()
-        self.siglip_proc = AutoProcessor.from_pretrained(self.siglip_id)
-        self.siglip = AutoModel.from_pretrained(self.siglip_id).to(self.device).eval()
+        self.dino_proc = _load_hf_local_first(AutoImageProcessor, self.dino_id)
+        self.dino = _load_hf_local_first(AutoModel, self.dino_id).to(self.device).eval()
+        self.siglip_proc = _load_hf_local_first(AutoProcessor, self.siglip_id)
+        self.siglip = _load_hf_local_first(AutoModel, self.siglip_id).to(self.device).eval()
         self._bank = None
+        self._base_txt_emb = None
+        self._brief_txt_cache = {}
+
+    def _get_base_text_embeds(self):
+        """Caches L2-normalized SigLIP text embeddings for the 4 fixed realism/toy prompts."""
+        if self._base_txt_emb is None:
+            ti = self.siglip_proc(
+                text=REAL_PROMPTS + TOY_PROMPTS, padding="max_length", truncation=True, return_tensors="pt"
+            ).to(self.device)
+            with self.torch.inference_mode():
+                te = _tensor_from_feat(self.siglip.get_text_features(**ti), self.torch).float()
+                self._base_txt_emb = te / te.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+        return self._base_txt_emb
+
+    def _get_brief_text_embed(self, brief):
+        emb = self._brief_txt_cache.get(brief)
+        if emb is None:
+            ti = self.siglip_proc(
+                text=[brief], padding="max_length", truncation=True, return_tensors="pt"
+            ).to(self.device)
+            with self.torch.inference_mode():
+                te = _tensor_from_feat(self.siglip.get_text_features(**ti), self.torch).float()
+                emb = te / te.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+            self._brief_txt_cache[brief] = emb
+        return emb
+
+    def dino_features_batch(self, pil_imgs):
+        """Batched DINOv2 forward pass returning list of (cls_vec [D], patch_grid [Hp, Wp, D])."""
+        inputs = self.dino_proc(images=pil_imgs, return_tensors="pt").to(self.device)
+        with self.torch.inference_mode():
+            out = self.dino(**inputs).last_hidden_state.float().cpu().numpy()  # [B, 1 + N, D]
+        res = []
+        for row in out:
+            cls = row[0]
+            cls = cls / max(float(np.linalg.norm(cls)), 1e-8)
+            patches = row[1:]
+            patches = patches / np.maximum(np.linalg.norm(patches, axis=-1, keepdims=True), 1e-8)
+            side = int(round(math.sqrt(patches.shape[0])))
+            res.append((cls, patches.reshape(side, side, -1)))
+        return res
 
     def dino_features(self, pil_img):
         """Returns (cls_vec [D], patch_grid [Hp, Wp, D]) L2-normalized float32 numpy arrays."""
-        inputs = self.dino_proc(images=pil_img, return_tensors="pt").to(self.device)
-        with self.torch.no_grad():
-            out = self.dino(**inputs).last_hidden_state[0]  # [1 + N, D]
-        cls = out[0].float().cpu().numpy()
-        cls /= max(np.linalg.norm(cls), 1e-8)
-        patches = out[1:].float().cpu().numpy()
-        patches /= np.maximum(np.linalg.norm(patches, axis=-1, keepdims=True), 1e-8)
-        side = int(round(math.sqrt(patches.shape[0])))
-        return cls, patches.reshape(side, side, -1)
+        return self.dino_features_batch([pil_img])[0]
+
+    def siglip_scores_batch(self, pil_imgs, brief=None):
+        """Batched SigLIP vision-only scoring against cached fixed text embeddings (+ optional brief)."""
+        base_txt = self._get_base_text_embeds()
+        txt_emb = self.torch.cat([base_txt, self._get_brief_text_embed(brief)], dim=0) if brief else base_txt
+        ii = self.siglip_proc(images=pil_imgs, return_tensors="pt").to(self.device)
+        with self.torch.inference_mode():
+            ie = _tensor_from_feat(self.siglip.get_image_features(**ii), self.torch).float()
+            ie = ie / ie.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+            sims = (ie @ txt_emb.T).cpu().numpy()  # [B, T]
+        n_real = len(REAL_PROMPTS)
+        n_toy = len(TOY_PROMPTS)
+        out = []
+        for row in sims:
+            real_s = float(np.mean(row[:n_real]))
+            toy_s = float(np.mean(row[n_real : n_real + n_toy]))
+            brief_s = float(row[-1]) if brief else None
+            out.append((real_s - toy_s, brief_s))
+        return out
 
     def siglip_scores(self, pil_img, brief=None):
         """Returns (realism_margin, brief_cosine_or_None) using local SigLIP."""
-        real_prompts = [
-            "a real photograph captured on cinema film with natural weathering, realistic light, and fine surface craft",
-            "a detailed naturalistic photograph of real stone, wood, fabric, and daylight",
-        ]
-        toy_prompts = [
-            "a crude 3D computer graphic toy render with smooth plastic primitives and flat shading",
-            "an amateur video game screenshot with clay mannequin figures and blown-out white lighting",
-        ]
-        texts = real_prompts + toy_prompts + ([brief] if brief else [])
-        inputs = self.siglip_proc(
-            text=texts, images=pil_img, padding="max_length", truncation=True, return_tensors="pt"
-        ).to(self.device)
-        with self.torch.no_grad():
-            outputs = self.siglip(**inputs)
-            img_emb = outputs.image_embeds[0].float()
-            txt_emb = outputs.text_embeds.float()
-            img_emb = img_emb / img_emb.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-            txt_emb = txt_emb / txt_emb.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-            sims = (img_emb @ txt_emb.T).cpu().numpy()
-        real_s = float(np.mean(sims[: len(real_prompts)]))
-        toy_s = float(np.mean(sims[len(real_prompts) : len(real_prompts) + len(toy_prompts)]))
-        brief_s = float(sims[-1]) if brief else None
-        return real_s - toy_s, brief_s
+        return self.siglip_scores_batch([pil_img], brief=brief)[0]
 
     def load_or_build_bank(self):
         """Builds & caches DINOv2 patch/CLS anchor bank from held-out .judge-bank/real/*_[1-5].jpg
@@ -415,21 +501,15 @@ class Tier2Models:
                 pass
 
         real_cls, real_patches = [], []
-        for rf in real_files:
-            im = Image.open(rf).convert("RGB")
-            c, p = self.dino_features(im)
-            real_cls.append(c)
-            # Sample 16 stride-4 patches per real photo to keep cosine search instant
-            real_patches.append(p[::4, ::4, :].reshape(-1, p.shape[-1]))
+        if real_files:
+            real_imgs = [Image.open(rf).convert("RGB") for rf in real_files]
+            for c, p in self.dino_features_batch(real_imgs):
+                real_cls.append(c)
+                # Sample 16 stride-4 patches per real photo to keep cosine search instant
+                real_patches.append(p[::4, ::4, :].reshape(-1, p.shape[-1]))
 
         toy_cls, toy_patches, toy_names = [], [], []
-        for tname, tf in toy_files:
-            im = Image.open(tf).convert("RGB")
-            c, p = self.dino_features(im)
-            toy_cls.append(c)
-            toy_patches.append(p[::4, ::4, :].reshape(-1, p.shape[-1]))
-            toy_names.append(tname)
-
+        toy_imgs = [Image.open(tf).convert("RGB") for _, tf in toy_files]
         # Also add 2 pure synthetic plastic-primitive toy anchors (guarantees leave-one-out works
         # cleanly even on toy calibration renders!).
         for seed in (0, 1):
@@ -442,10 +522,12 @@ class Tier2Models:
             arr[mask, 0] = shade[mask]
             arr[mask, 1] = (shade[mask] * 0.7).astype(np.uint8)
             arr[mask, 2] = (shade[mask] * 0.4).astype(np.uint8)
-            c, p = self.dino_features(Image.fromarray(arr))
+            toy_imgs.append(Image.fromarray(arr))
+        all_toy_names = [tname for tname, _ in toy_files] + ["synth_toy_0", "synth_toy_1"]
+        for tname, (c, p) in zip(all_toy_names, self.dino_features_batch(toy_imgs)):
             toy_cls.append(c)
             toy_patches.append(p[::4, ::4, :].reshape(-1, p.shape[-1]))
-            toy_names.append(f"synth_toy_{seed}")
+            toy_names.append(tname)
 
         real_cls_a = np.stack(real_cls, axis=0)
         real_patches_a = np.concatenate(real_patches, axis=0)
@@ -470,12 +552,10 @@ class Tier2Models:
         }
         return self._bank
 
-    def evaluate(self, image_path, brief=None, heatmap_out=None, exclude_toy_id=None):
-        """Runs DINOv2 patch Real-vs-Toy margin + Patch Toyness Heatmap + SigLIP realism & brief."""
-        im = Image.open(image_path).convert("RGB")
+    def _score_from_features(self, im, cls, patches, siglip_realism, brief_sim, brief=None, heatmap_out=None, exclude_toy_id=None):
+        """Scores precomputed DINOv2 + SigLIP features against the anchor bank."""
         w, h = im.size
         bank = self.load_or_build_bank()
-        cls, patches = self.dino_features(im)
         hp, wp, dim = patches.shape
         flat = patches.reshape(-1, dim)
 
@@ -485,19 +565,20 @@ class Tier2Models:
         toy_patches = bank["toy_patches"][keep_toy].reshape(-1, dim)
 
         # Top-3 cosine similarity to Real-Photo Bank vs Toy Bank per 14x14 spatial patch
+        # (O(K) np.partition gives exact same top-3 mean as full O(K log K) np.sort).
         real_sim_mat = flat @ bank["real_patches"].T
         toy_sim_mat = flat @ toy_patches.T
-        real_top3 = np.mean(np.sort(real_sim_mat, axis=1)[:, -3:], axis=1)
-        toy_top3 = np.mean(np.sort(toy_sim_mat, axis=1)[:, -3:], axis=1)
+        real_top3 = np.mean(np.partition(real_sim_mat, -3, axis=1)[:, -3:], axis=1)
+        toy_top3 = np.mean(np.partition(toy_sim_mat, -3, axis=1)[:, -3:], axis=1)
         patch_margin = (real_top3 - toy_top3).reshape(hp, wp)
 
-        cls_real = float(np.mean(np.sort(cls @ bank["real_cls"].T)[-3:]))
-        cls_toy = float(np.mean(np.sort(cls @ toy_cls.T)[-2:]))
+        cls_real_sims = cls @ bank["real_cls"].T
+        cls_toy_sims = cls @ toy_cls.T
+        cls_real = float(np.mean(np.partition(cls_real_sims, -3)[-3:]))
+        cls_toy = float(np.mean(np.partition(cls_toy_sims, -2)[-2:]))
         cls_margin = cls_real - cls_toy
         mean_patch_margin = float(patch_margin.mean())
         p10_patch_margin = float(np.percentile(patch_margin, 10))
-
-        siglip_realism, brief_sim = self.siglip_scores(im, brief=brief)
 
         # Find 3 worst toy regions (3x3 patch windows with lowest Real-vs-Toy margin)
         toyness = -patch_margin
@@ -508,10 +589,9 @@ class Tier2Models:
             best_pos = None
             for py in range(max(1, hp - 2)):
                 for px in range(max(1, wp - 2)):
-                    win = toyness[py : py + 3, px : px + 3]
                     if used[py : py + 3, px : px + 3].mean() > 0.35:
                         continue
-                    sc = float(win.mean())
+                    sc = float(toyness[py : py + 3, px : px + 3].mean())
                     if sc > best_score:
                         best_score = sc
                         best_pos = (px, py)
@@ -526,8 +606,6 @@ class Tier2Models:
             worst_boxes.append({"x": bx, "y": by, "w": bw, "h": bh, "toyness": round(best_score, 4)})
 
         # Strict film-quality realism gates calibrated directly to the real CC0 photo floor
-        # (real CC0 photos measure: dino_patch +0.094..+0.365, p10 +0.012..+0.209,
-        #  dino_cls -0.021..+0.445, siglip +0.019..+0.142).
         faults = []
         if mean_patch_margin < 0.085:
             faults.append(f"dino_patch_toy_margin: {mean_patch_margin:+.4f} (< +0.085)")
@@ -548,9 +626,9 @@ class Tier2Models:
             up = np.asarray(
                 Image.fromarray((norm_toy * 255.0).astype(np.uint8)).resize((w, h), Image.Resampling.BILINEAR),
                 dtype=np.float32,
-            ) / 255.0
+            ) * (1.0 / 255.0)
             overlay = arr.copy()
-            overlay[:, :, 0] = np.clip(arr[:, :, 0] * (1.0 - 0.55 * up) + 255.0 * 0.55 * up, 0, 255)
+            overlay[:, :, 0] = np.clip(arr[:, :, 0] * (1.0 - 0.55 * up) + (255.0 * 0.55) * up, 0, 255)
             overlay[:, :, 1] = np.clip(arr[:, :, 1] * (1.0 - 0.50 * up), 0, 255)
             overlay[:, :, 2] = np.clip(arr[:, :, 2] * (1.0 - 0.50 * up), 0, 255)
             out_im = Image.fromarray(overlay.astype(np.uint8))
@@ -578,21 +656,52 @@ class Tier2Models:
             "heatmap": heatmap_written,
         }
 
+    def evaluate(self, image_path, brief=None, heatmap_out=None, exclude_toy_id=None, pil_img=None):
+        """Runs DINOv2 patch Real-vs-Toy margin + Patch Toyness Heatmap + SigLIP realism & brief."""
+        im = pil_img if pil_img is not None else Image.open(image_path).convert("RGB")
+        self.load_or_build_bank()
+        cls, patches = self.dino_features(im)
+        siglip_realism, brief_sim = self.siglip_scores(im, brief=brief)
+        return self._score_from_features(
+            im, cls, patches, siglip_realism, brief_sim,
+            brief=brief, heatmap_out=heatmap_out, exclude_toy_id=exclude_toy_id,
+        )
 
-def build_stress_views(image_path, aov_dir, out_dir):
+    def evaluate_batch(self, items, brief=None):
+        """Batched Tier 2 evaluation over list of `(pil_img, heatmap_out, exclude_toy_id)`."""
+        if not items:
+            return []
+        self.load_or_build_bank()
+        imgs = [it[0] for it in items]
+        dino_feats = self.dino_features_batch(imgs)
+        siglip_res = self.siglip_scores_batch(imgs, brief=brief)
+        out = []
+        for (im, hm_out, excl), (cls, patches), (sig_r, sig_b) in zip(items, dino_feats, siglip_res):
+            out.append(
+                self._score_from_features(
+                    im, cls, patches, sig_r, sig_b,
+                    brief=brief, heatmap_out=hm_out, exclude_toy_id=excl,
+                )
+            )
+        return out
+
+
+def build_stress_views(image_path, aov_dir, out_dir, pil_img=None, depth_full=None):
     """Generates deterministic 0.5m hero close-up crop and depth-only silhouette cutout."""
     os.makedirs(out_dir, exist_ok=True)
-    im = Image.open(image_path).convert("RGB")
+    im = pil_img if pil_img is not None else Image.open(image_path).convert("RGB")
     w, h = im.size
     closeup_path = os.path.join(out_dir, "closeup_05m.png")
     silhouette_path = os.path.join(out_dir, "silhouette.png")
     depth_path = os.path.join(aov_dir, "depth.npy") if aov_dir else None
 
-    if depth_path and os.path.isfile(depth_path):
-        d = _resize_mask_to(np.load(depth_path), h, w)
-        fg = (d > 0.05) & (d < 8.0) & np.isfinite(d)
+    if depth_full is None and depth_path and os.path.isfile(depth_path):
+        depth_full = _resize_mask_to(np.load(depth_path), h, w)
+
+    if depth_full is not None:
+        fg = (depth_full > 0.05) & (depth_full < 8.0) & np.isfinite(depth_full)
         if not fg.any():
-            fg = (d > 0.05) & (d < 30.0) & np.isfinite(d)
+            fg = (depth_full > 0.05) & (depth_full < 30.0) & np.isfinite(depth_full)
         # Depth-only silhouette cutout: foreground black (0) on pure white (255)
         sil = np.full((h, w, 3), 255, dtype=np.uint8)
         sil[fg] = 0
@@ -610,8 +719,9 @@ def build_stress_views(image_path, aov_dir, out_dir):
     cw, ch = max(128, w // 3), max(96, h // 3)
     x0 = max(0, min(w - cw, cx - cw // 2))
     y0 = max(0, min(h - ch, cy - ch // 2))
-    im.crop((x0, y0, x0 + cw, y0 + ch)).resize((w, h), Image.Resampling.BICUBIC).save(closeup_path)
-    return closeup_path, silhouette_path
+    closeup_im = im.crop((x0, y0, x0 + cw, y0 + ch)).resize((w, h), Image.Resampling.BICUBIC)
+    closeup_im.save(closeup_path)
+    return closeup_path, silhouette_path, closeup_im
 
 
 def run_calibrate(models):
@@ -626,13 +736,26 @@ def run_calibrate(models):
     craft_pass = craft_tot = 0
     toy_fail = toy_tot = 0
     rows = []
-    for e in entries:
+
+    # Decode images and run NumPy Tier 1 concurrently across threads (PIL/NumPy release the GIL),
+    # then batch all images through Tier 2 DINOv2 + SigLIP.
+    def _prep_entry(e):
         img = os.path.join(BANK_DIR, e["image"])
         adir = os.path.join(BANK_DIR, e["aov_dir"]) if e.get("aov_dir") else None
         is_night = e.get("mood") == "candle_storm"
-        t1 = run_tier1(img, aov_dir=adir, is_night=is_night)
+        pil_im = Image.open(img).convert("RGB")
+        t1 = run_tier1(img, aov_dir=adir, is_night=is_night, pil_img=pil_im)
         excl = e["id"] if e["group"] == "known_toy" else None
-        t2 = models.evaluate(img, exclude_toy_id=excl)
+        return t1, (pil_im, None, excl)
+
+    workers = min(4, max(1, len(entries)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        prepped = list(pool.map(_prep_entry, entries))
+    t1_results = [p[0] for p in prepped]
+    batch_items = [p[1] for p in prepped]
+
+    t2_results = models.evaluate_batch(batch_items)
+    for e, t1, t2 in zip(entries, t1_results, t2_results):
         passed = t1["pass"] and t2["pass"]
         grp = e["group"]
         if grp == "real_photo":
@@ -688,13 +811,20 @@ def main():
         return 1
 
     t0 = time.monotonic()
-    t1 = run_tier1(args.image, aov_dir=args.aov_dir, is_night=args.night)
-    t2 = models.evaluate(args.image, brief=args.brief, heatmap_out=args.heatmap, exclude_toy_id=args.exclude_toy)
+    pil_im = Image.open(args.image).convert("RGB")
+    aovs_cache = {}
+    t1 = run_tier1(args.image, aov_dir=args.aov_dir, is_night=args.night, pil_img=pil_im, aovs_out=aovs_cache)
     stress = {}
     stress_faults = []
     if args.stress_dir:
-        cu_p, sil_p = build_stress_views(args.image, args.aov_dir, args.stress_dir)
-        t2_cu = models.evaluate(cu_p, brief=args.brief, exclude_toy_id=args.exclude_toy)
+        cu_p, sil_p, cu_im = build_stress_views(
+            args.image, args.aov_dir, args.stress_dir,
+            pil_img=pil_im, depth_full=aovs_cache.get("_depth_full"),
+        )
+        t2, t2_cu = models.evaluate_batch(
+            [(pil_im, args.heatmap, args.exclude_toy), (cu_im, None, args.exclude_toy)],
+            brief=args.brief,
+        )
         cu_dp = t2_cu["metrics"]["dino_patch_margin"]
         cu_sig = t2_cu["metrics"]["siglip_realism"]
         if cu_dp < 0.04:
@@ -708,6 +838,11 @@ def main():
             "closeup_siglip_realism": cu_sig,
             "faults": stress_faults,
         }
+    else:
+        t2 = models.evaluate(
+            args.image, brief=args.brief, heatmap_out=args.heatmap,
+            exclude_toy_id=args.exclude_toy, pil_img=pil_im,
+        )
     dt = (time.monotonic() - t0) * 1000.0
     passed = t1["pass"] and t2["pass"] and len(stress_faults) == 0
     out = {
