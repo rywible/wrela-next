@@ -68,7 +68,9 @@ use dispatch::*;
 pub use pipelines::SharedGpuPool;
 pub(crate) use pipelines::{Builder, Pipeline, Ready, layout_entries, pipeline_key};
 use pipelines::*;
-use present::{Presenter, draw_presented, present_pipeline};
+#[cfg(test)]
+use present::draw_presented;
+use present::{Presenter, draw_presented_with_group, present_pipeline};
 use readback::*;
 use resources::*;
 pub use telemetry::{Counters, GpuTiming, TallyRow, frame_gaps, frame_spans};
@@ -92,6 +94,7 @@ fn feature_bits(features: &wrela_gpu::Features, kept: impl Fn(&str) -> bool) -> 
 }
 
 struct Screen {
+    id: u64,
     texture: wrela_gpu::Texture,
     view: wrela_gpu::TextureView,
     /// `rgba8unorm` (SDR), or `rgba16float` (HDR: linear, 1.0 SDR white).
@@ -149,6 +152,14 @@ pub(crate) struct Gpu {
     shaders: Vec<Arc<[u8]>>,
     timing: Timing,
     made: HashMap<u32, Made>,
+    /// Incrementally maintained live VRAM bytes by [`wrela_gpu::VramTag`] for all entries in
+    /// `self.made`, making `vram_stats()` and per-frame `record_vram_peak()` O(1).
+    made_vram_by_tag: [u64; 6],
+    /// Monotonic counter for [`Screen::id`] so `Presenter` caches its screen bind group safely.
+    next_screen_id: u64,
+    /// Reusable per-render-pass scratch buffers to avoid per-pass heap allocations.
+    draw_scratch: Vec<(wrela_gpu::BindGroup, Option<u32>)>,
+    label_scratch: String,
     device: wrela_gpu::Device,
     limits: wrela_gpu::Limits,
     align: u64,
@@ -980,6 +991,10 @@ impl Gpu {
             shaders: shaders.to_vec(),
             timing,
             made: HashMap::new(),
+            made_vram_by_tag: [0; 6],
+            next_screen_id: 0,
+            draw_scratch: Vec::new(),
+            label_scratch: String::new(),
             device,
             limits,
             align,
@@ -1062,7 +1077,8 @@ impl Gpu {
                 },
             },
         );
-        self.screen = Some(Screen { texture, view, width, height, format });
+        self.next_screen_id = self.next_screen_id.wrapping_add(1);
+        self.screen = Some(Screen { id: self.next_screen_id, texture, view, width, height, format });
     }
 
     /// The screen's format: what it is, or is made in once there's one.
@@ -1110,6 +1126,7 @@ impl Gpu {
                 if sf != p.format {
                     let (pipeline, layout) = present_pipeline(&device, sf)?;
                     (p.pipeline, p.layout, p.format) = (pipeline, layout, sf);
+                    p.bind_group = None;
                 }
                 done
             }
@@ -1159,6 +1176,7 @@ impl Gpu {
             config,
             pipeline,
             layout,
+            bind_group: None,
         });
         Ok(())
     }
@@ -1205,7 +1223,20 @@ impl Gpu {
         if self.program_limits.screen & 1 != 0 {
             self.program_limits.headroom = (p.surface.headroom().max(1.0) * 1000.0) as u32;
         }
-        let cb = draw_presented(&device, &p.pipeline, &p.layout, &screen.view, &frame.view);
+        let group = match &p.bind_group {
+            Some((id, bg)) if *id == screen.id => bg,
+            _ => {
+                let bg = device.create_bind_group(
+                    &p.layout,
+                    &[wrela_gpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wrela_gpu::Resource::View(&screen.view),
+                    }],
+                );
+                &p.bind_group.insert((screen.id, bg)).1
+            }
+        };
+        let cb = draw_presented_with_group(&device, &p.pipeline, group, &frame.view);
         device.submit_frame(vec![cb], &frame);
         let id = p.surface.present(frame).map_err(gpu_err)? + p.id_base;
         p.next_id = id + 1;

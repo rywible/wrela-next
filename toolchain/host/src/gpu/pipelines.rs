@@ -2,14 +2,45 @@
 
 use super::*;
 
+struct HashFmt<'a>(&'a mut StateHash);
+
+impl std::fmt::Write for HashFmt<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// FNV-1a 64 of a pipeline's manifest entry and its WGSL: what a hot reload compares, rather
 /// than keeping a copy of every shader. Not its WGSL file's name, which is its place among the
 /// build's pipelines (`pipeline_3.metal`): a pipeline added or dropped before it moves it, and the
 /// next build keeps it all the same.
 pub(crate) fn pipeline_key(p: &wrela_abi::manifest::Pipeline, source: &[u8]) -> u64 {
-    let p = wrela_abi::manifest::Pipeline { shader: String::new(), ..p.clone() };
+    use std::fmt::Write as _;
+    let wrela_abi::manifest::Pipeline {
+        name,
+        shader: _,
+        stage,
+        uniform,
+        bindings,
+        debug_flag,
+        requires,
+        conditional,
+        strict,
+        standin,
+        sizes,
+        kept,
+        work,
+        unbounded,
+        static_cost,
+        overrides,
+    } = p;
     let mut hash = StateHash::new();
-    hash.update(format!("{p:?}\n").as_bytes());
+    let mut w = HashFmt(&mut hash);
+    let _ = write!(
+        w,
+        "{name:?}|{stage:?}|{uniform:?}|{bindings:?}|{debug_flag:?}|{requires:?}|{conditional}|{strict}|{standin:?}|{sizes:?}|{kept}|{work:?}|{unbounded:?}|{static_cost:?}|{overrides:?}\n"
+    );
     hash.update(source);
     hash.value()
 }
@@ -801,7 +832,7 @@ impl Gpu {
         self.bound_in.clear();
         // What it made and destroyed goes too: a device made again later makes only the next
         // build's resources (`Gpu::recover`), and its handles name that build's.
-        self.made.clear();
+        self.clear_made();
         self.gone.clear();
         self.debug_flag = None;
         // The retiring program's asks for a time and its labels' targets go with it: a later

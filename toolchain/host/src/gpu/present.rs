@@ -17,6 +17,8 @@ pub(super) struct Presenter {
     pub(super) config: wrela_gpu::SurfaceConfig,
     pub(super) pipeline: wrela_gpu::RenderPipeline,
     pub(super) layout: wrela_gpu::BindGroupLayout,
+    /// Cached bind group for the current [`Screen::id`] so presenting allocates no bind group.
+    pub(super) bind_group: Option<(u64, wrela_gpu::BindGroup)>,
 }
 
 /// The present pass's pipeline for frames of `format`, and its layout (the screen at binding 0).
@@ -79,6 +81,7 @@ pub(super) fn present_pipeline(
 }
 
 /// The present pass: `src` (the screen) drawn into `dst`, a frame of the pipeline's format.
+#[cfg(test)]
 pub(super) fn draw_presented(
     device: &wrela_gpu::Device,
     pipeline: &wrela_gpu::RenderPipeline,
@@ -90,6 +93,16 @@ pub(super) fn draw_presented(
         layout,
         &[wrela_gpu::BindGroupEntry { binding: 0, resource: wrela_gpu::Resource::View(src) }],
     );
+    draw_presented_with_group(device, pipeline, &group, dst)
+}
+
+/// The present pass using a pre-built screen bind group `group`.
+pub(super) fn draw_presented_with_group(
+    device: &wrela_gpu::Device,
+    pipeline: &wrela_gpu::RenderPipeline,
+    group: &wrela_gpu::BindGroup,
+    dst: &wrela_gpu::TextureView,
+) -> wrela_gpu::CommandBuffer {
     let mut encoder = device.create_command_encoder("present");
     {
         let colors = [wrela_gpu::ColorAttachment {
@@ -104,7 +117,7 @@ pub(super) fn draw_presented(
             timestamps: None,
         });
         rp.set_pipeline(pipeline);
-        rp.set_bind_group(&group, &[]);
+        rp.set_bind_group(group, &[]);
         rp.draw(0..3, 0..1);
     }
     encoder.finish()

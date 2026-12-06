@@ -508,14 +508,42 @@ impl Gpu {
         let offset = self.push_uniforms(uniforms);
         let bind_group = self.bind_group(pipeline, bindings);
         if let Some(lbl) = &self.label {
-            let mut written_tex: Vec<u32> = Vec::new();
-            for b in bindings {
-                if let Some(Made::Texture { writable: true, .. }) = self.made.get(&b.handle) {
-                    written_tex.push(b.handle);
+            let slots = &self.pipelines[pipeline as usize].bindings;
+            let mut has_any = false;
+            for (b, slot) in bindings.iter().zip(slots) {
+                if !matches!(
+                    slot.kind,
+                    BindingKind::Read
+                        | BindingKind::ReadWrite
+                        | BindingKind::Sampler
+                        | BindingKind::ComparisonSampler
+                ) && let Some(Made::Texture { writable: true, .. }) = self.made.get(&b.handle)
+                {
+                    has_any = true;
+                    break;
                 }
             }
-            if !written_tex.is_empty() {
-                self.labelled_storage.insert(lbl.clone(), written_tex);
+            if has_any {
+                let entry = match self.labelled_storage.get_mut(lbl) {
+                    Some(v) => {
+                        v.clear();
+                        v
+                    }
+                    None => self.labelled_storage.entry(lbl.clone()).or_default(),
+                };
+                for (b, slot) in bindings.iter().zip(slots) {
+                    if !matches!(
+                        slot.kind,
+                        BindingKind::Read
+                            | BindingKind::ReadWrite
+                            | BindingKind::Sampler
+                            | BindingKind::ComparisonSampler
+                    ) && let Some(Made::Texture { writable: true, .. }) =
+                        self.made.get(&b.handle)
+                    {
+                        entry.push(b.handle);
+                    }
+                }
             }
         }
         let mut encoder = self.take_encoder();
@@ -969,7 +997,8 @@ impl Gpu {
                 slot
             });
         self.job_stamp = guard_stamp;
-        let mut prepared = Vec::with_capacity(items.len());
+        let mut prepared = std::mem::take(&mut self.draw_scratch);
+        prepared.clear();
         for d in &items {
             if let PassItem::Draw(d) = d {
                 let offset = self.push_uniforms(&d.uniforms);
@@ -978,35 +1007,63 @@ impl Gpu {
             }
         }
         let mut encoder = self.take_encoder();
-        let color_views: Vec<wrela_gpu::TextureView> = pass
-            .colors()
-            .iter()
-            .map(|c| match c.texture {
+        let colors = pass.colors();
+        let n_colors = colors.len();
+        let mut color_views: [Option<wrela_gpu::TextureView>; 8] = [const { None }; 8];
+        for (k, c) in colors.iter().enumerate() {
+            color_views[k] = Some(match c.texture {
                 stream::SCREEN => self.screen.as_ref().expect("checked above").view.clone(),
                 h => self.texture(h).target(c.level, c.layer),
-            })
-            .collect();
+            });
+        }
         let depth_view = (pass.depth != stream::NONE)
             .then(|| self.texture(pass.depth).target(0, pass.depth_layer));
-        let color_attachments: Vec<wrela_gpu::ColorAttachment<'_>> = pass
-            .colors()
-            .iter()
-            .zip(&color_views)
-            .enumerate()
-            .map(|(k, (c, view))| {
-                let load = if c.keep || !first {
-                    wrela_gpu::LoadOp::Load
-                } else {
-                    wrela_gpu::LoadOp::Clear(c.clear.map(f64::from))
-                };
-                let store = if last && ((pass.discard_colors >> k) & 1 != 0) {
-                    wrela_gpu::StoreOp::DontCare
-                } else {
-                    wrela_gpu::StoreOp::Store
-                };
-                wrela_gpu::ColorAttachment { view, load, store }
-            })
-            .collect();
+        let make_color_att = |k: usize| -> wrela_gpu::ColorAttachment<'_> {
+            let c = &colors[k];
+            let load = if c.keep || !first {
+                wrela_gpu::LoadOp::Load
+            } else {
+                wrela_gpu::LoadOp::Clear(c.clear.map(f64::from))
+            };
+            let store = if last && ((pass.discard_colors >> k) & 1 != 0) {
+                wrela_gpu::StoreOp::DontCare
+            } else {
+                wrela_gpu::StoreOp::Store
+            };
+            wrela_gpu::ColorAttachment {
+                view: color_views[k].as_ref().expect("filled above"),
+                load,
+                store,
+            }
+        };
+        let att1;
+        let att2;
+        let att3;
+        let att4;
+        let att_vec;
+        let color_attachments: &[wrela_gpu::ColorAttachment<'_>] = match n_colors {
+            0 => &[],
+            1 => {
+                att1 = [make_color_att(0)];
+                &att1
+            }
+            2 => {
+                att2 = [make_color_att(0), make_color_att(1)];
+                &att2
+            }
+            3 => {
+                att3 = [make_color_att(0), make_color_att(1), make_color_att(2)];
+                &att3
+            }
+            4 => {
+                att4 = [make_color_att(0), make_color_att(1), make_color_att(2), make_color_att(3)];
+                &att4
+            }
+            _ => {
+                att_vec = (0..n_colors).map(make_color_att).collect::<Vec<_>>();
+                &att_vec
+            }
+        };
         let depth_attachment = depth_view.as_ref().map(|view| {
             let load = if pass.keep_depth || !first {
                 wrela_gpu::LoadOp::Load
@@ -1023,10 +1080,12 @@ impl Gpu {
         // Counted here, and added once the pass, which borrows the executor, has ended.
         let mut counters = Counters::default();
         // The GPU's name for it says its frame, so a failed command buffer names the frame.
-        let named = format!("{label} (frame {})", self.frame);
+        let mut named = std::mem::take(&mut self.label_scratch);
+        named.clear();
+        let _ = std::fmt::Write::write_fmt(&mut named, format_args!("{label} (frame {})", self.frame));
         let mut rp = encoder.begin_render_pass(&wrela_gpu::RenderPassDesc {
             label: &named,
-            colors: &color_attachments,
+            colors: color_attachments,
             depth: depth_attachment,
             timestamps: match (timestamps, guard_stamp) {
                 (Some(i), _) => self.timer.as_ref().map(|t| wrela_gpu::PassTimestamps {
@@ -1042,8 +1101,11 @@ impl Gpu {
                 (None, None) => None,
             },
         });
-        let mut prepared = prepared.iter();
+        let mut prepared_iter = prepared.iter();
         let empty = self.empty_from.is_some_and(|f| self.frame >= f);
+        let mut cur_pipeline: Option<u32> = None;
+        let mut cur_index: Option<(u32, u32)> = None;
+        let mut draw_err: Option<Error> = None;
         for item in &items {
             let d = match item {
                 PassItem::Scissor([x, y, w, h]) => {
@@ -1056,27 +1118,35 @@ impl Gpu {
                 }
                 PassItem::Draw(d) => d,
             };
-            let (bind_group, offset) = prepared.next().expect("prepared for each draw");
-            let Kind::Render { variants, .. } = &self.pipelines[d.pipeline as usize].kind else {
-                unreachable!("the checker checked the kind");
-            };
-            let Some(variant) = variants.get(formats) else {
-                return Err(Error::Gpu(format!(
-                    "`{}` has no pipeline for its targets {formats:?}",
-                    self.pipelines[d.pipeline as usize].name
-                )));
-            };
-            rp.set_pipeline(variant);
+            let (bind_group, offset) = prepared_iter.next().expect("prepared for each draw");
+            if cur_pipeline != Some(d.pipeline) {
+                let Kind::Render { variants, .. } = &self.pipelines[d.pipeline as usize].kind
+                else {
+                    unreachable!("the checker checked the kind");
+                };
+                let Some(variant) = variants.get(formats) else {
+                    draw_err = Some(Error::Gpu(format!(
+                        "`{}` has no pipeline for its targets {formats:?}",
+                        self.pipelines[d.pipeline as usize].name
+                    )));
+                    break;
+                };
+                rp.set_pipeline(variant);
+                cur_pipeline = Some(d.pipeline);
+                counters.pipelines += 1;
+            }
             rp.set_bind_group(bind_group, offset.as_slice());
-            counters.pipelines += 1;
             counters.bind_groups += 1;
             counters.draw_calls += 1;
             counters.draws += match d.how {
                 DrawHow::Multi { count, .. } => u64::from(count),
                 _ => 1,
             };
-            let index = |rp: &mut wrela_gpu::RenderPass<'_>, indices: u32, at: u32| {
-                rp.set_index_buffer(self.buffer(indices), u64::from(at));
+            let mut index = |rp: &mut wrela_gpu::RenderPass<'_>, indices: u32, at: u32| {
+                if cur_index != Some((indices, at)) {
+                    rp.set_index_buffer(self.buffer(indices), u64::from(at));
+                    cur_index = Some((indices, at));
+                }
             };
             match d.how {
                 _ if empty => {}
@@ -1118,6 +1188,12 @@ impl Gpu {
             }
         }
         drop(rp);
+        prepared.clear();
+        self.draw_scratch = prepared;
+        self.label_scratch = named;
+        if let Some(err) = draw_err {
+            return Err(err);
+        }
         // A counting run's indirect draws: each one's arguments copied, after its pass, into the
         // flag's buffer, read back with the tallies (`drawn frame` lines): how many vertices and
         // instances each drew, which tools/cost prices.

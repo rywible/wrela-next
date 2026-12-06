@@ -154,58 +154,88 @@ pub(super) enum Made {
 /// How many destroyed handles the host remembers, to say when one a command names went.
 pub(super) const GONE_KEPT: usize = 1 << 16;
 
+/// Byte contribution and [`wrela_gpu::VramTag`] for a single tracked [`Made`] resource.
+pub(super) fn made_vram(m: Made) -> Option<(wrela_gpu::VramTag, u64)> {
+    use wrela_gpu::VramTag;
+    match m {
+        Made::Buffer { size } => {
+            let b = u64::from(size).max(4).next_multiple_of(4);
+            let tag = if b >= (1 << 20) { VramTag::Index } else { VramTag::Scratch };
+            Some((tag, b))
+        }
+        Made::Texture { size: [w, h, d], format, transient, kind, levels, .. } => {
+            if transient {
+                return None;
+            }
+            let bpp = u64::from(format.bytes_per_texel().max(1));
+            let lvls = levels.max(1);
+            let layers = u64::from(d.max(1));
+            let mut total = 0u64;
+            for lvl in 0..lvls {
+                let lw = u64::from((w.max(1) >> lvl).max(1));
+                let lh = u64::from((h.max(1) >> lvl).max(1));
+                let ld = if kind == TextureKind::D3 { (layers >> lvl).max(1) } else { layers };
+                total = total.saturating_add(lw * lh * ld * bpp);
+            }
+            let tag = if kind == TextureKind::D3 {
+                match format {
+                    TextureFormat::R16Float => VramTag::Atlas,
+                    TextureFormat::Rgba8 => VramTag::Substance,
+                    TextureFormat::Rgba16Float
+                        if (w == 32 || w == 128 || w == 256) && (h == 128 || h == 256) =>
+                    {
+                        VramTag::RadianceCache
+                    }
+                    TextureFormat::Rg32Uint
+                    | TextureFormat::Rgba32Float
+                    | TextureFormat::R32Float => VramTag::RadianceCache,
+                    _ => VramTag::Substance,
+                }
+            } else {
+                VramTag::Targets
+            };
+            Some((tag, total))
+        }
+        Made::Sampler { .. } => None,
+    }
+}
+
 impl Gpu {
+    pub(super) fn insert_made(&mut self, handle: u32, m: Made) {
+        if let Some(old) = self.made.insert(handle, m)
+            && let Some((tag, bytes)) = made_vram(old)
+        {
+            self.made_vram_by_tag[tag as usize] =
+                self.made_vram_by_tag[tag as usize].saturating_sub(bytes);
+        }
+        if let Some((tag, bytes)) = made_vram(m) {
+            self.made_vram_by_tag[tag as usize] =
+                self.made_vram_by_tag[tag as usize].saturating_add(bytes);
+        }
+    }
+
+    pub(super) fn remove_made(&mut self, handle: u32) -> Option<Made> {
+        let removed = self.made.remove(&handle)?;
+        if let Some((tag, bytes)) = made_vram(removed) {
+            self.made_vram_by_tag[tag as usize] =
+                self.made_vram_by_tag[tag as usize].saturating_sub(bytes);
+        }
+        Some(removed)
+    }
+
+    pub(super) fn clear_made(&mut self) {
+        self.made.clear();
+        self.made_vram_by_tag = [0; 6];
+    }
+
     /// Live and peak GPU memory owned by this `Gpu` instance (isolated per scene/slot even when
     /// sharing one `SharedGpuPool` device), classified by [`wrela_gpu::VramTag`].
     pub(crate) fn vram_stats(&self) -> wrela_gpu::VramStats {
         use wrela_gpu::VramTag;
-        let mut by_tag = [0u64; 6];
+        let mut by_tag = self.made_vram_by_tag;
         let mut add = |tag: VramTag, bytes: u64| {
             by_tag[tag as usize] = by_tag[tag as usize].saturating_add(bytes);
         };
-        for m in self.made.values() {
-            match *m {
-                Made::Buffer { size } => {
-                    let b = u64::from(size).max(4).next_multiple_of(4);
-                    let tag = if b >= (1 << 20) { VramTag::Index } else { VramTag::Scratch };
-                    add(tag, b);
-                }
-                Made::Texture { size: [w, h, d], format, transient, kind, levels, .. } => {
-                    if transient {
-                        continue;
-                    }
-                    let bpp = u64::from(format.bytes_per_texel().max(1));
-                    let lvls = levels.max(1);
-                    let layers = u64::from(d.max(1));
-                    let mut total = 0u64;
-                    for lvl in 0..lvls {
-                        let lw = u64::from((w.max(1) >> lvl).max(1));
-                        let lh = u64::from((h.max(1) >> lvl).max(1));
-                        let ld = if kind == TextureKind::D3 { (layers >> lvl).max(1) } else { layers };
-                        total = total.saturating_add(lw * lh * ld * bpp);
-                    }
-                    let tag = if kind == TextureKind::D3 {
-                        match format {
-                            TextureFormat::R16Float => VramTag::Atlas,
-                            TextureFormat::Rgba8 => VramTag::Substance,
-                            TextureFormat::Rgba16Float
-                                if (w == 32 || w == 128 || w == 256) && (h == 128 || h == 256) =>
-                            {
-                                VramTag::RadianceCache
-                            }
-                            TextureFormat::Rg32Uint
-                            | TextureFormat::Rgba32Float
-                            | TextureFormat::R32Float => VramTag::RadianceCache,
-                            _ => VramTag::Substance,
-                        }
-                    } else {
-                        VramTag::Targets
-                    };
-                    add(tag, total);
-                }
-                Made::Sampler { .. } => {}
-            }
-        }
         add(VramTag::Scratch, self.ring.capacity());
         add(VramTag::Scratch, self.upload.capacity());
         if let Some(b) = &self.buffer_readback {
@@ -349,7 +379,7 @@ impl Gpu {
         }
         self.gone.insert(handle, (self.frame, self.calls));
         let removed_res = self.resources.remove(&handle);
-        let removed_made = self.made.remove(&handle);
+        let removed_made = self.remove_made(handle);
         // Live `vram_alias` transient resource pooling: recycle destroyed transient/frame-scoped
         // GPU textures and scratch buffers up to 32 MiB (capped at 16 pooled allocations total)
         // so non-overlapping transient allocations reuse backing VRAM without re-allocating.
@@ -435,7 +465,7 @@ impl Gpu {
     }
 
     pub(super) fn create_buffer(&mut self, handle: u32, size: u32) {
-        self.made.insert(handle, Made::Buffer { size });
+        self.insert_made(handle, Made::Buffer { size });
         let buffer = if let Some(reused) =
             self.transient_buf_pool.get_mut(&size).and_then(Vec::pop)
         {
@@ -465,7 +495,7 @@ impl Gpu {
         kind: TextureKind,
         levels: u32,
     ) {
-        self.made.insert(handle, Made::Texture { size, format, writable, transient, kind, levels });
+        self.insert_made(handle, Made::Texture { size, format, writable, transient, kind, levels });
         let pool_key = (size, format, writable, transient, kind, levels);
         let texture = if let Some(reused) =
             self.transient_tex_pool.get_mut(&pool_key).and_then(Vec::pop)
@@ -530,7 +560,7 @@ impl Gpu {
         mip_linear: bool,
         anisotropy: u32,
     ) {
-        self.made.insert(handle, Made::Sampler { linear, repeat, compare, mip_linear, anisotropy });
+        self.insert_made(handle, Made::Sampler { linear, repeat, compare, mip_linear, anisotropy });
         let sampler = self.device.create_sampler(&wrela_gpu::SamplerDesc {
             linear,
             repeat,
