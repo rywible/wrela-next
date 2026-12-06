@@ -28,6 +28,7 @@ use wrela_lower::{
 
 const MAGIC: &[u8; 8] = b"wrelap\x00\x04";
 const MAGIC_WORK: &[u8; 8] = b"wrelaw\x00\x01";
+const MAGIC_WGSL: &[u8; 8] = b"wrelag\x00\x01";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEY_BYTES: usize = 64;
 const CHECKSUM_BYTES: usize = 32;
@@ -637,6 +638,136 @@ fn decode_work(key: &str, bytes: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(arr))
 }
 
+pub(crate) type MergedWgslPayload =
+    (Vec<u8>, Vec<Vec<String>>, Vec<std::collections::HashMap<u32, u32>>);
+
+fn digest_hex(digest: [u8; 32]) -> String {
+    let mut out = String::with_capacity(KEY_BYTES);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Reads a cached merged WGSL bucket from disk if `WRELA_PIPELINE_CACHE` is enabled and intact.
+pub(crate) fn get_merged_wgsl(key_digest: [u8; 32]) -> Option<MergedWgslPayload> {
+    if std::env::var_os("WRELA_DUMP_IR").is_some() || exe_sha256().is_none() {
+        return None;
+    }
+    let dir = cache_dir()?;
+    let key = digest_hex(key_digest);
+    let path = dir.join(format!("{key}.wgm"));
+    crate::ensure_no_symlink_path(&dir, &path).ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let payload = decode_merged_wgsl(&key, &bytes)?;
+    touch_if_old(&path);
+    Some(payload)
+}
+
+/// Writes a merged WGSL bucket to the persistent pipeline cache directory.
+pub(crate) fn put_merged_wgsl(
+    key_digest: [u8; 32],
+    wgsl: &[u8],
+    entry_points: &[Vec<String>],
+    override_ids: &[std::collections::HashMap<u32, u32>],
+) {
+    if std::env::var_os("WRELA_DUMP_IR").is_some() || exe_sha256().is_none() {
+        return;
+    }
+    let Some(dir) = cache_dir() else { return };
+    let key = digest_hex(key_digest);
+    if let Some(bytes) = encode_merged_wgsl(&key, wgsl, entry_points, override_ids) {
+        write_atomic(&dir, &key, "wgm", &bytes);
+    }
+}
+
+fn encode_merged_wgsl(
+    key: &str,
+    wgsl: &[u8],
+    entry_points: &[Vec<String>],
+    override_ids: &[std::collections::HashMap<u32, u32>],
+) -> Option<Vec<u8>> {
+    if !is_key(key) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(MAGIC_WGSL.len() + KEY_BYTES + 16 + wgsl.len() + CHECKSUM_BYTES);
+    out.extend_from_slice(MAGIC_WGSL);
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(&(u32::try_from(wgsl.len()).ok()?).to_le_bytes());
+    out.extend_from_slice(wgsl);
+    out.extend_from_slice(&(u32::try_from(entry_points.len()).ok()?).to_le_bytes());
+    for group in entry_points {
+        out.extend_from_slice(&(u32::try_from(group.len()).ok()?).to_le_bytes());
+        for ep in group {
+            out.extend_from_slice(&(u32::try_from(ep.len()).ok()?).to_le_bytes());
+            out.extend_from_slice(ep.as_bytes());
+        }
+    }
+    out.extend_from_slice(&(u32::try_from(override_ids.len()).ok()?).to_le_bytes());
+    for map in override_ids {
+        let mut pairs: Vec<(u32, u32)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+        pairs.sort_unstable();
+        out.extend_from_slice(&(u32::try_from(pairs.len()).ok()?).to_le_bytes());
+        for (k, v) in pairs {
+            out.extend_from_slice(&k.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let checksum = Sha256::digest(&out);
+    out.extend_from_slice(&checksum);
+    Some(out)
+}
+
+fn decode_merged_wgsl(key: &str, bytes: &[u8]) -> Option<MergedWgslPayload> {
+    if !is_key(key) {
+        return None;
+    }
+    let checksum_at = bytes.len().checked_sub(CHECKSUM_BYTES)?;
+    let (body, stored) = bytes.split_at(checksum_at);
+    let actual: [u8; CHECKSUM_BYTES] = Sha256::digest(body).into();
+    if actual.as_slice() != stored {
+        return None;
+    }
+    let mut rest = body.strip_prefix(MAGIC_WGSL.as_slice())?.strip_prefix(key.as_bytes())?;
+    let take_u32 = |s: &mut &[u8]| -> Option<u32> {
+        let (head, tail) = s.split_at_checked(4)?;
+        *s = tail;
+        Some(u32::from_le_bytes(head.try_into().ok()?))
+    };
+    let wgsl_len = take_u32(&mut rest)? as usize;
+    let (wgsl_slice, tail) = rest.split_at_checked(wgsl_len)?;
+    rest = tail;
+    let wgsl = wgsl_slice.to_vec();
+
+    let ep_groups = take_u32(&mut rest)? as usize;
+    let mut entry_points = Vec::with_capacity(ep_groups.min(256));
+    for _ in 0..ep_groups {
+        let n = take_u32(&mut rest)? as usize;
+        let mut group = Vec::with_capacity(n.min(16));
+        for _ in 0..n {
+            let slen = take_u32(&mut rest)? as usize;
+            let (sbytes, tail) = rest.split_at_checked(slen)?;
+            rest = tail;
+            group.push(std::str::from_utf8(sbytes).ok()?.to_string());
+        }
+        entry_points.push(group);
+    }
+
+    let ov_count = take_u32(&mut rest)? as usize;
+    let mut override_ids = Vec::with_capacity(ov_count.min(256));
+    for _ in 0..ov_count {
+        let n = take_u32(&mut rest)? as usize;
+        let mut map = std::collections::HashMap::with_capacity(n.min(64));
+        for _ in 0..n {
+            let k = take_u32(&mut rest)?;
+            let v = take_u32(&mut rest)?;
+            map.insert(k, v);
+        }
+        override_ids.push(map);
+    }
+    rest.is_empty().then_some((wgsl, entry_points, override_ids))
+}
+
 fn write_atomic(dir: &Path, key: &str, ext: &str, bytes: &[u8]) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
@@ -732,7 +863,7 @@ fn prune_dir(dir: &Path) {
             continue;
         }
         let rest = &name[KEY_BYTES..];
-        let temporary = if rest == ".wpv" || rest == ".wwk" {
+        let temporary = if rest == ".wpv" || rest == ".wwk" || rest == ".wgm" {
             false
         } else if rest.starts_with('.') && rest.ends_with(".tmp") {
             true
@@ -1858,5 +1989,25 @@ mod tests {
         let bytes = encode_work(&key, 42_123).expect("encodes");
         assert_eq!(decode_work(&key, &bytes), Some(42_123));
         assert_eq!(decode_work(&"b".repeat(KEY_BYTES), &bytes), None);
+    }
+
+    #[test]
+    fn roundtrip_merged_wgsl_entry() {
+        let key = "c".repeat(KEY_BYTES);
+        let wgsl = b"@compute @workgroup_size(8, 8, 1) fn main() {}\n";
+        let eps = vec![vec!["main_0".to_string()], vec!["vs_1".to_string(), "fs_1".to_string()]];
+        let mut m0 = std::collections::HashMap::new();
+        m0.insert(0u32, 3u32);
+        m0.insert(1u32, 4u32);
+        let ovs = vec![m0, std::collections::HashMap::new()];
+        let bytes = encode_merged_wgsl(&key, wgsl, &eps, &ovs).expect("encodes");
+        let (got_wgsl, got_eps, got_ovs) = decode_merged_wgsl(&key, &bytes).expect("decodes");
+        assert_eq!(got_wgsl, wgsl);
+        assert_eq!(got_eps, eps);
+        assert_eq!(got_ovs, ovs);
+        assert!(decode_merged_wgsl(&"d".repeat(KEY_BYTES), &bytes).is_none());
+        let mut damaged = bytes;
+        damaged[MAGIC_WGSL.len() + KEY_BYTES + 4] ^= 1;
+        assert!(decode_merged_wgsl(&key, &damaged).is_none());
     }
 }
