@@ -19,16 +19,13 @@ use std::gpu::{
 pub fn soft_threshold(c: vec3, threshold: f32, knee: f32) -> vec3 {
     let br = max(max(c.x, c.y), c.z)
     let k = max(knee, 1.0e-4)
+    if br <= threshold - k {
+        return vec3(0.0)
+    }
     let rq = clamp(br - threshold + k, 0.0, 2.0 * k)
     let soft = (rq * rq) / (4.0 * k)
     let contrib = max(soft, br - threshold) / max(br, 1.0e-5)
     c * max(contrib, 0.0)
-}
-
-/// Extreme-HDR incandescent threshold for Fraunhofer 6-blade hexagonal aperture diffraction spikes
-/// (only triggers on > 1,500 K molten cores and lightning arcs, zero effect on normal sunlit stone).
-fn starburst_excess(c: vec3) -> vec3 {
-    max(c - vec3(12.0), vec3(0.0))
 }
 
 /// Physical eye/iris temporal exposure adaptation step (Reinhard et al., SIGGRAPH 2002; Pettineo &
@@ -203,18 +200,18 @@ fn post_bloom_cs<L: Look>(
             let dir = if ax == 0 { a0 } else if ax == 1 { a1 } else { a2 }
             let d1 = dir * 0.011
             let d2 = dir * 0.028
-            let s1_r = starburst_excess(base.sample_level(smp, uv + d1 * 1.12, 0.0).xyz).x +
-                starburst_excess(base.sample_level(smp, uv - d1 * 1.12, 0.0).xyz).x
-            let s1_g = starburst_excess(base.sample_level(smp, uv + d1, 0.0).xyz).y +
-                starburst_excess(base.sample_level(smp, uv - d1, 0.0).xyz).y
-            let s1_b = starburst_excess(base.sample_level(smp, uv + d1 * 0.88, 0.0).xyz).z +
-                starburst_excess(base.sample_level(smp, uv - d1 * 0.88, 0.0).xyz).z
-            let s2_r = starburst_excess(base.sample_level(smp, uv + d2 * 1.12, 0.0).xyz).x +
-                starburst_excess(base.sample_level(smp, uv - d2 * 1.12, 0.0).xyz).x
-            let s2_g = starburst_excess(base.sample_level(smp, uv + d2, 0.0).xyz).y +
-                starburst_excess(base.sample_level(smp, uv - d2, 0.0).xyz).y
-            let s2_b = starburst_excess(base.sample_level(smp, uv + d2 * 0.88, 0.0).xyz).z +
-                starburst_excess(base.sample_level(smp, uv - d2 * 0.88, 0.0).xyz).z
+            let s1_r = max(base.sample_level(smp, uv + d1 * 1.12, 0.0).x - 12.0, 0.0) +
+                max(base.sample_level(smp, uv - d1 * 1.12, 0.0).x - 12.0, 0.0)
+            let s1_g = max(base.sample_level(smp, uv + d1, 0.0).y - 12.0, 0.0) +
+                max(base.sample_level(smp, uv - d1, 0.0).y - 12.0, 0.0)
+            let s1_b = max(base.sample_level(smp, uv + d1 * 0.88, 0.0).z - 12.0, 0.0) +
+                max(base.sample_level(smp, uv - d1 * 0.88, 0.0).z - 12.0, 0.0)
+            let s2_r = max(base.sample_level(smp, uv + d2 * 1.12, 0.0).x - 12.0, 0.0) +
+                max(base.sample_level(smp, uv - d2 * 1.12, 0.0).x - 12.0, 0.0)
+            let s2_g = max(base.sample_level(smp, uv + d2, 0.0).y - 12.0, 0.0) +
+                max(base.sample_level(smp, uv - d2, 0.0).y - 12.0, 0.0)
+            let s2_b = max(base.sample_level(smp, uv + d2 * 0.88, 0.0).z - 12.0, 0.0) +
+                max(base.sample_level(smp, uv - d2 * 0.88, 0.0).z - 12.0, 0.0)
             star += vec3(s1_r, s1_g, s1_b) * vec3(0.026, 0.022, 0.020) +
                 vec3(s2_r, s2_g, s2_b) * vec3(0.008, 0.009, 0.012)
         }
@@ -256,8 +253,8 @@ fn bloom_tail_cs(
     for k in 0..3 {
         let idx = tid + k * 256
         if idx < n4 {
-            let x = idx % w4
             let y = idx / w4
+            let x = idx - y * w4
             let uv = (vec2(f32(x), f32(y)) + vec2(0.5)) * inv4
             let e = src.sample_level(smp, uv, 0.0).xyz
             let j = src.sample_level(smp, uv + vec2(-inv3.x, inv3.y), 0.0).xyz
@@ -271,8 +268,8 @@ fn bloom_tail_cs(
 
     var d5_v = vec3(0.0)
     if tid < n5 {
-        let x = tid % w5
         let y = tid / w5
+        let x = tid - y * w5
         let uv = (vec2(f32(x), f32(y)) + vec2(0.5)) * inv5
         let e = sh_bilerp(sh, 0, w4, h4, uv)
         let j = sh_bilerp(sh, 0, w4, h4, uv + vec2(-inv4.x, inv4.y))
@@ -292,19 +289,22 @@ fn bloom_tail_cs(
     var u4_1 = vec3(0.0)
     var u4_2 = vec3(0.0)
     if tid < n4 {
-        let uv = (vec2(f32(tid % w4), f32(tid / w4)) + vec2(0.5)) * inv4
+        let y0 = tid / w4
+        let uv = (vec2(f32(tid - y0 * w4), f32(y0)) + vec2(0.5)) * inv4
         let up = (sh_bilerp(sh, 768, w5, h5, uv + vec2(-s5.x, -s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(s5.x, -s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(-s5.x, s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(s5.x, s5.y))) * 0.25
         u4_0 = sh.get(tid).xyz + up
     }
     if tid + 256 < n4 {
         let idx = tid + 256
-        let uv = (vec2(f32(idx % w4), f32(idx / w4)) + vec2(0.5)) * inv4
+        let y1 = idx / w4
+        let uv = (vec2(f32(idx - y1 * w4), f32(y1)) + vec2(0.5)) * inv4
         let up = (sh_bilerp(sh, 768, w5, h5, uv + vec2(-s5.x, -s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(s5.x, -s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(-s5.x, s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(s5.x, s5.y))) * 0.25
         u4_1 = sh.get(idx).xyz + up
     }
     if tid + 512 < n4 {
         let idx = tid + 512
-        let uv = (vec2(f32(idx % w4), f32(idx / w4)) + vec2(0.5)) * inv4
+        let y2 = idx / w4
+        let uv = (vec2(f32(idx - y2 * w4), f32(y2)) + vec2(0.5)) * inv4
         let up = (sh_bilerp(sh, 768, w5, h5, uv + vec2(-s5.x, -s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(s5.x, -s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(-s5.x, s5.y)) + sh_bilerp(sh, 768, w5, h5, uv + vec2(s5.x, s5.y))) * 0.25
         u4_2 = sh.get(idx).xyz + up
     }
@@ -318,8 +318,8 @@ fn bloom_tail_cs(
     for k in 0..12 {
         let idx = tid + k * 256
         if idx < n3 {
-            let x = idx % w3
             let y = idx / w3
+            let x = idx - y * w3
             let uv = (vec2(f32(x), f32(y)) + vec2(0.5)) * inv3
             let up = (
                 sh_bilerp(sh, 0, w4, h4, uv + vec2(-s4.x, -s4.y)) +
@@ -345,11 +345,28 @@ fn bloom_tail_cs(
     let peak_l = max(hc.x, max(hc.y, hc.z))
     sh.write(ch, 0, vec4(log_l, peak_l, max(peak_l - 24.0, 0.0), 0.0))
     barrier(mut sh)
+    var p_log: f32 = 0.0
+    var p_peak: f32 = 0.0
+    var p_exc: f32 = 0.0
+    if tid < 16 {
+        let base_i = tid * 16
+        for j in 0..16 {
+            let v = sh.get(base_i + j)
+            p_log += v.x
+            p_peak = max(p_peak, v.y)
+            p_exc += v.z
+        }
+    }
+    barrier(mut sh)
+    if tid < 16 {
+        sh.write(ch, 0, vec4(p_log, p_peak, p_exc, 0.0))
+    }
+    barrier(mut sh)
     if tid == 0 {
         var sum_log: f32 = 0.0
         var max_peak: f32 = 0.0
         var sum_excess: f32 = 0.0
-        for i in 0..256 {
+        for i in 0..16 {
             let v = sh.get(i)
             sum_log += v.x
             max_peak = max(max_peak, v.y)
