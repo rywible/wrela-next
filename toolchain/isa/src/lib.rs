@@ -13,6 +13,7 @@ pub mod certify;
 pub mod encode;
 pub mod eval_v5;
 pub mod generated_tables;
+pub mod math;
 pub mod mdt;
 #[cfg(feature = "std")]
 #[path = "gen/mod.rs"]

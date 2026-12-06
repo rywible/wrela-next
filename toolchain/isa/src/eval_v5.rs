@@ -176,9 +176,10 @@ pub fn two_sum(a: f32, b: f32) -> (f32, f32) {
 }
 
 /// Exact `Q16.16` signed fixed-point multiply over raw `u32` bit-patterns (`(a * b) >> 16`).
-#[inline]
+/// Uses `#[inline(never)]` to avoid an ARM64 LLVM LoopVectorize miscompile on signed `i64` right shifts.
+#[inline(never)]
 pub fn q16_16_mul(a: u32, b: u32) -> u32 {
-    let prod = (a as i32 as i64).wrapping_mul(b as i32 as i64);
+    let prod = i64::from(a as i32).wrapping_mul(i64::from(b as i32));
     ((prod >> 16) as i32) as u32
 }
 
@@ -300,10 +301,100 @@ pub fn eval_v5_u32(
                     let v = get_u(a, &regs, acc, tos, nos);
                     let force = get_u(b, &regs, acc, tos, nos);
                     let dt_q = get_u(t, &regs, acc, tos, nos);
-                    let v_next = v.wrapping_add(q16_16_mul(force, dt_q));
-                    let x_next = x.wrapping_add(q16_16_mul(v_next, dt_q));
-                    regs[(dst & 63) as usize] = x_next;
-                    regs[(a & 63) as usize] = v_next;
+                    let (xn, vn) = crate::math::phys::leapfrog_step_q16(
+                        x as i32,
+                        v as i32,
+                        force as i32,
+                        dt_q as i32,
+                    );
+                    regs[(dst & 63) as usize] = xn as u32;
+                    regs[(a & 63) as usize] = vn as u32;
+                }
+                ext::DOT3_COMP => {
+                    let av = [
+                        f32::from_bits(regs[(a as usize) & 63]),
+                        f32::from_bits(regs[(a as usize + 1) & 63]),
+                        f32::from_bits(regs[(a as usize + 2) & 63]),
+                    ];
+                    let bv = [
+                        f32::from_bits(regs[(b as usize) & 63]),
+                        f32::from_bits(regs[(b as usize + 1) & 63]),
+                        f32::from_bits(regs[(b as usize + 2) & 63]),
+                    ];
+                    let res = crate::math::phys::dot3_compensated(av, bv);
+                    set_u(dst, res.to_bits(), &mut regs, &mut acc, &mut tos, &mut nos);
+                }
+                ext::IMPLICIT_ROOT => {
+                    let eps = consts.get(imm20 as usize).copied().unwrap_or(1.0e-3);
+                    let res = crate::math::geo::implicit_root_damped(va, vb, eps);
+                    set_u(dst, res.to_bits(), &mut regs, &mut acc, &mut tos, &mut nos);
+                }
+                ext::HERO_SPEC4 => {
+                    let c0 = consts.get(imm20 as usize).copied().unwrap_or(0.0);
+                    let c1 = consts.get(imm20 as usize + 1).copied().unwrap_or(0.0);
+                    let c2 = consts.get(imm20 as usize + 2).copied().unwrap_or(0.0);
+                    let film_nm = f32::from_bits(get_u(t, &regs, acc, tos, nos));
+                    let rgb = crate::math::spectral::eval_hero_spec4_rgb(va, [c0, c1, c2], film_nm, 1.38, vb);
+                    regs[(dst as usize) & 63] = rgb[0].to_bits();
+                    regs[(dst as usize + 1) & 63] = rgb[1].to_bits();
+                    regs[(dst as usize + 2) & 63] = rgb[2].to_bits();
+                }
+                ext::MBOIT4_ACCUM => {
+                    let mut m = crate::math::spectral::Mboit4Moments {
+                        b0: f32::from_bits(regs[(dst as usize) & 63]),
+                        b: [
+                            f32::from_bits(regs[(dst as usize + 1) & 63]),
+                            f32::from_bits(regs[(dst as usize + 2) & 63]),
+                            f32::from_bits(regs[(dst as usize + 3) & 63]),
+                            f32::from_bits(regs[(dst as usize + 4) & 63]),
+                        ],
+                    };
+                    m.accum(va, vb);
+                    regs[(dst as usize) & 63] = m.b0.to_bits();
+                    for k in 0..4 {
+                        regs[(dst as usize + 1 + k) & 63] = m.b[k].to_bits();
+                    }
+                }
+                ext::MBOIT4_RESOLVE => {
+                    let m = crate::math::spectral::Mboit4Moments {
+                        b0: f32::from_bits(regs[(a as usize) & 63]),
+                        b: [
+                            f32::from_bits(regs[(a as usize + 1) & 63]),
+                            f32::from_bits(regs[(a as usize + 2) & 63]),
+                            f32::from_bits(regs[(a as usize + 3) & 63]),
+                            f32::from_bits(regs[(a as usize + 4) & 63]),
+                        ],
+                    };
+                    let tr = m.resolve_transmittance(vb);
+                    set_u(dst, tr.to_bits(), &mut regs, &mut acc, &mut tos, &mut nos);
+                }
+                ext::SE3_EXP => {
+                    let q = [
+                        f32::from_bits(regs[(a as usize) & 63]),
+                        f32::from_bits(regs[(a as usize + 1) & 63]),
+                        f32::from_bits(regs[(a as usize + 2) & 63]),
+                        f32::from_bits(regs[(a as usize + 3) & 63]),
+                    ];
+                    let om = [
+                        f32::from_bits(regs[(b as usize) & 63]),
+                        f32::from_bits(regs[(b as usize + 1) & 63]),
+                        f32::from_bits(regs[(b as usize + 2) & 63]),
+                    ];
+                    let qn = crate::math::phys::se3_exp_quat(q, om, env.dt);
+                    for k in 0..4 {
+                        regs[(dst as usize + k) & 63] = qn[k].to_bits();
+                    }
+                }
+                ext::MODAL16_STEP => {
+                    // Single-mode symplectic step on (dst=s, a=c, b=eps, t=decay)
+                    let s = f32::from_bits(regs[(dst as usize) & 63]);
+                    let c = f32::from_bits(regs[(a as usize) & 63]);
+                    let e = f32::from_bits(regs[(b as usize) & 63]);
+                    let d = f32::from_bits(regs[(t as usize) & 63]);
+                    let s1 = d * (s + e * c);
+                    let c1 = d * (c - e * s1);
+                    regs[(dst as usize) & 63] = s1.to_bits();
+                    regs[(a as usize) & 63] = c1.to_bits();
                 }
                 _ => {
                     set_u(dst, 0, &mut regs, &mut acc, &mut tos, &mut nos);
@@ -537,6 +628,10 @@ pub fn eval_v5_u32(
                         };
                         if cond { 1u32 } else { 0u32 }
                     }
+                    v5::QMC_SAMPLE => {
+                        let [sx, _sy] = crate::math::stoch::qmc_sample_2d(ua, ub, env.frame_id, imm7 as u32);
+                        sx.to_bits()
+                    }
                     _ => 0,
                 };
                 set_u(dst, out_u, &mut regs, &mut acc, &mut tos, &mut nos);
@@ -548,6 +643,28 @@ pub fn eval_v5_u32(
                 let k2 = consts.get(base + 2).copied().unwrap_or(0.0);
                 let k3 = consts.get(base + 3).copied().unwrap_or(0.0);
                 let va = f32::from_bits(get_u(a, &regs, acc, tos, nos));
+                if code as u32 == v5::MOTOR_XFORM {
+                    let m = crate::math::geo::PgaMotor {
+                        r: [k0, k1, k2, k3],
+                        d: [
+                            consts.get(base + 4).copied().unwrap_or(0.0),
+                            consts.get(base + 5).copied().unwrap_or(0.0),
+                            consts.get(base + 6).copied().unwrap_or(0.0),
+                            consts.get(base + 7).copied().unwrap_or(0.0),
+                        ],
+                    };
+                    let pt = [
+                        f32::from_bits(regs[(a as usize) & 63]),
+                        f32::from_bits(regs[(a as usize + 1) & 63]),
+                        f32::from_bits(regs[(a as usize + 2) & 63]),
+                    ];
+                    let out_p = m.xform_point(pt);
+                    regs[(dst as usize) & 63] = out_p[0].to_bits();
+                    regs[(dst as usize + 1) & 63] = out_p[1].to_bits();
+                    regs[(dst as usize + 2) & 63] = out_p[2].to_bits();
+                    pc += 1;
+                    continue;
+                }
                 let out = match code as u32 {
                     v5::AFFINE_P => env.p[0] * k0 + env.p[1] * k1 + env.p[2] * k2 + k3,
                     v5::SMOOTHSTEP_C => {
