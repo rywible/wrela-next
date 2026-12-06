@@ -8,7 +8,7 @@ use march::baked::{
 }
 use march::common::load_place
 use march::march::{OVER, across, hidden, pack_sun_state, ray_state_least, ray_state_what}
-use march::store::boxes::{brick_read, node_word}
+use march::store::boxes::node_word
 use march::store::cache::{SUB_LEVEL, ask_spare, found_any_key_mut}
 use march::store::grids::{SUN_MOST, SUN_WIDE_MOST, SUN_WORDS, SunGrid}
 use march::survey::{
@@ -50,8 +50,8 @@ pub(package) const SUN_FRESH: u32 = 8
 const INSIDE: f32 = 1.0e-4
 
 
-fn grid_cell(world: [u32], wl: WorldLayout, lo: vec3, cell: f32, n: vec3u, first: u32, q: vec3) -> u32 {
-    let u = (q - lo) / cell
+fn grid_cell(world: [u32], wl: WorldLayout, lo: vec3, inv_cell: f32, n: vec3u, first: u32, q: vec3) -> u32 {
+    let u = (q - lo) * inv_cell
     if u.x < 0.0 || u.y < 0.0 || u.z < 0.0 || u.x >= f32(n.x) || u.y >= f32(n.y) || u.z >= f32(n.z) {
         return OUTSIDE
     }
@@ -62,6 +62,28 @@ fn grid_cell(world: [u32], wl: WorldLayout, lo: vec3, cell: f32, n: vec3u, first
     }
     let f = min(vec3u((u - vec3(c)) * f32(SUB)), vec3u(SUB - 1))
     world[wl.cells + cell_node(w) + f.x + (f.y + f.z * SUB) * SUB]
+}
+
+fn sun_brick_read(
+    s: u32,
+    p: vec3,
+    c: vec3u,
+    level: u32,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    inv_dims: vec3,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+) -> f32 {
+    let voxel = fine * f32(1 << level)
+    let inv_voxel = 1.0 / voxel
+    let lo = origin + vec3(c) * (voxel * f32(BRICK))
+    let row = s / ax
+    let sz = row / ay
+    let s0 = vec3(f32(s - row * ax), f32(row - sz * ay), f32(sz)) * f32(TEX) + vec3(0.5)
+    atlas.sample_level(smp, (s0 + clamp((p - lo) * inv_voxel, vec3(0.0), vec3(f32(BRICK)))) * inv_dims)
 }
 
 /// How far matter is from the store's `q` by its bricks: tries the cached brick from the last
@@ -81,7 +103,7 @@ fn sun_bricks(
     frame: u32,
     ax: u32,
     ay: u32,
-    dims: vec3,
+    inv_dims: vec3,
     il: IndexLayout,
     ql: QueueLayout,
     idx: mut Atomics<u32>,
@@ -95,7 +117,7 @@ fn sun_bricks(
         let la = last.x - 1
         let lc = brick_at(q, origin, fine, la)
         if lc.x == (last.z >> 13) && lc.y == (last.z & 8191) && lc.z == last.w {
-            let fs = brick_read(last.y, q, lc, la, origin, fine, ax, ay, dims, atlas, smp)
+            let fs = sun_brick_read(last.y, q, lc, la, origin, fine, ax, ay, inv_dims, atlas, smp)
             if la <= need || fs >= max(max(0.5 * fp, wide), 1.75 * fine * f32(1 << la)) {
                 return fs
             }
@@ -110,7 +132,7 @@ fn sun_bricks(
             let _ = idx.max(il.used + sn, frame)
         }
         last = vec4u(need + 1, sn, (cn.x << 13) | cn.y, cn.z)
-        return brick_read(sn, q, cn, need, origin, fine, ax, ay, dims, atlas, smp)
+        return sun_brick_read(sn, q, cn, need, origin, fine, ax, ay, inv_dims, atlas, smp)
     }
     // 3. `need` is not baked yet: fall back to `SUB_LEVEL`, asking for `need` only when the
     //    coarse read is within what decides the ray's light (`max(0.5 * fp, wide)`), so open air
@@ -124,7 +146,7 @@ fn sun_bricks(
                 let _ = idx.max(il.used + ss, frame)
             }
             last = vec4u(SUB_LEVEL + 1, ss, (cs.x << 13) | cs.y, cs.z)
-            let fs = brick_read(ss, q, cs, SUB_LEVEL, origin, fine, ax, ay, dims, atlas, smp)
+            let fs = sun_brick_read(ss, q, cs, SUB_LEVEL, origin, fine, ax, ay, inv_dims, atlas, smp)
             if ask && fs < max(0.5 * fp, wide) {
                 ask_spare(mut queues, ql, kn | BARE_BIT, cn.z)
             }
@@ -140,7 +162,7 @@ fn sun_bricks(
     let sc = found_any_key_mut(mut idx, il, mask, key_word(LEVELS - 1, cc), cc.z)
     if sc != NO_SLOT {
         last = vec4u(LEVELS, sc, (cc.x << 13) | cc.y, cc.z)
-        return brick_read(sc, q, cc, LEVELS - 1, origin, fine, ax, ay, dims, atlas, smp)
+        return sun_brick_read(sc, q, cc, LEVELS - 1, origin, fine, ax, ay, inv_dims, atlas, smp)
     }
     1.0e30
 }
@@ -195,16 +217,9 @@ fn try_reuse_sun(
             return (0, last_sun.load(px, py))
         }
     }
-    let rd = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
-    let x = v.at + rd * at.w
-    let o = x + at.xyz * fp
-    let safe_way = vec3(
-        if abs(way.x) < 1.0e-12 { 1.0e-12 } else { way.x },
-        if abs(way.y) < 1.0e-12 { 1.0e-12 } else { way.y },
-        if abs(way.z) < 1.0e-12 { 1.0e-12 } else { way.z },
-    )
-    let inv_way = vec3(1.0) / safe_way
     if reuse != 0 && (fresh == 0 || (xi * 5 + yi * 3 + frame) % SUN_FRESH != 0) {
+        let rd = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
+        let x = v.at + rd * at.w
         let pl = if last_stride > 1 { lv.pixel_of(x) - lv.jitter } else { lv.pixel_of(x) }
         if pl.x >= 0.0 && pl.y >= 0.0 && pl.x < lv.size.x && pl.y < lv.size.y && dot(x - lv.at, lv.forward) > 0.0 {
             let lsw = last_sun.width()
@@ -226,7 +241,9 @@ fn try_reuse_sun(
             let dn = dot(diff, at.xyz)
             let foot = fp * max(v.across, 1.0) * f32(max(last_stride, 1))
             let cos_v = max(abs(dot(rd, at.xyz)), 0.15)
-            if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && abs(dn) < 2.0 * foot && length(diff - at.xyz * dn) < 2.0 * foot / cos_v {
+            let tang = diff - at.xyz * dn
+            let tang_lim = 2.0 * foot
+            if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && abs(dn) < tang_lim && dot(tang, tang) * (cos_v * cos_v) < tang_lim * tang_lim {
                 let ls = last_sun.load(lsx, lsy)
                 let ls_w = ray_state_least(ls)
                 var on_edge = false
@@ -260,6 +277,13 @@ fn try_reuse_sun(
                     if moved == 0 {
                         return (0, ls)
                     }
+                    let o = x + at.xyz * fp
+                    let safe_way = vec3(
+                        if abs(way.x) < 1.0e-12 { 1.0e-12 } else { way.x },
+                        if abs(way.y) < 1.0e-12 { 1.0e-12 } else { way.y },
+                        if abs(way.z) < 1.0e-12 { 1.0e-12 } else { way.z },
+                    )
+                    let inv_way = vec3(1.0) / safe_way
                     if moved_lo.x > moved_hi.x || ray_box_in_inv(o, inv_way, moved_lo, moved_hi) > 1.0e29 {
                         return (0, ls)
                     }
@@ -316,11 +340,12 @@ fn sun_trace_pixel(
     let fp = v.pixel() * at.w
     let rd = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
     let x = v.at + rd * at.w
-    let l = log2(max(fp, 1.0e-9) / fine) + bias
+    let inv_fine = 1.0 / fine
+    let l = log2(max(fp, 1.0e-9) * inv_fine) + bias
     let k = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     // Voxel-aware normal + sun bias: eliminates trilinear brick self-shadowing stair-steps on
     // distant coarse-LOD slopes while remaining sub-millimeter tight on close-up surfaces.
-    let voxel_k = fine * exp2(f32(k))
+    let voxel_k = fine * f32(1 << k)
     let n_bias = max(fp * 1.45, min(voxel_k * 0.45, fp * 3.6))
     let o = x + at.xyz * n_bias + way * (fp * 0.45)
     let safe_way = vec3(
@@ -329,7 +354,7 @@ fn sun_trace_pixel(
         if abs(way.z) < 1.0e-12 { 1.0e-12 } else { way.z },
     )
     let inv_way = vec3(1.0) / safe_way
-    let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
+    let inv_dims = vec3(1.0 / f32(ax * TEX), 1.0 / f32(ay * TEX), 1.0 / f32(az * TEX))
     let sc = sun.at(o)
     let nn = if sc == NO_CELL { 0 } else { min(sun_buf[sl.shadows + sc], SUN_MOST) }
     let nw = min(sun_buf[sl.sun_wide], SUN_WIDE_MOST)
@@ -343,7 +368,7 @@ fn sun_trace_pixel(
     var kind: u32 = 0
     var span = vec2(1.0, 0.0)
     var g_lo = vec3(0.0)
-    var g_cell: f32 = 1.0
+    var g_inv_cell: f32 = 1.0
     var g_n = vec3u(0)
     var g_first: u32 = 0
     var g_clear: u32 = 0
@@ -415,7 +440,7 @@ fn sun_trace_pixel(
                             kind = pl.kind
                             let ko = wl.trees + kind * SURVEY_WORDS
                             g_lo = vec3(bitcast_f32(world[ko]), bitcast_f32(world[ko + 1]), bitcast_f32(world[ko + 2]))
-                            g_cell = bitcast_f32(world[ko + 3])
+                            g_inv_cell = 1.0 / bitcast_f32(world[ko + 3])
                             g_n = vec3u(world[ko + 4], world[ko + 5], world[ko + 6])
                             g_first = world[ko + 7]
                             g_clear = sun_buf[sl.clear_at + i]
@@ -434,11 +459,10 @@ fn sun_trace_pixel(
             steps += 1
             let q = a + bd * t
             let wide_t = t * tan
-            let need = if wide_t <= 2.0 * fp { k } else { u32(clamp(floor(log2(wide_t / fine)) - 1.0, f32(k), f32(LEVELS - 1))) }
             var f: f32 = 1.0e30
             var clear: f32 = 1.0e30
             var cross: f32 = 1.0e30
-            let cw = grid_cell(world, wl, g_lo, g_cell, g_n, g_first, q)
+            let cw = grid_cell(world, wl, g_lo, g_inv_cell, g_n, g_first, q)
             if cw == OUTSIDE {
                 cross = span.y - t + 0.05 * fp
             } else {
@@ -451,7 +475,7 @@ fn sun_trace_pixel(
                 } else if what == EMPTY {
                     let node = cell_node(cw)
                     let d = node_word(world, wl, node, 3)
-                    let cu = vec3u(max((q - g_lo) / g_cell, vec3(0.0)))
+                    let cu = vec3u(max((q - g_lo) * g_inv_cell, vec3(0.0)))
                     let ci = cu.x + (cu.y + cu.z * g_n.y) * g_n.x
                     if bitcast_f32(sun_buf[sl.clear + g_clear + ci]) >= span.y * tan {
                         clear = d
@@ -536,7 +560,8 @@ fn sun_trace_pixel(
                     f = analytic_distance(what, p0, aux, q)
                 }
                 if close {
-                    let fs = sun_bricks(q, mwide == 0.0, ((px ^ py) & 3) == 0, need, fp, wide_t, origin, fine, mask, frame, ax, ay, dims, il, ql, mut idx, mut queues, atlas, smp, mut last_brick)
+                    let need = if wide_t <= 2.0 * fp { k } else { u32(clamp(floor(log2(wide_t * inv_fine)) - 1.0, f32(k), f32(LEVELS - 1))) }
+                    let fs = sun_bricks(q, mwide == 0.0, ((px ^ py) & 3) == 0, need, fp, wide_t, origin, fine, mask, frame, ax, ay, inv_dims, il, ql, mut idx, mut queues, atlas, smp, mut last_brick)
                     if fs < 1.0e29 {
                         f = fs
                     } else if what == EMPTY {
@@ -621,9 +646,13 @@ fn sun_trace_pixel(
             }
             let e = if jr < nw { sun_buf[sl.sun_wide + 1 + jr] } else { sun_buf[sl.shadows + sc + 2 + (jr - nw)] }
             let i = e & (JOINED_BIT - 1)
-            let (blo, bhi, _) = joined_box_of(world, wl, i)
-            let (ilo, ihi) = box_of(world, wl, i)
-            carry = min(carry, if e & JOINED_BIT != 0 { ray_box_in_inv(o, inv_way, blo, bhi) } else { ray_box_in_inv(o, inv_way, ilo, ihi) })
+            if e & JOINED_BIT != 0 {
+                let (blo, bhi, _) = joined_box_of(world, wl, i)
+                carry = min(carry, ray_box_in_inv(o, inv_way, blo, bhi))
+            } else {
+                let (ilo, ihi) = box_of(world, wl, i)
+                carry = min(carry, ray_box_in_inv(o, inv_way, ilo, ihi))
+            }
         }
     }
     if carry < 1.0e29 {
@@ -707,7 +736,6 @@ pub(package) fn sun_through_wf_cs(
         }
     }
     barrier(mut sh_sun)
-    sh.barrier()
     let sx = tile_x + lid.x
     let sy = tile_y + lid.y
     let max_x = u32(v.size.x) - 1
