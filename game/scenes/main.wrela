@@ -107,8 +107,8 @@ use world::candle::{CANDLE_FOOT, WICK_TOP, candle, flame, wick}
 use world::candlestick::candlestick
 use world::chair::chair
 use world::citadel::{citadel, marble_column}
-use world::creature::{Creature, creature, creature_body, limbs, limbs_placed, wand, wand_placed}
-use world::duel_court::{duel_court, duel_glass_crown, duel_plume, duel_sand_cloud}
+use world::creature::{Creature, HAND_RIGHT_LIMB, creature, creature_body, limbs, limbs_placed, wand}
+use world::duel_court::{DuelGlassCrown, duel_court, duel_glass_crown, duel_plume, duel_sand_cloud}
 use world::grimoire::grimoire
 use world::parry::{bolt, glass_branch}
 use world::shelf::shelf
@@ -299,6 +299,11 @@ pub struct Program {
     /// Settle-triggered span timing state (`SPAN_RUN > 0`).
     span_began: u32,
     span_done: bool,
+    /// Lazily cached invariant SCENE 22 duel glass crown, SCENE 8 strewn blocks, and SCENE 17 hall
+    /// placements (0-or-1 element heap Vecs: 0 B allocated when unused, built once on frame 0).
+    duel_crown: Vec<DuelGlassCrown>,
+    strewn_cache: Vec<[Block; BOXES]>,
+    hall_cache: Vec<([Placement; HALL_EACH], [Placement; HALL_EACH], [Placement; HALL_EACH])>,
 }
 
 pub fn init() -> Program {
@@ -316,6 +321,9 @@ pub fn init() -> Program {
         batch_min: JUDGE_MIN,
         span_began: 0xFFFFFFFF,
         span_done: false,
+        duel_crown: Vec::new(),
+        strewn_cache: Vec::new(),
+        hall_cache: Vec::new(),
     }
 }
 
@@ -430,6 +438,77 @@ fn strewn() -> [Block; BOXES] {
     boxes
 }
 
+fn build_hall_places() -> ([Placement; HALL_EACH], [Placement; HALL_EACH], [Placement; HALL_EACH]) {
+    var tables = [Placement::identity(); HALL_EACH]
+    var chairs = [Placement::identity(); HALL_EACH]
+    var lights = [Placement::identity(); HALL_EACH]
+    let half = 0.5 * f32(HALL_SIDE - 1)
+    for n in 0..(3 * HALL_EACH) {
+        let at = vec3((f32(n % HALL_SIDE) - half) * HALL_STEP, 0.0, (f32(n / HALL_SIDE) - half) * HALL_STEP)
+        let place = Placement { turn: Quat::axis_angle(vec3(0.0, 1.0, 0.0), 6.2831853 * fract(f32(n) * 0.618034)), at: at }
+        if n % 3 == 0 {
+            tables[n / 3] = place
+        } else if n % 3 == 1 {
+            chairs[n / 3] = place
+        } else {
+            lights[n / 3] = place
+        }
+    }
+    (tables, chairs, lights)
+}
+
+/// Precomputed invariant duel rally and glass crown discharge graph for SCENE 22 (only `cool_s`
+/// varies per frame).
+fn build_duel_crown_base() -> DuelGlassCrown {
+    let cipher = season_cipher(0xC0FFEE42, 0x77113399)
+    let tuning = season_tuning(cipher)
+    let caster_a = vec3(-2.65, 0.0, -1.35)
+    let caster_b = vec3(2.65, 0.0, -1.55)
+    let hand_a = caster_a + vec3(0.46, 1.34, 0.14)
+    let hand_b = caster_b + vec3(-0.46, 1.34, 0.18)
+    let none_f = empty_fuel()
+    let (serve_plan, _) = compile_tokens(
+        cipher,
+        [
+            utter_token(ciphered_lexeme(cipher, SEM_LIGHTNING), TRIGGER_STRIKE, 0),
+            utter_token(ciphered_lexeme(cipher, SEM_BOLT), TRIGGER_STRIKE, 140),
+        ],
+        none_f,
+    )
+    let pkt1 = launch_rally_bolt(serve_plan, hand_a, hand_b)
+    let (ret1_plan, _) = compile_tokens(
+        cipher,
+        [
+            utter_token(ciphered_lexeme(cipher, SEM_BACK), TRIGGER_ANSWER, 0),
+            utter_token(ciphered_lexeme(cipher, SEM_WIDE), TRIGGER_ANSWER, 120),
+        ],
+        none_f,
+    )
+    let (pkt2, _, _, _) = resolve_contact(pkt1, ret1_plan, 26.0, tuning)
+    let (ret2_plan, _) = compile_tokens(
+        cipher,
+        [
+            utter_token(ciphered_lexeme(cipher, SEM_THROUGH), TRIGGER_ANSWER, 0),
+            utter_token(ciphered_lexeme(cipher, SEM_SAND), TRIGGER_ANSWER, 110),
+        ],
+        none_f,
+    )
+    let (_, _, _, _) = resolve_contact(pkt2, ret2_plan, 20.0, tuning)
+    let cloud_c = vec3(0.18, 0.58, -1.65)
+    duel_glass_crown(
+        vec3(-0.22, 0.04, -1.55),
+        vec3(0.32, 0.92, -1.72),
+        cloud_c,
+        0.34,
+        min(pkt2.spread, 0.36),
+        pkt2.temp_k,
+        bolt_alpha: 0.38,
+        glass_alpha: 0.95,
+        cool_s: 0.0,
+        seed: 0x5EEDBEEF,
+    )
+}
+
 /// The stage with `body` standing on it at `AT`.
 fn stage_with(body: Creature) -> And<One<Stage>, One<Translate<Creature>>> {
     one(stage()).and(one(body.translate(AT)))
@@ -519,9 +598,12 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             let pose = posed(p, t + 0.37 * f32(i))
             let at = if CREATURES == 1 { AT } else { on_the_stage(i, CREATURES) }
             limbs_at[i] = limbs_placed(pose, Quat::identity(), at)
-            wands_at[i] = wand_placed(pose, Quat::identity(), at)
+            wands_at[i] = limbs_at[i][HAND_RIGHT_LIMB]
         }
-        let world = one(stage()).and(one(strewn().union())).and(joined_many(limbs(), limbs_at, world::creature::JOIN)).and(many(wand(), wands_at))
+        if p.strewn_cache.len() == 0 {
+            p.strewn_cache.push(strewn())
+        }
+        let world = one(stage()).and(one(p.strewn_cache[0].union())).and(joined_many(limbs(), limbs_at, world::creature::JOIN)).and(many(wand(), wands_at))
         drawn = still(mut p, world, sky, look, STAGE_EYE, width, height)
     } else if SCENE == 9 {
         let pulse = 0.40 + 0.06 * sin(t * 4.0)
@@ -584,7 +666,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             let pose = posed(p, t + 0.29 * f32(i))
             let at = in_the_citadel(i, CITADEL_CROWD)
             limbs_at[i] = limbs_placed(pose, Quat::identity(), at)
-            wands_at[i] = wand_placed(pose, Quat::identity(), at)
+            wands_at[i] = limbs_at[i][HAND_RIGHT_LIMB]
         }
         let world = one(citadel()).and(joined_many(limbs(), limbs_at, world::creature::JOIN)).and(many(wand(), wands_at))
         drawn = still(mut p, world, cit_sky, cit_look, CITADEL_EYE, width, height)
@@ -765,20 +847,10 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             .translate(vec3(0.0, -0.25, 0.0))
             .with(glazed(vec3(0.24, 0.22, 0.20), roughness: 0.80, coat: 0.0, micro: 0.03))
             .of(OAK)
-        var tables = [Placement::identity(); HALL_EACH]
-        var chairs = [Placement::identity(); HALL_EACH]
-        var lights = [Placement::identity(); HALL_EACH]
-        for n in 0..(3 * HALL_EACH) {
-            let at = vec3((f32(n % HALL_SIDE) - 0.5 * f32(HALL_SIDE - 1)) * HALL_STEP, 0.0, (f32(n / HALL_SIDE) - 0.5 * f32(HALL_SIDE - 1)) * HALL_STEP)
-            let place = Placement { turn: Quat::axis_angle(vec3(0.0, 1.0, 0.0), 6.2831853 * fract(f32(n) * 0.618034)), at: at }
-            if n % 3 == 0 {
-                tables[n / 3] = place
-            } else if n % 3 == 1 {
-                chairs[n / 3] = place
-            } else {
-                lights[n / 3] = place
-            }
+        if p.hall_cache.len() == 0 {
+            p.hall_cache.push(build_hall_places())
         }
+        let (tables, chairs, lights) = p.hall_cache[0]
         let world = one(floor).and(many(table(), tables)).and(many(chair(), chairs)).and(many(candlestick(), lights))
         drawn = still(mut p, world, sky, look, HALL_EYE, width, height)
     } else if SCENE == 18 {
@@ -1004,41 +1076,10 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         // Sunlit ruined limestone flagstone courtyard framed by 16-flute classical columns,
         // coursed ashlar voussoir arches, coastal basalt strata, and wind-rippled quartz sand,
         // where two hooded robed casters trade a live CCG lightning-to-fulgurite parry rally.
-        let cipher = season_cipher(0xC0FFEE42, 0x77113399)
-        let tuning = season_tuning(cipher)
         let caster_a = vec3(-2.65, 0.0, -1.35)
-        let caster_b = vec3(2.65, 0.0, -1.55)
-        let hand_a = caster_a + vec3(0.46, 1.34, 0.14)
-        let hand_b = caster_b + vec3(-0.46, 1.34, 0.18)
-        let none_f = empty_fuel()
-        let (serve_plan, _) = compile_tokens(
-            cipher,
-            [
-                utter_token(ciphered_lexeme(cipher, SEM_LIGHTNING), TRIGGER_STRIKE, 0),
-                utter_token(ciphered_lexeme(cipher, SEM_BOLT), TRIGGER_STRIKE, 140),
-            ],
-            none_f,
-        )
-        let pkt1 = launch_rally_bolt(serve_plan, hand_a, hand_b)
-        let (ret1_plan, _) = compile_tokens(
-            cipher,
-            [
-                utter_token(ciphered_lexeme(cipher, SEM_BACK), TRIGGER_ANSWER, 0),
-                utter_token(ciphered_lexeme(cipher, SEM_WIDE), TRIGGER_ANSWER, 120),
-            ],
-            none_f,
-        )
-        let (pkt2, _, _, _) = resolve_contact(pkt1, ret1_plan, 26.0, tuning)
-        let (ret2_plan, _) = compile_tokens(
-            cipher,
-            [
-                utter_token(ciphered_lexeme(cipher, SEM_THROUGH), TRIGGER_ANSWER, 0),
-                utter_token(ciphered_lexeme(cipher, SEM_SAND), TRIGGER_ANSWER, 110),
-            ],
-            none_f,
-        )
-        let (_, _, _, _) = resolve_contact(pkt2, ret2_plan, 20.0, tuning)
-
+        if p.duel_crown.len() == 0 {
+            p.duel_crown.push(build_duel_crown_base())
+        }
         let duel_t = if REPLAY {
             1.65
         } else if VIEW == 1 {
@@ -1049,18 +1090,8 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             1.60 + 0.15 * sin(t * 1.4)
         }
         let cloud_c = vec3(0.18, 0.58, -1.65)
-        let crown = duel_glass_crown(
-            vec3(-0.22, 0.04, -1.55),
-            vec3(0.32, 0.92, -1.72),
-            cloud_c,
-            0.34,
-            min(pkt2.spread, 0.36),
-            pkt2.temp_k,
-            bolt_alpha: 0.38,
-            glass_alpha: 0.95,
-            cool_s: max(duel_t - 1.35, 0.0),
-            seed: 0x5EEDBEEF,
-        )
+        var crown = p.duel_crown[0]
+        crown.cool_s = max(duel_t - 1.35, 0.0)
         // Feed ionized streamer nodes directly into O(1) ReSTIR DI & Volumetric ReSTIR.
         let emit_n = min(crown.graph.count, 12)
         for ei in 0..emit_n {
