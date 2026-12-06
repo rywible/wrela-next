@@ -194,6 +194,11 @@ impl EventKind {
         EventKind::Posted,
     ];
 
+    #[inline]
+    pub fn from_u32(v: u32) -> Option<EventKind> {
+        v.checked_sub(1).and_then(|i| EventKind::ALL.get(i as usize).copied())
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             EventKind::PointerMove => "PointerMove",
@@ -479,7 +484,7 @@ impl Event {
     /// The event whose bytes these are ([`Event::bytes`]), or `None` if word 0 is no kind.
     pub fn from_bytes(bytes: &[u8; EVENT_SIZE as usize]) -> Option<Event> {
         let word = |i: usize| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
-        let kind = *EventKind::ALL.iter().find(|k| **k as u32 == word(0))?;
+        let kind = EventKind::from_u32(word(0))?;
         Some(Event { kind, modifiers: word(1), words: [word(2), word(3), word(4), word(5)] })
     }
 }

@@ -200,8 +200,13 @@ impl Opcode {
         Opcode::ReadSettled,
     ];
 
+    #[inline]
     pub fn from_u32(v: u32) -> Option<Opcode> {
-        Opcode::ALL.iter().copied().find(|o| *o as u32 == v)
+        match v {
+            1..=21 => Some(Opcode::ALL[(v - 1) as usize]),
+            23..=40 => Some(Opcode::ALL[(v - 2) as usize]),
+            _ => None,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -525,8 +530,9 @@ impl TextureFormat {
         TextureFormat::Astc4x4,
     ];
 
+    #[inline]
     pub fn from_u32(v: u32) -> Option<TextureFormat> {
-        TextureFormat::ALL.iter().copied().find(|f| *f as u32 == v)
+        TextureFormat::ALL.get(v as usize).copied()
     }
 
     /// The format table's row (WebGPU's "Texture Format Capabilities").
@@ -1400,7 +1406,7 @@ pub fn decode(batch: &[u8]) -> Result<Vec<Command<'_>>, StreamError> {
             actual: batch.len() - HEADER_LEN,
         });
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((batch.len() - HEADER_LEN) / 24 + 4);
     let mut at = HEADER_LEN;
     while at < batch.len() {
         if batch.len() - at < COMMAND_HEADER_LEN {

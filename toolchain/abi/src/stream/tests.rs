@@ -359,3 +359,18 @@ fn a_pass_has_at_most_eight_colour_targets() {
         }
     );
 }
+
+#[test]
+fn indexed_from_u32_matches_all_discriminants() {
+    for v in 0..=64u32 {
+        assert_eq!(Opcode::from_u32(v), Opcode::ALL.iter().copied().find(|o| *o as u32 == v));
+        assert_eq!(
+            TextureFormat::from_u32(v),
+            TextureFormat::ALL.iter().copied().find(|f| *f as u32 == v)
+        );
+        assert_eq!(
+            crate::input::EventKind::from_u32(v),
+            crate::input::EventKind::ALL.iter().copied().find(|k| *k as u32 == v)
+        );
+    }
+}
