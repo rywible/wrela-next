@@ -145,7 +145,8 @@ impl<M: Motif> Motif for Row<M> {
     /// each repeat's belly, curl and depth vary naturally as a carver's hand leaves them.
     fn height(self, st: vec2) -> f32 {
         let middle = if self.count > 0 { 0.5 * f32(self.count - 1) } else { 0.0 }
-        var k = round(st.x / self.period + middle)
+        let inv_p = 1.0 / self.period
+        var k = round(st.x * inv_p + middle)
         if self.count > 0 {
             k = clamp(k, 0.0, f32(self.count - 1))
         }
@@ -157,7 +158,7 @@ impl<M: Motif> Motif for Row<M> {
             k
         }
         let odd = self.alternate && abs(k_id - 2.0 * floor(0.5 * k_id)) > 0.5
-        let edge_taper = cos(clamp(s / self.period, -0.5, 0.5) * 3.14159265)
+        let edge_taper = cos(clamp(s * inv_p, -0.5, 0.5) * 3.14159265)
         let w = self.wander * self.period
         let shift = vec2(
             0.10 * w * unit_of(k_id, 1) * edge_taper,
@@ -517,14 +518,19 @@ impl Motif for Scroll {
             out = max(0.96 * h * m * sqrt(m) * cm * sqrt(cm) - flute_cut, 0.0)
         }
         // Springpoint boss at (0.5*p, y0), spandrel jewel at (0.5*p, y0 + 0.90*rad), calyx at (0, y0).
-        let u_cusp = min(
-            length(sm - vec2(0.5 * p, y0)) / (0.125 * sp),
+        let d_b1 = sm - vec2(0.5 * p, y0)
+        let d_b2 = sm - vec2(0.5 * p, y0 + 0.90 * rad)
+        let r_b1 = 0.125 * sp
+        let r_b2 = 0.095 * sp
+        let r_b3 = 0.13 * sp
+        let u_cusp2 = min(
+            dot(d_b1, d_b1) / (r_b1 * r_b1),
             min(
-                length(sm - vec2(0.5 * p, y0 + 0.90 * rad)) / (0.095 * sp),
-                r / (0.13 * sp),
+                dot(d_b2, d_b2) / (r_b2 * r_b2),
+                dot(q, q) / (r_b3 * r_b3),
             ),
         )
-        let bm = max(1.0 - u_cusp * u_cusp, 0.0)
+        let bm = max(1.0 - u_cusp2, 0.0)
         out = max(out, 0.98 * h * bm * sqrt(bm))
         // Radiating three-petal sculpted palmette fan (center petal + mirrored side petal).
         let fan_c = blade(
@@ -618,11 +624,12 @@ pub struct Button: Copy + GpuData + Eq + StateHash {
 
 impl Motif for Button {
     fn height(self, st: vec2) -> f32 {
-        let r = length(st) / max(self.radius, 1.0e-6)
-        if r >= 1.0 {
+        let rad = max(self.radius, 1.0e-6)
+        let r2 = dot(st, st) / (rad * rad)
+        if r2 >= 1.0 {
             return 0.0
         }
-        let m = max(1.0 - r * r, 0.0)
+        let m = max(1.0 - r2, 0.0)
         self.height * m * sqrt(m)
     }
 

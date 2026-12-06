@@ -736,12 +736,13 @@ impl Shaped for Board {
         let q = abs(p) - self.half + vec3(self.round)
         // On an eased edge, as rounded as `round`: past two faces' insides at once.
         let over = max(q, vec3(0.0))
+        let d = length(over) + min(max(q.x, max(q.y, q.z)), 0.0) - self.round
         let edge = if (over.x > 0.0 && over.y > 0.0) ||
             (over.y > 0.0 && over.z > 0.0) ||
             (over.x > 0.0 && over.z > 0.0) {
             exposure_of(1.0 / max(self.round, 1.0e-4))
         } else { 0.0 }
-        (self.distance(p), story(edge))
+        (d, story(edge))
     }
 
     fn finish_story(self, p: vec3) -> (f32, Story) {
@@ -892,10 +893,9 @@ impl<A: Shaped, B: Shaped> Surface for Joined<A, B> {
 
     /// The nearer part's, as a union's.
     fn part_at(self, p: vec3) -> (f32, u32) {
-        let (_, ia) = self.a.part_at(p)
-        let (_, ib) = self.b.part_at(p)
-        let nearer_a = self.a.distance(p) <= self.b.distance(p)
-        (self.distance(p), if nearer_a { ia } else { self.a.parts() + ib })
+        let (da, ia) = self.a.part_at(p)
+        let (db, ib) = self.b.part_at(p)
+        (seamed(da, db, self.gap, self.depth), if da <= db { ia } else { self.a.parts() + ib })
     }
 
     fn part_distance(self, p: vec3, i: u32) -> f32 {
@@ -1092,7 +1092,7 @@ impl<S: Shaped> Surface for Folded<S> {
     }
 
     fn part_at(self, p: vec3) -> (f32, u32) {
-        (self.distance(p), self.part.part_at(self.fold(p)).1)
+        self.part.part_at(self.fold(p))
     }
 
     fn part_distance(self, p: vec3, i: u32) -> f32 {
@@ -1237,7 +1237,7 @@ impl<S: Shaped> Surface for Placed<S> {
     }
 
     fn part_at(self, p: vec3) -> (f32, u32) {
-        (self.distance(p), self.part.part_at(self.local(p)).1)
+        self.part.part_at(self.local(p))
     }
 
     fn part_distance(self, p: vec3, i: u32) -> f32 {
@@ -1349,10 +1349,9 @@ impl<A: Shaped, B: Shaped> Surface for Both<A, B> {
 
     /// The nearer part's, as a union's.
     fn part_at(self, p: vec3) -> (f32, u32) {
-        let (_, ia) = self.a.part_at(p)
-        let (_, ib) = self.b.part_at(p)
-        let nearer_a = self.a.distance(p) <= self.b.distance(p)
-        (self.distance(p), if nearer_a { ia } else { self.a.parts() + ib })
+        let (da, ia) = self.a.part_at(p)
+        let (db, ib) = self.b.part_at(p)
+        if da <= db { (da, ia) } else { (db, self.a.parts() + ib) }
     }
 
     fn part_distance(self, p: vec3, i: u32) -> f32 {
@@ -1477,7 +1476,8 @@ impl<S: Shaped> Surface for Grown<S> {
     }
 
     fn part_at(self, p: vec3) -> (f32, u32) {
-        (self.distance(p), self.part.part_at(p).1)
+        let (d, i) = self.part.part_at(p)
+        (d - self.by, i)
     }
 
     fn part_distance(self, p: vec3, i: u32) -> f32 {

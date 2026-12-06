@@ -379,24 +379,57 @@ pub fn segment(p: vec2, a: vec2, b: vec2, bulge: f32) -> Near2 {
     segment_of(p, a, b, bulge, arc_of(a, b, bulge))
 }
 
+/// Exact `Near2` for a straight horizontal segment from `(ax, y)` to `(bx, y)` (zero sqrt/div).
+fn horizontal_seg(p: vec2, ax: f32, bx: f32, y: f32) -> Near2 {
+    let lo = min(ax, bx)
+    let hi = max(ax, bx)
+    let dx = p.x - clamp(p.x, lo, hi)
+    let dy = p.y - y
+    Near2 {
+        d2: dx * dx + dy * dy,
+        cap: false,
+        cross: false,
+        bend: 0.0,
+        off: if bx < ax { dy } else { -dy },
+        inner: p.x > lo && p.x < hi,
+    }
+}
+
+/// Exact `Near2` for a straight vertical segment from `(x, ay)` to `(x, by)` (zero sqrt/div).
+fn vertical_seg(p: vec2, x: f32, ay: f32, by: f32) -> Near2 {
+    let lo = min(ay, by)
+    let hi = max(ay, by)
+    let dx = p.x - x
+    let dy = p.y - clamp(p.y, lo, hi)
+    Near2 {
+        d2: dx * dx + dy * dy,
+        cap: false,
+        cross: ((ay > p.y) != (by > p.y)) && p.x < x,
+        bend: 0.0,
+        off: if by < ay { -dx } else { dx },
+        inner: p.y > lo && p.y < hi,
+    }
+}
+
 /// `p` against the segment from `a` to `b` bowed `bulge`, worked out as `arc` (`arc_of`).
 pub fn segment_of(p: vec2, a: vec2, b: vec2, bulge: f32, arc: Arc) -> Near2 {
     let c = b - a
-    let l = arc.length
-    let l2 = l * l
-    let right = vec2(c.y, -c.x) / l
+    let inv_l = 1.0 / arc.length
+    let right = vec2(c.y, -c.x) * inv_l
     let cross = crosses(p, a, b)
     if arc.radius <= 0.0 {
+        let inv_l2 = inv_l * inv_l
         // Straight, or bowed so little that the arc is its parabola: the bow at `u` along it is
         // `bulge * 4u(1 - u)`.
-        let u = dot(p - a, c) / l2
+        let u = dot(p - a, c) * inv_l2
         let k = clamp(u, 0.0, 1.0)
         let e = p - a - c * k
         let s = dot(e, right)
-        let t = dot(e, c) / l
+        let inner = u > 0.0 && u < 1.0
+        let t = dot(e, c) * inv_l
         let bow = bulge * 4.0 * k * (1.0 - k)
         let off = s - bow
-        let cap = u > 0.0 && u < 1.0 && (if bulge > 0.0 { s > 0.0 && s < bow } else {
+        let cap = inner && (if bulge > 0.0 { s > 0.0 && s < bow } else {
             s < 0.0 && s > bow
         })
         // A parabola's curvature at its apex, 8 h / L², where it is nearest the middle.
@@ -404,9 +437,9 @@ pub fn segment_of(p: vec2, a: vec2, b: vec2, bulge: f32, arc: Arc) -> Near2 {
             d2: t * t + off * off,
             cap,
             cross,
-            bend: 8.0 * bulge / l2,
+            bend: 8.0 * bulge * inv_l2,
             off,
-            inner: u > 0.0 && u < 1.0,
+            inner,
         }
     }
     let side = sign(bulge)
@@ -512,8 +545,8 @@ impl<const N: u32> Outline<N> {
     pub fn slope_box(self, at: vec2, rad: vec2) -> Slope2 {
         let r_box = length(rad) * (1.0 + 4.0 * SLOPE_EPS) + 1.0e-7
         var s = none()
-        var best1_d = 1.0e30
-        var best2_d = 1.0e30
+        var best1_d2 = 1.0e30
+        var best2_d2 = 1.0e30
         var best_a = self.points[0]
         var best_b = self.points[0]
         var best_bulge = 0.0
@@ -526,18 +559,20 @@ impl<const N: u32> Outline<N> {
             let arc = self.arcs[i]
             let n = segment_of(at, a, b, bulge, arc)
             s = s.and(n)
-            let d = sqrt(max(n.d2, 0.0))
-            if d < best1_d {
-                best2_d = best1_d
-                best1_d = d
+            let d2 = max(n.d2, 0.0)
+            if d2 < best1_d2 {
+                best2_d2 = best1_d2
+                best1_d2 = d2
                 best_a = a
                 best_b = b
                 best_bulge = bulge
                 best_arc = arc
-            } else if d < best2_d {
-                best2_d = d
+            } else if d2 < best2_d2 {
+                best2_d2 = d2
             }
         }
+        let best1_d = sqrt(best1_d2)
+        let best2_d = sqrt(best2_d2)
         let d_at = s.distance()
         let l_max = 1.01
         if best1_d > l_max * r_box + 1.0e-5 {
@@ -608,11 +643,9 @@ impl<const N: u32> Profile<N> {
         }
         let first = self.points[0]
         let last = self.points[N - 1]
-        let top = vec2(-self.far, last.y)
-        let bottom = vec2(-self.far, first.y)
-        s = s.and(segment(p, last, top, 0.0))
-        s = s.and(segment(p, top, bottom, 0.0))
-        s.and(segment(p, bottom, first, 0.0))
+        s = s.and(horizontal_seg(p, last.x, -self.far, last.y))
+        s = s.and(vertical_seg(p, -self.far, last.y, first.y))
+        s.and(horizontal_seg(p, -self.far, first.x, first.y))
     }
 
     /// The signed distance from `p` to it (negative inside).
@@ -635,8 +668,8 @@ impl<const N: u32> Profile<N> {
     pub fn slope_box(self, at: vec2, rad: vec2) -> Slope2 {
         let r_box = length(rad) * (1.0 + 4.0 * SLOPE_EPS) + 1.0e-7
         var s = none()
-        var best1_d = 1.0e30
-        var best2_d = 1.0e30
+        var best1_d2 = 1.0e30
+        var best2_d2 = 1.0e30
         var best_a = self.points[0]
         var best_b = self.points[0]
         var best_bulge = 0.0
@@ -648,16 +681,16 @@ impl<const N: u32> Profile<N> {
             let arc = self.arcs[i - 1]
             let n = segment_of(at, a, b, bulge, arc)
             s = s.and(n)
-            let d = sqrt(max(n.d2, 0.0))
-            if d < best1_d {
-                best2_d = best1_d
-                best1_d = d
+            let d2 = max(n.d2, 0.0)
+            if d2 < best1_d2 {
+                best2_d2 = best1_d2
+                best1_d2 = d2
                 best_a = a
                 best_b = b
                 best_bulge = bulge
                 best_arc = arc
-            } else if d < best2_d {
-                best2_d = d
+            } else if d2 < best2_d2 {
+                best2_d2 = d2
             }
         }
         let first = self.points[0]
@@ -667,21 +700,28 @@ impl<const N: u32> Profile<N> {
         for k in 0..3 {
             let a = if k == 0 { last } else if k == 1 { top } else { bottom }
             let b = if k == 0 { top } else if k == 1 { bottom } else { first }
-            let arc = arc_of(a, b, 0.0)
-            let n = segment_of(at, a, b, 0.0, arc)
+            let n = if k == 0 {
+                horizontal_seg(at, last.x, -self.far, last.y)
+            } else if k == 1 {
+                vertical_seg(at, -self.far, last.y, first.y)
+            } else {
+                horizontal_seg(at, -self.far, first.x, first.y)
+            }
             s = s.and(n)
-            let d = sqrt(max(n.d2, 0.0))
-            if d < best1_d {
-                best2_d = best1_d
-                best1_d = d
+            let d2 = max(n.d2, 0.0)
+            if d2 < best1_d2 {
+                best2_d2 = best1_d2
+                best1_d2 = d2
                 best_a = a
                 best_b = b
                 best_bulge = 0.0
-                best_arc = arc
-            } else if d < best2_d {
-                best2_d = d
+                best_arc = arc_of(a, b, 0.0)
+            } else if d2 < best2_d2 {
+                best2_d2 = d2
             }
         }
+        let best1_d = sqrt(best1_d2)
+        let best2_d = sqrt(best2_d2)
         let d_at = s.distance()
         let l_max = 1.01
         if best1_d > l_max * r_box + 1.0e-5 {
@@ -721,13 +761,14 @@ impl<const N: u32> Profile<N> {
 pub fn along(p: vec2, a: vec2, b: vec2, bulge: f32) -> vec2 {
     let c = b - a
     let l2 = max(dot(c, c), 1.0e-20)
-    let l = sqrt(l2)
-    let right = vec2(c.y, -c.x) / l
-    let u = dot(p - a, c) / l2
+    let inv_l = 1.0 / sqrt(l2)
+    let inv_l2 = inv_l * inv_l
+    let right = vec2(c.y, -c.x) * inv_l
+    let u = dot(p - a, c) * inv_l2
     let k = clamp(u, 0.0, 1.0)
     let e = p - a - c * k
     let s = dot(e, right) - bulge * 4.0 * k * (1.0 - k)
-    let t = dot(e, c) / l
+    let t = dot(e, c) * inv_l
     // Past an end, the distance to the end, its sign kept.
     let off = if t == 0.0 { s } else { sign(s) * sqrt(s * s + t * t) }
     vec2(u, off)
