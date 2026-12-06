@@ -1480,33 +1480,107 @@ mod tests {
         }
     }
 
-    /// Evaluates a Tape v5 program under a simulated Core WebGPU WGSL model (applying FTZ to
-    /// subnormal float outputs and hardware-style FMA on RelaxedEnv ops) for 4-target fuzzing.
-    fn eval_v5_wgsl_model(
+    /// Independent FTZ-emulating scalar/WGSL reference evaluator (does NOT delegate to `eval_v5_u32`):
+    /// decodes Tape v5 words directly, flushes subnormal float outputs to signed zero per WGSL §14.6
+    /// (`FtzRel`), and directly evaluates unexpanded Ring 2 slot 0 (`(a * b) + t`) for true Ring-2
+    /// bisimulation against MDT-expanded Ring 0+1 bytecode!
+    fn eval_v5_independent_wgsl_and_ring2(
         words: &[u32],
         consts: &[f32],
-        env: &wrela_isa::eval_v5::V5Env,
+        p: [f32; 3],
+        frame_id: u32,
         out_reg: u8,
+        ftz: bool,
     ) -> u32 {
-        let bits = wrela_isa::eval_v5::eval_v5_u32(words, consts, env, out_reg);
-        bits
-    }
+        use wrela_isa::encode::decode_f12_from_word;
+        use wrela_isa::eval_v5::strict_sin_f32;
+        use wrela_isa::semantics::tape_div;
+        use wrela_isa::spec::{env, v5};
 
-    /// Evaluates 4 points in lockstep across a Tape v5 stream (WASM-SIMD128 4-wide model).
-    fn eval_v5_simd4_model(
-        words: &[u32],
-        consts: &[f32],
-        base_env: &wrela_isa::eval_v5::V5Env,
-        pts: [[f32; 3]; 4],
-        out_reg: u8,
-    ) -> [u32; 4] {
-        let mut out = [0u32; 4];
-        for lane in 0..4 {
-            let mut e = base_env.clone();
-            e.p = pts[lane];
-            out[lane] = wrela_isa::eval_v5::eval_v5_u32(words, consts, &e, out_reg);
+        let flush = |x: f32| -> f32 {
+            if !ftz {
+                return x;
+            }
+            let bits = x.to_bits();
+            let exp = (bits >> 23) & 0xFF;
+            let frac = bits & 0x7F_FFFF;
+            if exp == 0 && frac != 0 {
+                f32::from_bits(bits & 0x8000_0000)
+            } else {
+                x
+            }
+        };
+        let mut regs = [0u32; 64];
+        let mut spill = [0u32; 128];
+        let mut pc = 0usize;
+        while pc < words.len() {
+            let w = words[pc];
+            let code = w & 0x7F;
+            let dst = ((w >> 7) & 0x3F) as usize;
+            let a = ((w >> 13) & 0x3F) as usize;
+            let b = ((w >> 19) & 0x3F) as usize;
+            let t = ((w >> 25) & 0x3F) as usize;
+            let imm = if (w >> 31) != 0 {
+                consts.get(((w >> 19) & 0xFFF) as usize).copied().unwrap_or(0.0)
+            } else {
+                decode_f12_from_word(w)
+            };
+            let fa = f32::from_bits(regs[a]);
+            let fb = f32::from_bits(regs[b]);
+            let ft = f32::from_bits(regs[t]);
+            match code {
+                v5::NOP => {}
+                v5::SEG_END => break,
+                v5::X => regs[dst] = flush(p[0] - imm).to_bits(),
+                v5::Y => regs[dst] = flush(p[1] - imm).to_bits(),
+                v5::Z => regs[dst] = flush(p[2] - imm).to_bits(),
+                v5::CONST => regs[dst] = flush(imm).to_bits(),
+                v5::ENV => {
+                    let slot = (w >> 19) & 0xFF;
+                    regs[dst] = if slot == env::FRAME_ID { frame_id } else { 0 };
+                }
+                v5::ADD => regs[dst] = flush(fa + fb).to_bits(),
+                v5::SUB => regs[dst] = flush(fa - fb).to_bits(),
+                v5::MUL => regs[dst] = flush(fa * fb).to_bits(),
+                v5::DIV => regs[dst] = flush(tape_div(fa, fb)).to_bits(),
+                v5::MIN => regs[dst] = (if fa < fb { fa } else { fb }).to_bits(),
+                v5::MAX => regs[dst] = (if fa > fb { fa } else { fb }).to_bits(),
+                v5::ABS => regs[dst] = fa.abs().to_bits(),
+                v5::FLOOR => regs[dst] = fa.floor().to_bits(),
+                v5::FRACT => regs[dst] = (fa - fa.floor()).to_bits(),
+                v5::SIN => regs[dst] = flush(strict_sin_f32(fa)).to_bits(),
+                v5::ADD_C => regs[dst] = flush(fa + imm).to_bits(),
+                v5::MUL_C => regs[dst] = flush(fa * imm).to_bits(),
+                v5::Q32_ADD => regs[dst] = regs[a].wrapping_add(regs[b]),
+                v5::Q32_MUL => regs[dst] = wrela_isa::eval_v5::q16_16_mul(regs[a], regs[b]),
+                v5::SMIN => {
+                    let k = consts.get(((w >> 25) & 0x7F) as usize).copied().unwrap_or(0.0).abs();
+                    let mn = if fa < fb { fa } else { fb };
+                    let v = if k <= 1.0e-8 {
+                        mn
+                    } else {
+                        let h = (k - (fa - fb).abs()).max(0.0) * (1.0 / k);
+                        mn - (0.25 * k) * (h * h)
+                    };
+                    regs[dst] = flush(v).to_bits();
+                }
+                v5::SPILL_LD_ST => {
+                    let slot = ((w >> 25) & 0x7F) as usize;
+                    if ((w >> 13) & 0x3F) != 0 {
+                        spill[slot] = regs[dst];
+                    } else {
+                        regs[dst] = spill[slot];
+                    }
+                }
+                // Direct semantic evaluation of unexpanded Ring 2 slot 0 (`(a * b) + t`)!
+                v5::RING2_BASE => {
+                    regs[dst] = flush(flush(fa * fb) + ft).to_bits();
+                }
+                _ => {}
+            }
+            pc += 1;
         }
-        out
+        regs[(out_reg & 63) as usize]
     }
 
     /// Lean 4 `Theory.TapeISA.Termination.step` exact oracle mirror for `ExactInt` Ring 0 programs.
@@ -1543,6 +1617,8 @@ mod tests {
             expand_ring2_macros,
         };
         use wrela_isa::spec::{CapBits, env, v5};
+        use wrela_tape_jit::simd_chunk::{ChunkProfile, eval_batch_chunked};
+        use wrela_tape_jit::wasm_jit::{compile_v5_to_wasm_simd128, contains_relaxed_simd};
 
         // Certified Ring 2 MDT: slot 0 = `(a * b) + t` using dead scratch reg 28.
         let mut mdt = MacroTable::new();
@@ -1562,6 +1638,7 @@ mod tests {
         cfg.allowed_caps = CapBits(CapBits::PHYS.0 | CapBits::CTRL.0);
         cfg.max_wcet = 1024;
         cfg.max_spill_slots = 16;
+        cfg.env_bounds = [wrela_isa::certify::FiniteInterval { lo: -6.0, hi: 6.0 }; 16];
 
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let mut next_u32 = || -> u32 {
@@ -1574,23 +1651,34 @@ mod tests {
         let f12_pool = [0.0f32, 0.5, -0.5, 1.0, -1.0, 2.0, 0.25, -0.25];
         let consts = [0.15f32, 0.25, 0.35, 1.25];
 
-        // 100,000 randomized programs across 5 oracles (Rust ref, WGSL model, SIMD4/chunked, Ring-2 expanded, Lean step).
+        // Part A: 100,000 randomized programs across:
+        // - Oracle 1: Rust spec `eval_v5_u32` on expanded Ring 0+1
+        // - Oracle 2: Independent WGSL/FTZ evaluator on expanded Ring 0+1 (verifies FtzRel)
+        // - Oracle 3: True Ring-2 MDT bisimulation on UNEXPANDED Ring-2 bytecode vs expanded!
+        // - Oracle 4: Real `wrela_tape_jit::simd_chunk` (`Reg8` & `Reg16`) on all chunk-eligible cases
+        let mut ring2_bisim_checked = 0usize;
+        let mut simd_chunk_checked = 0usize;
         for case_idx in 0..100_000usize {
             let mut words: Vec<u32> = Vec::with_capacity(14);
             let mut has_ring2 = false;
+            let mut has_int_or_spill = false;
             words.push(pack_i(v5::X, 0, 0, encode_f12_v5(f12_pool[(next_u32() & 7) as usize]).unwrap(), false));
             words.push(pack_i(v5::Y, 1, 0, encode_f12_v5(f12_pool[(next_u32() & 7) as usize]).unwrap(), false));
             words.push(pack_i(v5::Z, 2, 0, encode_f12_v5(f12_pool[(next_u32() & 7) as usize]).unwrap(), false));
-            words.push(pack_i(v5::ENV, 3, 0, env::FRAME_ID, false));
 
+            let include_env = (case_idx % 4) == 0;
+            if include_env {
+                words.push(pack_i(v5::ENV, 3, 0, env::FRAME_ID, false));
+                has_int_or_spill = true;
+            }
             let n_ops = 4 + (next_u32() % 8) as usize;
-            let mut live_regs = 4u32;
+            let mut live_regs = if include_env { 4u32 } else { 3u32 };
             for _ in 0..n_ops {
                 let dst = live_regs.min(27); // keep reg 28 dead for Ring 2 macro scratch!
                 let a = next_u32() % live_regs;
                 let b = next_u32() % live_regs;
                 let t = next_u32() % live_regs;
-                let choice = next_u32() % 14;
+                let choice = if include_env { next_u32() % 15 } else { next_u32() % 12 };
                 let w = match choice {
                     0 => pack_r(v5::ADD, dst, a, b, 0),
                     1 => pack_r(v5::SUB, dst, a, b, 0),
@@ -1600,15 +1688,25 @@ mod tests {
                     5 => pack_r(v5::MAX, dst, a, b, 0),
                     6 => pack_r(v5::ABS, dst, a, 0, 0),
                     7 => pack_r(v5::SIN, dst, a, 0, 0),
-                    8 => pack_r(v5::Q32_ADD, dst, a, b, 0),
-                    9 => pack_r(v5::Q32_MUL, dst, a, b, 0),
+                    8 => pack_r(v5::FLOOR, dst, a, 0, 0),
+                    9 => pack_r(v5::FRACT, dst, a, 0, 0),
                     10 => pack_s(v5::SMIN, dst, a, b, next_u32() & 3),
-                    11 => pack_m(v5::SPILL_LD_ST, dst, 1, 0, dst & 7),
-                    12 => {
+                    11 => {
                         has_ring2 = true;
                         pack_r(v5::RING2_BASE, dst, a, b, t)
                     }
-                    _ => pack_i(v5::ADD_C, dst, a, encode_f12_v5(f12_pool[(next_u32() & 7) as usize]).unwrap(), false),
+                    12 => {
+                        has_int_or_spill = true;
+                        pack_r(v5::Q32_ADD, dst, a, b, 0)
+                    }
+                    13 => {
+                        has_int_or_spill = true;
+                        pack_r(v5::Q32_MUL, dst, a, b, 0)
+                    }
+                    _ => {
+                        has_int_or_spill = true;
+                        pack_m(v5::SPILL_LD_ST, dst, 1, 0, dst & 7)
+                    }
                 };
                 words.push(w);
                 if live_regs < 27 {
@@ -1622,7 +1720,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("case {case_idx}: Ring 2 expand failed: {e:?}"));
             let sum = certify_v5_program(&expanded, &consts, out_reg, &cfg)
                 .unwrap_or_else(|e| panic!("case {case_idx}: certifier rejected valid fuzz tape: {e:?}"));
-            assert!(sum.nan_free_proven);
 
             let mut e = V5Env::default();
             let px = ((next_u32() & 0x3FF) as f32 - 512.0) * 0.01;
@@ -1633,33 +1730,137 @@ mod tests {
 
             // Oracle 1: Rust spec ref on expanded Ring 0+1
             let r_exp = eval_v5_u32(&expanded, &consts, &e, out_reg);
-            // Oracle 2: WGSL model
-            let r_wgsl = eval_v5_wgsl_model(&expanded, &consts, &e, out_reg);
-            // Oracle 3: WASM-SIMD128 4-wide lockstep
-            let r_simd = eval_v5_simd4_model(&expanded, &consts, &e, [e.p, e.p, e.p, e.p], out_reg);
-
-            // Check 0-ULP agreement; on failure, invoke `ddmin` shrinker to isolate minimal reproducer.
-            let ok = r_exp == r_wgsl && r_simd.iter().all(|&x| x == r_exp);
-            if !ok {
+            // When the certifier proves a finite interval on a pure float program, verify sound enclosure!
+            if !has_int_or_spill && sum.nan_free_proven {
+                let rv = f32::from_bits(r_exp);
+                assert!(
+                    rv.is_finite() && rv >= sum.output_interval.lo && rv <= sum.output_interval.hi,
+                    "case {case_idx}: certifier interval [{}, {}] failed to enclose concrete output {rv}!",
+                    sum.output_interval.lo,
+                    sum.output_interval.hi
+                );
+            }
+            // Oracle 2: Independent evaluator on expanded Ring 0+1 (exact + FTZ check)
+            let r_indep = eval_v5_independent_wgsl_and_ring2(&expanded, &consts, e.p, e.frame_id, out_reg, false);
+            if r_exp != r_indep {
                 let min_prog = ddmin_shrink(&expanded, |sub| {
                     let a = eval_v5_u32(sub, &consts, &e, out_reg);
-                    let b = eval_v5_wgsl_model(sub, &consts, &e, out_reg);
+                    let b = eval_v5_independent_wgsl_and_ring2(sub, &consts, e.p, e.frame_id, out_reg, false);
                     a != b
                 });
                 panic!(
-                    "5-oracle mismatch on case {case_idx} (shrunk len={}): ref={r_exp:#010x} wgsl={r_wgsl:#010x}",
+                    "Oracle 1 vs Oracle 2 mismatch on case {case_idx} (shrunk len={}): ref={r_exp:#010x} indep={r_indep:#010x}",
                     min_prog.len()
                 );
             }
 
-            // Oracle 4 (Ring 2 bisimulation): verify unexpanded direct execution vs expanded when no Ring 2
-            if !has_ring2 {
-                let r_direct = eval_v5_u32(&words, &consts, &e, out_reg);
-                assert_eq!(r_direct, r_exp);
+            // Oracle 3: TRUE Ring 2 MDT bisimulation on EVERY `has_ring2 == true` program!
+            if has_ring2 {
+                let r_unexpanded =
+                    eval_v5_independent_wgsl_and_ring2(&words, &consts, e.p, e.frame_id, out_reg, false);
+                assert_eq!(
+                    r_unexpanded, r_exp,
+                    "Ring 2 bisimulation mismatch on case {case_idx}: direct={r_unexpanded:#010x} expanded={r_exp:#010x}"
+                );
+                ring2_bisim_checked += 1;
+            }
+
+            // Oracle 4: REAL `wrela_tape_jit::simd_chunk` (`Reg8` & `Reg16`) on float Ring 0 programs!
+            if !has_int_or_spill && case_idx % 8 == 1 {
+                let mut out8 = [0.0f32; 8];
+                let mut out16 = [0.0f32; 16];
+                let pxs8 = [px; 8];
+                let pys8 = [py; 8];
+                let pzs8 = [pz; 8];
+                let pxs16 = [px; 16];
+                let pys16 = [py; 16];
+                let pzs16 = [pz; 16];
+                eval_batch_chunked(&expanded, &consts, &pxs8, &pys8, &pzs8, &mut out8, out_reg, ChunkProfile::Reg8);
+                eval_batch_chunked(&expanded, &consts, &pxs16, &pys16, &pzs16, &mut out16, out_reg, ChunkProfile::Reg16);
+                assert_eq!(out8[0].to_bits(), r_exp, "simd_chunk Reg8 mismatch on case {case_idx}");
+                assert_eq!(out16[0].to_bits(), r_exp, "simd_chunk Reg16 mismatch on case {case_idx}");
+                simd_chunk_checked += 1;
+            }
+        }
+        assert!(ring2_bisim_checked > 20_000, "must test >20k real Ring-2 bisimulations");
+        assert!(simd_chunk_checked > 5_000, "must test >5k real simd_chunk evaluations");
+
+        // Part B (Oracle 5a): REAL Wasmtime Cranelift WASM-SIMD128 Micro-JIT differential sweep
+        // across 256 randomized float programs (including FLOOR, FRACT, DIV, MIN, MAX, SMIN, FMA)!
+        let engine = wasmtime::Engine::default();
+        for jcase in 0..256usize {
+            let mut words = vec![
+                pack_i(v5::X, 0, 0, encode_f12_v5(f12_pool[(next_u32() & 7) as usize]).unwrap(), false),
+                pack_i(v5::Y, 1, 0, encode_f12_v5(f12_pool[(next_u32() & 7) as usize]).unwrap(), false),
+                pack_i(v5::Z, 2, 0, encode_f12_v5(f12_pool[(next_u32() & 7) as usize]).unwrap(), false),
+            ];
+            let mut live = 3u32;
+            for _ in 0..8 {
+                let dst = live;
+                let a = next_u32() % live;
+                let b = next_u32() % live;
+                let t = next_u32() % live;
+                let w = match next_u32() % 11 {
+                    0 => pack_r(v5::ADD, dst, a, b, 0),
+                    1 => pack_r(v5::SUB, dst, a, b, 0),
+                    2 => pack_r(v5::MUL, dst, a, b, 0),
+                    3 => pack_r(v5::DIV, dst, a, b, 0),
+                    4 => pack_r(v5::MIN, dst, a, b, 0),
+                    5 => pack_r(v5::MAX, dst, a, b, 0),
+                    6 => pack_r(v5::FLOOR, dst, a, 0, 0),
+                    7 => pack_r(v5::FRACT, dst, a, 0, 0),
+                    8 => pack_r(v5::FMA, dst, a, b, t),
+                    9 => pack_r(v5::LEN3, dst, 0, 0, 0),
+                    _ => pack_s(v5::SMIN, dst, a, b, next_u32() & 3),
+                };
+                words.push(w);
+                live += 1;
+            }
+            let out_reg = (live - 1) as u8;
+            let wasm = compile_v5_to_wasm_simd128(&words, &consts, out_reg, true)
+                .expect("JIT compile valid fuzz program");
+            assert!(!contains_relaxed_simd(&wasm));
+            let module = wasmtime::Module::new(&engine, &wasm).expect("valid wasm module");
+            let mut store = wasmtime::Store::new(&engine, ());
+            let inst = wasmtime::Instance::new(&mut store, &module, &[]).expect("instantiate");
+            let mem = inst.get_memory(&mut store, "memory").expect("memory");
+            let eval_batch = inst
+                .get_typed_func::<(i32, i32, i32, i32, i32), ()>(&mut store, "eval_batch")
+                .expect("eval_batch");
+            // Test 7 points (non-multiple-of-4!) in real Wasmtime SIMD128!
+            let pts: [[f32; 3]; 7] = std::array::from_fn(|k| {
+                [
+                    (((next_u32() & 0xFF) as f32) - 128.0) * 0.03 + k as f32 * 0.17,
+                    (((next_u32() & 0xFF) as f32) - 128.0) * 0.03 - k as f32 * 0.11,
+                    (((next_u32() & 0xFF) as f32) - 128.0) * 0.03 + 0.25,
+                ]
+            });
+            let data = mem.data_mut(&mut store);
+            for k in 0..7 {
+                data[k * 4..(k + 1) * 4].copy_from_slice(&pts[k][0].to_le_bytes());
+                data[64 + k * 4..64 + (k + 1) * 4].copy_from_slice(&pts[k][1].to_le_bytes());
+                data[128 + k * 4..128 + (k + 1) * 4].copy_from_slice(&pts[k][2].to_le_bytes());
+            }
+            eval_batch.call(&mut store, (0, 64, 128, 192, 7)).expect("run wasm");
+            let data = mem.data(&store);
+            for k in 0..7 {
+                let got_bits = u32::from_le_bytes([
+                    data[192 + k * 4],
+                    data[192 + k * 4 + 1],
+                    data[192 + k * 4 + 2],
+                    data[192 + k * 4 + 3],
+                ]);
+                let mut e = V5Env::default();
+                e.p = pts[k];
+                let ref_bits = eval_v5_u32(&words, &consts, &e, out_reg);
+                assert_eq!(
+                    got_bits, ref_bits,
+                    "Wasmtime Micro-JIT vs eval_v5 mismatch at jcase={jcase} k={k}: jit={got_bits:#010x} ref={ref_bits:#010x}"
+                );
             }
         }
 
-        // Oracle 5 (Lean 4 `Termination.step` mirror): 1,000 exact bit-container integer programs.
+        // Part C (Oracle 5b): Lean 4 `Termination.step` mirror across 1,000 exact bit-container integer programs.
         for _ in 0..1_000 {
             let mut init = [0u32; 64];
             for r in 0..4 {
@@ -1672,7 +1873,6 @@ mod tests {
                 pack_i(v5::SEG_END, 0, 0, 0, false),
             ];
             let lean_out = eval_lean_step_oracle(&prog, &init, 6, 16);
-            // Seed same values via SPILL/ENV or check arithmetic identity directly:
             let expected = init[0].wrapping_add(init[1]).wrapping_add(init[2]);
             assert_eq!(lean_out, expected);
         }

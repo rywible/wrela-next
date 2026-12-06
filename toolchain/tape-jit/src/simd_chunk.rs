@@ -64,7 +64,7 @@ fn decode_imm_f32(word: u32, consts: &[f32]) -> f32 {
 
 #[inline]
 fn floor_no_std_f32(x: f32) -> f32 {
-    if !x.is_finite() {
+    if x == 0.0 || !x.is_finite() {
         return x;
     }
     let i = x as i64;

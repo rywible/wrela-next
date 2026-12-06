@@ -254,15 +254,37 @@ impl TapeV3Pool {
         let mine_refs: Vec<(u32, &[crate::tape::isa_mine::MineNode])> =
             mined_programs.iter().map(|(id, v)| (*id, v.as_slice())).collect();
         let mined_isa = crate::tape::isa_mine::mine_superinstructions_pgo(&mine_refs, wprof.as_deref());
+        // Phase 7: mine & certify Ring 2 Macro Definition Table (MDT) from real compiled field DAGs.
+        let dag_slices: Vec<&[crate::tape::isa_mine::MineNode]> =
+            mined_programs.iter().map(|(_, v)| v.as_slice()).collect();
+        let r2_trace = crate::tape::isa_mine::WprofRing2Trace {
+            total_frame_cycles: pgo_total_insts.max(1) as u64,
+            target_tier_scalar_cap: 72,
+            baseline_peak_scalars: 64,
+            dynamic_op_counts: mined_isa
+                .ops
+                .iter()
+                .map(|op| (op.opcode, op.score.max(u64::from(op.frequency))))
+                .collect(),
+            candidate_peak_scalars: std::collections::HashMap::new(),
+        };
+        let r2_report = crate::tape::isa_mine::mine_ring2_mdt_from_wprof(
+            &dag_slices,
+            &r2_trace,
+            &crate::tape::isa_mine::Ring2AdmissionPolicy::default(),
+        );
+        debug_assert!(r2_report.table.certify().is_ok());
         let live_opcodes: std::collections::BTreeSet<u32> =
             mined_programs.iter().flat_map(|(_, v)| v.iter().map(|n| n.code)).collect();
         let (_pruned_wgsl, pruned_cases) =
             crate::tape::isa_mine::prune_cold_opcodes_wgsl(&mined_isa.wgsl_module, &live_opcodes);
         if std::env::var_os("WRELA_PGO_LOG").is_some() {
             eprintln!(
-                "pgo tape_v4: wprof={} mined_ops={} pruned_cases={} weighted_insts={} sparse_ch_saved={} subtape_calls={} subtape_saved={} compact_tapes={} compact_vec4s_saved={} superops[FBM3={} FMA={} ADD_C={} MUL_C={} FMS={} BOX_AX={} SQ_ADD={} LEN2={} HERMITE3={} SAT_FMA={} SMAX={} ABS_SIN={} AFFINE_P={} SMOOTHSTEP_C={} MIX_C={} SIN_C={}]",
+                "pgo tape_v4: wprof={} mined_ops={} r2_admitted={} r2_dyn_cut={:.1}% pruned_cases={} weighted_insts={} sparse_ch_saved={} subtape_calls={} subtape_saved={} compact_tapes={} compact_vec4s_saved={} superops[FBM3={} FMA={} ADD_C={} MUL_C={} FMS={} BOX_AX={} SQ_ADD={} LEN2={} HERMITE3={} SAT_FMA={} SMAX={} ABS_SIN={} AFFINE_P={} SMOOTHSTEP_C={} MIX_C={} SIN_C={}]",
                 wprof.is_some(),
                 mined_isa.ops.len(),
+                r2_report.admitted.len(),
+                r2_report.dynamic_op_reduction_frac * 100.0,
                 pruned_cases,
                 pgo_total_insts,
                 pgo_sparse_saved,

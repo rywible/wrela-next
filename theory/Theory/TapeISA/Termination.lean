@@ -33,7 +33,8 @@ def getReg (s : VmState) (r : Nat) : UInt32 :=
 def setReg (s : VmState) (r : Nat) (v : UInt32) : Array UInt32 :=
   if h : r < s.regs.size then s.regs.set r v h else s.regs
 
-/-- One deterministic Tape v5 `ExactInt` / bit-container execution step consuming strictly 1 fuel. -/
+/-- One deterministic Tape v5 execution step modeling `NOP`, `COPY`, `Q32_ADD`, `SKIP_IF_FALSE`,
+    2-word `OP_EXT`, and `SEG_END`, consuming strictly 1 fuel. -/
 def step (prog : Array UInt32) (s : VmState) : VmState :=
   if s.halted || s.fuel == 0 || s.pc >= prog.size then
     { s with halted := true }
@@ -43,12 +44,17 @@ def step (prog : Array UInt32) (s : VmState) : VmState :=
     let dst := ((w >>> 7) &&& 0x3F).toNat
     let a := ((w >>> 13) &&& 0x3F).toNat
     let b := ((w >>> 19) &&& 0x3F).toNat
+    let skip := ((w >>> 19) &&& 0xFFF).toNat
     let fuel' := s.fuel - 1
     match code with
     | 0 => { s with pc := s.pc + 1, fuel := fuel' } -- NOP
     | 9 => { s with pc := s.pc + 1, fuel := fuel', regs := setReg s dst (getReg s a) } -- COPY
     | 41 => { s with pc := s.pc + 1, fuel := fuel', regs := setReg s dst (getReg s a + getReg s b) } -- Q32_ADD
+    | 75 => -- SKIP_IF_FALSE (ExactInt `a == 0` advances by `1 + skip`)
+      let nextPc := if getReg s a == 0 then s.pc + 1 + skip else s.pc + 1
+      { s with pc := nextPc, fuel := fuel' }
     | 79 => { s with pc := s.pc + 1, fuel := fuel', halted := true } -- SEG_END
+    | 127 => { s with pc := s.pc + 2, fuel := fuel' } -- 2-word OP_EXT
     | _ => { s with pc := s.pc + 1, fuel := fuel' }
 
 /-- Strict fuel decrease on every non-halted step (even on arbitrary/NaN register bit patterns). -/

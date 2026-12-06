@@ -828,37 +828,54 @@ fn emit_in(
             }
         }
 
-        // Run whole-frame 2D lifetime-graph VRAM aliasing verification over the build's pipelines.
+        // Run whole-frame 2D lifetime-graph VRAM aliasing verification over real manifest bindings
+        // (mapping storage/texture bindings to actual Read/Write/ReadWrite modes and format sizes).
+        let mut temporal_ids = std::collections::HashSet::new();
         let alias_nodes: Vec<wrela_ir::fuse_passes::PassNode> = manifest
             .pipelines
             .iter()
             .enumerate()
-            .map(|(i, p)| wrela_ir::fuse_passes::PassNode {
-                id: i,
-                name: p.name.clone(),
-                pipeline: i,
-                is_compute: matches!(p.stage, wrela_abi::manifest::Stage::Compute { .. }),
-                conditional: p.conditional,
-                grid: None,
-                resources: vec![(
-                    (i as u32) % 8,
-                    wrela_ir::fuse_passes::AccessMode::Write,
-                    true,
-                    256 * 1024,
-                )],
+            .map(|(i, p)| {
+                let is_temporal_pass = p.name.contains("rc_")
+                    || p.name.contains("restir")
+                    || p.name.contains("splice")
+                    || p.name.contains("upscaled")
+                    || p.name.contains("reflect");
+                let mut resources = Vec::new();
+                for b in &p.bindings {
+                    use wrela_abi::manifest::BindingKind;
+                    let mode = match b.kind {
+                        BindingKind::Sampler
+                        | BindingKind::ComparisonSampler
+                        | BindingKind::NonFilteringSampler => continue,
+                        BindingKind::ReadWrite => wrela_ir::fuse_passes::AccessMode::ReadWrite,
+                        BindingKind::StorageTexture
+                        | BindingKind::StorageTexture3d
+                        | BindingKind::StorageTextureArray => {
+                            wrela_ir::fuse_passes::AccessMode::Write
+                        }
+                        _ => wrela_ir::fuse_passes::AccessMode::Read,
+                    };
+                    let bytes = b
+                        .format
+                        .map_or(256 * 1024u64, |fmt| u64::from(fmt.info().block_bytes) * 640 * 360);
+                    let res_id = b.binding;
+                    if is_temporal_pass {
+                        temporal_ids.insert(res_id);
+                    }
+                    resources.push((res_id, mode, true, bytes));
+                }
+                wrela_ir::fuse_passes::PassNode {
+                    id: i,
+                    name: p.name.clone(),
+                    pipeline: i,
+                    is_compute: matches!(p.stage, wrela_abi::manifest::Stage::Compute { .. }),
+                    conditional: p.conditional,
+                    grid: None,
+                    resources,
+                }
             })
             .collect();
-        let mut temporal_ids = std::collections::HashSet::new();
-        for (i, p) in manifest.pipelines.iter().enumerate() {
-            if p.name.contains("rc_")
-                || p.name.contains("restir")
-                || p.name.contains("splice")
-                || p.name.contains("upscaled")
-                || p.name.contains("reflect")
-            {
-                temporal_ids.insert((i as u32) % 8);
-            }
-        }
         if let Err(err) =
             wrela_ir::vram_alias::alias_frame_vram_validated(&alias_nodes, &temporal_ids)
         {
@@ -894,19 +911,6 @@ fn emit_in(
             })
             .collect();
         let corpus: [&[u8]; 1] = [&manifest_bytes];
-        // Mine & certify session Ring 2 Macro Definition Table (MDT) under Phase 7 hardware gates.
-        let r2_trace = wrela_ir::tape::isa_mine::WprofRing2Trace {
-            total_frame_cycles: 1_000_000,
-            target_tier_scalar_cap: 72,
-            baseline_peak_scalars: 64,
-            dynamic_op_counts: std::collections::HashMap::new(),
-            candidate_peak_scalars: std::collections::HashMap::new(),
-        };
-        let _r2_mdt = wrela_ir::tape::isa_mine::mine_ring2_mdt_from_wprof(
-            &[],
-            &r2_trace,
-            &wrela_ir::tape::isa_mine::Ring2AdmissionPolicy::default(),
-        );
         let (dict_id, dict) = wrela_tape_jit::wtape::train_tape_dict(
             &corpus,
             wrela_tape_jit::wtape::DEFAULT_DICT_BYTES,

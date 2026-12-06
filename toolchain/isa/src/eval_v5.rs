@@ -761,7 +761,10 @@ fn floor_no_std(x: f32) -> f32 {
     }
     #[cfg(not(feature = "std"))]
     {
-        let i = x as i32 as f32;
+        if x == 0.0 || !x.is_finite() {
+            return x;
+        }
+        let i = x as i64 as f32;
         if x < i { i - 1.0 } else { i }
     }
 }

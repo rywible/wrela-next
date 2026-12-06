@@ -504,78 +504,98 @@ pub struct Ring2MinedReport {
 struct Ring2Template {
     name: &'static str,
     kind: SuperOpKind,
+    ops_replaced: u32,
     eliminates_mem_roundtrip: bool,
     scratch_mask: u64,
     body_words: Vec<u32>,
 }
 
-fn canonical_ring2_templates() -> Vec<Ring2Template> {
+fn canonical_ring2_templates(scratch_base: u8) -> Vec<Ring2Template> {
     use wrela_isa::encode::{encode_f12_v5, pack_i, pack_r};
-    use wrela_isa::mdt::{MACRO_ARG_A, MACRO_ARG_B, MACRO_ARG_DST};
+    use wrela_isa::mdt::{MACRO_ARG_A, MACRO_ARG_B, MACRO_ARG_DST, MACRO_ARG_T};
     use wrela_isa::spec::v5;
     let dst = MACRO_ARG_DST as u32;
     let a = MACRO_ARG_A as u32;
     let b = MACRO_ARG_B as u32;
+    let t = MACRO_ARG_T as u32;
+    let s0 = (scratch_base.min(28)) as u32;
+    let s1 = s0 + 1;
+    let s2 = s0 + 2;
     let f_zero = encode_f12_v5(0.0).unwrap_or(0);
-    let f_two = encode_f12_v5(2.0).unwrap_or(0);
+    let f_neg_two = encode_f12_v5(-2.0).unwrap_or(0);
     let f_three = encode_f12_v5(3.0).unwrap_or(0);
     vec![
         Ring2Template {
             name: "R2_LEN2_NORM",
             kind: SuperOpKind::Len2,
+            ops_replaced: 3,
             eliminates_mem_roundtrip: false,
-            scratch_mask: 1u64 << 28,
-            // r28 = a*a; dst = fma(b, b, r28); dst = sqrt(dst)
+            scratch_mask: 1u64 << s0,
+            // s0 = a*a; dst = fma(b, b, s0); dst = sqrt(dst)
             body_words: vec![
-                pack_r(v5::MUL, 28, a, a, 0),
-                pack_r(v5::FMA, dst, b, b, 28),
+                pack_r(v5::MUL, s0, a, a, 0),
+                pack_r(v5::FMA, dst, b, b, s0),
                 pack_r(v5::SQRT, dst, dst, 0, 0),
             ],
         },
         Ring2Template {
             name: "R2_HERMITE3",
             kind: SuperOpKind::Hermite3,
+            ops_replaced: 5,
             eliminates_mem_roundtrip: false,
-            scratch_mask: (1u64 << 28) | (1u64 << 29),
-            // r28 = clamp01(a); r29 = r28 * r28; dst = r29 * (3 - 2 * r28)
+            scratch_mask: (1u64 << s0) | (1u64 << s1),
+            // s0 = clamp01(a); s1 = s0 * s0; dst = s1 * (3 - 2 * s0)
             body_words: vec![
-                pack_r(v5::CLAMP01, 28, a, 0, 0),
-                pack_r(v5::MUL, 29, 28, 28, 0),
-                pack_i(v5::MUL_C, dst, 28, f_two, false),
+                pack_r(v5::CLAMP01, s0, a, 0, 0),
+                pack_r(v5::MUL, s1, s0, s0, 0),
+                pack_i(v5::MUL_C, dst, s0, f_neg_two, false),
                 pack_i(v5::ADD_C, dst, dst, f_three, false),
-                pack_r(v5::MUL, dst, 29, dst, 0),
+                pack_r(v5::MUL, dst, s1, dst, 0),
+            ],
+        },
+        Ring2Template {
+            name: "R2_SDF_BOX2D_COMBINE",
+            kind: SuperOpKind::BoxAx,
+            ops_replaced: 6,
+            eliminates_mem_roundtrip: true,
+            scratch_mask: (1u64 << s0) | (1u64 << s1) | (1u64 << s2),
+            // Exact 2D box SDF combine from signed axis excesses `(a, b)`:
+            // `len2(max(a, 0), max(b, 0)) + min(max(a, b), 0)`
+            body_words: vec![
+                pack_i(v5::CONST, s2, 0, f_zero, false),
+                pack_r(v5::MAX, s0, a, s2, 0),
+                pack_r(v5::MAX, s1, b, s2, 0),
+                pack_r(v5::LEN2, s0, s0, s1, 0),
+                pack_r(v5::MAX, s1, a, b, 0),
+                pack_r(v5::MIN, s1, s1, s2, 0),
+                pack_r(v5::ADD, dst, s0, s1, 0),
             ],
         },
         Ring2Template {
             name: "R2_SQ_ADD",
             kind: SuperOpKind::SqAdd,
+            ops_replaced: 2,
             eliminates_mem_roundtrip: false,
-            scratch_mask: 1u64 << 28,
+            scratch_mask: 1u64 << s0,
             body_words: vec![
-                pack_r(v5::MUL, 28, a, a, 0),
-                pack_r(v5::FMA, dst, b, b, 28),
+                pack_r(v5::MUL, s0, a, a, 0),
+                pack_r(v5::FMA, dst, b, b, s0),
             ],
         },
         Ring2Template {
-            name: "R2_BOX_AX",
-            kind: SuperOpKind::BoxAx,
-            eliminates_mem_roundtrip: true,
-            scratch_mask: 1u64 << 28,
-            body_words: vec![
-                pack_r(v5::ABS, 28, a, 0, 0),
-                pack_i(v5::ADD_C, dst, 28, f_zero, false),
-            ],
-        },
-        Ring2Template {
-            name: "R2_SMAX_BLEND",
-            kind: SuperOpKind::Smax,
+            name: "R2_SMOOTH_LERP",
+            kind: SuperOpKind::SatFma,
+            ops_replaced: 6,
             eliminates_mem_roundtrip: false,
-            scratch_mask: (1u64 << 28) | (1u64 << 29),
+            scratch_mask: (1u64 << s0) | (1u64 << s1),
+            // Smooth Hermite blend `mix(a, b, hermite3(t))`
             body_words: vec![
-                pack_r(v5::NEG, 28, a, 0, 0),
-                pack_r(v5::NEG, 29, b, 0, 0),
-                pack_r(v5::MIN, dst, 28, 29, 0),
-                pack_r(v5::NEG, dst, dst, 0, 0),
+                pack_r(v5::CLAMP01, s0, t, 0, 0),
+                pack_r(v5::MUL, s1, s0, s0, 0),
+                pack_i(v5::MUL_C, s0, s0, f_neg_two, false),
+                pack_i(v5::ADD_C, s0, s0, f_three, false),
+                pack_r(v5::MUL, s0, s1, s0, 0),
+                pack_r(v5::MIX, dst, a, b, s0),
             ],
         },
     ]
@@ -602,11 +622,10 @@ pub fn mine_ring2_mdt_from_wprof(
     let mut admitted = Vec::new();
     let mut rejected = Vec::new();
     let mut next_slot: u8 = 0;
-    let mut total_ops_saved: u64 = 0;
+    let mut total_dyn_ops_saved: u64 = 0;
     let mut max_admitted_scalars = trace.baseline_peak_scalars;
 
-    let templates = canonical_ring2_templates();
-    let total_static_ops: u64 = dags.iter().map(|d| d.len() as u64).sum::<u64>().max(1);
+    let templates = canonical_ring2_templates(28);
 
     for tmpl in templates {
         let static_freq = freq_by_kind[tmpl.kind.idx()] as u64;
@@ -618,7 +637,7 @@ pub fn mine_ring2_mdt_from_wprof(
         if static_freq == 0 && dyn_weight == 0 {
             continue;
         }
-        let ops_replaced = tmpl.kind.ops_replaced();
+        let ops_replaced = tmpl.ops_replaced;
         // Gate 1: >= 3 dynamic ops replaced OR eliminates a memory round-trip.
         if ops_replaced < policy.min_ops_replaced && !tmpl.eliminates_mem_roundtrip {
             rejected.push((
@@ -666,7 +685,7 @@ pub fn mine_ring2_mdt_from_wprof(
             body: tmpl.body_words,
             scratch_mask: tmpl.scratch_mask,
         });
-        total_ops_saved = total_ops_saved.saturating_add(static_freq * ops_saved_per_hit);
+        total_dyn_ops_saved = total_dyn_ops_saved.saturating_add(saved_cycles);
         max_admitted_scalars = max_admitted_scalars.max(peak_sc);
         admitted.push(Ring2AdmittedMacro {
             slot: next_slot,
@@ -687,7 +706,7 @@ pub fn mine_ring2_mdt_from_wprof(
         admitted.clear();
     }
 
-    let dynamic_op_reduction_frac = (total_ops_saved as f64) / (total_static_ops as f64);
+    let dynamic_op_reduction_frac = (total_dyn_ops_saved as f64) / (total_cycles as f64);
     let peak_scalar_delta = (max_admitted_scalars as i32) - (trace.baseline_peak_scalars as i32);
     Ring2MinedReport {
         table,
@@ -756,7 +775,13 @@ mod tests {
     }
 
     #[test]
-    fn phase7_wprof_ring2_miner_enforces_admission_gates_and_cuts_dynamic_ops_over_25pct() {
+    fn phase7_wprof_ring2_miner_enforces_admission_gates_and_executes_macros_exact() {
+        use wrela_isa::certify::{CertConfig, certify_v5_program};
+        use wrela_isa::encode::{pack_i, pack_r};
+        use wrela_isa::eval_v5::{V5Env, eval_v5_u32};
+        use wrela_isa::mdt::expand_ring2_macros;
+        use wrela_isa::spec::v5;
+
         let mut dag = Vec::new();
         dag.push(MineNode { code: 0, a: 0, b: 0, t: 0, const_f32: None });
         dag.push(MineNode { code: 1, a: 0, b: 0, t: 0, const_f32: None });
@@ -771,20 +796,20 @@ mod tests {
             dag.push(MineNode { code: MUL, a: 2, b: 2, t: 0, const_f32: None }); // base+4
             dag.push(MineNode { code: ADD, a: base + 3, b: base + 4, t: 0, const_f32: None }); // base+5: SQ_ADD
             dag.push(MineNode { code: SQRT, a: base + 5, b: 0, t: 0, const_f32: None }); // base+6: LEN2
-            dag.push(MineNode { code: NEG, a: base + 2, b: 0, t: 0, const_f32: None }); // base+7
-            dag.push(MineNode { code: NEG, a: base + 6, b: 0, t: 0, const_f32: None }); // base+8
-            dag.push(MineNode { code: SMIN, a: base + 7, b: base + 8, t: 0, const_f32: Some(0.05) }); // base+9
-            dag.push(MineNode { code: NEG, a: base + 9, b: 0, t: 0, const_f32: None }); // base+10: SMAX
+            dag.push(MineNode { code: OP_HERMITE3, a: base + 6, b: 0, t: 0, const_f32: None }); // base+7: HERMITE3
+            dag.push(MineNode { code: FMA, a: base + 2, b: base + 6, t: base + 7, const_f32: None }); // base+8
+            dag.push(MineNode { code: CLAMP01, a: base + 8, b: 0, t: 0, const_f32: None }); // base+9: SAT_FMA
         }
 
         let mut dyn_counts = std::collections::HashMap::new();
-        dyn_counts.insert(OP_LEN2, 40_000);
-        dyn_counts.insert(OP_BOX_AX, 35_000);
-        dyn_counts.insert(OP_SMAX, 25_000);
-        dyn_counts.insert(OP_SQ_ADD, 500); // below 1% threshold -> must be rejected!
+        dyn_counts.insert(OP_LEN2, 40_000);         // 40k * 2 = 80k (8% saved) -> admitted
+        dyn_counts.insert(OP_HERMITE3, 30_000);     // 30k * 4 = 120k (12% saved) -> admitted
+        dyn_counts.insert(OP_BOX_AX, 25_000);       // 25k * 5 = 125k (12.5% saved) -> admitted
+        dyn_counts.insert(OP_SQ_ADD, 50_000);       // ops_replaced=2 < 3 -> Gate 1 MUST reject!
+        dyn_counts.insert(OP_SAT_FMA, 25_000);      // scalar regression -> Gate 3 MUST reject!
 
         let mut cand_scalars = std::collections::HashMap::new();
-        cand_scalars.insert("R2_SMAX_BLEND".to_string(), 80); // exceeds tier cap 72 -> must be rejected!
+        cand_scalars.insert("R2_SMOOTH_LERP".to_string(), 80); // exceeds tier cap 72 -> Gate 3 rejects!
 
         let trace = WprofRing2Trace {
             total_frame_cycles: 1_000_000,
@@ -796,14 +821,52 @@ mod tests {
         let report = mine_ring2_mdt_from_wprof(&[&dag], &trace, &Ring2AdmissionPolicy::default());
         assert!(report.table.certify().is_ok());
         assert!(report.admitted.iter().any(|m| m.name == "R2_LEN2_NORM"));
-        assert!(report.admitted.iter().any(|m| m.name == "R2_BOX_AX"));
-        assert!(report.rejected.iter().any(|(n, r)| n == "R2_SQ_ADD" && r.contains("cycle savings")));
-        assert!(report.rejected.iter().any(|(n, r)| n == "R2_SMAX_BLEND" && r.contains("peak scalars")));
+        assert!(report.admitted.iter().any(|m| m.name == "R2_HERMITE3"));
+        assert!(report.admitted.iter().any(|m| m.name == "R2_SDF_BOX2D_COMBINE"));
+        assert!(report.rejected.iter().any(|(n, r)| n == "R2_SQ_ADD" && r.contains("ops_replaced")));
+        assert!(report.rejected.iter().any(|(n, r)| n == "R2_SMOOTH_LERP" && r.contains("peak scalars")));
         assert!(
             report.dynamic_op_reduction_frac >= 0.25,
             "expected >= 25% dynamic op cut, got {:.1}%",
             report.dynamic_op_reduction_frac * 100.0
         );
         assert_eq!(report.peak_scalar_delta, 0);
+
+        // Execute EVERY admitted macro through expand -> certify -> eval_v5_u32!
+        let mut cfg = CertConfig::default_ring0_point();
+        cfg.gp_cap = 32;
+        cfg.allow_acc = false;
+        let mut env = V5Env::default();
+        env.p = [0.25, 4.0, -0.5];
+
+        for m in &report.admitted {
+            let slot_op = v5::RING2_BASE + u32::from(m.slot);
+            let prog = vec![
+                pack_i(v5::X, 0, 0, 0, false),
+                pack_i(v5::Y, 1, 0, 0, false),
+                pack_i(v5::Z, 2, 0, 0, false),
+                pack_r(slot_op, 3, 0, 1, 2),
+            ];
+            let expanded = expand_ring2_macros(&prog, &report.table, 64).expect("expand macro");
+            certify_v5_program(&expanded, &[], 3, &cfg).expect("certify expanded macro");
+            let got = f32::from_bits(eval_v5_u32(&expanded, &[], &env, 3));
+            match m.name.as_str() {
+                "R2_LEN2_NORM" => {
+                    let want = (0.25f32 * 0.25 + 4.0 * 4.0).sqrt();
+                    assert!((got - want).abs() < 1e-5, "R2_LEN2_NORM got={got} want={want}");
+                }
+                "R2_HERMITE3" => {
+                    // u=0.25 -> u*u*(3 - 2*u) = 0.0625 * 2.5 = 0.15625!
+                    let want = 0.25f32 * 0.25 * (3.0 - 2.0 * 0.25);
+                    assert!((got - want).abs() < 1e-6, "R2_HERMITE3 got={got} want={want}");
+                }
+                "R2_SDF_BOX2D_COMBINE" => {
+                    // a=0.25, b=4.0 -> len2(0.25, 4.0) + min(4.0, 0) = sqrt(0.0625 + 16)
+                    let want = (0.25f32 * 0.25 + 4.0 * 4.0).sqrt();
+                    assert!((got - want).abs() < 1e-5, "R2_SDF_BOX2D_COMBINE got={got} want={want}");
+                }
+                _ => {}
+            }
+        }
     }
 }

@@ -502,7 +502,8 @@ pub fn certify_v5_program(
                         }
                         OpArity::Unary | OpArity::Vec3Unary => {
                             check_reg(pc, a, a_w, cfg.gp_cap, cfg.allow_acc)?;
-                            if b != 0 || t != 0 {
+                            let b_ok = if code == v5::FOLD_SYMM as u8 { b <= 7 } else { b == 0 };
+                            if !b_ok || t != 0 {
                                 return Err(CertError::NonCanonicalWord { pc });
                             }
                         }

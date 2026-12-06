@@ -121,8 +121,11 @@ pub fn extract_transient_lifetimes_safe(
         } else if has_conditional_writer.contains(&lt.resource_id)
             && has_reader.contains(&lt.resource_id)
         {
-            // Producer may dispatch `(0, 0, 0)` workgroups: protect cleared backing from pass 0.
+            // Producer may dispatch `(0, 0, 0)` workgroups on frame `t` OR `t+1`: protect backing
+            // across the full cyclic frame `[0, frame_last]` so neither earlier nor later passes
+            // alias over the cleared/prior-frame memory before consumers read it.
             lt.first_pass = 0;
+            lt.last_pass = frame_last;
             lt.zero_wg_skip_guarded = true;
         }
     }
@@ -214,15 +217,47 @@ pub fn alias_frame_vram_validated(
     Ok(plan)
 }
 
-/// Standalone translation validator independently checking every emitted byte placement against
-/// the raw Pass Graph, loop-carried temporal edges (`frame t -> t+1`), and zero-workgroup skip
-/// hazards (`overlapping_lifetimes => disjoint_byte_ranges`, alignment, peak bounds).
+/// Standalone translation validator independently scanning `passes` directly (without calling
+/// `extract_transient_lifetimes_safe`) to verify every emitted byte placement against loop-carried
+/// temporal edges (`frame t -> t+1`), zero-workgroup skip hazards (`[0, frame_last]`), alignment,
+/// peak bounds, and pairwise interference (`overlapping_lifetimes => disjoint_byte_ranges`).
 pub fn validate_vram_layout(
     passes: &[PassNode],
     temporal_ids: &HashSet<u32>,
     plan: &VramAliasPlan,
 ) -> std::result::Result<(), String> {
-    let required = extract_transient_lifetimes_safe(passes, temporal_ids);
+    let frame_last = passes.len().saturating_sub(1);
+    let mut raw: HashMap<u32, (usize, usize, u64, bool, bool)> = HashMap::new();
+    for (p_idx, pass) in passes.iter().enumerate() {
+        for &(res, mode, transient, bytes) in &pass.resources {
+            if !transient || bytes == 0 {
+                continue;
+            }
+            let cond_w = pass.conditional && is_writer(mode);
+            let is_r = matches!(mode, AccessMode::Read | AccessMode::ReadWrite);
+            raw.entry(res)
+                .and_modify(|e| {
+                    e.0 = e.0.min(p_idx);
+                    e.1 = e.1.max(p_idx);
+                    e.2 = e.2.max(bytes);
+                    e.3 |= cond_w;
+                    e.4 |= is_r;
+                })
+                .or_insert((p_idx, p_idx, bytes, cond_w, is_r));
+        }
+    }
+    let mut required: Vec<(u32, usize, usize, u64)> = raw
+        .into_iter()
+        .map(|(res, (mut first, mut last, sz, cond_w, is_r))| {
+            if temporal_ids.contains(&res) || (cond_w && is_r) {
+                first = 0;
+                last = frame_last;
+            }
+            (res, first, last, sz)
+        })
+        .collect();
+    required.sort_by_key(|&(id, _, _, _)| id);
+
     let by_id: HashMap<u32, &HeapPlacement> =
         plan.placements.iter().map(|p| (p.resource_id, p)).collect();
 
@@ -230,57 +265,50 @@ pub fn validate_vram_layout(
         return Err("duplicate resource_id in VramAliasPlan".into());
     }
 
-    for req in &required {
-        let Some(pl) = by_id.get(&req.resource_id) else {
-            return Err(format!("missing placement for transient resource {}", req.resource_id));
+    for &(res_id, req_first, req_last, req_size) in &required {
+        let Some(pl) = by_id.get(&res_id) else {
+            return Err(format!("missing placement for transient resource {res_id}"));
         };
-        if pl.size_bytes < req.size_bytes {
+        if pl.size_bytes < req_size {
             return Err(format!(
-                "resource {} placed size {} < required {}",
-                req.resource_id, pl.size_bytes, req.size_bytes
+                "resource {res_id} placed size {} < required {req_size}",
+                pl.size_bytes
             ));
         }
-        if pl.offset_bytes % req.align_bytes.max(1) != 0 {
+        if pl.offset_bytes % 256 != 0 {
             return Err(format!(
-                "resource {} offset {} violates alignment {}",
-                req.resource_id, pl.offset_bytes, req.align_bytes
+                "resource {res_id} offset {} violates alignment 256",
+                pl.offset_bytes
             ));
         }
-        if pl.first_pass > req.first_pass || pl.last_pass < req.last_pass {
+        if pl.first_pass > req_first || pl.last_pass < req_last {
             return Err(format!(
-                "resource {} placement interval [{}..={}] does not cover required safe interval [{}..={}]",
-                req.resource_id, pl.first_pass, pl.last_pass, req.first_pass, req.last_pass
+                "resource {res_id} placement interval [{}..={}] does not cover required safe interval [{req_first}..={req_last}]",
+                pl.first_pass, pl.last_pass
             ));
         }
         if pl.offset_bytes.saturating_add(pl.size_bytes) > plan.aliased_peak_bytes {
             return Err(format!(
-                "resource {} end {} exceeds plan aliased_peak_bytes {}",
-                req.resource_id,
+                "resource {res_id} end {} exceeds plan aliased_peak_bytes {}",
                 pl.offset_bytes.saturating_add(pl.size_bytes),
                 plan.aliased_peak_bytes
             ));
         }
     }
 
-    // Independent pairwise interference check over the recomputed required intervals.
+    // Independent pairwise interference check over the directly recomputed intervals.
     for i in 0..required.len() {
-        let ra = &required[i];
-        let pa = by_id[&ra.resource_id];
-        for rb in &required[(i + 1)..] {
-            let pb = by_id[&rb.resource_id];
-            if lifetimes_overlap(ra.first_pass, ra.last_pass, rb.first_pass, rb.last_pass)
+        let (id_a, fa, la, _) = required[i];
+        let pa = by_id[&id_a];
+        for &(id_b, fb, lb, _) in &required[(i + 1)..] {
+            let pb = by_id[&id_b];
+            if lifetimes_overlap(fa, la, fb, lb)
                 && byte_ranges_overlap(pa.offset_bytes, pa.size_bytes, pb.offset_bytes, pb.size_bytes)
             {
                 return Err(format!(
-                    "VRAM alias overlap between resource {} ([{}..={}], {}..{}) and resource {} ([{}..={}], {}..{})",
-                    ra.resource_id,
-                    ra.first_pass,
-                    ra.last_pass,
+                    "VRAM alias overlap between resource {id_a} ([{fa}..={la}], {}..{}) and resource {id_b} ([{fb}..={lb}], {}..{})",
                     pa.offset_bytes,
                     pa.offset_bytes + pa.size_bytes,
-                    rb.resource_id,
-                    rb.first_pass,
-                    rb.last_pass,
                     pb.offset_bytes,
                     pb.offset_bytes + pb.size_bytes
                 ));

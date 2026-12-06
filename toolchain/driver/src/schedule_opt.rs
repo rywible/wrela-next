@@ -23,6 +23,7 @@ pub struct ScheduleOptReport {
     pub vram_unaliased_bytes: u64,
     pub vram_aliased_peak_bytes: u64,
     pub vram_saved_bytes: u64,
+    pub vram_validation_error: Option<String>,
 }
 
 /// Plans legal, `wrela-sim`-certified compute-to-compute pass fusions over a frame's [`PassNode`]
@@ -145,12 +146,17 @@ pub fn plan_frame_fusions(
     }
 
     let temporal_ids = std::collections::HashSet::new();
-    let vram_alias = alias_frame_vram_validated(nodes, &temporal_ids)
-        .expect("vram_alias translation validation must hold");
-    report.vram_unaliased_bytes = vram_alias.unaliased_bytes;
-    report.vram_aliased_peak_bytes = vram_alias.aliased_peak_bytes;
-    report.vram_saved_bytes = vram_alias.saved_bytes;
-    report.vram_alias = vram_alias;
+    match alias_frame_vram_validated(nodes, &temporal_ids) {
+        Ok(vram_alias) => {
+            report.vram_unaliased_bytes = vram_alias.unaliased_bytes;
+            report.vram_aliased_peak_bytes = vram_alias.aliased_peak_bytes;
+            report.vram_saved_bytes = vram_alias.saved_bytes;
+            report.vram_alias = vram_alias;
+        }
+        Err(err) => {
+            report.vram_validation_error = Some(err);
+        }
+    }
 
     report
 }
