@@ -50,12 +50,57 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 /// Strips `enable subgroups;\n` when targeting wgpu/naga 30, which supports WGSL subgroup builtins
 /// natively without parsing the directive. Emitted `.wgsl` files keep the standard W3C directive
 /// for browsers (Chrome/Dawn, Safari) and future naga releases.
+///
+/// Scans only the leading WGSL directive header (`enable ...;` / blank lines) so modules without
+/// `enable subgroups;` return `Cow::Borrowed` in O(1) without scanning megabytes of WGSL text.
 fn strip_naga30_subgroups_enable(wgsl: &str) -> std::borrow::Cow<'_, str> {
-    if wgsl.contains("enable subgroups;\n") {
-        std::borrow::Cow::Owned(wgsl.replace("enable subgroups;\n", ""))
-    } else {
-        std::borrow::Cow::Borrowed(wgsl)
+    let mut pos = 0usize;
+    let bytes = wgsl.as_bytes();
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |off| pos + off + 1);
+        let line = wgsl[pos..line_end].trim();
+        if line.is_empty() {
+            pos = line_end;
+            continue;
+        }
+        if !line.starts_with("enable ") {
+            break;
+        }
+        if line == "enable subgroups;" {
+            let mut out = String::with_capacity(wgsl.len() - (line_end - pos));
+            out.push_str(&wgsl[..pos]);
+            out.push_str(&wgsl[line_end..]);
+            return std::borrow::Cow::Owned(out);
+        }
+        pos = line_end;
     }
+    std::borrow::Cow::Borrowed(wgsl)
+}
+
+/// Fast 128-bit + length content fingerprint for WGSL shader module deduplication (8 bytes/step).
+fn fast_shader_hash(bytes: &[u8]) -> (usize, u64, u64) {
+    const K1: u64 = 0x517c_c1b7_2722_0a95;
+    const K2: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+    let mut h2 = 0x8422_2325_cbf2_9ce4u64 ^ (bytes.len() as u64).rotate_left(32);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h1 = (h1.rotate_left(5) ^ w).wrapping_mul(K1);
+        h2 = (h2.rotate_left(7) ^ w.swap_bytes()).wrapping_mul(K2);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let w = u64::from_le_bytes(tail);
+        h1 = (h1.rotate_left(5) ^ w).wrapping_mul(K1);
+        h2 = (h2.rotate_left(7) ^ w.swap_bytes()).wrapping_mul(K2);
+    }
+    (bytes.len(), h1 ^ (h1 >> 33), h2 ^ (h2 >> 33))
 }
 
 // ---- conversion helpers -------------------------------------------------------------------------
@@ -528,7 +573,7 @@ struct Inner {
     vram: Arc<Mutex<VramLedger>>,
     /// Cached `wgpu::ShaderModule`s keyed by `(label, source_hash)` so multi-entry WGSL modules
     /// are parsed once across all pipelines sharing that module.
-    shader_cache: Mutex<HashMap<(String, u64), ShaderModule>>,
+    shader_cache: Mutex<HashMap<(usize, u64, u64), ShaderModule>>,
     /// Cached `BindGroupLayout` + `PipelineLayout` pairs keyed by exact layout entries so
     /// pipelines with matching bindings share one layout object.
     bgl_cache: Mutex<HashMap<Vec<LayoutEntry>, BindGroupLayout>>,
@@ -1100,9 +1145,7 @@ impl Device {
     }
 
     pub fn create_shader_module(&self, label: &str, source: &[u8]) -> Result<ShaderModule> {
-        let mut h = wrela_abi::hash::StateHash::new();
-        h.update(source);
-        let key = (label.to_string(), h.value());
+        let key = fast_shader_hash(source);
         if let Some(hit) = lock(&self.0.shader_cache).get(&key) {
             return Ok(hit.clone());
         }
@@ -1344,7 +1387,38 @@ impl Device {
         if let Some(clock) = &self.0.clock {
             let period_ns = f64::from(self.0.timestamp_period);
             let total = readbacks.len();
-            if total > 0 {
+            if total == 1 {
+                // Fast path for single-command-buffer submissions: no shared accumulator mutex.
+                let rb = readbacks.into_iter().next().expect("checked total == 1");
+                let clock_c = Arc::clone(clock);
+                let rb_arc = Arc::new(rb);
+                let rb_cb = Arc::clone(&rb_arc);
+                rb_arc.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                    if res.is_ok() {
+                        let mut sample: Option<(u64, u64)> = None;
+                        if let Ok(range) = rb_cb.slice(..).get_mapped_range() {
+                            if range.len() >= 16 {
+                                let t0 = u64::from_le_bytes(range[0..8].try_into().unwrap());
+                                let t1 = u64::from_le_bytes(range[8..16].try_into().unwrap());
+                                sample = Some((t0, t1));
+                            }
+                            drop(range);
+                        }
+                        rb_cb.unmap();
+                        if let Some((t0, t1)) = sample
+                            && t0 <= t1
+                        {
+                            lock(&clock_c.times).record(index, t0, t1, period_ns);
+                        }
+                    }
+                    if let Ok(owned) = Arc::try_unwrap(rb_cb) {
+                        let mut pool = lock(&clock_c.free_readbacks);
+                        if pool.len() < 32 {
+                            pool.push(owned);
+                        }
+                    }
+                });
+            } else if total > 1 {
                 // Accumulate the full span [min(t0), max(t1)] across all command buffers in the
                 // submission so multi-command-buffer submissions never under-report GPU time.
                 let acc: Arc<Mutex<(usize, u64, u64)>> =
@@ -1500,8 +1574,14 @@ impl Buffer {
     }
 
     pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.read_with(offset, len, |bytes| bytes.to_vec())
+    }
+
+    /// Maps `offset..offset + len` for reading and invokes `f` directly over the mapped slice
+    /// before unmapping, avoiding an intermediate staging-buffer copy.
+    pub fn read_with<T>(&self, offset: u64, len: u64, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(f(&[]));
         }
         // WebGPU `mapAsync` requires offset to be 8-byte aligned and size 4-byte aligned.
         let map_start = offset & !7;
@@ -1517,14 +1597,15 @@ impl Buffer {
             Some(Ok(())) => {
                 let start = (offset - map_start) as usize;
                 let end = start + len as usize;
-                let data = self
+                let range = self
                     .raw
                     .slice(map_start..map_end)
                     .get_mapped_range()
-                    .map_err(|e| Error(format!("buffer mapped range: {e}")))?[start..end]
-                    .to_vec();
+                    .map_err(|e| Error(format!("buffer mapped range: {e}")))?;
+                let out = f(&range[start..end]);
+                drop(range);
                 self.raw.unmap();
-                Ok(data)
+                Ok(out)
             }
             Some(Err(e)) => Err(Error(format!("buffer read failed: {e}"))),
             None => Err(Error("buffer map callback did not fire".into())),
@@ -1789,29 +1870,39 @@ impl CommandEncoder {
             .0
             .wgpu_features
             .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
-        let color_attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> = desc
-            .colors
-            .iter()
-            .map(|c| {
-                let load = match c.load {
-                    LoadOp::Load => wgpu::LoadOp::Load,
-                    LoadOp::Clear([r, g, b, a]) => {
-                        wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
-                    }
-                };
-                let store = if c.store == StoreOp::DontCare || c.view.transient {
-                    wgpu::StoreOp::Discard
-                } else {
-                    wgpu::StoreOp::Store
-                };
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &c.view.raw,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load, store },
-                })
+        fn make_color<'a>(
+            c: &'a crate::ColorAttachment<'a>,
+        ) -> Option<wgpu::RenderPassColorAttachment<'a>> {
+            let load = match c.load {
+                LoadOp::Load => wgpu::LoadOp::Load,
+                LoadOp::Clear([r, g, b, a]) => {
+                    wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+                }
+            };
+            let store = if c.store == StoreOp::DontCare || c.view.transient {
+                wgpu::StoreOp::Discard
+            } else {
+                wgpu::StoreOp::Store
+            };
+            Some(wgpu::RenderPassColorAttachment {
+                view: &c.view.raw,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load, store },
             })
-            .collect();
+        }
+        let mut stack_colors: [Option<wgpu::RenderPassColorAttachment<'_>>; 8] = [const { None }; 8];
+        let heap_colors: Vec<Option<wgpu::RenderPassColorAttachment<'_>>>;
+        let color_attachments: &[Option<wgpu::RenderPassColorAttachment<'_>>] =
+            if desc.colors.len() <= stack_colors.len() {
+                for (dst, c) in stack_colors.iter_mut().zip(desc.colors) {
+                    *dst = make_color(c);
+                }
+                &stack_colors[..desc.colors.len()]
+            } else {
+                heap_colors = desc.colors.iter().map(make_color).collect();
+                &heap_colors
+            };
         let depth_stencil_attachment = desc.depth.as_ref().map(|d| {
             let load = match d.load {
                 LoadOp::Load => wgpu::LoadOp::Load,

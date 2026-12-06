@@ -105,8 +105,8 @@ fn the_present_pass_draws_the_screen_into_a_frame() {
 }
 
 /// A mappable buffer's bytes, once the GPU is done with what's submitted.
-fn map_read(device: &wrela_gpu::Device, buffer: &wrela_gpu::Buffer) -> Result<Vec<u8>> {
-    map_read_with(device, buffer, buffer.size(), <[u8]>::to_vec)
+fn map_read(buffer: &wrela_gpu::Buffer) -> Result<Vec<u8>> {
+    map_read_with(buffer, buffer.size(), <[u8]>::to_vec)
 }
 
 /// A build of one compute pipeline, `increment`, that adds one to its buffer's first word.
@@ -1112,7 +1112,7 @@ fn texture_uploads_preserve_rows_rectangles_and_order() {
         let after = snapshot_texture(&mut gpu, 1, 5, 4, format);
         gpu.flush().unwrap();
         let read = |buffer: &wrela_gpu::Buffer| {
-            map_read(&gpu.device, buffer)
+            map_read(buffer)
                 .unwrap()
                 .chunks_exact(256)
                 .flat_map(|row| row[..5 * texel].iter().copied())
@@ -1138,7 +1138,7 @@ fn texture_uploads_preserve_rows_rectangles_and_order() {
     gpu.write_texture(1, 0, 0, [0, 0], [1, height], &original).unwrap();
     let snapshot = snapshot_texture(&mut gpu, 1, 1, height, TextureFormat::Rgba8);
     gpu.flush().unwrap();
-    let read: Vec<u8> = map_read(&gpu.device, &snapshot)
+    let read: Vec<u8> = map_read(&snapshot)
         .unwrap()
         .chunks_exact(256)
         .flat_map(|row| row[..4].iter().copied())
@@ -1183,6 +1183,25 @@ mod target_tests {
         let grey = 0.25f32.to_le_bytes();
         assert_eq!(as_rgba8(TextureFormat::Depth32Float, &grey), [64, 64, 64, 255]);
         assert_eq!(as_rgba8(TextureFormat::Rg16Float, &t[..4]), [128, 255, 0, 255]);
+
+        // Exhaustively verify all 65,536 IEEE-754 binary16 bit patterns against reference math.
+        for h in 0u16..=u16::MAX {
+            let sign = if h & 0x8000 != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = i32::from((h >> 10) & 0x1f);
+            let frac = f32::from(h & 0x3ff);
+            let expected = match exp {
+                0 => sign * frac * 2f32.powi(-24),
+                31 if frac == 0.0 => sign * f32::INFINITY,
+                31 => f32::NAN,
+                e => sign * (1.0 + frac / 1024.0) * 2f32.powi(e - 15),
+            };
+            let got = f16_to_f32(h);
+            if expected.is_nan() {
+                assert!(got.is_nan(), "expected NaN for {h:#06x}, got {got}");
+            } else {
+                assert_eq!(got.to_bits(), expected.to_bits(), "mismatch for {h:#06x}");
+            }
+        }
     }
 }
 

@@ -54,17 +54,26 @@ pub(super) fn as_rgba8(format: TextureFormat, t: &[u8]) -> [u8; 4] {
     }
 }
 
-/// An IEEE half's value.
+/// An IEEE-754 binary16 half's value, converted directly via bit manipulation (no `powi`).
 pub(super) fn f16_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((h >> 10) & 0x1f);
-    let fraction = f32::from(h & 0x3ff);
-    match exponent {
-        0 => sign * fraction * 2f32.powi(-24),
-        31 if fraction == 0.0 => sign * f32::INFINITY,
-        31 => f32::NAN,
-        e => sign * (1.0 + fraction / 1024.0) * 2f32.powi(e - 15),
-    }
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let frac = u32::from(h & 0x03ff);
+    let bits = match exp {
+        0 => {
+            if frac == 0 {
+                sign
+            } else {
+                let shift = frac.leading_zeros() - 21;
+                let norm_exp = 113u32 - shift;
+                let norm_frac = (frac << shift) & 0x03ff;
+                sign | (norm_exp << 23) | (norm_frac << 13)
+            }
+        }
+        31 => sign | 0x7f80_0000 | (frac << 13),
+        _ => sign | ((exp + 112) << 23) | (frac << 13),
+    };
+    f32::from_bits(bits)
 }
 
 /// The flag's bit that says a lane ran out of fuel (`ir::fuel::FUEL_BIT`).
@@ -149,7 +158,7 @@ pub(super) fn read_rows(
         [width, height, 1],
     );
     device.submit(vec![encoder.finish()]);
-    map_read_with(device, &staging, size, |bytes| {
+    map_read_with(&staging, size, |bytes| {
         let mut out = Vec::with_capacity((row * u64::from(height)) as usize);
         for padded_row in bytes.chunks_exact(padded as usize) {
             out.extend_from_slice(&padded_row[..row as usize]);
@@ -170,17 +179,14 @@ pub(super) fn staging(
     }
 }
 
-/// A mappable buffer's first `len` bytes (whole words), converted by `read` in place, once the
-/// GPU is done with what's submitted: callers copy just the pixels or words they need.
+/// A mappable buffer's first `len` bytes (whole words), converted by `read` directly over the
+/// mapped range once the GPU is done with what's submitted (single wait, zero staging copy).
 pub(super) fn map_read_with<T>(
-    device: &wrela_gpu::Device,
     buffer: &wrela_gpu::Buffer,
     len: u64,
     read: impl FnOnce(&[u8]) -> T,
 ) -> Result<T> {
-    wait(device);
-    let bytes = buffer.read(0, len).map_err(|e| Error::Gpu(e.0))?;
-    Ok(read(&bytes))
+    crate::cpu_time::blocked(|| buffer.read_with(0, len, read)).map_err(|e| Error::Gpu(e.0))
 }
 
 impl Gpu {
@@ -241,7 +247,7 @@ impl Gpu {
         self.device.submit(vec![encoder.finish()]);
         // A read is whole words, and at least one.
         let mapped = align_to(size, wrela_gpu::COPY_BUFFER_ALIGNMENT).clamp(4, staging.size());
-        map_read_with(&self.device, staging, mapped, |bytes| bytes[..size as usize].to_vec())
+        map_read_with(staging, mapped, |bytes| bytes[..size as usize].to_vec())
     }
 
     /// Copies a whole buffer back to the CPU (waits for the GPU): for tests.

@@ -427,7 +427,7 @@ pub(super) fn resolve(
     encoder.resolve_query_set(queries, first, n, resolved, 0);
     encoder.copy_buffer_to_buffer(resolved, 0, readback, 0, size);
     device.submit(vec![encoder.finish()]);
-    map_read_with(device, readback, size, |bytes| {
+    map_read_with(readback, size, |bytes| {
         bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes"))).collect()
     })
 }

@@ -241,9 +241,13 @@ impl Builder {
         let features = self.device.features();
         let mut unique_modules: Vec<(&str, &[u8])> = Vec::new();
         {
+            let mut seen_ptrs: HashSet<(usize, usize)> = HashSet::new();
             let mut seen_mods: HashSet<(&str, usize, u64)> = HashSet::new();
             for &(p, source) in jobs {
                 if p.requires.iter().any(|f| !features.has(f)) {
+                    continue;
+                }
+                if !seen_ptrs.insert((source.as_ptr() as usize, source.len())) {
                     continue;
                 }
                 let mut h = StateHash::new();
@@ -253,7 +257,12 @@ impl Builder {
                 }
             }
         }
-        if unique_modules.len() > 1 && threads > 1 {
+        if unique_modules.len() == 1 && jobs.len() > 1 && threads > 1 {
+            // Single shared multi-entry WGSL (common on hot-reload): pre-parse once before
+            // spawning worker threads so all workers hit `shader_cache` instead of racing.
+            let (label, src) = unique_modules[0];
+            let _ = self.device.create_shader_module(label, src);
+        } else if unique_modules.len() > 1 && threads > 1 {
             let mod_next = AtomicUsize::new(0);
             let mod_threads = threads.min(unique_modules.len());
             std::thread::scope(|scope| {
