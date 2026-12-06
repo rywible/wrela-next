@@ -53,20 +53,46 @@ pub enum WtapeError {
     DictMismatch,
 }
 
-/// Trains a deterministic `16 KiB` `tape.zdict` dictionary over a corpus of Tape v3 bytecode
-/// and survey headers by ranking repeating 8-byte motifs (opcode pairs, register routes, survey
-/// prefixes) and packing the highest-frequency motifs into the dictionary tail (where LZ77
-/// back-references reach them at smallest distance).
+/// Trains a deterministic `16 KiB` `tape.zdict` dictionary over a corpus of compact 32-bit
+/// Tape v4-C bytecode and survey headers by ranking repeating 32-byte motifs (quad packets,
+/// register routes, inline `f12` idioms, survey prefixes) and packing the highest-frequency
+/// motifs into the dictionary tail (where LZ77 back-references reach them at smallest distance).
 pub fn train_tape_dict(corpus: &[&[u8]], max_bytes: usize) -> (u32, Vec<u8>) {
     let cap = max_bytes.clamp(1024, 32 * 1024);
     let mut dict = Vec::with_capacity(cap);
-    // Seed with canonical Tape v3 structural idioms (zero-const, X/Y/Z header, common op pairs).
-    let canonical: &[u8] = &[
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x80,
-        0xBF, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00,
-        0x00, 0x00,
+    // Seed with canonical Tape v4-C compact 32-bit structural idioms:
+    // - common IEEE-754 constants (0.0, 1.0, 2.0, -1.0, 0.5, -0.5)
+    // - compact Format I coordinate loads (C_X/C_Y/C_Z with f12=0.0) + C_LEN3/C_LEN2/C_ADD_C/C_MUL_C
+    // - compact Format R binary/ternary ALU + Format S smooth union/max + C_NOP quad padding
+    let seed_words: [u32; 24] = [
+        0.0f32.to_bits(),
+        1.0f32.to_bits(),
+        2.0f32.to_bits(),
+        (-1.0f32).to_bits(),
+        0.5f32.to_bits(),
+        (-0.5f32).to_bits(),
+        crate::pack_imm(crate::C_X, 0, 0, 0, false),
+        crate::pack_imm(crate::C_Y, 1, 0, 0, false),
+        crate::pack_imm(crate::C_Z, 2, 0, 0, false),
+        crate::pack_r(crate::C_LEN3, 3, 0, 0, 0),
+        crate::pack_r(crate::C_LEN2, 2, 0, 1, 0),
+        crate::pack_imm(crate::C_BOX_AX, 0, 0, 0, false),
+        crate::pack_imm(crate::C_ADD_C, 0, 0, 0, false),
+        crate::pack_imm(crate::C_MUL_C, 0, 0, 0x3C0, false),
+        crate::pack_r(crate::C_ADD, 0, 0, 1, 0),
+        crate::pack_r(crate::C_SUB, 0, 0, 1, 0),
+        crate::pack_r(crate::C_MUL, 0, 0, 1, 0),
+        crate::pack_r(crate::C_MIN, 0, 0, 1, 0),
+        crate::pack_r(crate::C_MAX, 0, 0, 1, 0),
+        crate::pack_r(crate::C_FMA, 0, 0, 1, 2),
+        crate::pack_s(crate::C_SMIN, 0, 0, 1, 0),
+        crate::pack_s(crate::C_SMAX, 0, 0, 1, 0),
+        crate::C_NOP,
+        crate::C_NOP,
     ];
-    dict.extend_from_slice(canonical);
+    for w in seed_words {
+        dict.extend_from_slice(&w.to_le_bytes());
+    }
     // Deterministic COVER-style frequency pass over 32-byte contiguous chunks from the corpus.
     let mut counts: Vec<([u8; 32], u32)> = Vec::new();
     for sample in corpus {
@@ -353,14 +379,29 @@ mod tests {
 
     #[test]
     fn dict_compression_exceeds_2_5x_and_decodes_under_15us() {
+        // Corpus of compact 32-bit Tape v4-C quads (`4` compact ops per 16-byte `vec4u`).
         let mut corpus_vecs = Vec::new();
         for k in 0..16u32 {
             let mut blob = Vec::new();
-            for op in 0..64u32 {
-                let w0 = (op % 12) | ((op & 31) << 7) | (((op + 1) & 31) << 16);
-                let w1 = (0.25f32 * ((op % 5) as f32 + 1.0)).to_bits();
-                blob.extend_from_slice(&w0.to_le_bytes());
-                blob.extend_from_slice(&w1.to_le_bytes());
+            for op in 0..128u32 {
+                let code = match op % 8 {
+                    0 => crate::C_X,
+                    1 => crate::C_Y,
+                    2 => crate::C_Z,
+                    3 => crate::C_LEN3,
+                    4 => crate::C_ADD_C,
+                    5 => crate::C_MUL_C,
+                    6 => crate::C_ADD,
+                    _ => crate::C_MIN,
+                };
+                let dst = op & 31;
+                let a = (op + 1) & 31;
+                let w = if code >= 64 {
+                    crate::pack_imm(code, dst, a, 0x380 + (op & 7), false)
+                } else {
+                    crate::pack_r(code, dst, a, (op + 2) & 31, 0)
+                };
+                blob.extend_from_slice(&w.to_le_bytes());
             }
             blob.extend_from_slice(&k.to_le_bytes());
             corpus_vecs.push(blob);

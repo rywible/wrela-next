@@ -1,16 +1,17 @@
-//! Compact `#![no_std]` deterministic in-WASM Tape ISA v3 JIT compiler, safety certifier, and
+//! Compact `#![no_std]` deterministic in-WASM Tape ISA v4-C JIT compiler, safety certifier, and
 //! zero-knowledge single-MTU packet encoder/verifier (`docs/plans/compiler-frontier.md` §13).
 //!
-//! Pipeline (all in `<= 200 us` p99 inside WASM, `<= 60 KiB` Brotli):
+//! Pipeline (all in `<= 200 us` p99 inside WASM, `<= 75 KiB` Brotli):
 //! 1. **Field/Composition AST -> Structured SSA** with compile-time secret-seed partial evaluation
 //!    (zero secret bytes or un-folded tables survive into emitted bytecode).
 //! 2. **Fuel-Bounded E-Graph Optimizer (`MAX_ENODES = 512`, `MAX_ITERS = 3`)**: hashconsing,
 //!    constant folding, algebraic identities, `ADD_C`/`MUL_C`/`FMA`/`SMAX` superop fusion.
-//! 3. **Tape ISA v3 Register Allocator & 64-bit Emitter**: bit-identical to `lib/std/stage.wrela`
-//!    (`peak_regs <= 32`, `op_len <= MAX_JIT_OPS`).
+//! 3. **Tape ISA v4-C Register Allocator & Compact 32-bit Emitter**: bit-identical to
+//!    `toolchain/ir/src/tape/v4c.rs` and `lib/engine/march/store/tape_v4c.wrela`
+//!    (`peak_regs <= 32`, `op_len <= MAX_JIT_OPS = 260`, inline `f12` + deduplicated `f32` tail).
 //! 4. **Interval / Lipschitz / NaN / StaticCost Certifier**: proves finite outputs and clamps
 //!    Lipschitz steepness before GPU upload.
-//! 5. **SHA-256 Zero-Knowledge Single-MTU Wire Packet (`<= 1,200 B`, `<= 10 us` verify)**.
+//! 5. **SHA-256 Zero-Knowledge Single-MTU Wire Packet (`WTZ2`, `<= 1,200 B`, `<= 10 us` verify)**.
 
 #![no_std]
 extern crate alloc;
@@ -27,40 +28,179 @@ use alloc::vec::Vec;
 /// Fuel caps protecting the `<= 200 us` live WASM JIT budget.
 pub const MAX_ENODES: usize = 512;
 pub const MAX_ITERS: usize = 3;
-/// Maximum Tape v3 instructions in a single-MTU (`<= 1,200 B`) zero-knowledge packet:
-/// 64-byte header + 140 × 8-byte ops = 1,184 B <= 1,200 B!
-pub const MAX_JIT_OPS: usize = 140;
+/// Maximum compact 32-bit Tape v4-C instructions in a single-MTU (`<= 1,200 B`) zero-knowledge
+/// packet: 64 B header + up to 260 × 4 B compact ops (1,040 B) + deduplicated `f32` constant tail
+/// (inline `f12` immediates consume 0 constant-tail bytes).
+pub const MAX_JIT_OPS: usize = 260;
+pub const MAX_JIT_CONSTS: usize = 128;
 pub const MAX_JIT_REGS: u32 = 32;
 pub const MAX_MTU_BYTES: usize = 1200;
 pub const MAX_LIPSCHITZ: f32 = 4.0;
-pub const ZK_PACKET_MAGIC: [u8; 4] = *b"WTZ1";
+pub const ZK_PACKET_MAGIC: [u8; 4] = *b"WTZ2";
 pub const ZK_FLAG_EXCLUSION_MASK: u32 = 1 << 0;
 pub const ZK_FLAG_CONSERVING: u32 = 1 << 1;
+pub const ZK_FLAG_COMPACT_32: u32 = 1 << 2;
 
-// Exact Tape ISA v3 opcodes matching `lib/std/stage.wrela` bit-for-bit.
-pub const OP_X: u32 = 0;
-pub const OP_Y: u32 = 1;
-pub const OP_Z: u32 = 2;
-pub const OP_CONST: u32 = 3;
-pub const OP_ADD: u32 = 4;
-pub const OP_SUB: u32 = 5;
-pub const OP_MUL: u32 = 6;
-pub const OP_DIV: u32 = 7;
-pub const OP_MIN: u32 = 8;
-pub const OP_MAX: u32 = 9;
-pub const OP_SMIN: u32 = 10;
-pub const OP_NEG: u32 = 11;
-pub const OP_ABS: u32 = 12;
-pub const OP_SQRT: u32 = 13;
-pub const OP_SIN: u32 = 14;
-pub const OP_COS: u32 = 15;
-pub const OP_LEN3: u32 = 33;
-pub const OP_FMA: u32 = 67;
-pub const OP_ADD_C: u32 = 76;
-pub const OP_MUL_C: u32 = 77;
-pub const OP_BOX_AX: u32 = 79;
-pub const OP_LEN2: u32 = 81;
-pub const OP_SMAX: u32 = 84;
+// Exact arity-coded 7-bit Tape ISA v4-C compact opcodes matching `toolchain/ir/src/tape/v4c.rs`
+// and `lib/engine/march/store/tape_v4c.wrela` bit-for-bit:
+// - `0..=15`  (`000_xxxx`): Format R unary
+// - `16..=31` (`001_xxxx`): Format R binary
+// - `32..=63` (`01x_xxxx`): Format R ternary
+// - `64..=95` (`10x_xxxx`): Format I scalar-imm (`bit31=0`: f12 inline, `bit31=1`: 12b const_idx)
+// - `100..=101`: Format S smooth binary (`dst, a, b, 7b const_idx`)
+pub const C_NOP: u32 = 0;
+pub const C_NEG: u32 = 1;
+pub const C_ABS: u32 = 2;
+pub const C_SQRT: u32 = 3;
+pub const C_SIN: u32 = 4;
+pub const C_COS: u32 = 5;
+pub const C_COPY: u32 = 8;
+pub const C_LEN3: u32 = 15;
+pub const C_ADD: u32 = 16;
+pub const C_SUB: u32 = 17;
+pub const C_MUL: u32 = 18;
+pub const C_DIV: u32 = 19;
+pub const C_MIN: u32 = 20;
+pub const C_MAX: u32 = 21;
+pub const C_LEN2: u32 = 26;
+pub const C_FMA: u32 = 32;
+pub const C_X: u32 = 64;
+pub const C_Y: u32 = 65;
+pub const C_Z: u32 = 66;
+pub const C_CONST: u32 = 70;
+pub const C_ADD_C: u32 = 71;
+pub const C_MUL_C: u32 = 72;
+pub const C_BOX_AX: u32 = 74;
+pub const C_SMIN: u32 = 100;
+pub const C_SMAX: u32 = 101;
+
+/// Decodes IEEE-754 binary16 bits to `f32` (exact, matches WGSL `unpack2x16float`).
+#[inline]
+pub fn f32_from_f16_bits(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let frac = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = -14i32;
+            let mut m = frac;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(out)
+}
+
+/// Encodes `f32` to IEEE-754 binary16 bits (round-to-nearest-even).
+#[inline]
+pub fn f16_bits_from_f32(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let frac = b & 0x007F_FFFF;
+    if exp == 255 {
+        return if frac == 0 { sign | 0x7C00 } else { sign | 0x7E00 | ((frac >> 13) as u16) };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (frac | 0x0080_0000) >> (14 - e);
+        return sign | (((m + 1) >> 1) as u16);
+    }
+    let half_m = frac + 0x0000_0FFF + ((frac >> 13) & 1);
+    if (half_m & 0x0080_0000) != 0 {
+        return sign | (((e + 1) as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | ((half_m >> 13) as u16)
+}
+
+/// Encodes `c` as a 0-ULP bit-exact 12-bit `f12` immediate (`f16` with 4 zero LSBs).
+#[inline]
+pub fn encode_f12(c: f32) -> Option<u32> {
+    if !c.is_finite() {
+        return None;
+    }
+    let h = f16_bits_from_f32(c);
+    if (h & 0x000F) != 0 {
+        return None;
+    }
+    let imm = u32::from(h >> 4);
+    if f32_from_f16_bits((imm << 4) as u16).to_bits() == c.to_bits() {
+        Some(imm)
+    } else {
+        None
+    }
+}
+
+/// Branchless word decode matching WGSL `unpack2x16float((word >> 15u) & 0xFFF0u).x`.
+#[inline]
+pub fn decode_f12_from_word(word: u32) -> f32 {
+    f32_from_f16_bits(((word >> 15) & 0xFFF0) as u16)
+}
+
+/// Format R: `7b code | 6b dst | 6b a | 6b b | 6b t | 1b 0`.
+#[inline]
+pub const fn pack_r(code: u32, dst: u32, a: u32, b: u32, t: u32) -> u32 {
+    (code & 0x7F)
+        | ((dst & 0x3F) << 7)
+        | ((a & 0x3F) << 13)
+        | ((b & 0x3F) << 19)
+        | ((t & 0x3F) << 25)
+}
+
+/// Format I scalar-imm: `7b code | 6b dst | 6b a | 12b imm_or_idx | 1b is_idx`.
+#[inline]
+pub const fn pack_imm(code: u32, dst: u32, a: u32, imm_or_idx: u32, is_idx: bool) -> u32 {
+    (code & 0x7F)
+        | ((dst & 0x3F) << 7)
+        | ((a & 0x3F) << 13)
+        | ((imm_or_idx & 0xFFF) << 19)
+        | (if is_idx { 1u32 << 31 } else { 0 })
+}
+
+/// Format S smooth binary (`C_SMIN`/`C_SMAX`): `7b code | 6b dst | 6b a | 6b b | 7b const_idx`.
+#[inline]
+pub const fn pack_s(code: u32, dst: u32, a: u32, b: u32, const_idx: u32) -> u32 {
+    (code & 0x7F)
+        | ((dst & 0x3F) << 7)
+        | ((a & 0x3F) << 13)
+        | ((b & 0x3F) << 19)
+        | ((const_idx & 0x7F) << 25)
+}
+
+/// Decodes the scalar immediate for a Format I or Format S compact 32-bit instruction.
+#[inline]
+pub fn decode_imm(word: u32, consts: &[f32]) -> f32 {
+    let code = word & 0x7F;
+    if (code & 0x60) == 0x40 {
+        if (word >> 31) != 0 {
+            let idx = ((word >> 19) & 0xFFF) as usize;
+            consts.get(idx).copied().unwrap_or(0.0)
+        } else {
+            decode_f12_from_word(word)
+        }
+    } else if code >= C_SMIN {
+        let idx = ((word >> 25) & 0x7F) as usize;
+        consts.get(idx).copied().unwrap_or(0.0)
+    } else {
+        0.0
+    }
+}
 
 /// Composable runtime field AST compiled by the in-WASM JIT (domain-agnostic pure math primitives
 /// + CSG + resonance-parameterized expressions).
@@ -578,7 +718,46 @@ impl MiniEGraph {
         let mut reg_of = vec![u32::MAX; n];
         let mut reg_in_use = [false; 32];
         let mut peak_regs: u32 = 0;
-        let mut ops: Vec<(u32, u32)> = Vec::with_capacity(64);
+        let mut ops: Vec<u32> = Vec::with_capacity(64);
+        let mut consts: Vec<f32> = Vec::with_capacity(16);
+
+        // Deduplicates a finite `f32` into the compact packet's constant tail.
+        let intern_const = |consts: &mut Vec<f32>, bits: u32| -> Result<u32, JitError> {
+            let val = f32::from_bits(bits);
+            if !val.is_finite() {
+                return Err(JitError::NonFinite);
+            }
+            if let Some(pos) = consts.iter().position(|c| c.to_bits() == bits) {
+                return Ok(pos as u32);
+            }
+            if consts.len() >= MAX_JIT_CONSTS {
+                return Err(JitError::MtuExceeded);
+            }
+            let idx = consts.len() as u32;
+            consts.push(val);
+            Ok(idx)
+        };
+
+        // Emits a Format I scalar-imm op, using 0-ULP inline `f12` when exact else `consts` tail.
+        let emit_imm = |ops: &mut Vec<u32>,
+                        consts: &mut Vec<f32>,
+                        code: u32,
+                        dst: u32,
+                        a: u32,
+                        bits: u32|
+         -> Result<(), JitError> {
+            let val = f32::from_bits(bits);
+            if !val.is_finite() {
+                return Err(JitError::NonFinite);
+            }
+            if let Some(imm12) = encode_f12(val) {
+                ops.push(pack_imm(code, dst, a, imm12, false));
+            } else {
+                let idx = intern_const(consts, bits)?;
+                ops.push(pack_imm(code, dst, a, idx, true));
+            }
+            Ok(())
+        };
 
         // Helper: allocate 1 free reg in `0..29` (reserve `29, 30, 31` for contiguous `LEN3` vecs).
         let alloc_reg = |in_use: &mut [bool; 32], peak: &mut u32| -> Result<u32, JitError> {
@@ -599,37 +778,43 @@ impl MiniEGraph {
             let node = self.nodes[i];
             let dst = alloc_reg(&mut reg_in_use, &mut peak_regs)?;
             match node {
-                ENode::X(cb) => ops.push((pack_w0(OP_X, dst, 0, 0), cb)),
-                ENode::Y(cb) => ops.push((pack_w0(OP_Y, dst, 0, 0), cb)),
-                ENode::Z(cb) => ops.push((pack_w0(OP_Z, dst, 0, 0), cb)),
-                ENode::Const(cb) => ops.push((pack_w0(OP_CONST, dst, 0, 0), cb)),
-                ENode::Add(a, b) => ops.push((pack_w0(OP_ADD, dst, reg_of[a as usize], reg_of[b as usize]), 0)),
-                ENode::Sub(a, b) => ops.push((pack_w0(OP_SUB, dst, reg_of[a as usize], reg_of[b as usize]), 0)),
-                ENode::Mul(a, b) => ops.push((pack_w0(OP_MUL, dst, reg_of[a as usize], reg_of[b as usize]), 0)),
-                ENode::Min(a, b) => ops.push((pack_w0(OP_MIN, dst, reg_of[a as usize], reg_of[b as usize]), 0)),
-                ENode::Max(a, b) => ops.push((pack_w0(OP_MAX, dst, reg_of[a as usize], reg_of[b as usize]), 0)),
-                ENode::Smin(a, b, kb) => ops.push((pack_w0(OP_SMIN, dst, reg_of[a as usize], reg_of[b as usize]), kb)),
-                ENode::Smax(a, b, kb) => ops.push((pack_w0(OP_SMAX, dst, reg_of[a as usize], reg_of[b as usize]), kb)),
-                ENode::Neg(a) => ops.push((pack_w0(OP_NEG, dst, reg_of[a as usize], 0), 0)),
-                ENode::Abs(a) => ops.push((pack_w0(OP_ABS, dst, reg_of[a as usize], 0), 0)),
-                ENode::Sin(a) => ops.push((pack_w0(OP_SIN, dst, reg_of[a as usize], 0), 0)),
-                ENode::AddC(a, cb) => ops.push((pack_w0(OP_ADD_C, dst, reg_of[a as usize], 0), cb)),
-                ENode::MulC(a, cb) => ops.push((pack_w0(OP_MUL_C, dst, reg_of[a as usize], 0), cb)),
-                ENode::BoxAx(a, cb) => ops.push((pack_w0(OP_BOX_AX, dst, reg_of[a as usize], 0), cb)),
-                ENode::Len2(a, b) => ops.push((pack_w0(OP_LEN2, dst, reg_of[a as usize], reg_of[b as usize]), 0)),
+                ENode::X(cb) => emit_imm(&mut ops, &mut consts, C_X, dst, 0, cb)?,
+                ENode::Y(cb) => emit_imm(&mut ops, &mut consts, C_Y, dst, 0, cb)?,
+                ENode::Z(cb) => emit_imm(&mut ops, &mut consts, C_Z, dst, 0, cb)?,
+                ENode::Const(cb) => emit_imm(&mut ops, &mut consts, C_CONST, dst, 0, cb)?,
+                ENode::Add(a, b) => ops.push(pack_r(C_ADD, dst, reg_of[a as usize], reg_of[b as usize], 0)),
+                ENode::Sub(a, b) => ops.push(pack_r(C_SUB, dst, reg_of[a as usize], reg_of[b as usize], 0)),
+                ENode::Mul(a, b) => ops.push(pack_r(C_MUL, dst, reg_of[a as usize], reg_of[b as usize], 0)),
+                ENode::Min(a, b) => ops.push(pack_r(C_MIN, dst, reg_of[a as usize], reg_of[b as usize], 0)),
+                ENode::Max(a, b) => ops.push(pack_r(C_MAX, dst, reg_of[a as usize], reg_of[b as usize], 0)),
+                ENode::Smin(a, b, kb) => {
+                    let ci = intern_const(&mut consts, kb)?;
+                    ops.push(pack_s(C_SMIN, dst, reg_of[a as usize], reg_of[b as usize], ci));
+                }
+                ENode::Smax(a, b, kb) => {
+                    let ci = intern_const(&mut consts, kb)?;
+                    ops.push(pack_s(C_SMAX, dst, reg_of[a as usize], reg_of[b as usize], ci));
+                }
+                ENode::Neg(a) => ops.push(pack_r(C_NEG, dst, reg_of[a as usize], 0, 0)),
+                ENode::Abs(a) => ops.push(pack_r(C_ABS, dst, reg_of[a as usize], 0, 0)),
+                ENode::Sin(a) => ops.push(pack_r(C_SIN, dst, reg_of[a as usize], 0, 0)),
+                ENode::AddC(a, cb) => emit_imm(&mut ops, &mut consts, C_ADD_C, dst, reg_of[a as usize], cb)?,
+                ENode::MulC(a, cb) => emit_imm(&mut ops, &mut consts, C_MUL_C, dst, reg_of[a as usize], cb)?,
+                ENode::BoxAx(a, cb) => emit_imm(&mut ops, &mut consts, C_BOX_AX, dst, reg_of[a as usize], cb)?,
+                ENode::Len2(a, b) => ops.push(pack_r(C_LEN2, dst, reg_of[a as usize], reg_of[b as usize], 0)),
                 ENode::Len3(a, b, c) => {
                     // Stage contiguous triple into reserved regs `29, 30, 31` if not already contiguous.
                     let ra = reg_of[a as usize];
                     let rb = reg_of[b as usize];
                     let rc = reg_of[c as usize];
                     if rb == ra + 1 && rc == ra + 2 {
-                        ops.push((pack_w0(OP_LEN3, dst, ra, 0), 0));
+                        ops.push(pack_r(C_LEN3, dst, ra, 0, 0));
                     } else {
-                        ops.push((pack_w0(OP_ADD_C, 29, ra, 0), 0));
-                        ops.push((pack_w0(OP_ADD_C, 30, rb, 0), 0));
-                        ops.push((pack_w0(OP_ADD_C, 31, rc, 0), 0));
+                        ops.push(pack_r(C_COPY, 29, ra, 0, 0));
+                        ops.push(pack_r(C_COPY, 30, rb, 0, 0));
+                        ops.push(pack_r(C_COPY, 31, rc, 0, 0));
                         peak_regs = 32;
-                        ops.push((pack_w0(OP_LEN3, dst, 29, 0), 0));
+                        ops.push(pack_r(C_LEN3, dst, 29, 0, 0));
                     }
                 }
             }
@@ -671,17 +856,13 @@ impl MiniEGraph {
         let work_cost = ops.len() as u32;
         Ok(CompiledTape {
             ops,
+            consts,
             out_reg,
             peak_regs,
             lipschitz: lip.max(1.0),
             work_cost,
         })
     }
-}
-
-#[inline]
-pub fn pack_w0(code: u32, dst: u32, a: u32, b: u32) -> u32 {
-    (code & 0x7F) | ((dst & 0x1FF) << 7) | ((a & 0xFF) << 16) | ((b & 0xFF) << 24)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -697,15 +878,17 @@ pub enum JitError {
 
 #[derive(Clone, Debug)]
 pub struct CompiledTape {
-    pub ops: Vec<(u32, u32)>,
+    pub ops: Vec<u32>,
+    pub consts: Vec<f32>,
     pub out_reg: u32,
     pub peak_regs: u32,
     pub lipschitz: f32,
     pub work_cost: u32,
 }
 
-/// Self-contained zero-knowledge wire packet (`<= 1,200 B`, single MTU) streamed from server to
-/// client and verified in `<= 10 us` before uploading directly into the `O(1)` GPU `tapes` buffer.
+/// Self-contained zero-knowledge single-MTU wire packet (`WTZ2`, `<= 1,200 B`, compact 32-bit Tape
+/// v4-C instructions + deduplicated `f32` constant tail) verified in `<= 10 us` before uploading
+/// directly into the `O(1)` GPU `tapes` buffer (`FLAG_COMPACT_32`).
 #[derive(Clone, Debug)]
 pub struct ZkTapePacket {
     pub pair_id: u32,
@@ -715,11 +898,36 @@ pub struct ZkTapePacket {
     pub lipschitz: f32,
     pub work_cost: u32,
     pub hash: [u8; 32],
-    pub ops: Vec<(u32, u32)>,
+    pub ops: Vec<u32>,
+    pub consts: Vec<f32>,
+}
+
+fn packet_hash_body(
+    pair_id: u32,
+    out_reg: u32,
+    peak_regs: u32,
+    lipschitz: f32,
+    ops: &[u32],
+    consts: &[f32],
+) -> [u8; 32] {
+    let mut body = Vec::with_capacity(20 + (ops.len() + consts.len()) * 4);
+    body.extend_from_slice(&pair_id.to_le_bytes());
+    body.extend_from_slice(&out_reg.to_le_bytes());
+    body.extend_from_slice(&peak_regs.to_le_bytes());
+    body.extend_from_slice(&lipschitz.to_bits().to_le_bytes());
+    let counts = (ops.len() as u32) | ((consts.len() as u32) << 16);
+    body.extend_from_slice(&counts.to_le_bytes());
+    for &w in ops {
+        body.extend_from_slice(&w.to_le_bytes());
+    }
+    for &c in consts {
+        body.extend_from_slice(&c.to_bits().to_le_bytes());
+    }
+    sha256(&body)
 }
 
 /// Compiles a live spell / parry AST with optional server secret seed (folded away completely)
-/// into a certified `ZkTapePacket` (`<= 1,200 B`).
+/// into a certified compact 32-bit `ZkTapePacket` (`<= 1,200 B`).
 pub fn jit_compile_zk_packet(
     ast: &ExprAst,
     pair_id: u32,
@@ -728,25 +936,24 @@ pub fn jit_compile_zk_packet(
     let mut eg = MiniEGraph::new();
     let root = eg.lower_ast(ast, seed);
     let tape = eg.saturate_and_emit(root)?;
-    let mut body = Vec::with_capacity(tape.ops.len() * 8 + 16);
-    body.extend_from_slice(&pair_id.to_le_bytes());
-    body.extend_from_slice(&tape.out_reg.to_le_bytes());
-    body.extend_from_slice(&tape.peak_regs.to_le_bytes());
-    body.extend_from_slice(&tape.lipschitz.to_bits().to_le_bytes());
-    for &(w0, w1) in &tape.ops {
-        body.extend_from_slice(&w0.to_le_bytes());
-        body.extend_from_slice(&w1.to_le_bytes());
-    }
-    let hash = sha256(&body);
+    let hash = packet_hash_body(
+        pair_id,
+        tape.out_reg,
+        tape.peak_regs,
+        tape.lipschitz,
+        &tape.ops,
+        &tape.consts,
+    );
     let pkt = ZkTapePacket {
         pair_id,
-        flags: ZK_FLAG_EXCLUSION_MASK | ZK_FLAG_CONSERVING,
+        flags: ZK_FLAG_EXCLUSION_MASK | ZK_FLAG_CONSERVING | ZK_FLAG_COMPACT_32,
         out_reg: tape.out_reg,
         peak_regs: tape.peak_regs,
         lipschitz: tape.lipschitz,
         work_cost: tape.work_cost,
         hash,
         ops: tape.ops,
+        consts: tape.consts,
     };
     if pkt.encoded_len() > MAX_MTU_BYTES {
         return Err(JitError::MtuExceeded);
@@ -756,7 +963,7 @@ pub fn jit_compile_zk_packet(
 
 impl ZkTapePacket {
     pub fn encoded_len(&self) -> usize {
-        64 + self.ops.len() * 8
+        64 + self.ops.len() * 4 + self.consts.len() * 4
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, JitError> {
@@ -765,25 +972,29 @@ impl ZkTapePacket {
             return Err(JitError::MtuExceeded);
         }
         let mut out = Vec::with_capacity(len);
+        let counts = (self.ops.len() as u32) | ((self.consts.len() as u32) << 16);
         out.extend_from_slice(&ZK_PACKET_MAGIC);
         out.extend_from_slice(&self.pair_id.to_le_bytes());
         out.extend_from_slice(&self.flags.to_le_bytes());
-        out.extend_from_slice(&(self.ops.len() as u32).to_le_bytes());
+        out.extend_from_slice(&counts.to_le_bytes());
         out.extend_from_slice(&self.out_reg.to_le_bytes());
         out.extend_from_slice(&self.peak_regs.to_le_bytes());
         out.extend_from_slice(&self.lipschitz.to_bits().to_le_bytes());
         out.extend_from_slice(&self.work_cost.to_le_bytes());
         out.extend_from_slice(&self.hash);
-        for &(w0, w1) in &self.ops {
-            out.extend_from_slice(&w0.to_le_bytes());
-            out.extend_from_slice(&w1.to_le_bytes());
+        for &w in &self.ops {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &c in &self.consts {
+            out.extend_from_slice(&c.to_bits().to_le_bytes());
         }
         Ok(out)
     }
 }
 
-/// Client-side `<= 10 us` packet verifier: checks magic, MTU, static work & register budgets,
-/// conservation + ward-mask flags, finite constants, opcode allowlist, and SHA-256 content hash.
+/// Client-side `<= 10 us` packet verifier: checks `WTZ2` magic, MTU, static work & register
+/// budgets, conservation + ward-mask + compact-32 flags, finite constants, opcode allowlist,
+/// constant-table bounds, and SHA-256 content hash.
 pub fn verify_zk_packet(bytes: &[u8]) -> Result<ZkTapePacket, JitError> {
     if bytes.len() < 64 || bytes.len() > MAX_MTU_BYTES || bytes[..4] != ZK_PACKET_MAGIC {
         return Err(JitError::InvalidPacket);
@@ -793,85 +1004,118 @@ pub fn verify_zk_packet(bytes: &[u8]) -> Result<ZkTapePacket, JitError> {
     };
     let pair_id = r_u32(4);
     let flags = r_u32(8);
-    let op_len = r_u32(12) as usize;
+    let counts = r_u32(12);
+    let op_len = (counts & 0xFFFF) as usize;
+    let const_len = (counts >> 16) as usize;
     let out_reg = r_u32(16);
     let peak_regs = r_u32(20);
     let lipschitz = f32::from_bits(r_u32(24));
     let work_cost = r_u32(28);
-    if (flags & (ZK_FLAG_EXCLUSION_MASK | ZK_FLAG_CONSERVING))
-        != (ZK_FLAG_EXCLUSION_MASK | ZK_FLAG_CONSERVING)
-    {
+    let req_flags = ZK_FLAG_EXCLUSION_MASK | ZK_FLAG_CONSERVING | ZK_FLAG_COMPACT_32;
+    if (flags & req_flags) != req_flags {
         return Err(JitError::InvalidPacket);
     }
     if op_len == 0
         || op_len > MAX_JIT_OPS
+        || const_len > MAX_JIT_CONSTS
         || peak_regs > MAX_JIT_REGS
         || out_reg >= MAX_JIT_REGS
         || !lipschitz.is_finite()
         || lipschitz <= 0.0
         || lipschitz > MAX_LIPSCHITZ + 1.0e-4
-        || bytes.len() != 64 + op_len * 8
+        || bytes.len() != 64 + op_len * 4 + const_len * 4
     {
         return Err(JitError::WorkBudgetExceeded);
     }
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&bytes[32..64]);
 
-    let mut ops = Vec::with_capacity(op_len);
-    let mut body = Vec::with_capacity(op_len * 8 + 16);
-    body.extend_from_slice(&pair_id.to_le_bytes());
-    body.extend_from_slice(&out_reg.to_le_bytes());
-    body.extend_from_slice(&peak_regs.to_le_bytes());
-    body.extend_from_slice(&lipschitz.to_bits().to_le_bytes());
+    let mut consts = Vec::with_capacity(const_len);
+    let const_base = 64 + op_len * 4;
+    for i in 0..const_len {
+        let c = f32::from_bits(r_u32(const_base + i * 4));
+        if !c.is_finite() {
+            return Err(JitError::NonFinite);
+        }
+        consts.push(c);
+    }
 
+    let mut ops = Vec::with_capacity(op_len);
     for i in 0..op_len {
-        let base = 64 + i * 8;
-        let w0 = r_u32(base);
-        let w1 = r_u32(base + 4);
-        let code = w0 & 0x7F;
-        let dst = (w0 >> 7) & 0x1FF;
-        let a = (w0 >> 16) & 0xFF;
-        let b = (w0 >> 24) & 0xFF;
-        if dst >= MAX_JIT_REGS || a >= MAX_JIT_REGS || b >= MAX_JIT_REGS {
+        let word = r_u32(64 + i * 4);
+        let code = word & 0x7F;
+        let dst = (word >> 7) & 0x3F;
+        let a = (word >> 13) & 0x3F;
+        if dst >= MAX_JIT_REGS {
             return Err(JitError::RegisterBudgetExceeded);
         }
         let ok_code = matches!(
             code,
-            OP_X | OP_Y
-                | OP_Z
-                | OP_CONST
-                | OP_ADD
-                | OP_SUB
-                | OP_MUL
-                | OP_DIV
-                | OP_MIN
-                | OP_MAX
-                | OP_SMIN
-                | OP_NEG
-                | OP_ABS
-                | OP_SQRT
-                | OP_SIN
-                | OP_COS
-                | OP_LEN3
-                | OP_FMA
-                | OP_ADD_C
-                | OP_MUL_C
-                | OP_BOX_AX
-                | OP_LEN2
-                | OP_SMAX
+            C_NEG
+                | C_ABS
+                | C_SQRT
+                | C_SIN
+                | C_COS
+                | C_COPY
+                | C_LEN3
+                | C_ADD
+                | C_SUB
+                | C_MUL
+                | C_DIV
+                | C_MIN
+                | C_MAX
+                | C_LEN2
+                | C_FMA
+                | C_X
+                | C_Y
+                | C_Z
+                | C_CONST
+                | C_ADD_C
+                | C_MUL_C
+                | C_BOX_AX
+                | C_SMIN
+                | C_SMAX
         );
         if !ok_code {
             return Err(JitError::UnsafeOpcode);
         }
-        let c = f32::from_bits(w1);
-        if !c.is_finite() {
-            return Err(JitError::NonFinite);
+        if code < 64 {
+            if a >= MAX_JIT_REGS {
+                return Err(JitError::RegisterBudgetExceeded);
+            }
+            if (code & 0x30) != 0 && ((word >> 19) & 0x3F) >= MAX_JIT_REGS {
+                return Err(JitError::RegisterBudgetExceeded);
+            }
+            if (code & 0x60) == 0x20 && ((word >> 25) & 0x3F) >= MAX_JIT_REGS {
+                return Err(JitError::RegisterBudgetExceeded);
+            }
+        } else if (code & 0x60) == 0x40 {
+            if code >= C_ADD_C && a >= MAX_JIT_REGS {
+                return Err(JitError::RegisterBudgetExceeded);
+            }
+            if (word >> 31) != 0 {
+                let ci = ((word >> 19) & 0xFFF) as usize;
+                if ci >= const_len {
+                    return Err(JitError::InvalidPacket);
+                }
+            } else if !decode_f12_from_word(word).is_finite() {
+                return Err(JitError::NonFinite);
+            }
+        } else {
+            // Format S (`C_SMIN`/`C_SMAX`): `a`, `b`, and 7-bit `const_idx`.
+            let b = (word >> 19) & 0x3F;
+            let ci = ((word >> 25) & 0x7F) as usize;
+            if a >= MAX_JIT_REGS || b >= MAX_JIT_REGS {
+                return Err(JitError::RegisterBudgetExceeded);
+            }
+            if ci >= const_len {
+                return Err(JitError::InvalidPacket);
+            }
         }
-        body.extend_from_slice(&w0.to_le_bytes());
-        body.extend_from_slice(&w1.to_le_bytes());
-        ops.push((w0, w1));
+        ops.push(word);
     }
-    if sha256(&body) != hash {
+
+    if packet_hash_body(pair_id, out_reg, peak_regs, lipschitz, &ops, &consts) != hash {
         return Err(JitError::HashMismatch);
     }
     Ok(ZkTapePacket {
@@ -883,42 +1127,61 @@ pub fn verify_zk_packet(bytes: &[u8]) -> Result<ZkTapePacket, JitError> {
         work_cost,
         hash,
         ops,
+        consts,
     })
 }
 
-/// Evaluates a verified `ZkTapePacket` at 3D point `p` (bit-compatible with `eval_dist_tape`).
+/// Evaluates a verified compact 32-bit `ZkTapePacket` at 3D point `p` (bit-compatible with
+/// `eval_dist_tape`).
 pub fn eval_packet(pkt: &ZkTapePacket, p: [f32; 3]) -> f32 {
     let mut r = [0.0f32; 32];
-    for &(w0, w1) in &pkt.ops {
-        let code = w0 & 0x7F;
-        let dst = ((w0 >> 7) & 31) as usize;
-        let a = ((w0 >> 16) & 31) as usize;
-        let b = ((w0 >> 24) & 31) as usize;
-        let c = f32::from_bits(w1);
+    for &word in &pkt.ops {
+        let code = word & 0x7F;
+        if code == C_NOP {
+            break;
+        }
+        let dst = ((word >> 7) & 31) as usize;
+        let a = ((word >> 13) & 31) as usize;
+        let b = ((word >> 19) & 31) as usize;
+        let c = decode_imm(word, &pkt.consts);
         let val = match code {
-            OP_X => p[0] - c,
-            OP_Y => p[1] - c,
-            OP_Z => p[2] - c,
-            OP_CONST => c,
-            OP_ADD => r[a] + r[b],
-            OP_SUB => r[a] - r[b],
-            OP_MUL => r[a] * r[b],
-            OP_MIN => r[a].min(r[b]),
-            OP_MAX => r[a].max(r[b]),
-            OP_SMIN => smin_f32(r[a], r[b], c),
-            OP_SMAX => -smin_f32(-r[a], -r[b], c),
-            OP_NEG => -r[a],
-            OP_ABS => r[a].abs(),
-            OP_SIN => sin_f32(r[a]),
-            OP_ADD_C => r[a] + c,
-            OP_MUL_C => r[a] * c,
-            OP_BOX_AX => r[a].abs() - c,
-            OP_LEN2 => sqrt_f32(r[a] * r[a] + r[b] * r[b]),
-            OP_LEN3 => {
+            C_X => p[0] - c,
+            C_Y => p[1] - c,
+            C_Z => p[2] - c,
+            C_CONST => c,
+            C_ADD => r[a] + r[b],
+            C_SUB => r[a] - r[b],
+            C_MUL => r[a] * r[b],
+            C_DIV => {
+                if r[b].abs() > 1.0e-8 {
+                    r[a] / r[b]
+                } else {
+                    0.0
+                }
+            }
+            C_MIN => r[a].min(r[b]),
+            C_MAX => r[a].max(r[b]),
+            C_SMIN => smin_f32(r[a], r[b], c),
+            C_SMAX => -smin_f32(-r[a], -r[b], c),
+            C_NEG => -r[a],
+            C_ABS => r[a].abs(),
+            C_SQRT => sqrt_f32(r[a].max(0.0)),
+            C_SIN => sin_f32(r[a]),
+            C_COS => sin_f32(r[a] + core::f32::consts::FRAC_PI_2),
+            C_COPY => r[a],
+            C_ADD_C => r[a] + c,
+            C_MUL_C => r[a] * c,
+            C_BOX_AX => r[a].abs() - c,
+            C_LEN2 => sqrt_f32(r[a] * r[a] + r[b] * r[b]),
+            C_LEN3 => {
                 let x = r[a];
                 let y = r[(a + 1) & 31];
                 let z = r[(a + 2) & 31];
                 sqrt_f32(x * x + y * y + z * z)
+            }
+            C_FMA => {
+                let t = ((word >> 25) & 31) as usize;
+                r[a] * r[b] + r[t]
             }
             _ => 0.0,
         };
@@ -1154,5 +1417,30 @@ mod tests {
         // Flip one bit in bytecode payload -> SHA-256 mismatch rejected immediately!
         wire[64] ^= 0x01;
         assert_eq!(verify_zk_packet(&wire).unwrap_err(), JitError::HashMismatch);
+    }
+
+    #[test]
+    fn compact_mtu_fits_more_than_140_ops_up_to_260() {
+        // Chain 28 smooth-unioned spheres with f12-exact centers/radii -> ~200 compact ops
+        // (impossible in 64-bit WTZ1's 140-op cap) while fitting inside a single 1,200 B MTU!
+        let mut ast = ExprAst::Sphere { center: [0.0, 0.0, 0.0], radius: 0.25 };
+        for i in 1..29u32 {
+            let x = (i as f32) * 0.25;
+            let s = ExprAst::Sphere { center: [x, 0.5, -0.25], radius: 0.25 };
+            ast = ExprAst::SmoothUnion { a: Box::new(ast), b: Box::new(s), k: 0.06 };
+        }
+        let pkt = jit_compile_zk_packet(&ast, 99, None).expect("compile >140-op compact spell");
+        assert!(
+            pkt.ops.len() > 140 && pkt.ops.len() <= MAX_JIT_OPS,
+            "expected 141..={MAX_JIT_OPS} ops, got {}",
+            pkt.ops.len()
+        );
+        let wire = pkt.encode().expect("single-MTU encode");
+        assert!(wire.len() <= MAX_MTU_BYTES, "wire len {} > {MAX_MTU_BYTES}", wire.len());
+        let decoded = verify_zk_packet(&wire).expect("verify compact >140-op packet");
+        assert_eq!(decoded.ops, pkt.ops);
+        assert_eq!(decoded.consts, pkt.consts);
+        let d0 = eval_packet(&decoded, [0.0, 0.0, 0.0]);
+        assert!((d0 + 0.25).abs() < 0.05, "unexpected center distance {d0}");
     }
 }

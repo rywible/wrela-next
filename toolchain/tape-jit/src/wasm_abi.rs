@@ -9,6 +9,8 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
+use crate::simd::eval_packet_val_and_grad;
+use crate::verify_zk_packet;
 use crate::workbench::{compile_utterance_json, spell_tree_json};
 use crate::wtape::parse_wtape_header;
 
@@ -118,5 +120,37 @@ pub extern "C" fn wrela_wtape_inspect_json(ptr: *const u8, len: u32) -> u32 {
             h.version, h.dict_id, h.coarse_count, h.coarse_compressed_bytes, h.fine_compressed_bytes
         )),
         Err(_) => store_out(String::from("{\"ok\":false,\"error\":\"invalid_wtape\"}")),
+    }
+}
+
+/// Verifies a single-MTU compact 32-bit `WTZ2` packet and evaluates `(d, nx, ny, nz)` in ONE
+/// explicit WASM-SIMD128 `f32x4` tetrahedral pass (`eval_packet_4`).
+#[unsafe(no_mangle)]
+pub extern "C" fn wrela_spell_eval_4_json(
+    pkt_ptr: *const u8,
+    pkt_len: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    eps: f32,
+) -> u32 {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return store_out(String::from("{\"ok\":false,\"error\":\"empty\"}"));
+    }
+    let slice = unsafe { core::slice::from_raw_parts(pkt_ptr, pkt_len as usize) };
+    match verify_zk_packet(slice) {
+        Ok(pkt) => {
+            let (vg, _) = eval_packet_val_and_grad(&pkt, [x, y, z], eps);
+            store_out(alloc::format!(
+                "{{\"ok\":true,\"d\":{:.6},\"nx\":{:.6},\"ny\":{:.6},\"nz\":{:.6},\"ops\":{},\"consts\":{}}}",
+                vg[0],
+                vg[1],
+                vg[2],
+                vg[3],
+                pkt.ops.len(),
+                pkt.consts.len()
+            ))
+        }
+        Err(_) => store_out(String::from("{\"ok\":false,\"error\":\"invalid_packet\"}")),
     }
 }
