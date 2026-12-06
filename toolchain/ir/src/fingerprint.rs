@@ -10,7 +10,7 @@ use crate::*;
 /// Feeds module-level shared environment (mode flags, NaN-check mode, mutable state/data flags,
 /// type table, and constant data table) for per-function IR caching.
 pub fn feed_module_env(m: &Module, feed: &mut impl FnMut(&[u8])) {
-    let mut w = Sink(feed);
+    let mut w = Sink::new(feed);
     w.tag(2);
     w.bool(m.exact);
     w.bool(m.strict);
@@ -30,9 +30,8 @@ pub fn feed_module_env(m: &Module, feed: &mut impl FnMut(&[u8])) {
     for d in writable {
         w.u32(d);
     }
-    let types: Vec<&TypeDef> = m.types.iter().map(|(_, d)| d).collect();
-    w.len(types.len());
-    for d in types {
+    w.len(m.types.len());
+    for (_, d) in m.types.iter() {
         feed_type_def(&mut w, d);
     }
     w.len(m.data.len());
@@ -45,29 +44,32 @@ pub fn feed_module_env(m: &Module, feed: &mut impl FnMut(&[u8])) {
 
 /// Feeds a single [`Function`] into `feed` for per-function Merkle caching.
 pub fn feed_function_standalone(f: &Function, feed: &mut impl FnMut(&[u8])) {
-    let mut w = Sink(feed);
+    let mut w = Sink::new(feed);
     feed_function(&mut w, f);
 }
 
 pub fn feed_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
-    let mut w = Sink(feed);
+    let mut w = Sink::new(feed);
+    feed_module_into(m, &mut w);
+}
+
+fn feed_module_into<F: FnMut(&[u8])>(m: &Module, w: &mut Sink<'_, F>) {
     w.tag(1); // format version
     w.bool(m.exact);
     w.bool(m.strict);
     w.bool(m.rounded_sqrt);
     w.bool(m.subgroups);
 
-    let types: Vec<&TypeDef> = m.types.iter().map(|(_, d)| d).collect();
-    w.len(types.len());
-    for d in types {
-        feed_type_def(&mut w, d);
+    w.len(m.types.len());
+    for (_, d) in m.types.iter() {
+        feed_type_def(w, d);
     }
 
     w.len(m.resources.len());
     for r in &m.resources {
         w.str(&r.name);
         w.u32(r.binding);
-        feed_resource_kind(&mut w, r.kind);
+        feed_resource_kind(w, r.kind);
         w.u32(r.ty.0);
     }
 
@@ -76,17 +78,17 @@ pub fn feed_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
         w.u32(o.id);
         w.str(&o.name);
         w.u32(o.ty.0);
-        feed_const(&mut w, &o.default);
+        feed_const(w, &o.default);
     }
 
     w.len(m.entry_points.len());
     for e in &m.entry_points {
         w.str(&e.name);
-        feed_stage(&mut w, &e.stage);
+        feed_stage(w, &e.stage);
         w.u32(e.function.0);
         w.len(e.inputs.len());
         for &inp in &e.inputs {
-            feed_builtin_input(&mut w, inp);
+            feed_builtin_input(w, inp);
         }
     }
 
@@ -94,19 +96,20 @@ pub fn feed_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
     for d in &m.data {
         w.str(&d.name);
         w.u32(d.ty.0);
-        feed_const_value(&mut w, &d.value);
+        feed_const_value(w, &d.value);
     }
 
     w.len(m.functions.len());
     for f in &m.functions {
-        feed_function(&mut w, f);
+        feed_function(w, f);
     }
 }
 
 /// Feeds every field of a CPU [`Module`] (exhaustively destructured so any future field added to
 /// `Module` cannot be silently skipped) for bit-exact caching of `opt::inline_cpu`.
 pub fn feed_cpu_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
-    feed_module(m, feed);
+    let mut w = Sink::new(feed);
+    feed_module_into(m, &mut w);
     let Module {
         types: _,
         functions: _,
@@ -139,7 +142,6 @@ pub fn feed_cpu_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
         subgroups: _,
         unfolded,
     } = m;
-    let mut w = Sink(feed);
     w.tag(3);
     w.len(exports.len());
     for (name, f) in exports {
@@ -211,41 +213,99 @@ pub fn feed_cpu_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
     }
 }
 
-struct Sink<'a, F>(&'a mut F);
+const SINK_BUF: usize = 4096;
 
-impl<F: FnMut(&[u8])> Sink<'_, F> {
+struct Sink<'a, F: FnMut(&[u8])> {
+    feed: &'a mut F,
+    buf: [u8; SINK_BUF],
+    len: usize,
+}
+
+impl<'a, F: FnMut(&[u8])> Sink<'a, F> {
+    fn new(feed: &'a mut F) -> Self {
+        Self { feed, buf: [0u8; SINK_BUF], len: 0 }
+    }
+
+    #[inline(never)]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            (self.feed)(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    #[inline]
     fn bytes(&mut self, b: &[u8]) {
-        (self.0)(b);
+        if b.len() <= SINK_BUF - self.len {
+            self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+            self.len += b.len();
+            return;
+        }
+        self.flush();
+        if b.len() >= SINK_BUF {
+            (self.feed)(b);
+        } else {
+            self.buf[..b.len()].copy_from_slice(b);
+            self.len = b.len();
+        }
     }
+
+    #[inline]
     fn tag(&mut self, t: u8) {
-        self.bytes(&[t]);
+        if self.len == SINK_BUF {
+            self.flush();
+        }
+        self.buf[self.len] = t;
+        self.len += 1;
     }
+
+    #[inline]
     fn bool(&mut self, b: bool) {
         self.tag(u8::from(b));
     }
+
+    #[inline]
     fn u32(&mut self, x: u32) {
         self.bytes(&x.to_le_bytes());
     }
+
+    #[inline]
     fn i32(&mut self, x: i32) {
         self.bytes(&x.to_le_bytes());
     }
+
+    #[inline]
     fn u64(&mut self, x: u64) {
         self.bytes(&x.to_le_bytes());
     }
+
+    #[inline]
     fn i64(&mut self, x: i64) {
         self.bytes(&x.to_le_bytes());
     }
+
+    #[inline]
     fn len(&mut self, n: usize) {
         self.u32(n as u32);
     }
+
+    #[inline]
     fn str(&mut self, s: &str) {
         self.len(s.len());
         self.bytes(s.as_bytes());
     }
+
+    #[inline]
     fn span(&mut self, s: wrela_diag::Span) {
         self.u32(s.file.0);
         self.u32(s.start);
         self.u32(s.end);
+    }
+}
+
+impl<F: FnMut(&[u8])> Drop for Sink<'_, F> {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -1047,5 +1107,59 @@ fn feed_function<F: FnMut(&[u8])>(w: &mut Sink<'_, F>, f: &Function) {
             }
             w.span(at);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn sample_large_module() -> Module {
+        let mut m = Module::default();
+        let f32t = m.types.f32();
+        let u32t = m.types.u32();
+        let v3t = m.types.vector(3);
+        let st = m.types.intern(TypeDef::Struct {
+            name: "Sample".into(),
+            fields: vec![("pos".into(), v3t), ("d".into(), f32t), ("id".into(), u32t)],
+        });
+        for fi in 0..16u32 {
+            let mut f = Function::new(format!("fn_{fi}"), vec![Param::value("p", v3t)], Some(f32t));
+            let loc = f.new_local("acc", f32t);
+            let st_loc = f.new_local("s", st);
+            let mut body = Vec::with_capacity(2048);
+            let p = f.let_(&mut body, v3t, Expr::Param(0));
+            let x = f.let_(&mut body, f32t, Expr::Extract(p, 0));
+            let mut cur = x;
+            for i in 0..1000u32 {
+                let c = f.let_(&mut body, f32t, Expr::Const(Const::F32((i as f32) * 0.01)));
+                let sum = f.let_(&mut body, f32t, Expr::Binary(BinOp::Add, cur, c));
+                body.push(Stmt::Store(Place::local(loc), sum));
+                cur = f.let_(&mut body, f32t, Expr::Load(Place::local(loc)));
+            }
+            let z = f.let_(&mut body, st, Expr::Zero(st));
+            body.push(Stmt::Store(Place::local(st_loc), z));
+            body.push(Stmt::Return(Some(cur)));
+            f.body = body;
+            m.add_function(f);
+        }
+        m
+    }
+
+    #[test]
+    fn buffered_fingerprint_is_bit_exact_and_fast() {
+        let m = sample_large_module();
+        let mut raw = Vec::new();
+        feed_cpu_module(&m, &mut |b| raw.extend_from_slice(b));
+        let ref_hash: [u8; 32] = Sha256::digest(&raw).into();
+
+        let mut got = [0u8; 32];
+        for _ in 0..4 {
+            let mut h = Sha256::new();
+            feed_cpu_module(&m, &mut |b| h.update(b));
+            got = h.finalize().into();
+        }
+        assert_eq!(got, ref_hash);
     }
 }

@@ -227,6 +227,14 @@ impl Types {
         self.map.get(d).copied()
     }
 
+    pub fn len(&self) -> usize {
+        self.defs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (TypeId, &TypeDef)> {
         self.defs.iter().enumerate().map(|(i, d)| (TypeId(i as u32), d))
     }
