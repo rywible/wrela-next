@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use wrela_abi::manifest::StaticCost;
 use wrela_ir::fuse_passes::{AccessMode, FusionKind, FusionPlan, PassNode};
-use wrela_ir::vram_alias::{VramAliasPlan, alias_frame_vram, verify_no_lifetime_overlap};
+use wrela_ir::vram_alias::{VramAliasPlan, alias_frame_vram_validated};
 
 /// Summary of whole-frame schedule optimization and transient VRAM lifetime aliasing.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -144,8 +144,9 @@ pub fn plan_frame_fusions(
         }
     }
 
-    let vram_alias = alias_frame_vram(nodes);
-    debug_assert!(verify_no_lifetime_overlap(&vram_alias).is_ok());
+    let temporal_ids = std::collections::HashSet::new();
+    let vram_alias = alias_frame_vram_validated(nodes, &temporal_ids)
+        .expect("vram_alias translation validation must hold");
     report.vram_unaliased_bytes = vram_alias.unaliased_bytes;
     report.vram_aliased_peak_bytes = vram_alias.aliased_peak_bytes;
     report.vram_saved_bytes = vram_alias.saved_bytes;
@@ -158,6 +159,7 @@ pub fn plan_frame_fusions(
 mod tests {
     use super::*;
     use wrela_ir::fuse_passes::GridDomain;
+    use wrela_ir::vram_alias::verify_no_lifetime_overlap;
 
     #[test]
     fn pass_graph_fuses_adjacent_single_consumer_compute_passes_and_preserves_multi_reader_hazards() {

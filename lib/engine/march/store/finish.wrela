@@ -305,8 +305,9 @@ fn finish_binned_body(
     }
     sh.barrier()
     let mask = sh.load(0)
-    let mixed = (mask & (mask - 1)) != 0
-    if mixed && tid == 0 {
+    // Always compact dirty pixels into lanes `0..sh.load(1)` (eliminating 7/8 masked idle lanes
+    // even on single-kind tiles while keeping `use_sram` cooperative caching on single-kind tiles).
+    if mask != 0 && tid == 0 {
         var sum: u32 = 0
         for k in 0..KINDS {
             let cnt = sh.load(2 + k)
@@ -315,7 +316,7 @@ fn finish_binned_body(
         }
     }
     sh.barrier()
-    if mixed && kind < KINDS {
+    if mask != 0 && kind < KINDS {
         let dst = sh.add(2 + kind, 1)
         if dst < 64 {
             sh.store(34 + dst, lid.x | (lid.y << 3))
@@ -323,16 +324,16 @@ fn finish_binned_body(
     }
     sh.barrier()
 
-    // Resolve active pixel coordinates `(ex, ey)` once for both single-kind and warp-binned tiles.
-    let eval_me = if mixed { tid < sh.load(1) } else { kind < KINDS }
+    // Resolve active pixel coordinates `(ex, ey)` densely packed in Warp 0..1 (`0..n_act`).
+    let eval_me = mask != 0 && tid < sh.load(1)
     var ex = x
     var ey = y
-    if mixed && eval_me {
+    if eval_me {
         let packed = sh.load(34 + tid)
         ex = wid.x * FIN_TILE + (packed & 7)
         ey = y_off + wid.y * FIN_TILE + ((packed >> 3) & 7)
     }
-    let use_sram = mask != 0 && !mixed
+    let use_sram = mask != 0 && (mask & (mask - 1)) == 0
     let single_kind = if use_sram { mask.trailing_zeros() } else { 0 }
     var px_hdr: u32 = single_kind * KIND_TAPE_VECS
     var sq = vec3(0.0)

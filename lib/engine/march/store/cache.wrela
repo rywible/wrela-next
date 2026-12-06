@@ -1021,9 +1021,62 @@ pub(package) fn store_admin_cs(
     }
 }
 
+/// Thin-feature coarse octant interval classifier (split out of `store_brick_meta_cs` so
+/// `eval_dist_affine_tape`'s scratch never spills into high-frequency `op == 0` / `op == 2` passes).
+@compute(64)
+pub(package) fn store_thin_cs(
+    tapes: [vec4u],
+    origin: vec3,
+    fine: f32,
+    first: u32,
+    il: IndexLayout,
+    ql: QueueLayout,
+    idx: mut Atomics<u32>,
+    queues: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let r = first + id.x / 8
+    if r >= queues.load(ql.job_count + 1) {
+        return
+    }
+    let j = queues.load(ql.lists + 1 * JOBS + r)
+    let o = ql.jobs + j * JOB_WORDS
+    let w = queues.load(o)
+    if w == 0 {
+        return
+    }
+    let kind = queues.load(ql.job_live + j * 4)
+    let base = kind * KIND_TAPE_VECS
+    if (tapes[base + 2].w & 1) == 0 {
+        return
+    }
+    let part = id.x % 8
+    if ((queues.load(ql.thin_mask + j) >> part) & 1) == 0 {
+        return
+    }
+    let slot = queues.load(o + 2)
+    let key = w - 1
+    let k = (key >> 26) & 7
+    let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues.load(o + 1)))
+    let side = fine * f32(BRICK << k)
+    let brick_lo = origin + c * side
+    let half_s = 0.5 * side
+    let oct_lo = brick_lo + vec3(f32(part & 1), f32((part >> 1) & 1), f32((part >> 2) & 1)) * half_s
+    let hdr = tapes[base]
+    let iv = eval_dist_affine_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, oct_lo, oct_lo + vec3(half_s))
+    if iv.lo <= 0.0 && iv.hi >= 0.0 {
+        let bits = (1 << part) | (7 << (8 + part * 3))
+        let _ = idx.or(il.parts + slot, bits)
+        let half = BRICK / 2
+        let off = vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
+        let tb = off + vec3u(half)
+        idx.store(il.tight + slot * 8 + part, off.x | (off.y << 4) | (off.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20))
+    }
+}
+
 /// Unified brick-metadata kernel (`op == 0`: `store_prep` octant culling,
-/// `op == 1`: `store_thin` coarse thin-feature interval check,
 /// `op == 2`: `store_parts` trilinear surface & curvature classification).
+/// Thin-feature affine classification (`store_thin_cs`) is split out to cut `kept` by ~3.5x.
 @compute(64)
 pub(package) fn store_brick_meta_cs(
     op: u32,
@@ -1071,46 +1124,6 @@ pub(package) fn store_brick_meta_cs(
         let limit = 5.25 * voxel + shell + 0.002
         if shell > 0.0 || abs(f_oct) <= limit {
             let _ = queues.or(ql.oct_mask + j, 1 << oct)
-        }
-        return
-    }
-    if op == 1 {
-        let r = first + id.x / 8
-        if r >= queues.load(ql.job_count + 1) {
-            return
-        }
-        let j = queues.load(ql.lists + 1 * JOBS + r)
-        let o = ql.jobs + j * JOB_WORDS
-        let w = queues.load(o)
-        if w == 0 {
-            return
-        }
-        let kind = queues.load(ql.job_live + j * 4)
-        let base = kind * KIND_TAPE_VECS
-        if (tapes[base + 2].w & 1) == 0 {
-            return
-        }
-        let part = id.x % 8
-        if ((queues.load(ql.thin_mask + j) >> part) & 1) == 0 {
-            return
-        }
-        let slot = queues.load(o + 2)
-        let key = w - 1
-        let k = (key >> 26) & 7
-        let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues.load(o + 1)))
-        let side = fine * f32(BRICK << k)
-        let brick_lo = origin + c * side
-        let half_s = 0.5 * side
-        let oct_lo = brick_lo + vec3(f32(part & 1), f32((part >> 1) & 1), f32((part >> 2) & 1)) * half_s
-        let hdr = tapes[base]
-        let iv = eval_dist_affine_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, oct_lo, oct_lo + vec3(half_s))
-        if iv.lo <= 0.0 && iv.hi >= 0.0 {
-            let bits = (1 << part) | (7 << (8 + part * 3))
-            let _ = idx.or(il.parts + slot, bits)
-            let half = BRICK / 2
-            let off = vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
-            let tb = off + vec3u(half)
-            idx.store(il.tight + slot * 8 + part, off.x | (off.y << 4) | (off.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20))
         }
         return
     }

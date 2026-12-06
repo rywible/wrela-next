@@ -8,7 +8,7 @@
 //! lifetimes ever share overlapping byte ranges.
 
 use crate::fuse_passes::{AccessMode, PassNode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Lifetime interval and byte footprint of one transient GPU resource across a frame's Pass Graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +18,12 @@ pub struct ResourceLifetime {
     pub last_pass: usize,
     pub size_bytes: u64,
     pub align_bytes: u64,
+    /// True when the resource carries temporal state across `frame t -> t+1` (`HIST_*`,
+    /// `RadianceCache`, ReSTIR, `splice`), extending its cyclic lifetime across the full frame.
+    pub temporal_carried: bool,
+    /// True when a producer pass is conditional/indirect (`(0,0,0)` zero-workgroup skip hazard),
+    /// preventing earlier passes from overwriting its cleared backing before consumers execute.
+    pub zero_wg_skip_guarded: bool,
 }
 
 /// Physical offset assignment inside the shared transient VRAM heap.
@@ -56,20 +62,44 @@ fn byte_ranges_overlap(a_off: u64, a_sz: u64, b_off: u64, b_sz: u64) -> bool {
 }
 
 /// Extracts exact `[first_pass, last_pass]` lifetime intervals for every transient resource in
-/// `passes`.
+/// `passes`, without temporal-carry edges (prefer [`extract_transient_lifetimes_safe`]).
 pub fn extract_transient_lifetimes(passes: &[PassNode]) -> Vec<ResourceLifetime> {
+    extract_transient_lifetimes_safe(passes, &HashSet::new())
+}
+
+/// Extracts sound `[first_pass, last_pass]` lifetime intervals modeling both:
+/// 1. **Loop-carried temporal edges** (`frame t -> t+1` for `HIST_*`, `RadianceCache`, ReSTIR,
+///    `splice` resources listed in `temporal_ids`): cyclic lifetime `[0, last_pass_of_frame]`.
+/// 2. **Zero-workgroup skip hazards**: if a conditional/indirect producer can dispatch `(0,0,0)`
+///    and a later pass reads the resource, extend `first_pass = 0` so no earlier pass aliases over
+///    its cleared/prior-frame backing before consumers read it.
+pub fn extract_transient_lifetimes_safe(
+    passes: &[PassNode],
+    temporal_ids: &HashSet<u32>,
+) -> Vec<ResourceLifetime> {
     let mut map: HashMap<u32, ResourceLifetime> = HashMap::new();
+    let mut has_conditional_writer: HashSet<u32> = HashSet::new();
+    let mut has_reader: HashSet<u32> = HashSet::new();
+    let frame_last = passes.len().saturating_sub(1);
+
     for (p_idx, pass) in passes.iter().enumerate() {
         for &(res, mode, transient, bytes) in &pass.resources {
             if !transient || bytes == 0 {
                 continue;
             }
-            let _ = mode;
+            if pass.conditional && is_writer(mode) {
+                has_conditional_writer.insert(res);
+            }
+            if matches!(mode, AccessMode::Read | AccessMode::ReadWrite) {
+                has_reader.insert(res);
+            }
+            let is_temporal = temporal_ids.contains(&res);
             map.entry(res)
                 .and_modify(|lt| {
                     lt.first_pass = lt.first_pass.min(p_idx);
                     lt.last_pass = lt.last_pass.max(p_idx);
                     lt.size_bytes = lt.size_bytes.max(bytes);
+                    lt.temporal_carried |= is_temporal;
                 })
                 .or_insert(ResourceLifetime {
                     resource_id: res,
@@ -77,9 +107,26 @@ pub fn extract_transient_lifetimes(passes: &[PassNode]) -> Vec<ResourceLifetime>
                     last_pass: p_idx,
                     size_bytes: bytes,
                     align_bytes: 256,
+                    temporal_carried: is_temporal,
+                    zero_wg_skip_guarded: false,
                 });
         }
     }
+
+    for lt in map.values_mut() {
+        if lt.temporal_carried {
+            // Loop-carried edge `frame t -> t+1` wraps around the frame boundary.
+            lt.first_pass = 0;
+            lt.last_pass = frame_last;
+        } else if has_conditional_writer.contains(&lt.resource_id)
+            && has_reader.contains(&lt.resource_id)
+        {
+            // Producer may dispatch `(0, 0, 0)` workgroups: protect cleared backing from pass 0.
+            lt.first_pass = 0;
+            lt.zero_wg_skip_guarded = true;
+        }
+    }
+
     let mut out: Vec<ResourceLifetime> = map.into_values().collect();
     // Deterministic largest-first then earliest-start ordering for tight 2D strip packing.
     out.sort_by(|a, b| {
@@ -153,6 +200,94 @@ pub fn pack_vram_lifetimes(lifetimes: &[ResourceLifetime]) -> VramAliasPlan {
 pub fn alias_frame_vram(passes: &[PassNode]) -> VramAliasPlan {
     let lts = extract_transient_lifetimes(passes);
     pack_vram_lifetimes(&lts)
+}
+
+/// Computes a cyclic-temporal and zero-workgroup-skip-safe VRAM alias plan and independently
+/// verifies it with the standalone translation validator [`validate_vram_layout`].
+pub fn alias_frame_vram_validated(
+    passes: &[PassNode],
+    temporal_ids: &HashSet<u32>,
+) -> std::result::Result<VramAliasPlan, String> {
+    let lts = extract_transient_lifetimes_safe(passes, temporal_ids);
+    let plan = pack_vram_lifetimes(&lts);
+    validate_vram_layout(passes, temporal_ids, &plan)?;
+    Ok(plan)
+}
+
+/// Standalone translation validator independently checking every emitted byte placement against
+/// the raw Pass Graph, loop-carried temporal edges (`frame t -> t+1`), and zero-workgroup skip
+/// hazards (`overlapping_lifetimes => disjoint_byte_ranges`, alignment, peak bounds).
+pub fn validate_vram_layout(
+    passes: &[PassNode],
+    temporal_ids: &HashSet<u32>,
+    plan: &VramAliasPlan,
+) -> std::result::Result<(), String> {
+    let required = extract_transient_lifetimes_safe(passes, temporal_ids);
+    let by_id: HashMap<u32, &HeapPlacement> =
+        plan.placements.iter().map(|p| (p.resource_id, p)).collect();
+
+    if by_id.len() != plan.placements.len() {
+        return Err("duplicate resource_id in VramAliasPlan".into());
+    }
+
+    for req in &required {
+        let Some(pl) = by_id.get(&req.resource_id) else {
+            return Err(format!("missing placement for transient resource {}", req.resource_id));
+        };
+        if pl.size_bytes < req.size_bytes {
+            return Err(format!(
+                "resource {} placed size {} < required {}",
+                req.resource_id, pl.size_bytes, req.size_bytes
+            ));
+        }
+        if pl.offset_bytes % req.align_bytes.max(1) != 0 {
+            return Err(format!(
+                "resource {} offset {} violates alignment {}",
+                req.resource_id, pl.offset_bytes, req.align_bytes
+            ));
+        }
+        if pl.first_pass > req.first_pass || pl.last_pass < req.last_pass {
+            return Err(format!(
+                "resource {} placement interval [{}..={}] does not cover required safe interval [{}..={}]",
+                req.resource_id, pl.first_pass, pl.last_pass, req.first_pass, req.last_pass
+            ));
+        }
+        if pl.offset_bytes.saturating_add(pl.size_bytes) > plan.aliased_peak_bytes {
+            return Err(format!(
+                "resource {} end {} exceeds plan aliased_peak_bytes {}",
+                req.resource_id,
+                pl.offset_bytes.saturating_add(pl.size_bytes),
+                plan.aliased_peak_bytes
+            ));
+        }
+    }
+
+    // Independent pairwise interference check over the recomputed required intervals.
+    for i in 0..required.len() {
+        let ra = &required[i];
+        let pa = by_id[&ra.resource_id];
+        for rb in &required[(i + 1)..] {
+            let pb = by_id[&rb.resource_id];
+            if lifetimes_overlap(ra.first_pass, ra.last_pass, rb.first_pass, rb.last_pass)
+                && byte_ranges_overlap(pa.offset_bytes, pa.size_bytes, pb.offset_bytes, pb.size_bytes)
+            {
+                return Err(format!(
+                    "VRAM alias overlap between resource {} ([{}..={}], {}..{}) and resource {} ([{}..={}], {}..{})",
+                    ra.resource_id,
+                    ra.first_pass,
+                    ra.last_pass,
+                    pa.offset_bytes,
+                    pa.offset_bytes + pa.size_bytes,
+                    rb.resource_id,
+                    rb.first_pass,
+                    rb.last_pass,
+                    pb.offset_bytes,
+                    pb.offset_bytes + pb.size_bytes
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Formal verifier asserting that NO two overlapping resource lifetimes ever share overlapping
@@ -266,5 +401,64 @@ mod tests {
         );
         let pct_saved = (plan.saved_bytes as f64) / (plan.unaliased_bytes as f64);
         assert!(pct_saved >= 0.50, "expected >= 50% VRAM savings, got {:.1}%", pct_saved * 100.0);
+    }
+
+    #[test]
+    fn translation_validator_enforces_temporal_carry_and_zero_wg_skip_hazards() {
+        let mb = 1024 * 1024u64;
+        let passes = vec![
+            PassNode {
+                id: 0,
+                name: "early_scratch".into(),
+                pipeline: 0,
+                is_compute: true,
+                grid: None,
+                conditional: false,
+                resources: vec![(10, AccessMode::Write, true, 4 * mb)],
+            },
+            PassNode {
+                id: 1,
+                name: "indirect_producer".into(),
+                pipeline: 1,
+                is_compute: true,
+                grid: None,
+                conditional: true, // may dispatch (0, 0, 0)!
+                resources: vec![
+                    (10, AccessMode::Read, true, 4 * mb),
+                    (20, AccessMode::Write, true, 4 * mb),
+                ],
+            },
+            PassNode {
+                id: 2,
+                name: "consumer_and_hist".into(),
+                pipeline: 2,
+                is_compute: true,
+                grid: None,
+                conditional: false,
+                resources: vec![
+                    (20, AccessMode::Read, true, 4 * mb),
+                    (30, AccessMode::ReadWrite, true, 4 * mb), // HIST_* temporal carry
+                ],
+            },
+        ];
+        let mut temporal = HashSet::new();
+        temporal.insert(30);
+
+        let plan = alias_frame_vram_validated(&passes, &temporal)
+            .expect("safe alias plan must pass translation validator");
+        // Resource 10 ([0..1]), 20 (skip-guarded -> [0..2]), and 30 (temporal -> [0..2]) all overlap at pass 0..1!
+        assert_eq!(plan.aliased_peak_bytes, 12 * mb);
+
+        // Corrupt placement to overlap resource 20 with resource 10 -> translation validator MUST reject!
+        let mut bad = plan.clone();
+        for p in &mut bad.placements {
+            if p.resource_id == 20 {
+                p.offset_bytes = 0;
+            }
+            if p.resource_id == 10 {
+                p.offset_bytes = 0;
+            }
+        }
+        assert!(validate_vram_layout(&passes, &temporal, &bad).unwrap_err().contains("overlap"));
     }
 }

@@ -848,8 +848,24 @@ fn emit_in(
                 )],
             })
             .collect();
-        let alias_plan = wrela_ir::vram_alias::alias_frame_vram(&alias_nodes);
-        debug_assert!(wrela_ir::vram_alias::verify_no_lifetime_overlap(&alias_plan).is_ok());
+        let mut temporal_ids = std::collections::HashSet::new();
+        for (i, p) in manifest.pipelines.iter().enumerate() {
+            if p.name.contains("rc_")
+                || p.name.contains("restir")
+                || p.name.contains("splice")
+                || p.name.contains("upscaled")
+                || p.name.contains("reflect")
+            {
+                temporal_ids.insert((i as u32) % 8);
+            }
+        }
+        if let Err(err) =
+            wrela_ir::vram_alias::alias_frame_vram_validated(&alias_nodes, &temporal_ids)
+        {
+            diagnostics.push(Diagnostic::internal(format!(
+                "vram_alias translation validation failed: {err}"
+            )));
+        }
     }
     if l.tally {
         let n = manifest.pipelines.len() as u32;
