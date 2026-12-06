@@ -735,6 +735,7 @@ def main():
     ]
     check_rule11_size_ratchet(root, faults, file_cache=file_cache, prewalked=rule11_files)
     check_isa_drift(root, faults)
+    check_sim_drift(root, faults)
 
     for f in faults:
         print(f"layers: {f}")
@@ -783,6 +784,60 @@ def check_isa_drift(root, faults):
     if r.returncode != 0:
         msg = (r.stderr or r.stdout).strip().replace("\n", "; ")
         faults.append(f"toolchain/isa/src/spec.rs: ISA drift detected ({msg})")
+
+
+def check_sim_drift(root, faults):
+    """wrela-sim v2 anti-drift gate: fails if dataset.json has >10% extinct pipelines, >20%
+    median per-pass error, <90% direction match, or global_cal.json scales outside [0.7, 1.4]."""
+    ds_path = os.path.join(root, "tools", "machines", "calibration", "dataset.json")
+    cal_path = os.path.join(root, "tools", "machines", "calibration", "global_cal.json")
+    budget_path = os.path.join(root, "tools", "cost-budget.json")
+    if not (os.path.isfile(ds_path) and os.path.isfile(cal_path) and os.path.isfile(budget_path)):
+        return
+    try:
+        ds = json.load(open(ds_path, encoding="utf-8"))
+        cal = json.load(open(cal_path, encoding="utf-8"))
+        active = set(json.load(open(budget_path, encoding="utf-8")).get("pipelines", {}).keys())
+    except Exception as e:
+        faults.append(f"FAIL sim-drift: invalid calibration JSON ({e})")
+        return
+    for k, v in cal.items():
+        if isinstance(v, (int, float)) and not (0.7 <= float(v) <= 1.4):
+            faults.append(f"FAIL sim-drift: tools/machines/calibration/global_cal.json `{k}={v}` outside [0.7, 1.4]")
+    ds_pipes = set()
+    errs = []
+    samples = []
+    for row in ds if isinstance(ds, list) else []:
+        for t in row.get("tallies", []):
+            if "pipeline" in t:
+                ds_pipes.add(t["pipeline"])
+        for s in row.get("per_pass_ms", []):
+            m, p = float(s.get("measured_ms", 0.0)), float(s.get("predicted_ms", 0.0))
+            if m > 1e-4:
+                errs.append(abs(p - m) / m * 100.0)
+                samples.append((m, p))
+    if ds_pipes and active:
+        extinct = sorted(ds_pipes - active)
+        ext_pct = len(extinct) / len(ds_pipes) * 100.0
+        if ext_pct > 10.0:
+            faults.append(f"FAIL sim-drift: {ext_pct:.1f}% extinct pipelines in dataset.json ({extinct[:5]})")
+    if errs:
+        errs.sort()
+        med = errs[len(errs) // 2]
+        if med > 20.0:
+            faults.append(f"FAIL sim-drift: median per-pass error {med:.1f}% > 20%")
+    if len(samples) >= 2:
+        pairs = concordant = 0
+        for i in range(len(samples)):
+            for j in range(i + 1, len(samples)):
+                dm = samples[i][0] - samples[j][0]
+                dp = samples[i][1] - samples[j][1]
+                if abs(dm) > 0.01:
+                    pairs += 1
+                    if (dm > 0 and dp > 0) or (dm < 0 and dp < 0):
+                        concordant += 1
+        if pairs > 0 and (concordant / pairs * 100.0) < 90.0:
+            faults.append(f"FAIL sim-drift: direction match {concordant / pairs * 100.0:.1f}% < 90%")
 
 
 if __name__ == "__main__":

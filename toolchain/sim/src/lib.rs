@@ -2,12 +2,16 @@
 
 pub mod cache;
 pub mod calibrate;
+pub mod cpu_model;
 pub mod dag;
+pub mod drift;
 pub mod machine;
+pub mod microbench;
 pub mod oracle;
 pub mod scheduler;
 pub mod tbdr;
 pub mod vendor;
+pub mod vm_model;
 
 #[cfg(test)]
 mod tests {

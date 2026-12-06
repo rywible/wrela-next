@@ -13,7 +13,7 @@ use wrela_sim::machine;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  wrela-sim diff <old-manifest.json> <new-manifest.json> [--json]\n  wrela-sim predict --manifest <manifest.json> --tallies <tallies.json> --machines <dir> [--cal <cal.json>] [--baseline <prev.json>] [--vendor-stats <stats.json>] [--json]\n  wrela-sim calibrate --manifest <manifest.json> --dataset <dataset.json> --machines <dir> [--write-cal <cal.json>] [--check-targets] [--json]"
+        "usage:\n  wrela-sim diff <old-manifest.json> <new-manifest.json> [--json]\n  wrela-sim predict --manifest <manifest.json> --tallies <tallies.json> --machines <dir> [--cal <cal.json>] [--baseline <prev.json>] [--vendor-stats <stats.json>] [--json]\n  wrela-sim calibrate --manifest <manifest.json> --dataset <dataset.json> --machines <dir> [--write-cal <cal.json>] [--check-targets] [--json]\n  wrela-sim bench-micro [--machines <dir>] [--json]\n  wrela-sim check-drift --dataset <dataset.json> --budget <cost-budget.json> [--json]\n  wrela-sim cpu [--items N] [--ops M] [--json]"
     );
     ExitCode::from(2)
 }
@@ -29,6 +29,9 @@ fn main() -> ExitCode {
         "predict" => cmd_predict(rest),
         "calibrate" => cmd_calibrate(rest),
         "calibrate-browser" => cmd_calibrate_browser(rest),
+        "bench-micro" => cmd_bench_micro(rest),
+        "check-drift" => cmd_check_drift(rest),
+        "cpu" => cmd_cpu(rest),
         _ => usage(),
     }
 }
@@ -442,4 +445,206 @@ fn cmd_calibrate_browser(args: &[String]) -> ExitCode {
         );
     }
     if report.median_err_pct > 8.0 { ExitCode::from(1) } else { ExitCode::SUCCESS }
+}
+
+fn cmd_bench_micro(args: &[String]) -> ExitCode {
+    let mut machines_p = PathBuf::from("tools/machines");
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--machines" => {
+                if let Some(p) = it.next() {
+                    machines_p = PathBuf::from(p);
+                }
+            }
+            "--json" => json = true,
+            _ => return usage(),
+        }
+    }
+    let machines = match machine::load_machines(&machines_p) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let params: Vec<_> = machines
+        .iter()
+        .map(|m| wrela_sim::microbench::MicrobenchParams::from_profile(m, "2026-12-06"))
+        .collect();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "microbenchmarks": wrela_sim::microbench::ALL_MICROBENCHES.iter().map(|b| b.name()).collect::<Vec<_>>(),
+                "profiles": params,
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!("wrela-sim v2: {} Core WebGPU 1.0 silicon microbenchmarks ready", wrela_sim::microbench::ALL_MICROBENCHES.len());
+        for p in &params {
+            println!(
+                "  {:<20} f32={:>7.1} GF/s  l2={:>6.0} GB/s  dram={:>5.0} GB/s  launch={:>4.1}us  l1_scratch_hit={:.2}",
+                p.machine,
+                p.measured_f32_gflops,
+                p.measured_l2_gbps,
+                p.measured_dram_gbps,
+                p.measured_launch_us,
+                p.kept_l1_hit_prob
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_check_drift(args: &[String]) -> ExitCode {
+    let mut dataset_p = PathBuf::from("tools/machines/calibration/dataset.json");
+    let mut budget_p = PathBuf::from("tools/cost-budget.json");
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dataset" => {
+                if let Some(p) = it.next() {
+                    dataset_p = PathBuf::from(p);
+                }
+            }
+            "--budget" => {
+                if let Some(p) = it.next() {
+                    budget_p = PathBuf::from(p);
+                }
+            }
+            "--json" => json = true,
+            _ => return usage(),
+        }
+    }
+    let ds_text = match std::fs::read_to_string(&dataset_p) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("FAIL sim-drift: cannot read {}: {e}", dataset_p.display());
+            return ExitCode::from(1);
+        }
+    };
+    let ds_val: serde_json::Value = match serde_json::from_str(&ds_text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("FAIL sim-drift: invalid JSON {}: {e}", dataset_p.display());
+            return ExitCode::from(1);
+        }
+    };
+    let budget_text = match std::fs::read_to_string(&budget_p) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("FAIL sim-drift: cannot read {}: {e}", budget_p.display());
+            return ExitCode::from(1);
+        }
+    };
+    let budget_val: serde_json::Value = match serde_json::from_str(&budget_text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("FAIL sim-drift: invalid JSON {}: {e}", budget_p.display());
+            return ExitCode::from(1);
+        }
+    };
+    let active: Vec<String> = budget_val
+        .get("pipelines")
+        .and_then(|v| v.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let mut ds_pipes = Vec::new();
+    let mut pass_samples = Vec::new();
+    if let Some(rows) = ds_val.as_array() {
+        for r in rows {
+            if let Some(tallies) = r.get("tallies").and_then(|v| v.as_array()) {
+                for t in tallies {
+                    if let Some(p) = t.get("pipeline").and_then(|v| v.as_str()) {
+                        ds_pipes.push(p.to_string());
+                    }
+                }
+            }
+            if let Some(samples) = r.get("per_pass_ms").and_then(|v| v.as_array()) {
+                for s in samples {
+                    if let (Some(p), Some(m), Some(pr)) = (
+                        s.get("pipeline").and_then(|v| v.as_str()),
+                        s.get("measured_ms").and_then(|v| v.as_f64()),
+                        s.get("predicted_ms").and_then(|v| v.as_f64()),
+                    ) {
+                        pass_samples.push(wrela_sim::drift::PassTimingSample {
+                            pipeline: p.to_string(),
+                            measured_ms: m,
+                            predicted_ms: pr,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let report = wrela_sim::drift::evaluate_sim_drift(&ds_pipes, &active, &pass_samples);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else if report.pass {
+        println!(
+            "PASS sim-drift (median_err={:.1}% <= 20%, direction={:.1}% >= 90%, extinct={:.1}% <= 10%)",
+            report.median_pass_err_pct, report.direction_match_pct, report.extinct_pipeline_pct
+        );
+    } else {
+        for f in &report.failures {
+            eprintln!("{f}");
+        }
+    }
+    if report.pass { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn cmd_cpu(args: &[String]) -> ExitCode {
+    let mut items = 4096usize;
+    let mut ops = 48usize;
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--items" => {
+                if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
+                    items = v;
+                }
+            }
+            "--ops" => {
+                if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
+                    ops = v;
+                }
+            }
+            "--json" => json = true,
+            _ => return usage(),
+        }
+    }
+    let mut results = Vec::new();
+    for target in [
+        wrela_sim::cpu_model::CpuTarget::Arm64AppleSilicon,
+        wrela_sim::cpu_model::CpuTarget::X86_64PopOs,
+    ] {
+        for mode in [
+            wrela_sim::cpu_model::WasmExecMode::TapeWasmMicroJit,
+            wrela_sim::cpu_model::WasmExecMode::ChunkedSimdVm {
+                chunk_width: target.recommended_chunk_width(),
+            },
+            wrela_sim::cpu_model::WasmExecMode::Simd4Interpreter,
+            wrela_sim::cpu_model::WasmExecMode::AutovecRustWasm,
+        ] {
+            results.push(wrela_sim::cpu_model::estimate_wasm_cpu(target, mode, items, ops, 12));
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&results).unwrap_or_default());
+    } else {
+        for r in &results {
+            println!(
+                "{:<20?} {:<34?} {:>6.2} ns/item  {:>7.1} us  vs_autovec={:.2}x",
+                r.target, r.mode, r.ns_per_item, r.total_us, r.speedup_vs_autovec
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }

@@ -119,14 +119,14 @@ fn fit_calibration_prepared(train: &[&PreparedRow<'_>]) -> GlobalCalibration {
             for axis in 0..6 {
                 for dir in [-1.0, 1.0] {
                     let mut cand = best;
-                    let mult = (1.0 + dir * step * 0.4).clamp(0.15, 6.0);
+                    let mult = (1.0 + dir * step * 0.4).clamp(0.7, 1.4);
                     match axis {
-                        0 => cand.alu_scale = (cand.alu_scale * mult).clamp(0.05, 25.0),
-                        1 => cand.sfu_scale = (cand.sfu_scale * mult).clamp(0.05, 25.0),
-                        2 => cand.tex_scale = (cand.tex_scale * mult).clamp(0.05, 25.0),
-                        3 => cand.mem_scale = (cand.mem_scale * mult).clamp(0.05, 25.0),
-                        4 => cand.latency_scale = (cand.latency_scale * mult).clamp(0.05, 25.0),
-                        _ => cand.launch_scale = (cand.launch_scale * mult).clamp(0.05, 25.0),
+                        0 => cand.alu_scale = (cand.alu_scale * mult).clamp(0.7, 1.4),
+                        1 => cand.sfu_scale = (cand.sfu_scale * mult).clamp(0.7, 1.4),
+                        2 => cand.tex_scale = (cand.tex_scale * mult).clamp(0.7, 1.4),
+                        3 => cand.mem_scale = (cand.mem_scale * mult).clamp(0.7, 1.4),
+                        4 => cand.latency_scale = (cand.latency_scale * mult).clamp(0.7, 1.4),
+                        _ => cand.launch_scale = (cand.launch_scale * mult).clamp(0.7, 1.4),
                     }
                     let s = score(cand);
                     if s + 1e-6 < best_s {
