@@ -27,14 +27,16 @@ use picture::eye::View
 use std::derive::caustic_focal_gain
 use std::field::Field
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, GpuSpan, LocalId, Rg32Uint, Rgba8, Rgba16Float, SharedAtomics,
-    Slots, Texels, Texture, TextureArray, WorkgroupId, buffer, dispatch, kernel_work, label, limits,
-    writable_texture,
+    Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, LocalId, Rg32Uint, Rgba8, Rgba16Float,
+    Rgba32Float, SharedAtomics, Slots, Texels, Texture, TextureArray, WorkgroupId, buffer, dispatch,
+    kernel_work, label, limits, writable_texture, write,
 }
 use std::math::PI
 
 /// Photon grid dimension (`64 x 64 = 4,096` dispersed refractive bundles per light source).
 const CAUSTIC_GRID: u32 = 64
+/// Maximum compacted exited photons stored between `caustic_trace_cs` and `caustic_splat_cs`.
+const CAUSTIC_PHOTONS_CAP: u32 = CAUSTIC_GRID * CAUSTIC_GRID
 /// Fixed-point quantization scale for lock-free atomic RGB irradiance accumulation.
 const CAUSTIC_FIXED: f32 = 1024.0
 /// Chromatic dispersion spread around nominal dielectric IOR (`R = ior - d`, `G = ior`, `B = ior + d`).
@@ -84,7 +86,8 @@ fn caustic_normal<F: Field<Substance>>(f: F, p: vec3, d0: f32, h: f32) -> vec3 {
 /// `op == 0`: clears the half-res fixed-point RGB accumulator & tile flags while thread 0 computes
 /// the uniform photon-source direction, flux, and box-projected tangent frame;
 /// `op == 1`: depth-aware 3x3 tent filter resolving splatted caustic RGB irradiance into `out.rgb`
-/// and computing capillary contact dampness around water-solid borders into `out.w`.
+/// and computing capillary contact dampness around water-solid borders into `out.w`;
+/// `op == 2`: writes indirect `DispatchArgs` for `caustic_splat_cs` from `photon_count[0]`.
 @compute(8, 8)
 fn caustic_admin_cs(
     op: u32,
@@ -103,14 +106,23 @@ fn caustic_admin_cs(
     hh: u32,
     tw: u32,
     th: u32,
+    photon_count: [u32],
     flags_sh: mut SharedAtomics<2>,
     accum: mut Atomics<u32>,
     cf_out: mut Slots<CausticFrame>,
+    splat_args: mut Slots<DispatchArgs>,
     out: mut Texels<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
     id: GlobalId,
 ) {
+    if op == 2 {
+        if wid.x == 0 && lid.x == 0 && lid.y == 0 {
+            let n = min(photon_count[0], CAUSTIC_PHOTONS_CAP)
+            splat_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+        }
+        return
+    }
     if op == 0 {
         let gidx = wid.x * 64 + lid.y * 8 + lid.x
         if gidx < total {
@@ -272,25 +284,18 @@ fn caustic_admin_cs(
     out.store_at(id.x, id.y, vec4(caustic_rgb, damp))
 }
 
-/// Traces a slice of `CAUSTIC_GRID x CAUSTIC_GRID` refracted photon bundles through `caster`
-/// (`Beside` / `Baked`) onto opaque receivers in `occ` (`Baked`), tracing one green receiver ray
-/// and projecting chromatically dispersed R/B rays onto the receiver's tangent plane before
-/// depth-testing and splatting irradiance into `accum`.
+/// Wavefront Stage 1 (`caustic_trace_cs`): traces a slice of `CAUSTIC_GRID x CAUSTIC_GRID` photon
+/// bundles through `caster` (`Beside` / `Baked`) — front surface entry, Snell refraction, interior
+/// exit bisection, and Weingarten curvature — and compacts only valid exited photons into `photons`.
 @compute(8, 8)
-fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
+fn caustic_trace_cs<C: Field<Substance>>(
     caster: C,
-    occ: O,
-    v: View,
-    place: Texture<Rg32Uint>,
     cf_buf: [CausticFrame],
-    hw: u32,
-    hh: u32,
-    tw: u32,
-    tile_off: u32,
     first_y: u32,
     rows: u32,
     frame: u32,
-    accum: mut Atomics<u32>,
+    photon_count: mut Atomics<u32>,
+    photons: mut Texels<Rgba32Float>,
     id: GlobalId,
 ) {
     let gx = id.x
@@ -338,10 +343,13 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     }
     let p_in = o + ray_dir * t_in
     let s_in: Substance = caster.channels(p_in)
-    if s_in.transmission < 0.35 || s_in.ior < 1.08 {
+    let s_trans = clamp(s_in.transmission, 0.0, 1.0)
+    let s_ior = s_in.ior
+    let sigma_a = -log(clamp(s_in.albedo, vec3(0.04), vec3(0.996))) * 3.0
+    if s_trans < 0.35 || s_ior < 1.08 {
         return
     }
-    let ior = clamp(s_in.ior, 1.08, 2.4)
+    let ior = clamp(s_ior, 1.08, 2.4)
     var n_in = caustic_normal(caster, p_in, d_in, 0.004)
     if dot(n_in, ray_dir) > 0.0 {
         n_in = -n_in
@@ -402,8 +410,11 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     if dot(n_exit, r_in) < 0.0 {
         n_exit = -n_exit
     }
-    // Phase 8 Weingarten exit curvature focal optics: estimate tangent-plane normal variation
-    // `(k1, k2)` on curved glass/fulgurite exits to compute exact refractive focal gain!
+    let (_, ok_g) = caustic_snell(r_in, -n_exit, ior)
+    if !ok_g {
+        return
+    }
+    // Weingarten exit curvature focal optics (single-site loop over tangent axes `kt1`, `kt2`).
     let k_s: f32 = if n_exit.z >= 0.0 { 1.0 } else { -1.0 }
     let k_a = -1.0 / (k_s + n_exit.z)
     let k_b = n_exit.x * n_exit.y * k_a
@@ -411,20 +422,78 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     let kt2 = vec3(k_b, k_s + n_exit.y * n_exit.y * k_a, -n_exit.y)
     let eps_k: f32 = 0.012
     let inv_ek = 1.0 / eps_k
-    let dn1 = (caustic_normal(caster, p_cur + kt1 * eps_k, caster.distance(p_cur + kt1 * eps_k), 0.004) - n_exit) * inv_ek
-    let dn2 = (caustic_normal(caster, p_cur + kt2 * eps_k, caster.distance(p_cur + kt2 * eps_k), 0.004) - n_exit) * inv_ek
-    let k1_exit = clamp(dot(dn1, kt1), -8.0, 8.0)
-    let k2_exit = clamp(dot(dn2, kt2), -8.0, 8.0)
-    let sigma_a = -log(clamp(s_in.albedo, vec3(0.04), vec3(0.996))) * 3.0
+    var k1_exit: f32 = 0.0
+    var k2_exit: f32 = 0.0
+    for ki in 0..2 {
+        let kt = if ki == 0 { kt1 } else { kt2 }
+        let pk = p_cur + kt * eps_k
+        let dn = (caustic_normal(caster, pk, caster.distance(pk), 0.004) - n_exit) * inv_ek
+        let kv = clamp(dot(dn, kt), -8.0, 8.0)
+        if ki == 0 {
+            k1_exit = kv
+        } else {
+            k2_exit = kv
+        }
+    }
     let absorb = exp(-sigma_a * thick)
-    let base_trans = clamp(s_in.transmission, 0.0, 1.0) * (1.0 - f_in)
+    let base_trans = s_trans * (1.0 - f_in)
+    let flux_base = src_rad * absorb * (cell_area * base_trans)
+    if flux_base.x + flux_base.y + flux_base.z <= 1.0e-6 {
+        return
+    }
+    let slot = photon_count.add(i: 0, value: 1)
+    if slot >= CAUSTIC_PHOTONS_CAP {
+        return
+    }
+    let px = (slot & 63) * 4
+    let py = slot >> 6
+    photons.store_at(px, py, vec4(p_cur + n_exit * 0.012, ior))
+    photons.store_at(px + 1, py, vec4(r_in, f0))
+    photons.store_at(px + 2, py, vec4(n_exit, k1_exit))
+    photons.store_at(px + 3, py, vec4(flux_base, k2_exit))
+}
+
+/// Wavefront Stage 2 (`caustic_splat_cs`): indirectly dispatched over only the compacted exited
+/// photons from `caustic_trace_cs`. Traces one green receiver ray through `occ`, projects 4-band
+/// Sellmeier dispersed rays onto the receiver tangent plane, depth-tests against `place`, and
+/// splats energy-conserving irradiance into `accum`.
+@compute(64)
+fn caustic_splat_cs<O: Field<Substance>>(
+    occ: O,
+    v: View,
+    place: Texture<Rg32Uint>,
+    photons: Texture<Rgba32Float>,
+    cf_buf: [CausticFrame],
+    photon_count: [u32],
+    hw: u32,
+    hh: u32,
+    tw: u32,
+    tile_off: u32,
+    accum: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let n_photons = min(photon_count[0], CAUSTIC_PHOTONS_CAP)
+    if id.x >= n_photons {
+        return
+    }
+    let px0 = (id.x & 63) * 4
+    let py0 = id.x >> 6
+    let t0 = photons.load(px0, py0)
+    let t1 = photons.load(px0 + 1, py0)
+    let t2 = photons.load(px0 + 2, py0)
+    let t3 = photons.load(px0 + 3, py0)
+    let p_exit_o = t0.xyz
+    let ior = t0.w
+    let r_in = t1.xyz
+    let f0 = t1.w
+    let n_exit = t2.xyz
+    let k1_exit = t2.w
+    let flux_base = t3.xyz
+    let k2_exit = t3.w
+    let cell_area = cf_buf[0].rad_area.w
     let fw = v.size.x
     let fh = v.size.y
-    let p_exit_o = p_cur + n_exit * 0.012
 
-    // 3. Trace ONE green center exit ray through coarse `occ` to find the receiver plane `(p_g, n_plane)`,
-    //    then analytically project chromatically dispersed R/B rays onto that plane and depth-test
-    //    all 3 channels against `place` (cuts receiver SDF marching by 3x).
     let (r_g, ok_g) = caustic_snell(r_in, -n_exit, ior)
     if !ok_g {
         return
@@ -455,9 +524,6 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         }
     }
 
-    // 4-band hero-wavelength Sellmeier dispersed caustic splatting (640, 580, 520, 455 nm).
-    // Forward photon splatting naturally conserves energy via converging flux density (`Phi / A_px`);
-    // clamp Weingarten focal gain to mild modulation `[0.65, 1.15]` so energy is never double-counted.
     let focal = clamp(caustic_focal_gain(k1_exit, k2_exit, t_r, ior), 0.65, 1.15)
     for bnd in 0..4 {
         let ior_b = sellmeier_ior(ior, bnd)
@@ -475,7 +541,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         let cos_out = clamp(dot(r_out, n_exit), 0.0, 1.0)
         let f_out = f0 + (1.0 - f0) * pow(1.0 - cos_out, 5.0)
         let bw = spectral_band_rgb(bnd)
-        let flux_rgb = src_rad * absorb * bw * (cell_area * base_trans * (1.0 - f_out) * focal)
+        let flux_rgb = flux_base * bw * ((1.0 - f_out) * focal)
         if flux_rgb.x + flux_rgb.y + flux_rgb.z <= 1.0e-6 {
             continue
         }
@@ -532,6 +598,9 @@ fn is_water_stuff(sc: vec4) -> bool {
 pub struct Caustics {
     accum: GpuBuffer<u32>,
     cf_buf: GpuBuffer<CausticFrame>,
+    photon_count: GpuBuffer<u32>,
+    splat_args: GpuBuffer<DispatchArgs>,
+    photons: Texture<Rgba32Float>,
     pub out: Texture<Rgba16Float>,
     hw: u32,
     hh: u32,
@@ -544,6 +613,9 @@ pub fn caustics() -> Caustics {
     Caustics {
         accum: buffer(4),
         cf_buf: buffer(1),
+        photon_count: buffer(1),
+        splat_args: buffer(1),
+        photons: writable_texture(width: 1, height: 1),
         out: writable_texture(width: 1, height: 1),
         hw: 0,
         hh: 0,
@@ -561,6 +633,7 @@ impl Caustics {
             let tw = max((hw + 7) / 8, 1)
             let th = max((hh + 7) / 8, 1)
             self.accum = buffer(hw * hh * 3 + tw * th)
+            self.photons = writable_texture(width: CAUSTIC_GRID * 4, height: CAUSTIC_GRID)
             self.out = writable_texture(width: hw, height: hh)
             self.hw = hw
             self.hh = hh
@@ -607,28 +680,25 @@ impl Caustics {
                 hh: self.hh,
                 tw: self.tw,
                 th: self.th,
+                photon_count: self.photon_count.items(),
                 accum: mut self.accum,
                 cf_out: mut self.cf_buf,
+                splat_args: mut self.splat_args,
                 out: mut self.out,
             ),
             groups: ((max(total, 1) + 63) / 64, 1, 1),
         )
         if has_box {
+            write(mut self.photon_count, 0, [0])
             let w = kernel_work(
-                caustic_splat.bind(
+                caustic_trace_cs.bind(
                     caster: caster,
-                    occ: occ,
-                    v: v,
-                    place: place,
                     cf_buf: self.cf_buf.items(),
-                    hw: self.hw,
-                    hh: self.hh,
-                    tw: self.tw,
-                    tile_off: tile_off,
                     first_y: 0,
                     rows: CAUSTIC_GRID,
                     frame: self.frame,
-                    accum: mut self.accum,
+                    photon_count: mut self.photon_count,
+                    photons: mut self.photons,
                 ),
             )
             let per_inv = clamp(u32(f32(limits().step_work) * 1000.0 * CAUSTIC_SHARE / (f32(w) + 250.0)), CAUSTIC_GRID, CAUSTIC_GRID * CAUSTIC_GRID)
@@ -637,25 +707,62 @@ impl Caustics {
             while y0 < CAUSTIC_GRID {
                 let rn = min(rows_step, CAUSTIC_GRID - y0)
                 dispatch(
-                    caustic_splat.bind(
+                    caustic_trace_cs.bind(
                         caster: caster,
-                        occ: occ,
-                        v: v,
-                        place: place,
                         cf_buf: self.cf_buf.items(),
-                        hw: self.hw,
-                        hh: self.hh,
-                        tw: self.tw,
-                        tile_off: tile_off,
                         first_y: y0,
                         rows: rn,
                         frame: self.frame,
-                        accum: mut self.accum,
+                        photon_count: mut self.photon_count,
+                        photons: mut self.photons,
                     ),
                     over: (CAUSTIC_GRID, rn),
                 )
                 y0 += rn
             }
+            dispatch(
+                caustic_admin_cs.bind(
+                    op: 2,
+                    total: total,
+                    do_setup: 0,
+                    star: star,
+                    lights: lights,
+                    lights_n: lights_n,
+                    box_lo: box_lo,
+                    box_hi: box_hi,
+                    v: v,
+                    place: place,
+                    gbuf_ac: gbuf_ac,
+                    tile_off: tile_off,
+                    hw: self.hw,
+                    hh: self.hh,
+                    tw: self.tw,
+                    th: self.th,
+                    photon_count: self.photon_count.items(),
+                    accum: mut self.accum,
+                    cf_out: mut self.cf_buf,
+                    splat_args: mut self.splat_args,
+                    out: mut self.out,
+                ),
+                groups: (1, 1, 1),
+            )
+            dispatch(
+                caustic_splat_cs.bind(
+                    occ: occ,
+                    v: v,
+                    place: place,
+                    photons: self.photons,
+                    cf_buf: self.cf_buf.items(),
+                    photon_count: self.photon_count.items(),
+                    hw: self.hw,
+                    hh: self.hh,
+                    tw: self.tw,
+                    tile_off: tile_off,
+                    accum: mut self.accum,
+                ),
+                groups: self.splat_args.at(0),
+                most: (CAUSTIC_PHOTONS_CAP + 63) / 64,
+            )
         }
         dispatch(
             caustic_admin_cs.bind(
@@ -675,8 +782,10 @@ impl Caustics {
                 hh: self.hh,
                 tw: self.tw,
                 th: self.th,
+                photon_count: self.photon_count.items(),
                 accum: mut self.accum,
                 cf_out: mut self.cf_buf,
+                splat_args: mut self.splat_args,
                 out: mut self.out,
             ),
             groups: (self.tw, self.th, 1),
