@@ -3,7 +3,72 @@
 use elsa::sync::FrozenVec;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::RwLock;
+
+/// Fast, deterministic, zero-`unsafe` 64-bit FxHash hasher for internal type/inference maps.
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517cc1b727220a95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, tail) = bytes.split_at(8);
+            self.mix(u64::from_ne_bytes(head.try_into().unwrap()));
+            bytes = tail;
+        }
+        if bytes.len() >= 4 {
+            let (head, tail) = bytes.split_at(4);
+            self.mix(u64::from(u32::from_ne_bytes(head.try_into().unwrap())));
+            bytes = tail;
+        }
+        if bytes.len() >= 2 {
+            let (head, tail) = bytes.split_at(2);
+            self.mix(u64::from(u16::from_ne_bytes(head.try_into().unwrap())));
+            bytes = tail;
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 macro_rules! id_type {
     ($($(#[$m:meta])* $name:ident;)*) => {$(
@@ -297,7 +362,12 @@ pub enum TyKind {
 pub struct Types {
     /// Each interned type alongside its `(size, flags)` facts: lock-free reads once interned.
     kinds: FrozenVec<Box<(TyKind, (u32, u8))>>,
-    map: RwLock<HashMap<TyKind, TyId>>,
+    map: RwLock<FxHashMap<TyKind, TyId>>,
+    ints: [TyId; 8],
+    floats: [TyId; 3],
+    str_: TyId,
+    vecs: [[TyId; 3]; 5],
+    mats: [[TyId; 3]; 3],
     pub bool: TyId,
     pub i32: TyId,
     pub u32: TyId,
@@ -311,6 +381,40 @@ pub struct Types {
     pub vec4: TyId,
 }
 
+#[inline]
+fn int_index(i: IntTy) -> usize {
+    match i {
+        IntTy::I8 => 0,
+        IntTy::U8 => 1,
+        IntTy::I16 => 2,
+        IntTy::U16 => 3,
+        IntTy::I32 => 4,
+        IntTy::U32 => 5,
+        IntTy::I64 => 6,
+        IntTy::U64 => 7,
+    }
+}
+
+#[inline]
+fn float_index(f: FloatTy) -> usize {
+    match f {
+        FloatTy::F32 => 0,
+        FloatTy::F64 => 1,
+        FloatTy::F16 => 2,
+    }
+}
+
+#[inline]
+fn vec_elem_index(e: VecElem) -> usize {
+    match e {
+        VecElem::F32 => 0,
+        VecElem::I32 => 1,
+        VecElem::U32 => 2,
+        VecElem::F64 => 3,
+        VecElem::F16 => 4,
+    }
+}
+
 impl Default for Types {
     fn default() -> Self {
         Self::new()
@@ -321,7 +425,12 @@ impl Types {
     pub fn new() -> Types {
         let mut t = Types {
             kinds: FrozenVec::new(),
-            map: RwLock::new(HashMap::new()),
+            map: RwLock::new(FxHashMap::default()),
+            ints: [TyId(0); 8],
+            floats: [TyId(0); 3],
+            str_: TyId(0),
+            vecs: [[TyId(0); 3]; 5],
+            mats: [[TyId(0); 3]; 3],
             bool: TyId(0),
             i32: TyId(0),
             u32: TyId(0),
@@ -334,21 +443,67 @@ impl Types {
             vec3: TyId(0),
             vec4: TyId(0),
         };
-        t.bool = t.intern(TyKind::Bool);
-        t.i32 = t.intern(TyKind::Int(IntTy::I32));
-        t.u32 = t.intern(TyKind::Int(IntTy::U32));
-        t.f32 = t.intern(TyKind::Float(FloatTy::F32));
-        t.f64 = t.intern(TyKind::Float(FloatTy::F64));
-        t.unit = t.intern(TyKind::Tuple(Vec::new()));
-        t.never = t.intern(TyKind::Never);
-        t.error = t.intern(TyKind::Error);
-        t.vec2 = t.intern(TyKind::Vec(VecElem::F32, 2));
-        t.vec3 = t.intern(TyKind::Vec(VecElem::F32, 3));
-        t.vec4 = t.intern(TyKind::Vec(VecElem::F32, 4));
+        t.bool = t.intern_slow(TyKind::Bool);
+        for i in [
+            IntTy::I8,
+            IntTy::U8,
+            IntTy::I16,
+            IntTy::U16,
+            IntTy::I32,
+            IntTy::U32,
+            IntTy::I64,
+            IntTy::U64,
+        ] {
+            t.ints[int_index(i)] = t.intern_slow(TyKind::Int(i));
+        }
+        t.i32 = t.ints[int_index(IntTy::I32)];
+        t.u32 = t.ints[int_index(IntTy::U32)];
+        for f in [FloatTy::F32, FloatTy::F64, FloatTy::F16] {
+            t.floats[float_index(f)] = t.intern_slow(TyKind::Float(f));
+        }
+        t.f32 = t.floats[float_index(FloatTy::F32)];
+        t.f64 = t.floats[float_index(FloatTy::F64)];
+        t.str_ = t.intern_slow(TyKind::Str);
+        t.unit = t.intern_slow(TyKind::Tuple(Vec::new()));
+        t.never = t.intern_slow(TyKind::Never);
+        t.error = t.intern_slow(TyKind::Error);
+        for e in VecElem::ALL {
+            for n in 2u8..=4 {
+                t.vecs[vec_elem_index(e)][(n - 2) as usize] = t.intern_slow(TyKind::Vec(e, n));
+            }
+        }
+        t.vec2 = t.vecs[vec_elem_index(VecElem::F32)][0];
+        t.vec3 = t.vecs[vec_elem_index(VecElem::F32)][1];
+        t.vec4 = t.vecs[vec_elem_index(VecElem::F32)][2];
+        for c in 2u8..=4 {
+            for r in 2u8..=4 {
+                t.mats[(c - 2) as usize][(r - 2) as usize] = t.intern_slow(TyKind::Mat(c, r));
+            }
+        }
         t
     }
 
     pub fn intern(&self, kind: TyKind) -> TyId {
+        match &kind {
+            TyKind::Bool => return self.bool,
+            TyKind::Int(i) => return self.ints[int_index(*i)],
+            TyKind::Float(f) => return self.floats[float_index(*f)],
+            TyKind::Str => return self.str_,
+            TyKind::Never => return self.never,
+            TyKind::Error => return self.error,
+            TyKind::Tuple(ts) if ts.is_empty() => return self.unit,
+            TyKind::Vec(e, n) if (2..=4).contains(n) => {
+                return self.vecs[vec_elem_index(*e)][(*n - 2) as usize];
+            }
+            TyKind::Mat(c, r) if (2..=4).contains(c) && (2..=4).contains(r) => {
+                return self.mats[(*c - 2) as usize][(*r - 2) as usize];
+            }
+            _ => {}
+        }
+        self.intern_slow(kind)
+    }
+
+    fn intern_slow(&self, kind: TyKind) -> TyId {
         // An array whose length is known is an array of that length.
         let kind = match kind {
             TyKind::ArrayN(e, n) => match *self.kind(n) {
@@ -371,6 +526,7 @@ impl Types {
             TyKind::Var(_) => HAS_VARS,
             TyKind::Param(_) => HAS_PARAMS,
             TyKind::Projection { .. } => HAS_PARAMS | HAS_PROJECTIONS,
+            TyKind::Opaque(..) => HAS_OPAQUES,
             _ => 0,
         };
         children(new.key(), &mut |c| {
@@ -478,10 +634,15 @@ impl Types {
         self.entry(t).1.1 & HAS_PROJECTIONS != 0
     }
 
+    /// Whether a type mentions return-position opaque trait types (`TyKind::Opaque`).
+    pub fn has_opaques(&self, t: TyId) -> bool {
+        self.entry(t).1.1 & HAS_OPAQUES != 0
+    }
+
     /// Whether any part of `t` satisfies `f`, a test of the part alone.
     pub fn any(&self, t: TyId, f: &mut impl FnMut(&TyKind) -> bool) -> bool {
         // Parts a type shares are tested once.
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         self.any_in(t, f, &mut seen)
     }
 
@@ -489,7 +650,7 @@ impl Types {
         &self,
         t: TyId,
         f: &mut impl FnMut(&TyKind) -> bool,
-        seen: &mut HashSet<TyId>,
+        seen: &mut FxHashSet<TyId>,
     ) -> bool {
         if self.size(t) > SHARING && !seen.insert(t) {
             return false;
@@ -507,7 +668,7 @@ impl Types {
     /// `Some`.
     pub fn map(&self, t: TyId, f: &mut impl FnMut(&Types, TyId) -> Option<TyId>) -> TyId {
         // Parts a type shares are rebuilt once.
-        let mut done = HashMap::new();
+        let mut done = FxHashMap::default();
         self.map_in(t, f, &mut done)
     }
 
@@ -515,7 +676,7 @@ impl Types {
         &self,
         t: TyId,
         f: &mut impl FnMut(&Types, TyId) -> Option<TyId>,
-        done: &mut HashMap<TyId, TyId>,
+        done: &mut FxHashMap<TyId, TyId>,
     ) -> TyId {
         let shared = self.size(t) > SHARING;
         if shared && let Some(&r) = done.get(&t) {
@@ -532,7 +693,7 @@ impl Types {
         &self,
         t: TyId,
         f: &mut impl FnMut(&Types, TyId) -> Option<TyId>,
-        done: &mut HashMap<TyId, TyId>,
+        done: &mut FxHashMap<TyId, TyId>,
     ) -> TyId {
         if let Some(r) = f(self, t) {
             return r;
@@ -580,12 +741,17 @@ impl Types {
 
     /// Replaces generic parameters by `subst`.
     pub fn subst(&self, t: TyId, subst: &Subst) -> TyId {
-        if subst.is_empty() {
+        if subst.is_empty() || !self.has_params(t) {
             return t;
         }
-        self.map(t, &mut |types, x| match types.kind(x) {
-            TyKind::Param(p) => subst.get(*p),
-            _ => None,
+        self.map(t, &mut |types, x| {
+            if !types.has_params(x) {
+                return Some(x);
+            }
+            match types.kind(x) {
+                TyKind::Param(p) => subst.get(*p),
+                _ => None,
+            }
         })
     }
 }
@@ -608,6 +774,7 @@ const SHARING: u32 = 64;
 const HAS_VARS: u8 = 1;
 const HAS_PARAMS: u8 = 2;
 const HAS_PROJECTIONS: u8 = 4;
+const HAS_OPAQUES: u8 = 8;
 
 /// Each of `ts` mapped by `m`, in order; `None` when none of them changed.
 fn map_list(ts: &[TyId], m: &mut impl FnMut(TyId) -> TyId) -> Option<Vec<TyId>> {

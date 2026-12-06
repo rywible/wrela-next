@@ -1,7 +1,6 @@
 //! Type inference within one body: variables, unification, and resolving what's left.
 
 use crate::ty::*;
-use std::collections::{HashMap, HashSet};
 use wrela_diag::Span;
 
 #[derive(Clone, Debug)]
@@ -65,23 +64,28 @@ impl Infer {
         if !types.has_vars(t) {
             return t;
         }
-        self.resolve_in(types, t, &mut HashMap::new())
+        self.resolve_in(types, t, &mut FxHashMap::default())
     }
 
     /// [`Infer::resolve`], each variable resolved once: a type whose variables share parts
     /// (`(a, a)` where `a` is `(b, b)`, …) is a small graph, however large its tree is.
-    fn resolve_in(&self, types: &Types, t: TyId, done: &mut HashMap<VarId, TyId>) -> TyId {
-        types.map(t, &mut |types, x| match types.kind(x) {
-            TyKind::Var(v) => {
-                let b = self.vars[v.index()].bound?;
-                if let Some(&r) = done.get(v) {
-                    return Some(r);
-                }
-                let r = self.resolve_in(types, b, done);
-                done.insert(*v, r);
-                Some(r)
+    fn resolve_in(&self, types: &Types, t: TyId, done: &mut FxHashMap<VarId, TyId>) -> TyId {
+        types.map(t, &mut |types, x| {
+            if !types.has_vars(x) {
+                return Some(x);
             }
-            _ => None,
+            match types.kind(x) {
+                TyKind::Var(v) => {
+                    let b = self.vars[v.index()].bound?;
+                    if let Some(&r) = done.get(v) {
+                        return Some(r);
+                    }
+                    let r = self.resolve_in(types, b, done);
+                    done.insert(*v, r);
+                    Some(r)
+                }
+                _ => None,
+            }
         })
     }
 
@@ -105,7 +109,7 @@ impl Infer {
     /// Makes `a` and `b` the same type, or reports that they can't be. On a mismatch, the
     /// parts unified before it stay unified.
     pub fn unify(&mut self, types: &Types, a: TyId, b: TyId) -> Result<(), Mismatch> {
-        self.unify_in(types, a, b, &mut HashSet::new())
+        self.unify_in(types, a, b, &mut FxHashSet::default())
     }
 
     /// Unifies `a` and `b` if they fit, leaving every variable as it was if they don't.
@@ -162,7 +166,7 @@ impl Infer {
         types: &Types,
         a: TyId,
         b: TyId,
-        done: &mut HashSet<(TyId, TyId)>,
+        done: &mut FxHashSet<(TyId, TyId)>,
     ) -> Result<(), Mismatch> {
         let a = self.shallow(types, a);
         let b = self.shallow(types, b);
@@ -185,7 +189,7 @@ impl Infer {
         types: &Types,
         a: TyId,
         b: TyId,
-        done: &mut HashSet<(TyId, TyId)>,
+        done: &mut FxHashSet<(TyId, TyId)>,
     ) -> Result<(), Mismatch> {
         let (ka, kb) = (types.kind(a), types.kind(b));
         match (&ka, &kb) {
@@ -258,7 +262,7 @@ impl Infer {
         types: &Types,
         xs: &[TyId],
         ys: &[TyId],
-        done: &mut HashSet<(TyId, TyId)>,
+        done: &mut FxHashSet<(TyId, TyId)>,
     ) -> Result<(), Mismatch> {
         if xs.len() != ys.len() {
             return Err(Mismatch);
@@ -288,7 +292,14 @@ impl Infer {
 
     /// Whether the variable `v` is part of `t`, through the variables bound so far.
     fn occurs(&self, types: &Types, v: VarId, t: TyId) -> bool {
-        match types.kind(self.shallow(types, t)) {
+        if !types.has_vars(t) {
+            return false;
+        }
+        let t = self.shallow(types, t);
+        if !types.has_vars(t) {
+            return false;
+        }
+        match types.kind(t) {
             TyKind::Var(x) => *x == v,
             k => {
                 let mut found = false;

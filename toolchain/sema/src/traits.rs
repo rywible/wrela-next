@@ -882,7 +882,7 @@ pub fn reveal(p: &Program, hidden: &HashMap<FnId, TyId>, t: TyId) -> TyId {
     // `open`: the functions whose types are being revealed, to find a cycle.
     fn go(p: &Program, hidden: &HashMap<FnId, TyId>, t: TyId, open: &mut Vec<FnId>) -> TyId {
         let types = &p.types;
-        if !types.any(t, &mut |k| matches!(k, TyKind::Opaque(..))) {
+        if !types.has_opaques(t) {
             return t;
         }
         let mut rev = |x: TyId| go(p, hidden, x, open);
