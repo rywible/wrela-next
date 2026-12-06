@@ -214,6 +214,52 @@ pub(package) fn unpack_ao_depth(u: f32) -> f32 {
     4.0 * u / max(1.0 - u, 1.0 / 255.0)
 }
 
+/// Packs a non-negative linear HDR RGB colour into Core WebGPU `R32Uint` shared-exponent `rgb9e5`
+/// (`4 B/px`, 9-bit mantissa per channel + 5-bit shared exponent, exact `[0, 65408]` range, zero
+/// transcendentals via IEEE-754 exponent extraction).
+pub(package) fn pack_rgb9e5(c: vec3) -> u32 {
+    let r = clamp(c.x, 0.0, 65408.0)
+    let g = clamp(c.y, 0.0, 65408.0)
+    let b = clamp(c.z, 0.0, 65408.0)
+    let m = max(r, max(g, b))
+    let exp_raw = (bitcast_u32(m) >> 23) & 0xFF
+    var e: u32 = if exp_raw > 111 { min(exp_raw - 111, 31) } else { 0 }
+    var inv_d = bitcast_f32((151 - e) << 23)
+    if floor(m * inv_d + 0.5) >= 512.0 && e < 31 {
+        e += 1
+        inv_d = bitcast_f32((151 - e) << 23)
+    }
+    let ri = min(u32(floor(r * inv_d + 0.5)), 511)
+    let gi = min(u32(floor(g * inv_d + 0.5)), 511)
+    let bi = min(u32(floor(b * inv_d + 0.5)), 511)
+    ri | (gi << 9) | (bi << 18) | (e << 27)
+}
+
+/// Unpacks a Core WebGPU `R32Uint` shared-exponent `rgb9e5` texel back into linear HDR RGB.
+pub(package) fn unpack_rgb9e5(bits: u32) -> vec3 {
+    let e = (bits >> 27) & 31
+    let scale = bitcast_f32((103 + e) << 23)
+    vec3(f32(bits & 511), f32((bits >> 9) & 511), f32((bits >> 18) & 511)) * scale
+}
+
+@test
+fn rgb9e5_packing_round_trips_across_hdr_range() {
+    assert(pack_rgb9e5(vec3(0.0)) == 0, "zero must pack to 0")
+    assert(length(unpack_rgb9e5(0)) == 0.0, "0 must unpack to zero")
+    let samples = [
+        vec3(0.001, 0.002, 0.003),
+        vec3(0.18, 0.52, 0.91),
+        vec3(12.5, 48.0, 3.2),
+        vec3(60000.0, 32000.0, 1000.0),
+    ]
+    for c in samples {
+        let u = unpack_rgb9e5(pack_rgb9e5(c))
+        let peak = max(c.x, max(c.y, c.z))
+        let err = max(abs(u.x - c.x), max(abs(u.y - c.y), abs(u.z - c.z))) / peak
+        assert(err < 0.0025, f"rgb9e5 error {err} on {c} -> {u}")
+    }
+}
+
 @test
 fn gbuf_packing_round_trips_ior_and_motion_cleanly() {
     let sh = pack_gbuf_c(1.001, 0.9, 0.0, 0.0)

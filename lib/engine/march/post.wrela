@@ -6,11 +6,12 @@
 //
 // When `L::BLOOMS` is false, zero bloom passes are encoded and bloom textures remain 1x1 placeholders.
 
+use march::common::unpack_rgb9e5
 use picture::look::{Look, Seen}
 use picture::screen::luma
 use std::gpu::{
-    Address, Atomics, Filter, GlobalId, GpuBuffer, LocalId, Rgba16Float, Sampler, Shared, Texels,
-    Texture, barrier, buffer, dispatch, label, sampler, writable_texture,
+    Address, Atomics, Filter, GlobalId, GpuBuffer, LocalId, R32Uint, Rgba16Float, Sampler, Shared,
+    Texels, Texture, barrier, buffer, dispatch, label, sampler, texture, writable_texture,
 }
 
 /// Soft quadratic luminance threshold (Jimenez 2014): smoothly ramps excess HDR radiance above
@@ -99,8 +100,10 @@ fn sh_bilerp(sh: Shared<vec4, 960>, base: u32, w: u32, h: u32, uv: vec2) -> vec3
 @compute(8, 8)
 fn post_bloom_cs<L: Look>(
     mode: u32,
+    use_u32: bool,
     look: L,
     src: Texture<Rgba16Float>,
+    src_u32: Texture<R32Uint>,
     base: Texture<Rgba16Float>,
     smp: Sampler,
     dst_w: u32,
@@ -119,7 +122,7 @@ fn post_bloom_cs<L: Look>(
         return
     }
     if mode == 4 {
-        var light = max(src.load(id.x, id.y).xyz, vec3(0.0))
+        var light = if use_u32 { unpack_rgb9e5(src_u32.load(id.x, id.y)) } else { max(src.load(id.x, id.y).xyz, vec3(0.0)) }
         if L::BLOOMS && strength > 0.0 {
             let uv = (vec2(f32(id.x), f32(id.y)) + vec2(0.5)) * inv_dst
             let b = max(base.sample_level(smp, uv, 0.0).xyz, vec3(0.0))
@@ -135,11 +138,34 @@ fn post_bloom_cs<L: Look>(
     let dx = step.x
     let dy = step.y
     if mode == 0 {
-        let e = soft_threshold(min(max(src.sample_level(smp, uv, 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-        let j = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-        let k = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-        let l = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-        let m = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+        var e = vec3(0.0)
+        var j = vec3(0.0)
+        var k = vec3(0.0)
+        var l = vec3(0.0)
+        var m = vec3(0.0)
+        if use_u32 {
+            let sw = src_u32.width()
+            let sh = src_u32.height()
+            let sx = min(id.x * 2, sw - 1)
+            let sy = min(id.y * 2, sh - 1)
+            let sx1 = min(sx + 1, sw - 1)
+            let sy1 = min(sy + 1, sh - 1)
+            let c00 = min(unpack_rgb9e5(src_u32.load(sx, sy)), vec3(64.0))
+            let c10 = min(unpack_rgb9e5(src_u32.load(sx1, sy)), vec3(64.0))
+            let c01 = min(unpack_rgb9e5(src_u32.load(sx, sy1)), vec3(64.0))
+            let c11 = min(unpack_rgb9e5(src_u32.load(sx1, sy1)), vec3(64.0))
+            e = soft_threshold((c00 + c10 + c01 + c11) * 0.25, threshold, knee)
+            j = soft_threshold(c00, threshold, knee)
+            k = soft_threshold(c10, threshold, knee)
+            l = soft_threshold(c01, threshold, knee)
+            m = soft_threshold(c11, threshold, knee)
+        } else {
+            e = soft_threshold(min(max(src.sample_level(smp, uv, 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+            j = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+            k = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+            l = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+            m = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+        }
         let w0 = 1.0 / (1.0 + luma(e))
         let w1 = 1.0 / (1.0 + luma(j))
         let w2 = 1.0 / (1.0 + luma(k))
@@ -200,8 +226,10 @@ fn post_bloom_cs<L: Look>(
 /// threadgroup memory and maintain 100% GPU occupancy.
 @compute(16, 16)
 fn bloom_tail_cs(
+    use_u32: bool,
     src: Texture<Rgba16Float>,
     base: Texture<Rgba16Float>,
+    base_u32: Texture<R32Uint>,
     smp: Sampler,
     w3: u32,
     h3: u32,
@@ -305,7 +333,13 @@ fn bloom_tail_cs(
 
     barrier(mut sh)
     let huv = (vec2(f32(lid.x), f32(lid.y)) + vec2(0.5)) * (1.0 / 16.0)
-    let hc = max(base.sample_level(smp, huv, 0.0).xyz, vec3(0.0))
+    let hc = if use_u32 {
+        let bx = min(u32(huv.x * f32(base_u32.width())), base_u32.width() - 1)
+        let by = min(u32(huv.y * f32(base_u32.height())), base_u32.height() - 1)
+        unpack_rgb9e5(base_u32.load(bx, by))
+    } else {
+        max(base.sample_level(smp, huv, 0.0).xyz, vec3(0.0))
+    }
     let log_l = log2(clamp(luma(hc), 0.015, 64.0))
     let peak_l = max(hc.x, max(hc.y, hc.z))
     sh.write(ch, 0, vec4(log_l, peak_l, max(peak_l - 24.0, 0.0), 0.0))
@@ -348,6 +382,7 @@ pub struct Post {
     u2: Texture<Rgba16Float>,
     u3: Texture<Rgba16Float>,
     pub out: Texture<Rgba16Float>,
+    dummy_u32: Texture<R32Uint>,
     exp_buf: GpuBuffer<u32>,
     smp: Sampler,
     bloom_w: u32,
@@ -367,6 +402,7 @@ pub fn post() -> Post {
         u2: writable_texture(width: 1, height: 1),
         u3: writable_texture(width: 1, height: 1),
         out: writable_texture(width: 1, height: 1),
+        dummy_u32: texture(width: 1, height: 1),
         exp_buf: buffer(4),
         smp: sampler(filter: Filter::Linear, address: Address::Clamp),
         bloom_w: 0,
@@ -406,7 +442,7 @@ impl Post {
         self.bloom_h = h0
     }
 
-    fn run_bloom<L: Look>(mut self, look: L, hdr: Texture<Rgba16Float>, threshold: f32, knee: f32, radius: f32) {
+    fn run_bloom_f16<L: Look>(mut self, look: L, hdr: Texture<Rgba16Float>, threshold: f32, knee: f32, radius: f32) {
         let w = hdr.width()
         let h = hdr.height()
         self.ensure_bloom(w, h)
@@ -420,38 +456,64 @@ impl Post {
         let w3 = self.d3.width()
         let h3 = self.d3.height()
         let inv0 = vec2(1.0 / f32(w0), 1.0 / f32(h0))
-        let inv_h = inv0 * 0.5
         let inv1 = vec2(1.0 / f32(w1), 1.0 / f32(h1))
         let inv2 = vec2(1.0 / f32(w2), 1.0 / f32(h2))
         let inv3 = vec2(1.0 / f32(w3), 1.0 / f32(h3))
-
-        dispatch(post_bloom_cs.bind(mode: 0, look: look, src: hdr, base: hdr, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv_h, threshold: threshold, knee: knee, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
-        dispatch(post_bloom_cs.bind(mode: 1, look: look, src: self.d0, base: self.d0, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv0, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
-        dispatch(post_bloom_cs.bind(mode: 1, look: look, src: self.d1, base: self.d1, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv1, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
-        dispatch(post_bloom_cs.bind(mode: 1, look: look, src: self.d2, base: self.d2, smp: self.smp, dst_w: w3, dst_h: h3, inv_dst: inv3, step: inv2, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d3), groups: ((w3 + 7) / 8, (h3 + 7) / 8, 1))
-
+        dispatch(post_bloom_cs.bind(mode: 0, use_u32: false, look: look, src: hdr, src_u32: self.dummy_u32, base: hdr, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv0 * 0.5, threshold: threshold, knee: knee, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d0, src_u32: self.dummy_u32, base: self.d0, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv0, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d1, src_u32: self.dummy_u32, base: self.d1, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv1, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d2, src_u32: self.dummy_u32, base: self.d2, smp: self.smp, dst_w: w3, dst_h: h3, inv_dst: inv3, step: inv2, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d3), groups: ((w3 + 7) / 8, (h3 + 7) / 8, 1))
         let rad = max(radius, 0.25)
         let w4 = max(w3 / 2, 1)
         let h4 = max(h3 / 2, 1)
         let w5 = max(w4 / 2, 1)
         let h5 = max(h4 / 2, 1)
-        dispatch(
-            bloom_tail_cs.bind(src: self.d3, base: hdr, smp: self.smp, w3: w3, h3: h3, w4: w4, h4: h4, w5: w5, h5: h5, rad: rad, out: mut self.u3, exp_buf: mut self.exp_buf),
-            groups: (1, 1, 1),
-        )
-
-        dispatch(post_bloom_cs.bind(mode: 2, look: look, src: self.u3, base: self.d2, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv3 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
+        dispatch(bloom_tail_cs.bind(use_u32: false, src: self.d3, base: hdr, base_u32: self.dummy_u32, smp: self.smp, w3: w3, h3: h3, w4: w4, h4: h4, w5: w5, h5: h5, rad: rad, out: mut self.u3, exp_buf: mut self.exp_buf), groups: (1, 1, 1))
+        dispatch(post_bloom_cs.bind(mode: 2, use_u32: false, look: look, src: self.u3, src_u32: self.dummy_u32, base: self.d2, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv3 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
         let aspect = f32(w) / max(f32(h), 1.0)
-        dispatch(post_bloom_cs.bind(mode: 3, look: look, src: self.u2, base: self.d1, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv2 * rad, threshold: 0.0, knee: 0.0, aspect: aspect, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
-        dispatch(post_bloom_cs.bind(mode: 2, look: look, src: self.u1, base: self.d0, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv1 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 3, use_u32: false, look: look, src: self.u2, src_u32: self.dummy_u32, base: self.d1, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv2 * rad, threshold: 0.0, knee: 0.0, aspect: aspect, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 2, use_u32: false, look: look, src: self.u1, src_u32: self.dummy_u32, base: self.d0, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv1 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
     }
 
-    /// Runs optional HDR bloom and tone mapping from linear HDR `hdr` into `dst`.
-    pub fn apply_into<L: Look>(mut self, look: L, hdr: Texture<Rgba16Float>, dst: mut Texture<Rgba16Float>) {
+    fn run_bloom_u32<L: Look>(mut self, look: L, hdr: Texture<R32Uint>, threshold: f32, knee: f32, radius: f32) {
+        let w = hdr.width()
+        let h = hdr.height()
+        self.ensure_bloom(w, h)
+        label("march_bloom")
+        let w0 = self.d0.width()
+        let h0 = self.d0.height()
+        let w1 = self.d1.width()
+        let h1 = self.d1.height()
+        let w2 = self.d2.width()
+        let h2 = self.d2.height()
+        let w3 = self.d3.width()
+        let h3 = self.d3.height()
+        let inv0 = vec2(1.0 / f32(w0), 1.0 / f32(h0))
+        let inv1 = vec2(1.0 / f32(w1), 1.0 / f32(h1))
+        let inv2 = vec2(1.0 / f32(w2), 1.0 / f32(h2))
+        let inv3 = vec2(1.0 / f32(w3), 1.0 / f32(h3))
+        dispatch(post_bloom_cs.bind(mode: 0, use_u32: true, look: look, src: self.out, src_u32: hdr, base: self.out, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv0 * 0.5, threshold: threshold, knee: knee, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d0, src_u32: self.dummy_u32, base: self.d0, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv0, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d1, src_u32: self.dummy_u32, base: self.d1, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv1, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d2, src_u32: self.dummy_u32, base: self.d2, smp: self.smp, dst_w: w3, dst_h: h3, inv_dst: inv3, step: inv2, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d3), groups: ((w3 + 7) / 8, (h3 + 7) / 8, 1))
+        let rad = max(radius, 0.25)
+        let w4 = max(w3 / 2, 1)
+        let h4 = max(h3 / 2, 1)
+        let w5 = max(w4 / 2, 1)
+        let h5 = max(h4 / 2, 1)
+        dispatch(bloom_tail_cs.bind(use_u32: true, src: self.d3, base: self.out, base_u32: hdr, smp: self.smp, w3: w3, h3: h3, w4: w4, h4: h4, w5: w5, h5: h5, rad: rad, out: mut self.u3, exp_buf: mut self.exp_buf), groups: (1, 1, 1))
+        dispatch(post_bloom_cs.bind(mode: 2, use_u32: false, look: look, src: self.u3, src_u32: self.dummy_u32, base: self.d2, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv3 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
+        let aspect = f32(w) / max(f32(h), 1.0)
+        dispatch(post_bloom_cs.bind(mode: 3, use_u32: false, look: look, src: self.u2, src_u32: self.dummy_u32, base: self.d1, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv2 * rad, threshold: 0.0, knee: 0.0, aspect: aspect, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 2, use_u32: false, look: look, src: self.u1, src_u32: self.dummy_u32, base: self.d0, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv1 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
+    }
+
+    /// Runs optional HDR bloom and tone mapping from packed `rgb9e5` `R32Uint` HDR `hdr` into `dst`.
+    pub fn apply_into<L: Look>(mut self, look: L, hdr: Texture<R32Uint>, dst: mut Texture<Rgba16Float>) {
         let b = look.bloom()
         let active = L::BLOOMS && b.strength > 0.0
         if active {
-            self.run_bloom(look, hdr, b.threshold, b.knee, b.radius)
+            self.run_bloom_u32(look, hdr, b.threshold, b.knee, b.radius)
         }
         label("march_post")
         let dw = dst.width()
@@ -459,7 +521,7 @@ impl Post {
         let inv = vec2(1.0 / f32(dw), 1.0 / f32(dh))
         let strength = if active { b.strength } else { 0.0 }
         dispatch(
-            post_bloom_cs.bind(mode: 4, look: look, src: hdr, base: self.u0, smp: self.smp, dst_w: dw, dst_h: dh, inv_dst: inv, step: inv, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: strength, exp_buf: self.exp_buf.items(), out: mut dst),
+            post_bloom_cs.bind(mode: 4, use_u32: true, look: look, src: self.out, src_u32: hdr, base: self.u0, smp: self.smp, dst_w: dw, dst_h: dh, inv_dst: inv, step: inv, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: strength, exp_buf: self.exp_buf.items(), out: mut dst),
             groups: ((dw + 7) / 8, (dh + 7) / 8, 1),
         )
     }
@@ -476,13 +538,13 @@ impl Post {
         let b = look.bloom()
         let active = L::BLOOMS && b.strength > 0.0
         if active {
-            self.run_bloom(look, hdr, b.threshold, b.knee, b.radius)
+            self.run_bloom_f16(look, hdr, b.threshold, b.knee, b.radius)
         }
         label("march_post")
         let inv = vec2(1.0 / f32(w), 1.0 / f32(h))
         let strength = if active { b.strength } else { 0.0 }
         dispatch(
-            post_bloom_cs.bind(mode: 4, look: look, src: hdr, base: self.u0, smp: self.smp, dst_w: w, dst_h: h, inv_dst: inv, step: inv, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: strength, exp_buf: self.exp_buf.items(), out: mut self.out),
+            post_bloom_cs.bind(mode: 4, use_u32: false, look: look, src: hdr, src_u32: self.dummy_u32, base: self.u0, smp: self.smp, dst_w: w, dst_h: h, inv_dst: inv, step: inv, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: strength, exp_buf: self.exp_buf.items(), out: mut self.out),
             groups: ((w + 7) / 8, (h + 7) / 8, 1),
         )
     }

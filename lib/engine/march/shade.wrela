@@ -6,7 +6,7 @@ use matter::sky::{Sky, Sun}
 use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt, sellmeier_ior, spectral_band_rgb, wos_sss_thickness}
 use matter::thermal::glow
 use march::caustics::{Caustics, caustics}
-use march::common::{GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, tetra_corner, unpack_ao_depth}
+use march::common::{GBUF_C, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, pack_rgb9e5, tetra_corner, unpack_ao_depth, unpack_rgb9e5}
 use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, Reservoir, light_seen_fast, lights, lights_scattered, restir_hash, restir_next_u01, restir_shaded, restir_vol_ris_many}
 use march::post::{Post, post}
 use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_round_packed}
@@ -216,7 +216,7 @@ fn lit_shade_core<M: Field<Substance>>(
     tile_lights: [u32],
     cw: u32,
     has_med: bool,
-) -> vec4 {
+) -> u32 {
     var s = s_in
     let n = at.xyz
     let to = -d
@@ -384,12 +384,11 @@ fn lit_shade_core<M: Field<Substance>>(
         let aerial_sky = sky_specular(sky_maps, smp, h_dir, 0.14) + star.light * (0.045 * mie_fwd)
         e = mix(e, aerial_sky, clamp(aerial_t, 0.0, 0.68))
     }
-    let needs_refract = s.transmission > 0.01 && !deep_bulk
-    if has_med && !needs_refract {
+    if has_med && !(s.transmission > 0.01 && !deep_bulk) {
         let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, at.w)
         e = e * m_tr + m_add
     }
-    vec4(min(max(e, vec3(0.0)), vec3(60000.0)), if needs_refract { s.transmission } else { 0.0 })
+    pack_rgb9e5(e)
 }
 
 /// Deferred G-buffer lighting fragment shader (`given == true`, links zero field channel shaders).
@@ -426,7 +425,7 @@ pub fn lit<M: Field<Substance>>(
     cw: u32,
     has_bump: bool,
     has_med: bool,
-) -> vec4 {
+) -> u32 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
     let d = v.ray(pixel.position.xy)
@@ -458,7 +457,7 @@ pub fn lit<M: Field<Substance>>(
                 let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, MEDIUM_FAR)
                 behind = behind * m_tr + m_add
             }
-            return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
+            return pack_rgb9e5(behind)
         }
         let n_b = at.xyz
         let ndv_b = abs(dot(d, n_b))
@@ -493,7 +492,7 @@ pub fn lit<M: Field<Substance>>(
                 let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, MEDIUM_FAR)
                 behind = behind * m_tr + m_add
             }
-            return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
+            return pack_rgb9e5(behind)
         }
         let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf_bn.load(x, y, GBUF_N) }
         s = gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
@@ -539,7 +538,7 @@ pub fn lit_field<M: Field<Substance>>(
     has_bump: bool,
     has_med: bool,
     use_live: bool,
-) -> vec4 {
+) -> u32 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
     let d = v.ray(pixel.position.xy)
@@ -567,7 +566,7 @@ pub fn lit_field<M: Field<Substance>>(
                 let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, MEDIUM_FAR)
                 behind = behind * m_tr + m_add
             }
-            return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
+            return pack_rgb9e5(behind)
         }
         let n_b = at.xyz
         let ndv_b = abs(dot(d, n_b))
@@ -602,7 +601,7 @@ pub fn lit_field<M: Field<Substance>>(
                 let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, MEDIUM_FAR)
                 behind = behind * m_tr + m_add
             }
-            return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
+            return pack_rgb9e5(behind)
         }
         let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, false, tile_live, cw, use_live)
         s = s0
@@ -680,7 +679,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     med_tex: Texture<Rgba16Float>,
     med_depth: Texture<R32Float>,
     v: View,
-    hdr_in: Texture<Rgba16Float>,
+    hdr_in: Texture<R32Uint>,
     place: Texture<Rg32Uint>,
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
@@ -695,16 +694,21 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     cw: u32,
     has_med: bool,
     use_live: bool,
-) -> vec4 {
+) -> u32 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
-    let base = hdr_in.load(x, y)
-    if base.w <= 0.01 {
-        return vec4(base.xyz, 0.0)
-    }
+    let base_u = hdr_in.load(x, y)
     let at = load_place(place, x, y)
     if at.w <= 0.0 {
-        return vec4(base.xyz, 0.0)
+        return base_u
+    }
+    let bm_r = if given { gbuf_bn.load(x, y, GBUF_N) } else { vec4(0.0) }
+    if given {
+        let g_trans = gbuf_ac.load(x, y, GBUF_C).y
+        let deep_b = bm_r.w < -0.5 && bm_r.w >= -1.5
+        if g_trans <= 0.01 || deep_b {
+            return base_u
+        }
     }
     let d = v.ray(pixel.position.xy)
     let p = v.at + d * at.w
@@ -712,7 +716,6 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     let live = if use_live { read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw) } else { ALL_LIVE }
     let w_id = if given && two { which.load(x, y) } else { 0 }
     let from_store = given && (!two || (w_id != 0 && w_id != 0xFFFFFFFF))
-    let bm_r = if given { gbuf_bn.load(x, y, GBUF_N) } else { vec4(0.0) }
     let has_therm_gbuf = given && bm_r.w < -1.5
     var n = if !has_therm_gbuf && !(two && w_id == 0xFFFFFFFF) && dot(bm_r.yz, bm_r.yz) > 1.0e-8 {
         apply_tilt(at.xyz, bm_r.yz, -d)
@@ -725,6 +728,10 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
         w.m.made_of_surface(p)
     }
     let trans = clamp(s.transmission, 0.0, 1.0)
+    if trans <= 0.01 {
+        return base_u
+    }
+    let base = unpack_rgb9e5(base_u)
     let ior = max(s.ior, 1.001)
     let is_water = ior > 1.25 && ior < 1.38
     if is_water && two {
@@ -777,7 +784,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
         if !two || occ.distance(p_deep) > shore_pad {
             let dv_deep = if use_live { w.far_live(p_deep, live) } else { w.within(p_deep) }
             if dv_deep < -0.20 {
-                var deep_col = base.xyz
+                var deep_col = base
                 if is_water {
                     let sky_up = sky_irradiance(sky_maps, smp, vec3(0.0, 1.0, 0.0))
                     deep_col += s.albedo * (sky_up * (0.14 * (1.0 - f_in) * trans))
@@ -786,7 +793,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
                     let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, at.w)
                     deep_col = deep_col * m_tr + m_add
                 }
-                return vec4(min(max(deep_col, vec3(0.0)), vec3(60000.0)), 0.0)
+                return pack_rgb9e5(deep_col)
             }
         }
     }
@@ -1002,10 +1009,11 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
         if sp.x >= 1.0 && sp.y >= 1.0 && sp.x < v.size.x - 1.0 && sp.y < v.size.y - 1.0 {
             let sx = u32(sp.x)
             let sy = u32(sp.y)
-            let ss_h = hdr_in.load(sx, sy)
+            let ss_h = unpack_rgb9e5(hdr_in.load(sx, sy))
+            let ss_trans = if given { gbuf_ac.load(sx, sy, GBUF_C).y } else { 0.0 }
             let ss_p_w = load_place_t(place, sx, sy)
             let eye_dist = length(p_bg - v.at)
-            if ss_h.w <= 0.01 && ss_p_w > 0.0 && abs(ss_p_w - eye_dist) < 0.25 + 0.08 * eye_dist {
+            if ss_trans <= 0.01 && ss_p_w > 0.0 && abs(ss_p_w - eye_dist) < 0.25 + 0.08 * eye_dist {
                 if !is_shimmer && ior > 1.15 && t_bg > 0.02 {
                     // 4-band hero-wavelength Sellmeier screen-space prism dispersion (Wilkie et al. 2014).
                     var disp_acc = vec3(0.0)
@@ -1014,13 +1022,14 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
                         let (rb, ok_b) = snell(cur_dir, -n_exit, ior_b)
                         let pb = o_bg + (if ok_b { rb } else { r_out }) * t_bg
                         let spb = v.pixel_of(pb) - v.jitter
-                        let b_uv = clamp((spb + vec2(0.5)) / max(v.size, vec2(1.0)), vec2(0.002), vec2(0.998))
-                        let b_col = max(hdr_in.sample_level(smp, b_uv, 0.0).xyz, vec3(0.0))
+                        let bx = u32(clamp(spb.x, 0.0, v.size.x - 1.0))
+                        let by = u32(clamp(spb.y, 0.0, v.size.y - 1.0))
+                        let b_col = unpack_rgb9e5(hdr_in.load(bx, by))
                         disp_acc += b_col * spectral_band_rgb(bnd)
                     }
                     bg_rad = disp_acc
                 } else {
-                    bg_rad = ss_h.xyz
+                    bg_rad = ss_h
                 }
                 used_ss = true
             }
@@ -1074,7 +1083,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     // the cooler refractive outer glass shell.
     let absorb = exp(-sigma_a * thick)
     let emit_body = if has_core { vol_rad } else { emit_rad * (1.0 - exp(-thick * 14.0)) }
-    let glass_body = base.xyz + emit_body
+    let glass_body = base + emit_body
     let transmit_w = absorb * ((1.0 - f_in) * trans)
     var total = glass_body + bg_rad * transmit_w
     if has_med {
@@ -1087,7 +1096,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
             total = total * m_tr + m_add
         }
     }
-    vec4(min(max(total, vec3(0.0)), vec3(60000.0)), 1.0)
+    pack_rgb9e5(total)
 }
 
 /// Closed-form quadratic Beer-Lambert segments (`2` to `4` segments, replacing the legacy

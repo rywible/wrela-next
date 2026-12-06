@@ -167,9 +167,9 @@ pub struct MarchSight {
     scale: u32,
     jitter: bool,
     pub up: Upscale,
-    /// Linear HDR render target (`lit` -> optional `reflect` -> optional `refract_transmissive` -> `up` / `post`).
-    hdr: Texture<Rgba16Float>,
-    hdr_b: Texture<Rgba16Float>,
+    /// Linear HDR render target packed in Core WebGPU `R32Uint` `rgb9e5` (4 B/px: `lit` -> optional `reflect` -> optional `refract_transmissive` -> `up` / `post`).
+    hdr: Texture<R32Uint>,
+    hdr_b: Texture<R32Uint>,
     reflect: ReflectAo,
     pub post: Post,
     transmissive: bool,
@@ -435,11 +435,11 @@ impl MarchSight {
         }
         self.tiles.clear()
         if src_eye {
-            dispatch(screen_tiles_cs.bind(op: 0, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+            dispatch(screen_tiles_cs.bind(op: 0, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
         } else if src_a {
-            dispatch(screen_tiles_cs.bind(op: 0, state: self.sun_a, tex_b: self.sun_b, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.state_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+            dispatch(screen_tiles_cs.bind(op: 0, state: self.sun_a, tex_b: self.sun_b, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.state_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
         } else {
-            dispatch(screen_tiles_cs.bind(op: 0, state: self.sun_b, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.state_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+            dispatch(screen_tiles_cs.bind(op: 0, state: self.sun_b, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.state_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
         }
         dispatch(march_args_cs.bind(op: 0, count: self.tiles.count(), per: per, slices: slices, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: slices)
     }
@@ -629,7 +629,7 @@ impl MarchSight {
         for s in 0..slices {
             let first = s * chunk
             dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: steps, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
-            dispatch(screen_tiles_cs.bind(op: 4, state: self.sun_a, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: 1, height: 1, full_w: 1, full_h: 1, max_edges: max_carry, first: first, chunk: chunk, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: self.pack_scatter.at(s), most: safe_groups)
+            dispatch(screen_tiles_cs.bind(op: 4, state: self.sun_a, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: 1, height: 1, full_w: 1, full_h: 1, max_edges: max_carry, first: first, chunk: chunk, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: self.pack_scatter.at(s), most: safe_groups)
         }
     }
 
@@ -647,7 +647,7 @@ impl MarchSight {
         let t_tan = tan(star.size)
         label("march_sun")
         write(mut self.edge_count, 0, [0])
-        dispatch(screen_tiles_cs.bind(op: 3, state: self.sun_b, tex_b: self.state_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: max_carry, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+        dispatch(screen_tiles_cs.bind(op: 3, state: self.sun_b, tex_b: self.state_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: max_carry, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
         self.sun_carry_sliced(w, v, star, t_tan, stride: 1, ox: 0, oy: 0)
         self.sun_last_a = false
     }
@@ -677,7 +677,7 @@ impl MarchSight {
         label("march_sun")
         // 1. Finish any rare full-res store rays that exceeded `SUN_STEPS`.
         write(mut self.edge_count, 0, [0])
-        dispatch(screen_tiles_cs.bind(op: 3, state: self.sun_b, tex_b: self.state_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: hw, height: hh, full_w: full_w, full_h: full_h, max_edges: max_carry, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (hcw, hch, 1))
+        dispatch(screen_tiles_cs.bind(op: 3, state: self.sun_b, tex_b: self.state_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: hw, height: hh, full_w: full_w, full_h: full_h, max_edges: max_carry, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (hcw, hch, 1))
         self.sun_carry_sliced(ws, v, star, t_tan, stride: 1, ox: 0, oy: 0)
         // 2. Full-res tile-pruned moving-world sun march (skips >90% of tiles outside moving AABBs).
         var now: Vec<Thing> = Vec::new()
@@ -717,7 +717,7 @@ impl MarchSight {
                 self.tile_dispatch = buffer(slices)
             }
             self.tiles.clear()
-            dispatch(screen_tiles_cs.bind(op: 0, state: self.sun_also, tex_b: self.sun_b, tex_c: self.coarse_a, hdr_in: self.hdr, width: hw, height: hh, full_w: full_w, full_h: full_h, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (hcw, hch, 1))
+            dispatch(screen_tiles_cs.bind(op: 0, state: self.sun_also, tex_b: self.sun_b, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: hw, height: hh, full_w: full_w, full_h: full_h, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (hcw, hch, 1))
             dispatch(march_args_cs.bind(op: 0, count: self.tiles.count(), per: per, slices: slices, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: slices)
             for r in 0..cont {
                 if r % 2 == 0 {
@@ -731,7 +731,7 @@ impl MarchSight {
         let vw = max((full_w + 1) / 2, 1)
         let vh = max((full_h + 1) / 2, 1)
         dispatch(
-            screen_tiles_cs.bind(op: 5, state: self.sun_b, tex_b: self.sun_also, tex_c: self.coarse_a, hdr_in: self.hdr, width: vw, height: vh, full_w: full_w, full_h: full_h, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis),
+            screen_tiles_cs.bind(op: 5, state: self.sun_b, tex_b: self.sun_also, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: vw, height: vh, full_w: full_w, full_h: full_h, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis),
             groups: ((vw + 7) / 8, (vh + 7) / 8, 1),
         )
         self.sun_last_a = false
@@ -991,9 +991,9 @@ impl MarchSight {
             }
             self.tiles.clear()
             if eye_last_a {
-                dispatch(screen_tiles_cs.bind(op: 1, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+                dispatch(screen_tiles_cs.bind(op: 1, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
             } else {
-                dispatch(screen_tiles_cs.bind(op: 1, state: self.state_b, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+                dispatch(screen_tiles_cs.bind(op: 1, state: self.state_b, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
             }
             dispatch(march_args_cs.bind(op: 0, count: self.tiles.count(), per: cw * ch, slices: 1, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: 1)
             if eye_last_a {
@@ -1213,16 +1213,17 @@ impl MarchSight {
             label("march_refract")
             self.tiles.clear()
             let inv_size = vec2(1.0 / f32(width), 1.0 / f32(height))
+            let ref_given: u32 = if self.stuff_given { 1 } else { 0 }
             if do_reflect {
                 copy_texture(from: self.hdr_b.level(0), to: self.hdr.level_mut(0))
-                dispatch(screen_tiles_cs.bind(op: 2, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr_b, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+                dispatch(screen_tiles_cs.bind(op: 2, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: ref_given, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
                 dispatch(march_args_cs.bind(op: 2, count: self.tiles.count(), per: 1, slices: 1, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: 1)
                 let rp = begin_pass(mut self.hdr, keep: true)
                 draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr_b, self.drawn.place, star, c.maps, c.s, self.gbuf_ac, self.gbuf_bn, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
                 rp.end()
             } else {
                 copy_texture(from: self.hdr.level(0), to: self.hdr_b.level_mut(0))
-                dispatch(screen_tiles_cs.bind(op: 2, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+                dispatch(screen_tiles_cs.bind(op: 2, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: ref_given, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
                 dispatch(march_args_cs.bind(op: 2, count: self.tiles.count(), per: 1, slices: 1, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: 1)
                 let rp = begin_pass(mut self.hdr_b, keep: true)
                 draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr, self.drawn.place, star, c.maps, c.s, self.gbuf_ac, self.gbuf_bn, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
@@ -1232,9 +1233,9 @@ impl MarchSight {
         let hdr_in_b = do_reflect != do_refract
         if self.scale > 1 {
             if hdr_in_b {
-                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf_motion.items(), self.has_motion, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr_b, self.gbuf_ac, do_refract && self.stuff_given, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf_motion.items(), self.has_motion, view(eye, screen_w, screen_h), v)
             } else {
-                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf_motion.items(), self.has_motion, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr, self.gbuf_ac, do_refract && self.stuff_given, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf_motion.items(), self.has_motion, view(eye, screen_w, screen_h), v)
             }
             if self.up.into_a {
                 self.post.apply(look, self.up.hist_b)
@@ -1253,13 +1254,13 @@ impl MarchSight {
             label("march_count")
             write(mut self.counts, 0, [0; COUNTS])
             if eye_last_a && sun_last_a {
-                dispatch(screen_tiles_cs.bind(op: 6, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.counts, out_pixels: mut self.edge_pixels, out_tex: mut self.state_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+                dispatch(screen_tiles_cs.bind(op: 6, state: self.state_a, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.counts, out_pixels: mut self.edge_pixels, out_tex: mut self.state_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
             } else if eye_last_a {
-                dispatch(screen_tiles_cs.bind(op: 6, state: self.state_a, tex_b: self.sun_b, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.counts, out_pixels: mut self.edge_pixels, out_tex: mut self.state_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+                dispatch(screen_tiles_cs.bind(op: 6, state: self.state_a, tex_b: self.sun_b, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.counts, out_pixels: mut self.edge_pixels, out_tex: mut self.state_b, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
             } else if sun_last_a {
-                dispatch(screen_tiles_cs.bind(op: 6, state: self.state_b, tex_b: self.sun_a, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.counts, out_pixels: mut self.edge_pixels, out_tex: mut self.state_a, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+                dispatch(screen_tiles_cs.bind(op: 6, state: self.state_b, tex_b: self.sun_a, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.counts, out_pixels: mut self.edge_pixels, out_tex: mut self.state_a, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
             } else {
-                dispatch(screen_tiles_cs.bind(op: 6, state: self.state_b, tex_b: self.sun_b, tex_c: self.coarse_a, hdr_in: self.hdr, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.counts, out_pixels: mut self.edge_pixels, out_tex: mut self.state_a, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
+                dispatch(screen_tiles_cs.bind(op: 6, state: self.state_b, tex_b: self.sun_b, tex_c: self.coarse_a, gbuf_ac: self.gbuf_ac, width: width, height: height, full_w: width, full_h: height, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.counts, out_pixels: mut self.edge_pixels, out_tex: mut self.state_a, out_vis: mut self.sun_half_vis), groups: (cw, ch, 1))
             }
             self.reads.push(read(self.counts.items()))
             self.asked_at = self.frames
@@ -1505,7 +1506,7 @@ fn dispatched_sun<M: Field<Substance>>(
 
 /// Draws the banded deferred G-buffer lighting pass into `lp` (`given == true`).
 fn draw_lit_pass<M: Field<Substance>>(
-    lp: std::gpu::Pass<Rgba16Float>,
+    lp: std::gpu::Pass<R32Uint>,
     w: Asked<M>,
     med_tex: Texture<Rgba16Float>,
     med_depth: Texture<R32Float>,
@@ -1547,7 +1548,7 @@ fn draw_lit_pass<M: Field<Substance>>(
 
 /// Draws the banded direct-field lighting pass into `lp` (`given == false`).
 fn draw_lit_field_pass<M: Field<Substance>>(
-    lp: std::gpu::Pass<Rgba16Float>,
+    lp: std::gpu::Pass<R32Uint>,
     w: Asked<M>,
     med_tex: Texture<Rgba16Float>,
     med_depth: Texture<R32Float>,
@@ -1588,13 +1589,13 @@ fn draw_lit_field_pass<M: Field<Substance>>(
 
 /// Draws the active-tile transmissive refraction pass into `rp`, touching ONLY tiles listed by `refract_tiles_listed`.
 fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
-    rp: std::gpu::Pass<Rgba16Float>,
+    rp: std::gpu::Pass<R32Uint>,
     w: Asked<M>,
     occ: O,
     med_tex: Texture<Rgba16Float>,
     med_depth: Texture<R32Float>,
     v: View,
-    hdr_in: Texture<Rgba16Float>,
+    hdr_in: Texture<R32Uint>,
     place: Texture<Rg32Uint>,
     star: Sun,
     sky_maps: Texture<Rgba16Float>,

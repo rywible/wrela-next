@@ -3,7 +3,7 @@
 // and hybrid glossy reflections (screen-space exponential ray march with binary refinement +
 // coarse SDF & active-emitter off-screen fallback + sub-pixel joint-bilateral upsample).
 
-use march::common::{GBUF_A, GBUF_C, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, pack_ao_depth, unpack_ao_depth}
+use march::common::{GBUF_A, GBUF_C, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, pack_ao_depth, pack_rgb9e5, unpack_ao_depth, unpack_rgb9e5}
 use march::lights::{LIGHTS_MOST, Light}
 use march::radiance_cache::{RadianceField, rc_read, rc_read_fast, rc_specular_packed}
 use march::skylight::{sky_irradiance, sky_specular}
@@ -266,9 +266,8 @@ fn refl_knee(c: vec3) -> vec3 {
 fn reflect_ssr_march(
     px_f: vec2,
     v: View,
-    hdr: Texture<Rgba16Float>,
+    hdr: Texture<R32Uint>,
     half_depth: Texture<R32Float>,
-    smp: Sampler,
     hw: u32,
     hh: u32,
     p: vec3,
@@ -319,7 +318,9 @@ fn reflect_ssr_march(
             let ex = min(best_sp.x, v.size.x - 1.0 - best_sp.x) / max(v.size.x * 0.08, 1.0)
             let ey = min(best_sp.y, v.size.y - 1.0 - best_sp.y) / max(v.size.y * 0.08, 1.0)
             let edge_fade = clamp(min(ex, ey), 0.0, 1.0)
-            let sample_c = max(hdr.sample_level(smp, best_sp / max(v.size, vec2(1.0)), 0.0).xyz, vec3(0.0))
+            let hx_s = u32(clamp(best_sp.x, 0.0, v.size.x - 1.0))
+            let hy_s = u32(clamp(best_sp.y, 0.0, v.size.y - 1.0))
+            let sample_c = unpack_rgb9e5(hdr.load(hx_s, hy_s))
             hit_col = refl_knee(sample_c)
             hit_alpha = edge_fade * clamp(1.0 - (eff_rough - 0.22) / 0.36, 0.2, 1.0)
             break
@@ -482,7 +483,7 @@ fn reflect_offscreen_trace<O: Field<Substance>>(
 fn reflect_trace_wf_cs<O: Field<Substance>>(
     occ: O,
     v: View,
-    hdr: Texture<Rgba16Float>,
+    hdr: Texture<R32Uint>,
     place: Texture<Rg32Uint>,
     half_depth: Texture<R32Float>,
     prev_depth: Texture<R32Float>,
@@ -534,7 +535,7 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
             let rough_g = gbuf_ac.load(x, y, GBUF_A).w
             let vc_g = gbuf_ac.load(x, y, GBUF_C)
             let eff_r = if vc_g.w > 0.05 { min(rough_g, 0.12) } else { rough_g }
-            if vc_g.y > 0.5 || (eff_r >= 0.42 && vc_g.w <= 0.08) || hdr.load(x, y).w > 0.5 {
+            if vc_g.y > 0.5 || (eff_r >= 0.42 && vc_g.w <= 0.08) {
                 refl_out.store_at(hx, hy, vec4(0.0))
             } else {
                 let at = load_place(place, x, y)
@@ -554,7 +555,7 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
                         let ns = normalize(mix(n, ns_raw, 0.45))
                         let refl = ns * (2.0 * dot(ns, -d)) + d
                         refl_pack = vec4(refl, eff_r)
-                        ssr_val = reflect_ssr_march(vec2(f32(hx) + 0.5, f32(hy) + 0.5), v, hdr, half_depth, smp, hw, hh, p, n, refl, at.w, eff_r)
+                        ssr_val = reflect_ssr_march(vec2(f32(hx) + 0.5, f32(hy) + 0.5), v, hdr, half_depth, hw, hh, p, n, refl, at.w, eff_r)
                         if ssr_val.w >= 0.85 {
                             refl_out.store_at(hx, hy, ssr_val)
                         } else {
@@ -604,7 +605,7 @@ fn reflect_trace_field<W: Field<Substance>, O: Field<Substance>>(
     w: W,
     occ: O,
     v: View,
-    hdr: Texture<Rgba16Float>,
+    hdr: Texture<R32Uint>,
     place: Texture<Rg32Uint>,
     half_depth: Texture<R32Float>,
     star: Sun,
@@ -625,9 +626,6 @@ fn reflect_trace_field<W: Field<Substance>, O: Field<Substance>>(
     }
     let x = min(hx * 2, fw - 1)
     let y = min(hy * 2, fh - 1)
-    if hdr.load(x, y).w > 0.5 {
-        return vec4(0.0)
-    }
     let at = load_place(place, x, y)
     if at.w <= 0.0 {
         return vec4(0.0)
@@ -646,7 +644,7 @@ fn reflect_trace_field<W: Field<Substance>, O: Field<Substance>>(
     let ns_raw = apply_tilt(n, tilt, to)
     let ns = normalize(mix(n, ns_raw, 0.45))
     let refl = ns * (2.0 * dot(ns, to)) - to
-    let ssr = reflect_ssr_march(pixel.position.xy, v, hdr, half_depth, smp, hw, hh, p, n, refl, at.w, eff_rough)
+    let ssr = reflect_ssr_march(pixel.position.xy, v, hdr, half_depth, hw, hh, p, n, refl, at.w, eff_rough)
     if ssr.w >= 0.85 {
         return ssr
     }
@@ -657,7 +655,7 @@ fn reflect_trace_field<W: Field<Substance>, O: Field<Substance>>(
 fn reflect_composite(
     px_f: vec2,
     v: View,
-    base: vec4,
+    base_u: u32,
     at: vec4,
     raw_refl: Texture<Rgba16Float>,
     raw_ao: Texture<Rgba8>,
@@ -666,9 +664,9 @@ fn reflect_composite(
     tilt: vec2,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-) -> vec4 {
+) -> u32 {
     if s.transmission > 0.5 {
-        return base
+        return base_u
     }
     let hw = i32(raw_refl.width())
     let hh = i32(raw_refl.height())
@@ -702,7 +700,7 @@ fn reflect_composite(
     }
     let r_avg = if r_w > 1.0e-5 { r_sum / r_w } else { vec4(0.0) }
     if r_avg.w <= 0.01 {
-        return base
+        return base_u
     }
     let ao_eff = if r_w > 1.0e-5 { ao_sum / r_w } else { 1.0 }
     let rc_eff = if r_w > 1.0e-5 { rc_sum / r_w } else { vec4(0.0, 0.0, 0.0, 1.0) }
@@ -718,7 +716,7 @@ fn reflect_composite(
     let need_base = base_alpha > 0.005 && s.spec_weight() > 1.0e-5
     let need_coat = s.coat > 1.0e-4 && coat_alpha > 0.005
     if !need_base && !need_coat {
-        return base
+        return base_u
     }
     let sky_gl = if need_base { sky_specular(sky_maps, smp, refl, s.roughness) } else { vec3(0.0) }
     let sky_sh = if need_coat {
@@ -732,8 +730,8 @@ fn reflect_composite(
     let under = (1.0 - coat_w) * (1.0 - coat_w)
     let delta_base = (r_avg.xyz - old_glossy * ao_eff) * (base_w * under * base_alpha)
     let delta_coat = (r_avg.xyz - old_sharp * ao_eff) * (coat_w * coat_alpha)
-    let col = max(base.xyz + delta_base + delta_coat, vec3(0.0))
-    vec4(min(col, vec3(60000.0)), base.w)
+    let col = max(unpack_rgb9e5(base_u) + delta_base + delta_coat, vec3(0.0))
+    pack_rgb9e5(col)
 }
 
 /// Full-resolution `@compute(8, 8)` 2x2 sub-pixel depth-aware joint-bilateral upsample and
@@ -742,7 +740,7 @@ fn reflect_composite(
 @compute(8, 8)
 fn reflect_apply_cs(
     v: View,
-    hdr_in: Texture<Rgba16Float>,
+    hdr_in: Texture<R32Uint>,
     raw_refl: Texture<Rgba16Float>,
     raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
@@ -755,7 +753,7 @@ fn reflect_apply_cs(
     smp: Sampler,
     fw: u32,
     fh: u32,
-    hdr_out: mut Texels<Rgba16Float>,
+    hdr_out: mut Texels<R32Uint>,
     id: GlobalId,
 ) {
     let x = id.x
@@ -763,26 +761,22 @@ fn reflect_apply_cs(
     if x >= fw || y >= fh {
         return
     }
-    let base = hdr_in.load(x, y)
-    if base.w > 0.5 {
-        hdr_out.store_at(x, y, base)
-        return
-    }
+    let base_u = hdr_in.load(x, y)
     let px_f = vec2(f32(x) + 0.5, f32(y) + 0.5)
     let uv = px_f / max(v.size, vec2(1.0))
     if raw_refl.sample_level(smp, uv, 0.0).w <= 0.005 {
-        hdr_out.store_at(x, y, base)
+        hdr_out.store_at(x, y, base_u)
         return
     }
     let at = load_place(place, x, y)
     if at.w <= 0.0 {
-        hdr_out.store_at(x, y, base)
+        hdr_out.store_at(x, y, base_u)
         return
     }
     var s = gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
     let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf_bn.load(x, y, GBUF_N) }
     s.film_nm = max(bm.w, 0.0)
-    hdr_out.store_at(x, y, reflect_composite(px_f, v, base, at, raw_refl, raw_ao, raw_rc, s, bm.yz, sky_maps, smp))
+    hdr_out.store_at(x, y, reflect_composite(px_f, v, base_u, at, raw_refl, raw_ao, raw_rc, s, bm.yz, sky_maps, smp))
 }
 
 /// Full-resolution reflection composite for direct-field (`given == false`) reference scenes.
@@ -791,34 +785,31 @@ fn reflect_apply_field<W: Field<Substance>>(
     pixel: FragCoord,
     w: W,
     v: View,
-    hdr_in: Texture<Rgba16Float>,
+    hdr_in: Texture<R32Uint>,
     raw_refl: Texture<Rgba16Float>,
     raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
     place: Texture<Rg32Uint>,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-) -> vec4 {
+) -> u32 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
-    let base = hdr_in.load(x, y)
-    if base.w > 0.5 {
-        return base
-    }
+    let base_u = hdr_in.load(x, y)
     let uv = pixel.position.xy / max(v.size, vec2(1.0))
     if raw_refl.sample_level(smp, uv, 0.0).w <= 0.005 {
-        return base
+        return base_u
     }
     let at = load_place(place, x, y)
     if at.w <= 0.0 {
-        return base
+        return base_u
     }
     let d = v.ray(pixel.position.xy)
     let p = v.at + d * at.w
     let n = at.xyz
     let s = w.nearer_channels(p, 1.0, lambert(vec3(0.0))).1
     let tilt = if s.micro > 0.01 { pack_tilt(n, micro_grad(p, s.micro, v.pixel() * at.w)) } else { vec2(0.0) }
-    reflect_composite(pixel.position.xy, v, base, at, raw_refl, raw_ao, raw_rc, s, tilt, sky_maps, smp)
+    reflect_composite(pixel.position.xy, v, base_u, at, raw_refl, raw_ao, raw_rc, s, tilt, sky_maps, smp)
 }
 
 /// Half-res contact AO, quarter-res SDF macro-AO, half-res radiance cache, and hybrid glossy reflection state.
@@ -906,7 +897,7 @@ impl ReflectAo {
         mut self,
         occ: O,
         v: View,
-        hdr_in: Texture<Rgba16Float>,
+        hdr_in: Texture<R32Uint>,
         place: Texture<Rg32Uint>,
         gbuf_ac: TextureArray<Rgba8>,
         gbuf_bn: TextureArray<Rgba16Float>,
@@ -918,7 +909,7 @@ impl ReflectAo {
         sky_maps: Texture<Rgba16Float>,
         smp: Sampler,
         rc: RadianceField,
-        hdr_out: mut Texture<Rgba16Float>,
+        hdr_out: mut Texture<R32Uint>,
     ) {
         let fw = hdr_in.width()
         let fh = hdr_in.height()
@@ -957,7 +948,7 @@ impl ReflectAo {
         w: W,
         occ: O,
         v: View,
-        hdr_in: Texture<Rgba16Float>,
+        hdr_in: Texture<R32Uint>,
         place: Texture<Rg32Uint>,
         star: Sun,
         lights: GpuSpan<Light>,
@@ -965,7 +956,7 @@ impl ReflectAo {
         sky_maps: Texture<Rgba16Float>,
         smp: Sampler,
         rc: RadianceField,
-        hdr_out: mut Texture<Rgba16Float>,
+        hdr_out: mut Texture<R32Uint>,
     ) {
         self.ensure(hdr_in.width(), hdr_in.height())
         label("march_reflect")

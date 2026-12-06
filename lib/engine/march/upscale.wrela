@@ -11,12 +11,12 @@
 // Supersampling", SIGGRAPH 2014 course); the history is held to its neighbours' box in YCoCg (M.
 // Salvi, "An Excursion in Temporal Supersampling", GDC 2016).
 
-use march::common::{load_place_t, unpack_gbuf_motion}
+use march::common::{GBUF_C, load_place_t, unpack_gbuf_motion, unpack_rgb9e5}
 use picture::eye::View
 use std::derive::surface_velocity
 use std::gpu::{
-    Address, Filter, GlobalId, GpuSpan, R32Uint, Rg32Uint, Rgba16Float, Sampler, Texels,
-    Texture, dispatch, label, sampler, writable_texture,
+    Address, Filter, GlobalId, GpuSpan, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler, Texels,
+    Texture, TextureArray, dispatch, label, sampler, writable_texture,
 }
 use std::quat::Quat
 
@@ -120,7 +120,7 @@ fn finish_pixel(
     mot: vec4,
     static_pixel: bool,
     valid: u32,
-    low: Texture<Rgba16Float>,
+    low: Texture<R32Uint>,
     history: Texture<Rgba16Float>,
     smp: Sampler,
     full: View,
@@ -203,10 +203,15 @@ fn finish_pixel(
         let vel = px_xy - was
         let dir_uv = (vel / max(motion_len, 1.0e-4)) * (half_span * inv_full)
         let base_uv = px_xy * inv_full
-        let c_m2 = clamp(low.sample_level(smp, clamp(base_uv - dir_uv, vec2(0.001), vec2(0.999)), 0.0).xyz, vec3(0.0), vec3(60000.0))
-        let c_m1 = clamp(low.sample_level(smp, clamp(base_uv - dir_uv * 0.5, vec2(0.001), vec2(0.999)), 0.0).xyz, vec3(0.0), vec3(60000.0))
-        let c_p1 = clamp(low.sample_level(smp, clamp(base_uv + dir_uv * 0.5, vec2(0.001), vec2(0.999)), 0.0).xyz, vec3(0.0), vec3(60000.0))
-        let c_p2 = clamp(low.sample_level(smp, clamp(base_uv + dir_uv, vec2(0.001), vec2(0.999)), 0.0).xyz, vec3(0.0), vec3(60000.0))
+        let low_sz = vec2(f32(low.width()), f32(low.height()))
+        let uv_m2 = clamp(base_uv - dir_uv, vec2(0.001), vec2(0.999)) * low_sz
+        let uv_m1 = clamp(base_uv - dir_uv * 0.5, vec2(0.001), vec2(0.999)) * low_sz
+        let uv_p1 = clamp(base_uv + dir_uv * 0.5, vec2(0.001), vec2(0.999)) * low_sz
+        let uv_p2 = clamp(base_uv + dir_uv, vec2(0.001), vec2(0.999)) * low_sz
+        let c_m2 = min(unpack_rgb9e5(low.load(min(u32(uv_m2.x), low.width() - 1), min(u32(uv_m2.y), low.height() - 1))), vec3(60000.0))
+        let c_m1 = min(unpack_rgb9e5(low.load(min(u32(uv_m1.x), low.width() - 1), min(u32(uv_m1.y), low.height() - 1))), vec3(60000.0))
+        let c_p1 = min(unpack_rgb9e5(low.load(min(u32(uv_p1.x), low.width() - 1), min(u32(uv_p1.y), low.height() - 1))), vec3(60000.0))
+        let c_p2 = min(unpack_rgb9e5(low.load(min(u32(uv_p2.x), low.width() - 1), min(u32(uv_p2.y), low.height() - 1))), vec3(60000.0))
         let w1 = 0.65 * blur_k
         let w2 = 0.35 * blur_k
         out_hdr = (out_hdr + (c_m1 + c_p1) * w1 + (c_m2 + c_p2) * w2) * (1.0 / (1.0 + 2.0 * (w1 + w2)))
@@ -222,7 +227,9 @@ fn finish_pixel(
 fn upscaled_cs(
     fw: u32,
     fh: u32,
-    low: Texture<Rgba16Float>,
+    low: Texture<R32Uint>,
+    gbuf_ac: TextureArray<Rgba8>,
+    has_trans: u32,
     place: Texture<Rg32Uint>,
     history: Texture<Rgba16Float>,
     smp: Sampler,
@@ -308,7 +315,7 @@ fn upscaled_cs(
         var m2 = vec3(0.0)
         var lo = vec3(1.0e6)
         var hi = vec3(-1.0e6)
-        var max_trans: f32 = 0.0
+        let max_trans: f32 = if has_trans != 0 { gbuf_ac.load(kx1, ky1, GBUF_C).y } else { 0.0 }
         var max_luma: f32 = 0.0
         for ry in 0..3 {
             let ky = if ry == 0 { ky0 } else if ry == 1 { ky1 } else { ky2 }
@@ -320,9 +327,7 @@ fn upscaled_cs(
                 let kx = if rx == 0 { kx0 } else if rx == 1 { kx1 } else { kx2 }
                 let wx0 = if rx == 0 { wx0_0 } else if rx == 1 { wx1_0 } else { wx2_0 }
                 let wx1 = if rx == 0 { wx0_1 } else if rx == 1 { wx1_1 } else { wx2_1 }
-                let raw = low.load(kx, ky)
-                let raw_c = max(raw.xyz, vec3(0.0))
-                max_trans = max(max_trans, raw.w)
+                let raw_c = unpack_rgb9e5(low.load(kx, ky))
                 let raw_l = squash_luma(raw_c)
                 max_luma = max(max_luma, raw_l)
                 let inv_s = 1.0 / (1.0 + 0.25 * raw_l)
@@ -437,7 +442,7 @@ fn upscaled_cs(
     var m2 = vec3(0.0)
     var lo = vec3(1.0e6)
     var hi = vec3(-1.0e6)
-    var max_trans: f32 = 0.0
+    let max_trans: f32 = if has_trans != 0 { gbuf_ac.load(kx1, ky1, GBUF_C).y } else { 0.0 }
     var max_luma: f32 = 0.0
     for ry in 0..3 {
         let ky = if ry == 0 { ky0 } else if ry == 1 { ky1 } else { ky2 }
@@ -446,9 +451,7 @@ fn upscaled_cs(
         for rx in 0..3 {
             let kx = if rx == 0 { kx0 } else if rx == 1 { kx1 } else { kx2 }
             let wk = wy * (if rx == 0 { wx0 } else if rx == 1 { wx1 } else { wx2 })
-            let raw = low.load(kx, ky)
-            let raw_c = max(raw.xyz, vec3(0.0))
-            max_trans = max(max_trans, raw.w)
+            let raw_c = unpack_rgb9e5(low.load(kx, ky))
             let raw_l = squash_luma(raw_c)
             max_luma = max(max_luma, raw_l)
             let inv_s = 1.0 / (1.0 + 0.25 * raw_l)
@@ -530,7 +533,7 @@ impl Upscale {
 
     /// The full picture (`full`, the screen's size, unjittered) from this frame's smaller one
     /// (`low`, drawn through `low_v`, its surfaces `place`) and the history, into `picture`.
-    pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rg32Uint>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, gbuf_motion: GpuSpan<u32>, has_motion: bool, full: View, low_v: View) {
+    pub fn made(mut self, low: Texture<R32Uint>, gbuf_ac: TextureArray<Rgba8>, has_trans: bool, place: Texture<Rg32Uint>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, gbuf_motion: GpuSpan<u32>, has_motion: bool, full: View, low_v: View) {
         let w = u32(full.size.x)
         let h = u32(full.size.y)
         if self.width != w || self.height != h {
@@ -544,6 +547,7 @@ impl Upscale {
         label("march_upscale")
         let valid: u32 = if self.valid { 1 } else { 0 }
         let hm: u32 = if has_motion { 1 } else { 0 }
+        let ht: u32 = if has_trans { 1 } else { 0 }
         let sc: u32 = if self.valid && self.last_v.at == full.at && self.last_v.forward == full.forward && self.last_v.right == full.right && self.last_v.up == full.up && self.last_v.focal == full.focal && self.last_v.size == full.size { 1 } else { 0 }
         let lw = u32(low_v.size.x)
         let lh = u32(low_v.size.y)
@@ -551,12 +555,12 @@ impl Upscale {
         let (gw, gh) = if is_2x { ((w + 1) / 2, (h + 1) / 2) } else { (w, h) }
         if self.into_a {
             dispatch(
-                upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_a),
+                upscaled_cs.bind(fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_a),
                 over: (gw, gh),
             )
         } else {
             dispatch(
-                upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_b),
+                upscaled_cs.bind(fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_b),
                 over: (gw, gh),
             )
         }
