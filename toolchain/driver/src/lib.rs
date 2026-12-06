@@ -2268,6 +2268,11 @@ pub fn trim_ram_caches(aggressive: bool) {
     trim_ram_caches_level(if aggressive { TrimLevel::All } else { TrimLevel::DropHeavy });
 }
 
+/// Enables or disables the process-local sema function RAM cache for this process.
+pub fn set_fn_cache_enabled(enabled: bool) {
+    wrela_sema::set_fn_cache_enabled(enabled);
+}
+
 /// Adds a file to `sources` and parses it as the module `path`. Its lexical and syntax
 /// diagnostics go to `diags`. Uses a process-local RAM cache keyed by `(FileId, Sha256(text))` so
 /// unchanged files in `wrela daemon` skip lexing and parsing with bit-exact AST & span identity.

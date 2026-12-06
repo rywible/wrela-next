@@ -193,6 +193,16 @@ fn main() -> ExitCode {
             let _ = wrela_driver::exe_sha256_hex();
         });
     }
+    // One-shot single-compile CLI commands exit immediately after one check, so populating the
+    // process-local sema RAM cache (hashing every function body and cloning every MIR body) only
+    // wastes CPU and RSS. Multi-compile commands (`daemon`, `suite`, `test`, `fix`, `solve`,
+    // `refactor`, `doc --export`) keep it enabled.
+    if matches!(
+        cmd.as_str(),
+        "check" | "build" | "pipelines" | "query" | "context" | "precision" | "profile" | "same" | "trace"
+    ) {
+        wrela_driver::set_fn_cache_enabled(false);
+    }
     match cmd.as_str() {
         "check" => match package_args(rest, false) {
             Ok(a) => check(&a.dir, a.json),

@@ -48,6 +48,11 @@ pub fn fn_cache_len() -> usize {
     fn_cache::len()
 }
 
+/// Enables or disables the process-local incremental function check RAM cache for this process.
+pub fn set_fn_cache_enabled(enabled: bool) {
+    fn_cache::set_enabled(enabled);
+}
+
 /// The std library's sources: (module path, text). A compiler that runs from a checkout
 /// ([`wrela_diag::checkout`]) reads each from the checkout's `lib/std` when it starts, so an edit
 /// to std needs no build of the compiler; any other has the text it was built with

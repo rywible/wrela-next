@@ -14,11 +14,13 @@ use crate::ty::*;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use wrela_diag::{Diagnostic, Span};
 
 static LRU_TICK: AtomicU64 = AtomicU64::new(1);
+static PROCESS_ENABLED: AtomicBool = AtomicBool::new(true);
 
 struct CachedFnSlot {
     entry: Arc<CachedFnEntry>,
@@ -88,7 +90,7 @@ pub struct OwnedTyTable {
 impl OwnedTyTable {
     pub fn capture(types: &Types, tys: &[TyId]) -> Option<Self> {
         let mut table = Vec::new();
-        let mut seen = HashMap::new();
+        let mut seen = FxHashMap::default();
         let mut roots = Vec::with_capacity(tys.len());
         for &t in tys {
             roots.push(capture_ty(types, t, &mut table, &mut seen)?);
@@ -131,7 +133,7 @@ fn capture_ty(
     types: &Types,
     ty: TyId,
     table: &mut Vec<OwnedTy>,
-    seen: &mut HashMap<TyId, u32>,
+    seen: &mut FxHashMap<TyId, u32>,
 ) -> Option<u32> {
     if let Some(&idx) = seen.get(&ty) {
         return Some(idx);
@@ -143,83 +145,64 @@ fn capture_ty(
         TyKind::Vec(e, n) => OwnedTy::Vec(*e, *n),
         TyKind::Mat(c, r) => OwnedTy::Mat(*c, *r),
         TyKind::Tuple(ts) => {
-            let ts = ts.clone();
             let mut out = Vec::with_capacity(ts.len());
-            for t in ts {
+            for &t in ts {
                 out.push(capture_ty(types, t, table, seen)?);
             }
             OwnedTy::Tuple(out)
         }
-        TyKind::Array(el, n) => {
-            let (el, n) = (*el, *n);
-            OwnedTy::Array(capture_ty(types, el, table, seen)?, n)
-        }
-        TyKind::ArrayN(el, len) => {
-            let (el, len) = (*el, *len);
-            OwnedTy::ArrayN(
-                capture_ty(types, el, table, seen)?,
-                capture_ty(types, len, table, seen)?,
-            )
-        }
+        TyKind::Array(el, n) => OwnedTy::Array(capture_ty(types, *el, table, seen)?, *n),
+        TyKind::ArrayN(el, len) => OwnedTy::ArrayN(
+            capture_ty(types, *el, table, seen)?,
+            capture_ty(types, *len, table, seen)?,
+        ),
         TyKind::ConstU32(n) => OwnedTy::ConstU32(*n),
         TyKind::Slice(el) => OwnedTy::Slice(capture_ty(types, *el, table, seen)?),
         TyKind::Str => OwnedTy::Str,
         TyKind::Adt(adt, args) => {
-            let adt = *adt;
-            let args = args.clone();
             let mut out = Vec::with_capacity(args.len());
-            for a in args {
+            for &a in args {
                 out.push(capture_ty(types, a, table, seen)?);
             }
-            OwnedTy::Adt(adt, out)
+            OwnedTy::Adt(*adt, out)
         }
         TyKind::Param(p) => OwnedTy::Param(*p),
         TyKind::Projection { self_ty, trait_, trait_args, name } => {
-            let (self_ty, trait_, name) = (*self_ty, *trait_, name.clone());
-            let trait_args = trait_args.clone();
-            let st = capture_ty(types, self_ty, table, seen)?;
+            let st = capture_ty(types, *self_ty, table, seen)?;
             let mut args = Vec::with_capacity(trait_args.len());
-            for a in trait_args {
+            for &a in trait_args {
                 args.push(capture_ty(types, a, table, seen)?);
             }
-            OwnedTy::Projection { self_ty: st, trait_, trait_args: args, name }
+            OwnedTy::Projection { self_ty: st, trait_: *trait_, trait_args: args, name: name.clone() }
         }
         TyKind::Opaque(f, args) => {
-            let f = *f;
-            let args = args.clone();
             let mut out = Vec::with_capacity(args.len());
-            for a in args {
+            for &a in args {
                 out.push(capture_ty(types, a, table, seen)?);
             }
-            OwnedTy::Opaque(f, out)
+            OwnedTy::Opaque(*f, out)
         }
         TyKind::FnPtr(ps, r, flags) => {
-            let ps = ps.clone();
-            let (r, flags) = (*r, *flags);
             let mut out = Vec::with_capacity(ps.len());
-            for p in ps {
+            for &p in ps {
                 out.push(capture_ty(types, p, table, seen)?);
             }
-            let r = capture_ty(types, r, table, seen)?;
-            OwnedTy::FnPtr(out, r, flags)
+            let r = capture_ty(types, *r, table, seen)?;
+            OwnedTy::FnPtr(out, r, *flags)
         }
         TyKind::Closure(c, substs) => {
-            let c = *c;
-            let substs = substs.clone();
             let mut out = Vec::with_capacity(substs.len());
-            for s in substs {
+            for &s in substs {
                 out.push(capture_ty(types, s, table, seen)?);
             }
-            OwnedTy::Closure(c, out)
+            OwnedTy::Closure(*c, out)
         }
         TyKind::FnDef(f, substs) => {
-            let f = *f;
-            let substs = substs.clone();
             let mut out = Vec::with_capacity(substs.len());
-            for s in substs {
+            for &s in substs {
                 out.push(capture_ty(types, s, table, seen)?);
             }
-            OwnedTy::FnDef(f, out)
+            OwnedTy::FnDef(*f, out)
         }
         TyKind::Never => OwnedTy::Never,
         TyKind::Var(_) | TyKind::Error => return None,
@@ -458,12 +441,12 @@ pub(crate) struct CachedFnEntry {
     used_consts: Vec<ConstId>,
 }
 
-fn sema_fn_cache() -> &'static RwLock<HashMap<[u8; 32], CachedFnSlot>> {
-    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], CachedFnSlot>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn sema_fn_cache() -> &'static RwLock<FxHashMap<[u8; 32], CachedFnSlot>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<[u8; 32], CachedFnSlot>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
-fn evict_lru_locked(guard: &mut HashMap<[u8; 32], CachedFnSlot>, target: usize) {
+fn evict_lru_locked(guard: &mut FxHashMap<[u8; 32], CachedFnSlot>, target: usize) {
     if guard.len() <= target {
         return;
     }
@@ -499,8 +482,13 @@ pub(crate) fn len() -> usize {
     sema_fn_cache().read().map(|g| g.len()).unwrap_or(0)
 }
 
+pub(crate) fn set_enabled(enabled: bool) {
+    PROCESS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("WRELA_SEMA_CACHE").as_deref() != Some(std::ffi::OsStr::new("off"))
+    PROCESS_ENABLED.load(Ordering::Relaxed)
+        && std::env::var_os("WRELA_SEMA_CACHE").as_deref() != Some(std::ffi::OsStr::new("off"))
 }
 
 pub(crate) fn capture_entry(
@@ -512,7 +500,7 @@ pub(crate) fn capture_entry(
     used_consts: Vec<ConstId>,
 ) -> Option<CachedFnEntry> {
     let mut tys = Vec::new();
-    let mut seen = HashMap::new();
+    let mut seen = FxHashMap::default();
     let mut ok = true;
 
     let hidden_idx = match hidden {
@@ -699,7 +687,7 @@ pub(crate) fn sig_env_hash(
         h.update((m.scope.len() as u32).to_le_bytes());
         for (name, binding) in &m.scope {
             feed_str(&mut h, name);
-            feed_str(&mut h, &format!("{binding:?}"));
+            feed_debug(&mut h, binding);
         }
     }
 
@@ -740,7 +728,7 @@ pub(crate) fn sig_env_hash(
             }
             None => h.update([0u8]),
         }
-        feed_str(&mut h, &format!("{:?}", adt.lang));
+        feed_opt_debug(&mut h, adt.lang.as_ref());
         match &adt.diagnostic {
             Some(s) => {
                 h.update([1u8]);
@@ -809,7 +797,7 @@ pub(crate) fn sig_env_hash(
         for m in &tr.methods {
             h.update(m.0.to_le_bytes());
         }
-        feed_str(&mut h, &format!("{:?}", tr.lang));
+        feed_opt_debug(&mut h, tr.lang.as_ref());
         match &tr.diagnostic {
             Some(s) => {
                 h.update([1u8]);
@@ -899,7 +887,7 @@ pub(crate) fn sig_env_hash(
         }
         // Hash the post-`--set` initializer AST as well, since `set::apply` replaces `c.value`
         // while keeping `c.span` pointing at the original un-overridden source text.
-        feed_str(&mut h, &format!("{:?}", c.value));
+        feed_debug(&mut h, &c.value);
         if let Some((cty, _)) = consts.get(&cid) {
             h.update([1u8]);
             feed_ty(&mut h, &p.types, *cty);
@@ -921,7 +909,21 @@ pub(crate) fn sig_env_hash(
     for fdef in &p.fns {
         feed_str(&mut h, &fdef.name);
         h.update(fdef.module.0.to_le_bytes());
-        feed_str(&mut h, &format!("{:?}", fdef.owner));
+        match fdef.owner {
+            FnOwner::Free => h.update([0u8]),
+            FnOwner::Impl(i) => {
+                h.update([1u8]);
+                h.update(i.0.to_le_bytes());
+            }
+            FnOwner::Trait(t) => {
+                h.update([2u8]);
+                h.update(t.0.to_le_bytes());
+            }
+            FnOwner::Const(c) => {
+                h.update([3u8]);
+                h.update(c.0.to_le_bytes());
+            }
+        }
         h.update([
             u8::from(fdef.public),
             u8::from(fdef.package_only),
@@ -957,12 +959,12 @@ pub(crate) fn sig_env_hash(
             }
             None => h.update([0u8]),
         }
-        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_run));
-        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_input.as_ref().map(|(i, _)| i)));
-        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_tool));
-        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_golden));
-        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_hold));
-        feed_str(&mut h, &format!("{:?}", fdef.attrs.effects));
+        feed_opt_debug(&mut h, fdef.attrs.test_run.as_ref());
+        feed_opt_debug(&mut h, fdef.attrs.test_input.as_ref().map(|(i, _)| i));
+        feed_opt_debug(&mut h, fdef.attrs.test_tool.as_ref());
+        feed_opt_debug(&mut h, fdef.attrs.test_golden.as_ref());
+        feed_slice_debug(&mut h, &fdef.attrs.test_hold);
+        feed_slice_debug(&mut h, &fdef.attrs.effects);
         h.update((fdef.generics.len() as u32).to_le_bytes());
         for g in &fdef.generics {
             h.update(g.0.to_le_bytes());
@@ -991,9 +993,19 @@ pub(crate) fn sig_env_hash(
         } else {
             h.update([0u8]);
         }
-        feed_str(&mut h, &format!("{:?}", fdef.attrs.entry.map(|(e, _)| e)));
-        feed_str(&mut h, &format!("{:?}", fdef.attrs.role.map(|(r, _)| r)));
-        feed_str(&mut h, &format!("{:?}", fdef.lang));
+        match fdef.attrs.entry {
+            None => h.update([0u8]),
+            Some((Entry::Compute(wg), _)) => {
+                h.update([1u8]);
+                for x in wg {
+                    h.update(x.to_le_bytes());
+                }
+            }
+            Some((Entry::Vertex, _)) => h.update([2u8]),
+            Some((Entry::Fragment, _)) => h.update([3u8]),
+        }
+        feed_opt_debug(&mut h, fdef.attrs.role.map(|(r, _)| r).as_ref());
+        feed_opt_debug(&mut h, fdef.lang.as_ref());
         if fdef.attrs.assoc_const
             && let Some(txt) = p.text(fdef.span)
         {
@@ -1091,42 +1103,36 @@ fn feed_ty(h: &mut Sha256, types: &Types, ty: TyId) {
         TyKind::Vec(e, n) => h.update([3u8, *e as u8, *n]),
         TyKind::Mat(c, r) => h.update([4u8, *c, *r]),
         TyKind::Tuple(ts) => {
-            let ts = ts.clone();
             h.update([5u8]);
             h.update((ts.len() as u32).to_le_bytes());
-            for t in ts {
+            for &t in ts {
                 feed_ty(h, types, t);
             }
         }
         TyKind::Array(el, n) => {
-            let (el, n) = (*el, *n);
             h.update([6u8]);
             h.update(n.to_le_bytes());
-            feed_ty(h, types, el);
+            feed_ty(h, types, *el);
         }
         TyKind::ArrayN(el, len) => {
-            let (el, len) = (*el, *len);
             h.update([7u8]);
-            feed_ty(h, types, el);
-            feed_ty(h, types, len);
+            feed_ty(h, types, *el);
+            feed_ty(h, types, *len);
         }
         TyKind::ConstU32(n) => {
             h.update([8u8]);
             h.update(n.to_le_bytes());
         }
         TyKind::Slice(el) => {
-            let el = *el;
             h.update([9u8]);
-            feed_ty(h, types, el);
+            feed_ty(h, types, *el);
         }
         TyKind::Str => h.update([10u8]),
         TyKind::Adt(adt, args) => {
-            let adt = *adt;
-            let args = args.clone();
             h.update([11u8]);
             h.update(adt.0.to_le_bytes());
             h.update((args.len() as u32).to_le_bytes());
-            for a in args {
+            for &a in args {
                 feed_ty(h, types, a);
             }
         }
@@ -1135,56 +1141,51 @@ fn feed_ty(h: &mut Sha256, types: &Types, ty: TyId) {
             h.update(p.0.to_le_bytes());
         }
         TyKind::Projection { self_ty, trait_, trait_args, name } => {
-            let (self_ty, trait_, name) = (*self_ty, *trait_, name.clone());
-            let trait_args = trait_args.clone();
             h.update([13u8]);
             h.update(trait_.0.to_le_bytes());
-            feed_str(h, &name);
-            feed_ty(h, types, self_ty);
+            feed_str(h, name);
+            feed_ty(h, types, *self_ty);
             h.update((trait_args.len() as u32).to_le_bytes());
-            for a in trait_args {
+            for &a in trait_args {
                 feed_ty(h, types, a);
             }
         }
         TyKind::Opaque(f, args) => {
-            let f = *f;
-            let args = args.clone();
             h.update([14u8]);
             h.update(f.0.to_le_bytes());
             h.update((args.len() as u32).to_le_bytes());
-            for a in args {
+            for &a in args {
                 feed_ty(h, types, a);
             }
         }
         TyKind::FnPtr(ps, r, flags) => {
-            let ps = ps.clone();
-            let (r, flags) = (*r, *flags);
             h.update([15u8]);
-            feed_str(h, &format!("{flags:?}"));
+            h.update(flags.modes.to_le_bytes());
+            h.update([
+                u8::from(flags.deterministic),
+                u8::from(flags.parallel),
+                u8::from(flags.audio),
+            ]);
             h.update((ps.len() as u32).to_le_bytes());
-            for pt in ps {
+            for &pt in ps {
                 feed_ty(h, types, pt);
             }
-            feed_ty(h, types, r);
+            feed_ty(h, types, *r);
         }
         TyKind::Closure(c, substs) => {
-            let c = *c;
-            let substs = substs.clone();
             h.update([16u8]);
             h.update(c.owner.map_or(u32::MAX, |f| f.0).to_le_bytes());
             h.update(c.id.0.to_le_bytes());
             h.update((substs.len() as u32).to_le_bytes());
-            for s in substs {
+            for &s in substs {
                 feed_ty(h, types, s);
             }
         }
         TyKind::FnDef(f, substs) => {
-            let f = *f;
-            let substs = substs.clone();
             h.update([17u8]);
             h.update(f.0.to_le_bytes());
             h.update((substs.len() as u32).to_le_bytes());
-            for s in substs {
+            for &s in substs {
                 feed_ty(h, types, s);
             }
         }
@@ -1194,6 +1195,43 @@ fn feed_ty(h: &mut Sha256, types: &Types, ty: TyId) {
         }
         TyKind::Never => h.update([19u8]),
         TyKind::Error => h.update([20u8]),
+    }
+}
+
+struct Sha256Fmt<'a> {
+    h: &'a mut Sha256,
+    len: u64,
+}
+
+impl std::fmt::Write for Sha256Fmt<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.h.update(s.as_bytes());
+        self.len += s.len() as u64;
+        Ok(())
+    }
+}
+
+fn feed_debug<T: std::fmt::Debug>(h: &mut Sha256, value: &T) {
+    let mut w = Sha256Fmt { h, len: 0 };
+    let _ = write!(w, "{value:?}");
+    let len = w.len;
+    h.update(len.to_le_bytes());
+}
+
+fn feed_opt_debug<T: std::fmt::Debug>(h: &mut Sha256, value: Option<&T>) {
+    match value {
+        None => h.update([0u8]),
+        Some(v) => {
+            h.update([1u8]);
+            feed_debug(h, v);
+        }
+    }
+}
+
+fn feed_slice_debug<T: std::fmt::Debug>(h: &mut Sha256, slice: &[T]) {
+    h.update((slice.len() as u32).to_le_bytes());
+    for item in slice {
+        feed_debug(h, item);
     }
 }
 
@@ -1289,7 +1327,7 @@ mod tests {
             closure_sigs: Vec::new(),
             used_consts: Vec::new(),
         };
-        let mut map = HashMap::new();
+        let mut map = FxHashMap::default();
         for i in 0..5u8 {
             let mut k = [0u8; 32];
             k[0] = i;
