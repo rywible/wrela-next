@@ -6,3 +6,5 @@ import Wrela.Proof.SimRollback
 import Wrela.Proof.CryptoWreel
 import Wrela.Proof.SpatialBvh
 import Wrela.Proof.AudioRing
+import Wrela.Proof.DeckWasm
+import Wrela.Proof.WgslVm
