@@ -18,7 +18,7 @@
 // Carried from rywible/wrela's engine/cycle.wrela.wrela at 7ae6711e, cut to what a fight plays;
 // then from branch `backend`'s lib/motion/cycle.wrela into the kit (2026-11-18), unchanged.
 
-use motion::humanoid::{BONES, Clip, NONE, Rig, bone}
+use motion::humanoid::{Clip, NONE, Rig, bone}
 use std::math::TAU
 use std::quat::Quat
 
@@ -71,13 +71,24 @@ pub fn series(bias: vec3, waves: [Harmonic], t: f32) -> vec3 {
     v
 }
 
+/// A series' value using precomputed `cos(2πkt)` and `sin(2πkt)` tables for the current phase.
+fn series_tab(bias: vec3, waves: [Harmonic], cos_t: [f32], sin_t: [f32]) -> vec3 {
+    var v = bias
+    for h in waves {
+        v = v + h.cos * cos_t[h.k] + h.sin * sin_t[h.k]
+    }
+    v
+}
+
 /// The turn a rotation vector `r` makes.
 pub fn exp(r: vec3) -> Quat {
-    let a = length(r)
-    if a < 1.0e-9 {
+    let a2 = dot(r, r)
+    if a2 < 1.0e-18 {
         return Quat { v: normalize(vec4(r * 0.5, 1.0)) }
     }
-    Quat { v: vec4(r * (sin(a * 0.5) / a), cos(a * 0.5)) }
+    let a = sqrt(a2)
+    let half = a * 0.5
+    Quat { v: vec4(r * (sin(half) / a), cos(half)) }
 }
 
 /// Each rig bone's turn at rest in the body's frame, and its parent's (the rig's base for the
@@ -115,30 +126,71 @@ impl Cycle {
     /// hips' places and travel scaled by the rig's hips' height.
     pub fn clip(self, rig: Rig, fps: f32) -> Clip {
         let nb = rig.bones.len()
-        let (own, up) = rest_turns(rig.clone())
-        let h = hips_height(rig.clone())
+        let rw = rig.rest_world()
+        let h = rw[0].t.y
         let base = rig.base.q.inverse()
+        var by_vrm = [NONE; 55]
+        for s in 0..self.bones.len() {
+            let v = bone(self.bones[s].bone)
+            if v != NONE {
+                by_vrm[v] = s
+            }
+        }
+        var own: Vec<Quat> = Vec::with_capacity(nb)
+        var pre: Vec<Quat> = Vec::with_capacity(nb)
         var swings: Vec<u32> = Vec::with_capacity(nb)
+        var max_k: u32 = 0
+        for hw in self.sway {
+            max_k = max(max_k, hw.k)
+        }
         for b in 0..nb {
-            swings.push(self.swing(BONES[rig.bones[b].vrm]).unwrap_or(NONE))
+            own.push(rw[b].q)
+            let p = rig.bones[b].parent
+            let up_q = if p == NONE { rig.base.q } else { rw[p].q }
+            let s = by_vrm[rig.bones[b].vrm]
+            swings.push(s)
+            if s == NONE {
+                pre.push(Quat::identity())
+            } else {
+                pre.push(up_q.inverse().mul(self.bones[s].mean))
+                for hw in self.bones[s].waves {
+                    max_k = max(max_k, hw.k)
+                }
+            }
         }
         let span = max(u32(round(self.period * fps)), 2)
         let frames = span + 1
+        let inv_span = 1.0 / f32(span)
         let travel_local = base.rotate(self.travel * h)
         var turns: Vec<Quat> = Vec::with_capacity(frames * nb)
         var hips: Vec<vec3> = Vec::with_capacity(frames)
+        var cos_t: Vec<f32> = Vec::filled(max_k + 1, 1.0)
+        var sin_t: Vec<f32> = Vec::filled(max_k + 1, 0.0)
         for j in 0..frames {
-            let t = f32(j) / f32(span)
+            let t = f32(j) * inv_span
+            if max_k > 0 {
+                let w = TAU * t
+                let c1 = cos(w)
+                let s1 = sin(w)
+                cos_t[1] = c1
+                sin_t[1] = s1
+                for k in 2..max_k + 1 {
+                    let cp = cos_t[k - 1]
+                    let sp = sin_t[k - 1]
+                    cos_t[k] = cp * c1 - sp * s1
+                    sin_t[k] = sp * c1 + cp * s1
+                }
+            }
             for b in 0..nb {
                 let s = swings[b]
                 if s == NONE {
                     turns.push(rig.bones[b].rest.q)
                 } else {
-                    let l = self.bones[s].at(t)
-                    turns.push(up[b].inverse().mul(l).mul(own[b]))
+                    let e = exp(series_tab(self.bones[s].bias, self.bones[s].waves, cos_t, sin_t))
+                    turns.push(pre[b].mul(e).mul(own[b]))
                 }
             }
-            let d = self.hips + series(vec3(0.0), self.sway, t)
+            let d = self.hips + series_tab(vec3(0.0), self.sway, cos_t, sin_t)
             hips.push(rig.bones[0].rest.t + base.rotate(d * h) + travel_local * t)
         }
         Clip {

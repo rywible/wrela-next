@@ -14,7 +14,7 @@ use std::quat::Quat
 
 /// The angle `a` brought within half a turn either way.
 pub fn wrapped(a: f32) -> f32 {
-    a - TAU * floor((a + PI) / TAU)
+    a - TAU * floor((a + PI) * (1.0 / TAU))
 }
 
 /// A clip ready to play: in place (its hips' travel along the floor and its turn about the up
@@ -48,7 +48,8 @@ pub fn moved(clip: Clip, rig: Rig) -> Move {
     let n = clip.frames
     let nb = clip.bones
     let base = rig.base
-    let up_local = base.q.inverse().rotate(vec3(0.0, 1.0, 0.0))
+    let base_qi = base.q.inverse()
+    let up_local = base_qi.rotate(vec3(0.0, 1.0, 0.0))
     var c = clip.clone()
     var root: Vec<vec3> = Vec::filled(n, vec3(0.0))
     var heading: Vec<f32> = Vec::filled(n, 0.0)
@@ -59,42 +60,42 @@ pub fn moved(clip: Clip, rig: Rig) -> Move {
         let along = vec3(t.x, 0.0, t.z)
         stride = length(along)
         speed = stride / clip.length()
+        let inv_last = 1.0 / f32(n - 1)
         for f in 0..n {
-            root[f] = along * (f32(f) / f32(n - 1))
+            root[f] = along * (f32(f) * inv_last)
         }
         c.travel = vec3(0.0)
         c.travel_local = vec3(0.0)
     } else if n > 1 {
         // The hips' place on the floor and their heading, each frame, then smoothed.
-        var place: Vec<vec3> = Vec::with_capacity(n)
-        var yaw: Vec<f32> = Vec::with_capacity(n)
+        var pref_p: Vec<vec3> = Vec::with_capacity(n + 1)
+        var pref_y: Vec<f32> = Vec::with_capacity(n + 1)
+        pref_p.push(vec3(0.0))
+        pref_y.push(0.0)
+        var acc_p = vec3(0.0)
+        var acc_y = 0.0
         var last = 0.0
         let side = base.q.mul(rig.bones[0].rest.q).inverse().rotate(vec3(1.0, 0.0, 0.0))
         for f in 0..n {
             let h = base.t + base.q.rotate(clip.hips[f])
-            place.push(vec3(h.x, 0.0, h.z))
+            acc_p += vec3(h.x, 0.0, h.z)
+            pref_p.push(acc_p)
             let y = yaw_of(base.q.mul(clip.turns[f * nb]), side)
             // Unwrapped, so a turn past half a turn keeps going.
             let u = if f == 0 { y } else { last + wrapped(y - last) }
-            yaw.push(u)
+            acc_y += u
+            pref_y.push(acc_y)
             last = u
         }
         let w = max(u32(ROOT_OVER * clip.fps * 0.5), 1)
         var smooth_place: Vec<vec3> = Vec::filled(n, vec3(0.0))
         var smooth_yaw: Vec<f32> = Vec::filled(n, 0.0)
         for f in 0..n {
-            var sp = vec3(0.0)
-            var sy = 0.0
-            var k = 0.0
             let lo = if f > w { f - w } else { 0 }
             let hi = min(f + w, n - 1)
-            for g in lo..hi + 1 {
-                sp += place[g]
-                sy += yaw[g]
-                k += 1.0
-            }
-            smooth_place[f] = sp / k
-            smooth_yaw[f] = sy / k
+            let inv_k = 1.0 / f32(hi - lo + 1)
+            smooth_place[f] = (pref_p[hi + 1] - pref_p[lo]) * inv_k
+            smooth_yaw[f] = (pref_y[hi + 1] - pref_y[lo]) * inv_k
         }
         // At its ends the average would be one-sided, and lag: a start that ends at a walk's pace
         // would slow over its last frames (the hips running ahead to make it up). There the path
@@ -128,11 +129,20 @@ pub fn moved(clip: Clip, rig: Rig) -> Move {
     // The body in place: each frame's hips moved back by the root's travel and turned back by
     // its heading, about the root.
     for f in 0..n {
-        let back = Quat::axis_angle(up_local, -heading[f])
-        let h = base.t + base.q.rotate(c.hips[f]) - root[f]
-        let turned = Quat::axis_angle(vec3(0.0, 1.0, 0.0), -heading[f]).rotate(h)
-        c.hips[f] = base.q.inverse().rotate(turned - base.t)
-        c.turns[f * nb] = back.mul(c.turns[f * nb])
+        let hd = heading[f]
+        if hd == 0.0 {
+            c.hips[f] = c.hips[f] - base_qi.rotate(root[f])
+        } else {
+            let half = -0.5 * hd
+            let sh = sin(half)
+            let ch = cos(half)
+            let back = Quat { v: vec4(up_local * sh, ch) }
+            let yaw_back = Quat { v: vec4(0.0, sh, 0.0, ch) }
+            let h = base.t + base.q.rotate(c.hips[f]) - root[f]
+            let turned = yaw_back.rotate(h)
+            c.hips[f] = base_qi.rotate(turned - base.t)
+            c.turns[f * nb] = back.mul(c.turns[f * nb])
+        }
     }
     Move { clip: c, root, heading, speed, stride }
 }
@@ -147,4 +157,98 @@ impl Move {
     pub fn pose(self, time: f32) -> Pose {
         self.clip.smooth_pose(time)
     }
+}
+
+@test
+fn motion_spread_clip_and_palette_are_consistent() {
+    let eye = motion::humanoid::Rigid::identity().matrix()
+    var bones: Vec<motion::humanoid::RigBone> = Vec::with_capacity(52)
+    var of = [motion::humanoid::NONE; 55]
+    for i in 0..52 {
+        let parent = if i == 0 { motion::humanoid::NONE } else { i - 1 }
+        let q = Quat::axis_angle(vec3(0.0, 1.0, 0.0), 0.03 * f32(i % 5))
+        let t = vec3(0.0, if i == 0 { 0.95 } else { 0.08 }, 0.02 * f32(i % 3))
+        bones.push(
+            motion::humanoid::RigBone {
+                vrm: i,
+                parent,
+                rest: motion::humanoid::Rigid { q, t },
+                ibm: eye,
+            },
+        )
+        of[i] = i
+    }
+    let rig = Rig {
+        bones,
+        of,
+        base: motion::humanoid::Rigid {
+            q: Quat::axis_angle(vec3(0.0, 1.0, 0.0), 0.15),
+            t: vec3(0.0, 0.02, 0.0),
+        },
+    }
+    // Verify O(1) VRM spread slot lookups match string lookup across all twist slots.
+    for s in 0..4 {
+        let want = motion::humanoid::bone(motion::humanoid::SPREAD[s])
+        assert(motion::humanoid::slot_bone(rig.clone(), 52 + s * 2) == want)
+        assert(motion::humanoid::slot_bone(rig.clone(), 52 + s * 2 + 1) == want)
+    }
+    var swings: Vec<motion::cycle::Swing> = Vec::with_capacity(4)
+    for s in 0..4 {
+        var ws: Vec<motion::cycle::Harmonic> = Vec::with_capacity(6)
+        for k in 1..7 {
+            let kf = f32(k)
+            ws.push(
+                motion::cycle::wave(
+                    k,
+                    vec3(0.05 / kf, -0.03 / kf, 0.02 / kf),
+                    vec3(-0.02 / kf, 0.04 / kf, -0.01 / kf),
+                ),
+            )
+        }
+        swings.push(
+            motion::cycle::Swing {
+                bone: motion::humanoid::BONES[s * 6],
+                mean: Quat::axis_angle(vec3(1.0, 0.0, 0.0), 0.05 * f32(s)),
+                bias: vec3(0.01, -0.005, 0.003),
+                waves: ws,
+            },
+        )
+    }
+    let cyc = motion::cycle::Cycle {
+        period: 1.0,
+        travel: vec3(0.0, 0.0, 1.8),
+        hips: vec3(0.0, -0.05, 0.0),
+        sway: Vec::from(
+            [
+                motion::cycle::wave(1, vec3(0.01, -0.02, 0.01), vec3(-0.02, 0.01, 0.0)),
+                motion::cycle::wave(2, vec3(0.0, -0.02, 0.0), vec3(0.0, -0.02, 0.01)),
+            ],
+        ),
+        bones: swings,
+    }
+    let clip = cyc.clip(rig.clone(), 30.0)
+    // Verify recurrence-tabulated `Cycle::clip` matches direct `Swing::at(t)` evaluation.
+    let (own, up) = motion::cycle::rest_turns(rig.clone())
+    let sample_f: u32 = 17
+    let sample_t = f32(sample_f) / 30.0
+    let direct_l = cyc.bones[3].at(sample_t)
+    let want_q = up[18].inverse().mul(direct_l).mul(own[18])
+    let got_q = clip.turns[sample_f * 52 + 18]
+    assert(abs(dot(want_q.v, got_q.v)) > 0.999999)
+    // Verify looped & one-off `moved`, `smooth_pose`, and `palette` (incl. twist slots).
+    let mv_loop = moved(clip.clone(), rig.clone())
+    var one_off = clip.clone()
+    one_off.looped = false
+    let mv_one = moved(one_off, rig.clone())
+    assert(mv_loop.stride > 1.0)
+    assert(length(mv_one.root[0]) < 1.0e-5)
+    let pose = mv_loop.pose(0.42)
+    let place = motion::humanoid::Rigid {
+        q: Quat::axis_angle(vec3(0.0, 1.0, 0.0), 0.7),
+        t: vec3(1.5, 0.0, -2.0),
+    }.matrix()
+    let pal = motion::humanoid::palette(rig, pose, place)
+    assert(abs(pal[0][3].w - 1.0) < 1.0e-5)
+    assert(abs(pal[52][3].w - 1.0) < 1.0e-5)
+    assert(abs(pal[59][3].w - 1.0) < 1.0e-5)
 }

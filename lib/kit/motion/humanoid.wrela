@@ -114,6 +114,19 @@ impl Rigid {
         let m = self.q.to_mat3()
         mat4(vec4(m[0], 0.0), vec4(m[1], 0.0), vec4(m[2], 0.0), vec4(self.t, 1.0))
     }
+
+    /// `a * self.matrix()` without constructing the intermediate `mat4` or multiplying by zero
+    /// bottom-row entries.
+    fn left_mul(self, a: mat4) -> mat4 {
+        let m = self.q.to_mat3()
+        let (a0, a1, a2) = (a[0], a[1], a[2])
+        mat4(
+            a0 * m[0].x + a1 * m[0].y + a2 * m[0].z,
+            a0 * m[1].x + a1 * m[1].y + a2 * m[1].z,
+            a0 * m[2].x + a1 * m[2].y + a2 * m[2].z,
+            a0 * self.t.x + a1 * self.t.y + a2 * self.t.z + a[3],
+        )
+    }
 }
 
 /// A body's bones in the body's space, to read and to set: a `Vec<Rigid>`, or a `[Rigid; 64]`.
@@ -238,6 +251,9 @@ impl Rig {
 /// whole twist above would turn the hand by), rather than all at the elbow.
 pub const SPREAD: [Text; 4] = ["leftUpperArm", "rightUpperArm", "leftLowerArm", "rightLowerArm"]
 pub const SPREAD_TO: [Text; 4] = ["leftLowerArm", "rightLowerArm", "leftHand", "rightHand"]
+// VRM 1.0 indices in `BONES` corresponding to `SPREAD` and `SPREAD_TO` for O(1) lookup.
+const SPREAD_VRM: [u32; 4] = [18, 22, 19, 23]
+const SPREAD_TO_VRM: [u32; 4] = [19, 23, 20, 24]
 
 /// How many steps of a spread bone's twist its skin is bound to besides the bone itself: at 0
 /// and half its turn about its length (`twist_slot`). (Two: four bones' steps fit beside a
@@ -257,7 +273,7 @@ pub fn slot_bone(rig: Rig, slot: u32) -> u32 {
     if slot < n {
         slot
     } else if slot < twist_slot(rig, SPREAD.len(), 0) {
-        rig.find(SPREAD[(slot - n) / TWIST_STEPS])
+        rig.of[SPREAD_VRM[(slot - n) / TWIST_STEPS]]
     } else { NONE }
 }
 
@@ -266,8 +282,9 @@ pub fn slot_bone(rig: Rig, slot: u32) -> u32 {
 pub fn twisted_by(d: Quat, axis: vec3, share: f32) -> Quat {
     let along = axis * dot(d.v.xyz, axis)
     let raw = vec4(along, d.v.w)
-    let twist = if length(raw) < 1.0e-6 { Quat::identity() } else {
-        Quat { v: raw / length(raw) }
+    let l2 = dot(raw, raw)
+    let twist = if l2 < 1.0e-12 { Quat::identity() } else {
+        Quat { v: raw * (1.0 / sqrt(l2)) }
     }
     let swing = d.mul(twist.inverse())
     swing.mul(Quat::identity().nlerp(twist, share))
@@ -295,10 +312,11 @@ pub struct Clip: Clone {
 /// at `hips` (the body's space).
 pub fn frame_world(rig: Rig, turns: [Quat], f: u32, hips: vec3) -> Vec<Rigid> {
     let nb = rig.bones.len()
+    let base = f * nb
     var out: Vec<Rigid> = Vec::filled(nb, Rigid::identity())
     for b in 0..nb {
         borrow rb = rig.bones[b]
-        let q = turns[f * nb + b]
+        let q = turns[base + b]
         if rb.parent == NONE {
             out[b] = Rigid { q: rig.base.q.mul(q), t: hips }
         } else {
@@ -328,7 +346,7 @@ pub fn pose_world(rig: Rig, pose: Pose) -> [Rigid; 64] {
 
 /// A rig's rest pose as a clip of one frame: the bind pose (a T-pose for Quaternius's bodies).
 pub fn rest_clip(rig: Rig) -> Clip {
-    var turns: Vec<Quat> = Vec::new()
+    var turns: Vec<Quat> = Vec::with_capacity(rig.bones.len())
     for b in rig.bones {
         turns.push(b.rest.q)
     }
@@ -379,8 +397,10 @@ impl Clip {
         let i = min(u32(x), self.frames - 2)
         let f = x - f32(i)
         let nb = self.bones
+        let b0 = i * nb
+        let b1 = b0 + nb
         for b in 0..nb {
-            p.turns[b] = self.turns[i * nb + b].nlerp(self.turns[(i + 1) * nb + b], f)
+            p.turns[b] = self.turns[b0 + b].nlerp(self.turns[b1 + b], f)
         }
         p.hips = mix(self.hips[i], self.hips[i + 1], vec3(f)) + self.travel_local * loops
         p
@@ -430,23 +450,27 @@ impl Clip {
         let w3 = 0.5 * (f3 - f2)
         var p = Pose { turns: [Quat::identity(); 64], hips: vec3(0.0) }
         let nb = self.bones
+        let b0 = h * nb
+        let b1 = i * nb
+        let b2 = b1 + nb
+        let b3 = j * nb
         for b in 0..nb {
-            let q1 = self.turns[i * nb + b].v
-            var q0 = self.turns[h * nb + b].v
-            var q2 = self.turns[(i + 1) * nb + b].v
+            let q1 = self.turns[b1 + b].v
+            var q0 = self.turns[b0 + b].v
+            var q2 = self.turns[b2 + b].v
             if dot(q0, q1) < 0.0 {
                 q0 = -q0
             }
             if dot(q2, q1) < 0.0 {
                 q2 = -q2
             }
-            var q3 = self.turns[j * nb + b].v
+            var q3 = self.turns[b3 + b].v
             if dot(q3, q2) < 0.0 {
                 q3 = -q3
             }
             let m = q0 * w0 + q1 * w1 + q2 * w2 + q3 * w3
-            let l = length(m)
-            p.turns[b] = if l > 0.0 { Quat { v: m / l } } else { Quat { v: q1 } }
+            let l2 = dot(m, m)
+            p.turns[b] = if l2 > 0.0 { Quat { v: m * (1.0 / sqrt(l2)) } } else { Quat { v: q1 } }
         }
         p.hips = (self.hips[h] + h_shift) * w0 +
             self.hips[i] * w1 +
@@ -462,17 +486,21 @@ impl Clip {
 pub fn palette(rig: Rig, pose: Pose, place: mat4) -> [mat4; 64] {
     var out = [place; 64]
     var world = [Rigid::identity(); 64]
-    for b in 0..rig.bones.len() {
+    let nb = rig.bones.len()
+    for b in 0..nb {
         borrow rb = rig.bones[b]
-        let up = if rb.parent == NONE { rig.base } else { world[rb.parent] }
-        let t = if rb.parent == NONE { pose.hips } else { rb.rest.t }
-        world[b] = up.then(Rigid { q: pose.turns[b], t })
-        out[b] = place * world[b].matrix() * rb.ibm
+        if rb.parent == NONE {
+            world[b] = rig.base.then(Rigid { q: pose.turns[b], t: pose.hips })
+        } else {
+            world[b] = world[rb.parent].then(Rigid { q: pose.turns[b], t: rb.rest.t })
+        }
+        out[b] = world[b].left_mul(place) * rb.ibm
     }
     // Each spread bone's twist steps: its swing whole and its twist in part (`SPREAD`).
-    if twist_slot(rig, SPREAD.len(), 0) < 63 {
+    if nb + SPREAD.len() * TWIST_STEPS < 63 {
+        let inv_steps = 1.0 / f32(TWIST_STEPS)
         for s in 0..SPREAD.len() {
-            let (b, c) = (rig.find(SPREAD[s]), rig.find(SPREAD_TO[s]))
+            let (b, c) = (rig.of[SPREAD_VRM[s]], rig.of[SPREAD_TO_VRM[s]])
             if b == NONE || c == NONE {
                 continue
             }
@@ -480,11 +508,22 @@ pub fn palette(rig: Rig, pose: Pose, place: mat4) -> [mat4; 64] {
             let up = if rb.parent == NONE { rig.base } else { world[rb.parent] }
             let axis = normalize(rig.bones[c].rest.t)
             let d = rb.rest.q.inverse().mul(pose.turns[b])
+            let along = axis * dot(d.v.xyz, axis)
+            let raw = vec4(along, d.v.w)
+            let l2 = dot(raw, raw)
+            let twist = if l2 < 1.0e-12 { Quat::identity() } else {
+                Quat { v: raw * (1.0 / sqrt(l2)) }
+            }
+            let up_rest_swing = up.q.mul(rb.rest.q).mul(d.mul(twist.inverse()))
+            let at_t = up.t + up.q.rotate(rb.rest.t)
+            let base_slot = nb + s * TWIST_STEPS
             for k in 0..TWIST_STEPS {
-                let share = f32(k) / f32(TWIST_STEPS)
-                let q = rb.rest.q.mul(twisted_by(d, axis, share))
-                let at = up.then(Rigid { q, t: rb.rest.t })
-                out[twist_slot(rig, s, k)] = place * at.matrix() * rb.ibm
+                let q = if k == 0 {
+                    up_rest_swing
+                } else {
+                    up_rest_swing.mul(Quat::identity().nlerp(twist, f32(k) * inv_steps))
+                }
+                out[base_slot + k] = Rigid { q, t: at_t }.left_mul(place) * rb.ibm
             }
         }
     }
