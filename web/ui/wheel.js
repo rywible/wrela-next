@@ -73,39 +73,48 @@ export function createWordWheel(container, { onSpeak, initialTree }) {
   svg.append(core, coreText);
   container.appendChild(svg);
 
+  const bannerEl = document.getElementById("parry-telegraph");
+  const incEl = document.getElementById("parry-incoming");
+  const winEl = document.getElementById("parry-window");
+  const wedgeTexts = new Array(8).fill("");
+  let lastCoreLabel = "ROOT";
   let lastIncoming = "";
   let lastAnswer = "";
   let lastUrgent = null;
 
-  function currentWords() {
-    if (branchIdx < 0) return tree.root.map((r) => r.word);
-    return tree.root[branchIdx]?.next || [];
+  wedges[0].g.classList.add("active");
+
+  function wordAt(i) {
+    if (branchIdx < 0) return tree.root[i]?.word || "·";
+    return tree.root[branchIdx]?.next?.[i] || "·";
   }
 
   function renderLabels() {
-    const words = currentWords();
     for (let i = 0; i < 8; i++) {
-      const text = words[i] || "·";
-      if (wedges[i].label.textContent !== text) wedges[i].label.textContent = text;
-      wedges[i].g.classList.toggle("active", i === selected);
+      const text = wordAt(i);
+      if (wedgeTexts[i] !== text) {
+        wedgeTexts[i] = text;
+        wedges[i].label.textContent = text;
+      }
     }
     const coreLabel = branchIdx < 0 ? "ROOT" : (tree.root[branchIdx]?.word || "ROOT").toUpperCase();
-    if (coreText.textContent !== coreLabel) coreText.textContent = coreLabel;
+    if (lastCoreLabel !== coreLabel) {
+      lastCoreLabel = coreLabel;
+      coreText.textContent = coreLabel;
+    }
   }
 
   function setSelected(idx) {
     const next = ((idx % 8) + 8) % 8;
     if (next === selected) return;
+    wedges[selected].g.classList.remove("active");
     selected = next;
-    for (let i = 0; i < 8; i++) {
-      wedges[i].g.classList.toggle("active", i === selected);
-    }
+    wedges[selected].g.classList.add("active");
   }
 
   function commitIndex(idx) {
     setSelected(idx);
-    const words = currentWords();
-    const w = words[selected];
+    const w = wordAt(selected);
     if (!w || w === "·") return;
     sentence.push(w);
     if (branchIdx < 0) {
@@ -119,9 +128,6 @@ export function createWordWheel(container, { onSpeak, initialTree }) {
   }
 
   function updateParryTelegraph(incoming, answer, urgent) {
-    const banner = document.getElementById("parry-telegraph");
-    const incEl = document.getElementById("parry-incoming");
-    const winEl = document.getElementById("parry-window");
     if (incEl && incoming && incoming !== lastIncoming) {
       lastIncoming = incoming;
       incEl.textContent = incoming;
@@ -131,9 +137,9 @@ export function createWordWheel(container, { onSpeak, initialTree }) {
       winEl.textContent = answer;
     }
     const u = Boolean(urgent);
-    if (banner && u !== lastUrgent) {
+    if (bannerEl && u !== lastUrgent) {
       lastUrgent = u;
-      banner.classList.toggle("calm", !u);
+      bannerEl.classList.toggle("calm", !u);
     }
   }
 

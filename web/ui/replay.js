@@ -30,6 +30,8 @@ const DEFAULT_REPLAY = {
 };
 
 const SAFE_SEED_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const TEXT_ENC = new TextEncoder();
+const TEXT_DEC = new TextDecoder();
 
 function sanitizeSeed(raw) {
   const s = String(raw ?? "");
@@ -60,7 +62,7 @@ export function encodeReplayPayload(state) {
     sp: Number((Number.isFinite(Number(state.speed)) ? Number(state.speed) : 0.25).toFixed(2)),
     in: Array.isArray(state.inputs) ? state.inputs : DEFAULT_REPLAY.inputs,
   };
-  return toBase64Url(new TextEncoder().encode(JSON.stringify(compact)));
+  return toBase64Url(TEXT_ENC.encode(JSON.stringify(compact)));
 }
 
 export function encodeReplayUrl(state) {
@@ -78,7 +80,7 @@ export function parseReplayUrl(href) {
       if (m) raw = m[1];
     }
     if (!raw) return null;
-    const json = JSON.parse(new TextDecoder().decode(fromBase64Url(raw)));
+    const json = JSON.parse(TEXT_DEC.decode(fromBase64Url(raw)));
     const t = Number(json.t);
     const sp = Number(json.sp);
     const sc = Number(json.sc);
@@ -101,8 +103,26 @@ export function mountReplay(rootEl, { initialReplay, onPlayOffline, onShare }) {
   const state = initialReplay ? structuredClone(initialReplay) : structuredClone(DEFAULT_REPLAY);
   state.seasonSeed = sanitizeSeed(state.seasonSeed);
   let lastWall = performance.now();
+  let scrubEl = null;
+  let timeEl = null;
+  let playBtn = null;
+  let orbitBtn = null;
+  let refineBtn = null;
+  let statusEl = null;
+  const durationStr = state.duration.toFixed(2);
+  let lastTimeStr = "";
+
+  function syncTimeDom() {
+    const tStr = state.t.toFixed(2);
+    if (tStr === lastTimeStr) return;
+    lastTimeStr = tStr;
+    if (scrubEl) scrubEl.value = tStr;
+    if (timeEl) timeEl.textContent = `${tStr}s / ${durationStr}s`;
+  }
 
   function render() {
+    const tStr = state.t.toFixed(2);
+    lastTimeStr = tStr;
     rootEl.innerHTML = `
       <div class="spectator-row">
         <div class="card">
@@ -144,39 +164,51 @@ export function mountReplay(rootEl, { initialReplay, onPlayOffline, onShare }) {
               .join("")}
           </select>
         </label>
-        <input type="range" id="rep-scrub" min="0" max="${state.duration}" step="0.01" value="${state.t.toFixed(2)}" aria-label="Replay timeline scrub" />
-        <span class="status-note" id="rep-time">${state.t.toFixed(2)}s / ${state.duration.toFixed(2)}s</span>
+        <input type="range" id="rep-scrub" min="0" max="${state.duration}" step="0.01" value="${tStr}" aria-label="Replay timeline scrub" />
+        <span class="status-note" id="rep-time">${tStr}s / ${durationStr}s</span>
       </div>
     `;
 
-    rootEl.querySelector("#rep-play")?.addEventListener("click", () => {
+    scrubEl = rootEl.querySelector("#rep-scrub");
+    timeEl = rootEl.querySelector("#rep-time");
+    playBtn = rootEl.querySelector("#rep-play");
+    orbitBtn = rootEl.querySelector("#rep-orbit");
+    refineBtn = rootEl.querySelector("#rep-refine");
+    statusEl = rootEl.querySelector("#rep-status");
+
+    playBtn?.addEventListener("click", () => {
       state.paused = !state.paused;
       lastWall = performance.now();
-      render();
+      playBtn.classList.toggle("btn-primary", state.paused);
+      playBtn.textContent = state.paused ? "Play" : "Pause";
     });
     rootEl.querySelector("#rep-speed")?.addEventListener("change", (e) => {
       state.speed = Number(e.target.value) || 0.25;
     });
-    rootEl.querySelector("#rep-scrub")?.addEventListener("input", (e) => {
+    scrubEl?.addEventListener("input", (e) => {
       state.t = Number(e.target.value) || 0;
-      const tEl = rootEl.querySelector("#rep-time");
-      if (tEl) tEl.textContent = `${state.t.toFixed(2)}s / ${state.duration.toFixed(2)}s`;
+      syncTimeDom();
     });
-    rootEl.querySelector("#rep-orbit")?.addEventListener("click", () => {
+    orbitBtn?.addEventListener("click", () => {
       state.orbit = !state.orbit;
-      render();
+      orbitBtn.classList.toggle("btn-primary", state.orbit);
     });
-    rootEl.querySelector("#rep-refine")?.addEventListener("click", () => {
+    refineBtn?.addEventListener("click", () => {
       state.refine = !state.refine;
-      if (state.refine) state.paused = true;
-      render();
+      if (state.refine) {
+        state.paused = true;
+        if (playBtn) {
+          playBtn.classList.add("btn-primary");
+          playBtn.textContent = "Play";
+        }
+      }
+      refineBtn.classList.toggle("btn-primary", state.refine);
     });
     rootEl.querySelector("#rep-share")?.addEventListener("click", async () => {
       const url = onShare ? await onShare(state) : encodeReplayUrl(state);
       history.replaceState(null, "", url);
       navigator.clipboard?.writeText?.(url).catch(() => {});
-      const st = rootEl.querySelector("#rep-status");
-      if (st) st.textContent = `Copied replay link (${encodeReplayPayload(state).length} B)`;
+      if (statusEl) statusEl.textContent = `Copied replay link (${encodeReplayPayload(state).length} B)`;
     });
     rootEl.querySelector("#rep-offline")?.addEventListener("click", () => {
       state.paused = false;
@@ -191,10 +223,7 @@ export function mountReplay(rootEl, { initialReplay, onPlayOffline, onShare }) {
     lastWall = now;
     if (!state.paused) {
       state.t = (state.t + dt * state.speed) % state.duration;
-      const scrub = rootEl.querySelector("#rep-scrub");
-      const tEl = rootEl.querySelector("#rep-time");
-      if (scrub) scrub.value = state.t.toFixed(2);
-      if (tEl) tEl.textContent = `${state.t.toFixed(2)}s / ${state.duration.toFixed(2)}s`;
+      syncTimeDom();
     }
     return Number.isFinite(state.t) ? state.t : fallbackTime;
   }

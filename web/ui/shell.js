@@ -6,6 +6,8 @@
 
 import { escapeHtml } from "./escape.js";
 
+const TEXT_DEC = new TextDecoder();
+
 function fromBase64Url(s) {
   const norm = String(s).replace(/-/g, "+").replace(/_/g, "/");
   const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
@@ -221,7 +223,7 @@ export function mountShell(rootEl) {
   }
 
   function handleService(service, body) {
-    const txt = new TextDecoder().decode(body);
+    const txt = TEXT_DEC.decode(body);
     if (service === "auth/status") return state.authenticated ? "authenticated" : "unauthenticated";
     if (service === "verify/status") return state.verified18 ? "verified" : "unverified";
     if (service === "trade/list") return JSON.stringify(state.trades);

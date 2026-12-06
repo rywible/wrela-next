@@ -7,6 +7,7 @@ import { createWordWheel } from "./wheel.js";
 import { compileSpell, getSpellTree, inspectBootWtape } from "./engine-bridge.js";
 
 const PANELS = ["wheel", "grimoire", "replay", "shell"];
+const TEXT_DEC = new TextDecoder();
 
 export function mountOverlay({ host, replay, onReplayShare }) {
   let activePanel = replay ? "replay" : "wheel";
@@ -21,11 +22,28 @@ export function mountOverlay({ host, replay, onReplayShare }) {
   const sentenceEl = document.getElementById("sentence-text");
   const metricsEl = document.getElementById("hud-metrics");
 
+  const panelEls = {
+    wheel: document.getElementById("panel-wheel"),
+    grimoire: grimoireEl,
+    replay: replayEl,
+    shell: shellEl,
+  };
+  const panelBtns = {};
+  for (const btn of document.querySelectorAll(".hud-btn[data-panel]")) {
+    const p = btn.dataset.panel;
+    panelBtns[p] = btn;
+    btn.addEventListener("click", () => setPanel(p));
+  }
+
   let grimoireCtrl = null;
   let replayCtrl = null;
   let shellCtrl = null;
   let lastSentence = "";
-  let lastMetricsText = "";
+  let lastFps = -1;
+  let lastVram = -1;
+  let lastBudget = -1;
+  let lastWasm = -1;
+  let lastEpoch = -1;
 
   const wheel = createWordWheel(wheelHost, {
     async onSpeak(words) {
@@ -100,24 +118,21 @@ export function mountOverlay({ host, replay, onReplayShare }) {
   function setPanel(name) {
     activePanel = PANELS.includes(name) ? name : "wheel";
     if (activePanel === "replay") replayActive = true;
-    for (const p of PANELS) {
-      const el = document.getElementById(`panel-${p}`);
+    for (let i = 0; i < PANELS.length; i++) {
+      const p = PANELS[i];
+      const el = panelEls[p];
       const inactive = p !== activePanel;
       if (el) {
         el.hidden = inactive;
         el.inert = inactive;
       }
-      const btn = document.querySelector(`.hud-btn[data-panel="${p}"]`);
-      if (btn) btn.setAttribute("aria-pressed", String(!inactive));
+      const btn = panelBtns[p];
+      if (btn) btn.setAttribute("aria-pressed", inactive ? "false" : "true");
     }
     ensurePanelMounted(activePanel).then(() => {
-      focus.setScope(document.getElementById(`panel-${activePanel}`));
+      focus.setScope(panelEls[activePanel]);
     });
   }
-
-  document.querySelectorAll(".hud-btn[data-panel]").forEach((btn) => {
-    btn.addEventListener("click", () => setPanel(btn.dataset.panel));
-  });
 
   window.addEventListener("keydown", (e) => {
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
@@ -157,20 +172,33 @@ export function mountOverlay({ host, replay, onReplayShare }) {
     isReplayActive: () => replayActive,
     onFrameTick({ fps, vramLiveMib, vramBudgetMib, wasmMib, epoch }) {
       if (!metricsEl) return;
-      const next = `${Math.round(fps)} fps · VRAM ${Math.round(vramLiveMib)}/${vramBudgetMib} MiB · WASM ${Math.round(wasmMib)} MiB${epoch ? ` · E${epoch}` : ""}`;
-      if (next !== lastMetricsText) {
-        lastMetricsText = next;
-        metricsEl.textContent = next;
+      const rFps = Math.round(fps);
+      const rVram = Math.round(vramLiveMib);
+      const rWasm = Math.round(wasmMib);
+      if (
+        rFps === lastFps &&
+        rVram === lastVram &&
+        vramBudgetMib === lastBudget &&
+        rWasm === lastWasm &&
+        epoch === lastEpoch
+      ) {
+        return;
       }
+      lastFps = rFps;
+      lastVram = rVram;
+      lastBudget = vramBudgetMib;
+      lastWasm = rWasm;
+      lastEpoch = epoch;
+      metricsEl.textContent = `${rFps} fps · VRAM ${rVram}/${vramBudgetMib} MiB · WASM ${rWasm} MiB${epoch ? ` · E${epoch}` : ""}`;
     },
     handleHostService(service, body) {
       if (service === "ui/panel") {
-        setPanel(new TextDecoder().decode(body));
+        setPanel(TEXT_DEC.decode(body));
         return "ok";
       }
       if (service === "ui/telegraph") {
         try {
-          const msg = JSON.parse(new TextDecoder().decode(body));
+          const msg = JSON.parse(TEXT_DEC.decode(body));
           if (msg.incoming) currentIncoming = msg.incoming;
           wheel.updateParryTelegraph(msg.incoming, msg.answer, Boolean(msg.urgent));
         } catch {}
@@ -183,7 +211,7 @@ export function mountOverlay({ host, replay, onReplayShare }) {
         return shellCtrl ? shellCtrl.handleService(service, body) : "unverified";
       }
       if (service === "spell/compile") {
-        const utt = new TextDecoder().decode(body);
+        const utt = TEXT_DEC.decode(body);
         return compileSpell(utt, currentIncoming).then((r) => JSON.stringify(r));
       }
       if (service === "replay/state") {

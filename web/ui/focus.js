@@ -10,6 +10,7 @@ export class ControllerFocusRouter {
     this.onPanelCycle = onPanelCycle;
     this.onBackToWheel = onBackToWheel;
     this.activeScope = document.getElementById("ui-root");
+    this.currentFocused = null;
     this.index = 0;
     this.lastStickMove = 0;
     this.installKeyboard();
@@ -22,16 +23,21 @@ export class ControllerFocusRouter {
   }
 
   privateFocusables() {
-    if (!this.activeScope) return [];
-    const els = [...this.activeScope.querySelectorAll("button, input, select, textarea, [tabindex='0']")];
-    return els.filter((el) => !el.disabled && el.offsetParent !== null);
+    if (!this.activeScope || this.activeScope.hidden) return [];
+    const nodes = this.activeScope.querySelectorAll("button, input, select, textarea, [tabindex='0']");
+    const out = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      if (!el.disabled && !el.hidden && el.offsetParent !== null) out.push(el);
+    }
+    return out;
   }
 
   move(delta) {
     const list = this.privateFocusables();
     if (list.length === 0) return;
     this.index = (this.index + delta + list.length) % list.length;
-    this.applyFocus(true);
+    this.applyFocus(true, list);
   }
 
   activate() {
@@ -41,10 +47,13 @@ export class ControllerFocusRouter {
     cur.click();
   }
 
-  applyFocus(focusDom) {
-    for (const el of document.querySelectorAll(".focused")) el.classList.remove("focused");
-    const list = this.privateFocusables();
-    const cur = list[this.index];
+  applyFocus(focusDom, precomputedList = null) {
+    const list = precomputedList || this.privateFocusables();
+    const cur = list[this.index] || null;
+    if (this.currentFocused && this.currentFocused !== cur) {
+      this.currentFocused.classList.remove("focused");
+    }
+    this.currentFocused = cur;
     if (!cur) return;
     cur.classList.add("focused");
     if (focusDom) cur.focus({ preventScroll: false });

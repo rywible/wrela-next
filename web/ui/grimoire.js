@@ -81,14 +81,14 @@ export function mountGrimoire(rootEl, { wheel, baseTree, compileSpell }) {
   const state = normalizeState(parsed, canonicalTree);
   wheel.setTree(state.tree);
 
-  function save() {
+  function save(syncWheel = false) {
     if (!isValidTongueTree(state.tree)) return;
     try {
       localStorage.setItem(storageKey, JSON.stringify(state));
     } catch {
       // Ignore quota errors in private mode.
     }
-    wheel.setTree(state.tree);
+    if (syncWheel) wheel.setTree(state.tree);
   }
 
   function render() {
@@ -188,13 +188,13 @@ export function mountGrimoire(rootEl, { wheel, baseTree, compileSpell }) {
     });
     rootEl.querySelector("#branch-word")?.addEventListener("input", (e) => {
       state.tree.root[state.selectedBranch].word = e.target.value.trim() || "·";
-      save();
+      save(true);
     });
     rootEl.querySelectorAll("[data-next]").forEach((inp) => {
       inp.addEventListener("input", (e) => {
         const j = Number(inp.dataset.next);
         state.tree.root[state.selectedBranch].next[j] = e.target.value.trim() || "·";
-        save();
+        save(true);
       });
     });
     rootEl.querySelector("#guess-root")?.addEventListener("change", (e) => {
@@ -227,7 +227,7 @@ export function mountGrimoire(rootEl, { wheel, baseTree, compileSpell }) {
         if (isValidTongueTree(candidate)) {
           state.tree = structuredClone(candidate);
           state.guessResult = "Imported valid 8-way tongue-tree preset.";
-          save();
+          save(true);
           render();
         } else {
           state.guessResult = "Invalid preset schema: expected 8 root branches each with word, role, and 8 next strings.";
@@ -242,7 +242,7 @@ export function mountGrimoire(rootEl, { wheel, baseTree, compileSpell }) {
     });
     rootEl.querySelector("#grim-reset")?.addEventListener("click", () => {
       state.tree = structuredClone(canonicalTree);
-      save();
+      save(true);
       render();
     });
   }
