@@ -4,7 +4,7 @@
 //! all rotations (e.g. `m4_air`, `nvidia_t4`, `nvidia_l4`), reporting calibrated median error,
 //! held-out unseen GPU error, and direction match.
 
-use crate::dag::{GlobalCalibration, PassTally, simulate_frame};
+use crate::dag::{FrameCalBasis, GlobalCalibration, PassTally, precompute_frame_basis};
 use crate::machine::{BrowserProfile, MachineProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ pub struct LeaveOneOutReport {
     pub folds: Vec<FoldResult>,
 }
 
-fn median(mut xs: Vec<f64>) -> f64 {
+fn median_in_place(xs: &mut [f64]) -> f64 {
     if xs.is_empty() {
         return 0.0;
     }
@@ -46,41 +46,52 @@ fn median(mut xs: Vec<f64>) -> f64 {
     if n % 2 == 1 { xs[n / 2] } else { 0.5 * (xs[n / 2 - 1] + xs[n / 2]) }
 }
 
-fn eval_errors(
-    machines: &HashMap<String, MachineProfile>,
-    pipelines: &[Pipeline],
-    rows: &[&GroundTruthScene],
+fn median(mut xs: Vec<f64>) -> f64 {
+    median_in_place(&mut xs)
+}
+
+struct PreparedRow<'a> {
+    machine: &'a str,
+    scene: &'a str,
+    measured_ms: f64,
+    basis: FrameCalBasis,
+}
+
+#[inline]
+fn rel_err_pct(pred: f64, measured_ms: f64) -> f64 {
+    if measured_ms > 1e-6 { ((pred - measured_ms).abs() / measured_ms) * 100.0 } else { 0.0 }
+}
+
+fn eval_prepared_errors(
+    rows: &[&PreparedRow<'_>],
     cal: GlobalCalibration,
 ) -> Vec<(String, f64, f64, f64)> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(m) = machines.get(&row.machine) else { continue };
-        let pred = simulate_frame(m, pipelines, &row.tallies, None, cal).predicted_ms;
-        let err = if row.measured_ms > 1e-6 {
-            ((pred - row.measured_ms).abs() / row.measured_ms) * 100.0
-        } else {
-            0.0
-        };
-        out.push((row.scene.clone(), row.measured_ms, pred, err));
+        let pred = row.basis.eval_ms(cal, None);
+        let err = rel_err_pct(pred, row.measured_ms);
+        out.push((row.scene.to_string(), row.measured_ms, pred, err));
     }
     out
 }
 
-/// Deterministic coordinate-descent calibration fitting `GlobalCalibration` on `train` rows.
-pub fn fit_calibration(
-    machines: &HashMap<String, MachineProfile>,
-    pipelines: &[Pipeline],
-    train: &[&GroundTruthScene],
-) -> GlobalCalibration {
+fn fit_calibration_prepared(train: &[&PreparedRow<'_>]) -> GlobalCalibration {
     let mut best = GlobalCalibration::default();
-    let score = |cal: GlobalCalibration| -> f64 {
-        let errs: Vec<f64> =
-            eval_errors(machines, pipelines, train, cal).into_iter().map(|x| x.3).collect();
+    let mut errs = Vec::with_capacity(train.len());
+    let mut score = |cal: GlobalCalibration| -> f64 {
+        errs.clear();
+        let mut sum = 0.0;
+        for row in train {
+            let pred = row.basis.eval_ms(cal, None);
+            let e = rel_err_pct(pred, row.measured_ms);
+            sum += e;
+            errs.push(e);
+        }
         if errs.is_empty() {
             return 0.0;
         }
-        let med = median(errs.clone());
-        let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+        let mean = sum / errs.len() as f64;
+        let med = median_in_place(&mut errs);
         // Mild log-space regularization keeps unit scales physically grounded on small folds.
         let reg = [
             cal.alu_scale,
@@ -133,22 +144,58 @@ pub fn fit_calibration(
     best
 }
 
+/// Deterministic coordinate-descent calibration fitting `GlobalCalibration` on `train` rows.
+pub fn fit_calibration(
+    machines: &HashMap<String, MachineProfile>,
+    pipelines: &[Pipeline],
+    train: &[&GroundTruthScene],
+) -> GlobalCalibration {
+    let prepared: Vec<PreparedRow<'_>> = train
+        .iter()
+        .filter_map(|row| {
+            let m = machines.get(&row.machine)?;
+            Some(PreparedRow {
+                machine: row.machine.as_str(),
+                scene: row.scene.as_str(),
+                measured_ms: row.measured_ms,
+                basis: precompute_frame_basis(m, pipelines, &row.tallies),
+            })
+        })
+        .collect();
+    let refs: Vec<&PreparedRow<'_>> = prepared.iter().collect();
+    fit_calibration_prepared(&refs)
+}
+
 /// Runs full leave-one-out cross-validation across all distinct machines present in `dataset`.
 pub fn leave_one_out(
     machines: &[MachineProfile],
     pipelines: &[Pipeline],
     dataset: &[GroundTruthScene],
 ) -> LeaveOneOutReport {
-    let by_name: HashMap<String, MachineProfile> =
-        machines.iter().cloned().map(|m| (m.name.clone(), m)).collect();
+    let by_name: HashMap<&str, &MachineProfile> =
+        machines.iter().map(|m| (m.name.as_str(), m)).collect();
     let mut gpu_names: Vec<String> = dataset.iter().map(|d| d.machine.clone()).collect();
     gpu_names.sort();
     gpu_names.dedup();
 
-    let all_refs: Vec<&GroundTruthScene> = dataset.iter().collect();
-    let global_cal = fit_calibration(&by_name, pipelines, &all_refs);
+    // Precompute per-row Level 4 cache & physics bases ONCE and reuse across global fit + all folds.
+    let prepared: Vec<PreparedRow<'_>> = dataset
+        .iter()
+        .filter_map(|row| {
+            let m = by_name.get(row.machine.as_str())?;
+            Some(PreparedRow {
+                machine: row.machine.as_str(),
+                scene: row.scene.as_str(),
+                measured_ms: row.measured_ms,
+                basis: precompute_frame_basis(m, pipelines, &row.tallies),
+            })
+        })
+        .collect();
+
+    let all_refs: Vec<&PreparedRow<'_>> = prepared.iter().collect();
+    let global_cal = fit_calibration_prepared(&all_refs);
     let global_errs: Vec<f64> =
-        eval_errors(&by_name, pipelines, &all_refs, global_cal).into_iter().map(|x| x.3).collect();
+        eval_prepared_errors(&all_refs, global_cal).into_iter().map(|x| x.3).collect();
     let overall_calibrated_median_err_pct = median(global_errs);
 
     let mut folds = Vec::new();
@@ -157,17 +204,18 @@ pub fn leave_one_out(
     let mut dir_total = 0u64;
 
     for hold in &gpu_names {
-        let train: Vec<&GroundTruthScene> =
-            dataset.iter().filter(|d| &d.machine != hold).collect();
-        let test: Vec<&GroundTruthScene> = dataset.iter().filter(|d| &d.machine == hold).collect();
+        let train: Vec<&PreparedRow<'_>> =
+            prepared.iter().filter(|d| d.machine != hold.as_str()).collect();
+        let test: Vec<&PreparedRow<'_>> =
+            prepared.iter().filter(|d| d.machine == hold.as_str()).collect();
         let cal = if train.is_empty() {
             global_cal
         } else {
-            fit_calibration(&by_name, pipelines, &train)
+            fit_calibration_prepared(&train)
         };
         let tr_errs: Vec<f64> =
-            eval_errors(&by_name, pipelines, &train, cal).into_iter().map(|x| x.3).collect();
-        let te = eval_errors(&by_name, pipelines, &test, cal);
+            eval_prepared_errors(&train, cal).into_iter().map(|x| x.3).collect();
+        let te = eval_prepared_errors(&test, cal);
         let te_errs: Vec<f64> = te.iter().map(|x| x.3).collect();
         all_held_out_errs.extend_from_slice(&te_errs);
 
@@ -234,32 +282,39 @@ pub fn fit_browser_profile(
     dataset: &[BrowserGroundTruth],
     cal: GlobalCalibration,
 ) -> BrowserCalibrationReport {
-    let by_name: HashMap<String, MachineProfile> =
-        machines.iter().cloned().map(|m| (m.name.clone(), m)).collect();
+    let by_name: HashMap<&str, &MachineProfile> =
+        machines.iter().map(|m| (m.name.as_str(), m)).collect();
 
-    let eval = |prof: &BrowserProfile| -> Vec<(String, f64, f64, f64)> {
-        let mut rows = Vec::with_capacity(dataset.len());
-        for row in dataset {
-            let Some(hw) = by_name.get(&row.machine) else { continue };
-            let composite = prof.apply_to(hw);
-            let pred = simulate_frame(&composite, pipelines, &row.tallies, None, cal).predicted_ms;
-            let err = if row.measured_ms > 1e-6 {
-                ((pred - row.measured_ms).abs() / row.measured_ms) * 100.0
-            } else {
-                0.0
-            };
-            rows.push((row.scene.clone(), row.measured_ms, pred, err));
+    // BrowserProfile only scales ALU/SFU/L2/DRAM rates and adds launch/barrier overhead;
+    // precompute each row's hardware Level 4 cache & physics basis ONCE.
+    let prepared: Vec<PreparedRow<'_>> = dataset
+        .iter()
+        .filter_map(|row| {
+            let hw = by_name.get(row.machine.as_str())?;
+            Some(PreparedRow {
+                machine: row.machine.as_str(),
+                scene: row.scene.as_str(),
+                measured_ms: row.measured_ms,
+                basis: precompute_frame_basis(hw, pipelines, &row.tallies),
+            })
+        })
+        .collect();
+
+    let mut errs = Vec::with_capacity(prepared.len());
+    let mut score = |prof: &BrowserProfile| -> f64 {
+        errs.clear();
+        let mut sum = 0.0;
+        for row in &prepared {
+            let pred = row.basis.eval_ms(cal, Some(prof));
+            let e = rel_err_pct(pred, row.measured_ms);
+            sum += e;
+            errs.push(e);
         }
-        rows
-    };
-
-    let score = |prof: &BrowserProfile| -> f64 {
-        let errs: Vec<f64> = eval(prof).into_iter().map(|x| x.3).collect();
         if errs.is_empty() {
             return 0.0;
         }
-        let med = median(errs.clone());
-        let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+        let mean = sum / errs.len() as f64;
+        let med = median_in_place(&mut errs);
         0.65 * med + 0.35 * mean
     };
 
@@ -305,7 +360,13 @@ pub fn fit_browser_profile(
         }
     }
 
-    let scene_errors = eval(&best);
+    let scene_errors: Vec<(String, f64, f64, f64)> = prepared
+        .iter()
+        .map(|row| {
+            let pred = row.basis.eval_ms(cal, Some(&best));
+            (row.scene.to_string(), row.measured_ms, pred, rel_err_pct(pred, row.measured_ms))
+        })
+        .collect();
     let median_err_pct = median(scene_errors.iter().map(|x| x.3).collect());
     BrowserCalibrationReport {
         browser: best.name.clone(),
@@ -318,6 +379,7 @@ pub fn fit_browser_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dag::simulate_frame;
     use crate::machine::{load_browsers, load_machines};
     use std::path::Path;
     use wrela_abi::manifest::{Pipeline, Stage, StaticCost};
