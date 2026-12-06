@@ -27,7 +27,7 @@ use picture::eye::View
 use std::collections::Vec
 use std::derive::{Box3, specular_aa_roughness, tape_v3_pack, tape_v3_pack_with, tape_v3_subtapes}
 use std::field::{Bound, Field, Live, Physical, Surface}
-use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rg32Uint, SharedAtomics, Slots, Texels3d, Texture, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture, texture3d, write}
+use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rg32Uint, Shared, SharedAtomics, Slots, Texels3d, Texture, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The most lights a frame has.
@@ -1462,6 +1462,118 @@ pub fn substance_with_specular_aa(s: Substance, max_abs_k: f32, footprint: f32) 
     Substance { roughness: r_aa, ..s }
 }
 
+/// Evaluates one light `l` (index `j`) onto surface `(p, n, to, s)` with shadow cube `depth`.
+fn light_scatter_one(
+    s: Substance,
+    p: vec3,
+    n: vec3,
+    to: vec3,
+    refl: vec3,
+    has_spec: bool,
+    sharp_spec: bool,
+    smooth_trans: bool,
+    j: u32,
+    l: Light,
+    patches: [LightPatch],
+    depth: Texture3d<R32Float>,
+) -> vec3 {
+    var e = vec3(0.0)
+    let pw = l.power.x + l.power.y + l.power.z
+    if pw > 0.0 {
+        let d_vec = l.at - p
+        let d2 = dot(d_vec, d_vec)
+        let r2 = l.radius * l.radius
+        let eff_d2 = max(d2, r2)
+        let nd = dot(d_vec, n)
+        if pw > 1.0e-5 * eff_d2 {
+            let dist = sqrt(max(d2, 1.0e-12))
+            let near_r = 3.5 * max(l.radius, 0.15)
+            let far_iso = l.spare < 0.0 && dist > near_r
+            let spec_ok = !smooth_trans || dot(refl, d_vec) >= 0.60 * dist - l.radius || pw * (1.0 - s.transmission) > 0.06 * eff_d2
+            let need_sss = s.subsurface > 1.0e-4
+            let cos_r = nd / dist
+            let do_iso = far_iso && spec_ok && cos_r > 0.0 && pw * cos_r > 1.0e-5 * eff_d2
+            let do_patch = !far_iso && spec_ok && nd + l.radius > 0.0
+            if do_iso || do_patch || need_sss {
+                let dim_fill = !need_sss && (if do_iso { pw * cos_r < 0.01 * eff_d2 } else { pw * max(cos_r, 0.2) < 0.01 * eff_d2 })
+                let p_bias = p + n * (0.002 * dist)
+                var vis: f32 = 0.0
+                var thick: f32 = 0.0
+                if dim_fill {
+                    vis = light_seen_fast(l, j, p_bias, depth)
+                } else {
+                    let (v_s, th_s) = light_seen_thick(l, j, if need_sss && !do_iso && !do_patch { p } else { p_bias }, n, depth)
+                    vis = v_s
+                    thick = th_s
+                }
+                if do_iso && vis > 0.0 {
+                    let l_dir = d_vec / dist
+                    let irrad = l.power * (cos_r / max(d2, r2))
+                    if sharp_spec {
+                        let c_to_r = refl * dot(d_vec, refl) - d_vec
+                        let cr_l = max(length(c_to_r), 1.0e-5)
+                        let mrp_v = d_vec + c_to_r * min(l.radius / cr_l, 1.0)
+                        let w_mrp = mrp_v / max(length(mrp_v), 1.0e-5)
+                        let mrp_blend = clamp((dot(n, w_mrp) - 0.05) * (1.0 / 0.15), 0.0, 1.0)
+                        let w_use = normalize(mix(l_dir, w_mrp, mrp_blend))
+                        let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(cos_r, 0.05), 0.0, 1.25)
+                        let ang_r = clamp(l.radius / max(2.0 * dist, 1.0e-3), 0.0, 0.5)
+                        let spec_col = s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
+                        e += (s.scatters_diff(n, l_dir, to) * irrad + spec_col) * vis
+                    } else if has_spec {
+                        e += s.scatters(n, l_dir, to) * (irrad * vis)
+                    } else {
+                        e += s.scatters_diff(n, l_dir, to) * (irrad * vis)
+                    }
+                } else if do_patch && vis > 0.0 {
+                    let base = j * PATCHES_PER_LIGHT
+                    var irrad_sum = vec3(0.0)
+                    var w_sum = vec3(0.0)
+                    var spec_sum = vec3(0.0)
+                    let mask_raw = u32(max(patches[base].e1.w, 0.0)) & 63
+                    var active = if mask_raw != 0 { mask_raw } else { 63 }
+                    for _p in 0..PATCHES_PER_LIGHT {
+                        if active == 0 {
+                            break
+                        }
+                        let f = active.trailing_zeros()
+                        active = active & (active - 1)
+                        let idx = base + f
+                        let (irrad, w_rep) = patch_irradiance_at(patches, idx, p, n)
+                        let iw = irrad.x + irrad.y + irrad.z
+                        if iw > 0.0 {
+                            irrad_sum += irrad
+                            w_sum += w_rep * iw
+                            if sharp_spec {
+                                let (w_mrp, ang_r) = patch_mrp(patches[idx], p, refl)
+                                let ndl_mrp = dot(n, w_mrp)
+                                let mrp_blend = clamp((ndl_mrp - 0.05) * (1.0 / 0.15), 0.0, 1.0)
+                                let w_use = normalize(mix(w_rep, w_mrp, mrp_blend))
+                                let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(dot(n, w_rep), 0.05), 0.0, 1.25)
+                                spec_sum += s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
+                            }
+                        }
+                    }
+                    if irrad_sum.x + irrad_sum.y + irrad_sum.z > 0.0 {
+                        let wl = length(w_sum)
+                        let w_avg = if wl > 1.0e-9 { w_sum / wl } else { d_vec / dist }
+                        if sharp_spec {
+                            e += (s.scatters_diff(n, w_avg, to) * irrad_sum + spec_sum) * vis
+                        } else {
+                            e += s.scatters(n, w_avg, to) * (irrad_sum * vis)
+                        }
+                    }
+                }
+                if need_sss {
+                    let light_rad = l.power / eff_d2
+                    e += s.subsurface_direct(n, d_vec / dist, to, light_rad, thick)
+                }
+            }
+        }
+    }
+    e
+}
+
 /// The light each of the frame's lights (`count` of `lights`, their six patches in `patches`,
 /// their shadow cubes in `depth`) lays on a surface at `p` facing `n`, toward `to`, as substance
 /// `s` scatters it, as much of each as the surface sees (`light_seen`). Uses Karis 2013 Most
@@ -1484,115 +1596,51 @@ pub fn lights_scattered(
         return e
     }
     let has_spec = s.spec_weight() > 1.0e-4 || s.coat > 1.0e-4
-    // Per-patch Most Representative Point specular only matters for glossy/coated/metallic lobes;
-    // rough matte dielectrics (`roughness >= 0.45`, no coat/metal) have wide GGX lobes that match
-    // a single centroid `s.scatters(n, w_avg, to)` evaluation to < 0.2% while avoiding 6x patch_mrp.
     let sharp_spec = (s.roughness < 0.45 && s.spec_weight() > 1.0e-4) || s.coat > 0.01 || s.metallic > 0.1
     let refl = n * (2.0 * dot(n, to)) - to
     let smooth_trans = s.transmission > 0.80 && s.roughness < 0.15
-    while m != 0 {
+    for _l in 0..LIGHTS_MOST {
+        if m == 0 {
+            break
+        }
         let j = m.trailing_zeros()
         m = m & (m - 1)
-        let l = lights[j]
-        let pw = l.power.x + l.power.y + l.power.z
-        if pw > 0.0 {
-            let d_vec = l.at - p
-            let d2 = dot(d_vec, d_vec)
-            let r2 = l.radius * l.radius
-            let eff_d2 = max(d2, r2)
-            let nd = dot(d_vec, n)
-            if pw > 1.0e-5 * eff_d2 {
-                let dist = sqrt(max(d2, 1.0e-12))
-                let near_r = 3.5 * max(l.radius, 0.15)
-                let far_iso = l.spare < 0.0 && dist > near_r
-                // Smooth transmissive surfaces (water/glass) have negligible diffuse albedo
-                // `(1 - trans) * albedo`: skip lights outside their specular reflection cone
-                // unless their diffuse or subsurface contribution is non-negligible.
-                let spec_ok = !smooth_trans || dot(refl, d_vec) >= 0.60 * dist - l.radius || pw * (1.0 - s.transmission) > 0.06 * eff_d2
-                let need_sss = s.subsurface > 1.0e-4
-                let cos_r = nd / dist
-                let do_iso = far_iso && spec_ok && cos_r > 0.0 && pw * cos_r > 1.0e-5 * eff_d2
-                let do_patch = !far_iso && spec_ok && nd + l.radius > 0.0
-                if do_iso || do_patch || need_sss {
-                    // Single unified shadow-cube evaluation (1 `light_seen_fast` + 1 `light_seen_thick`
-                    // call site across both branches) keeps `lit` register pressure low and wave occupancy high.
-                    let dim_fill = !need_sss && (if do_iso { pw * cos_r < 0.01 * eff_d2 } else { pw * max(cos_r, 0.2) < 0.01 * eff_d2 })
-                    let p_bias = p + n * (0.002 * dist)
-                    var vis: f32 = 0.0
-                    var thick: f32 = 0.0
-                    if dim_fill {
-                        vis = light_seen_fast(l, j, p_bias, depth)
-                    } else {
-                        let (v_s, th_s) = light_seen_thick(l, j, if need_sss && !do_iso && !do_patch { p } else { p_bias }, n, depth)
-                        vis = v_s
-                        thick = th_s
-                    }
-                    if do_iso && vis > 0.0 {
-                        let l_dir = d_vec / dist
-                        let irrad = l.power * (cos_r / max(d2, r2))
-                        if sharp_spec {
-                            // Karis (2013) sphere representative point for far-field isotropic emitters.
-                            let c_to_r = refl * dot(d_vec, refl) - d_vec
-                            let cr_l = max(length(c_to_r), 1.0e-5)
-                            let mrp_v = d_vec + c_to_r * min(l.radius / cr_l, 1.0)
-                            let w_mrp = mrp_v / max(length(mrp_v), 1.0e-5)
-                            let mrp_blend = clamp((dot(n, w_mrp) - 0.05) * (1.0 / 0.15), 0.0, 1.0)
-                            let w_use = normalize(mix(l_dir, w_mrp, mrp_blend))
-                            let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(cos_r, 0.05), 0.0, 1.25)
-                            let ang_r = clamp(l.radius / max(2.0 * dist, 1.0e-3), 0.0, 0.5)
-                            let spec_col = s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
-                            e += (s.scatters_diff(n, l_dir, to) * irrad + spec_col) * vis
-                        } else if has_spec {
-                            e += s.scatters(n, l_dir, to) * (irrad * vis)
-                        } else {
-                            e += s.scatters_diff(n, l_dir, to) * (irrad * vis)
-                        }
-                    } else if do_patch && vis > 0.0 {
-                        let base = j * PATCHES_PER_LIGHT
-                        var irrad_sum = vec3(0.0)
-                        var w_sum = vec3(0.0)
-                        var spec_sum = vec3(0.0)
-                        let mask_raw = u32(max(patches[base].e1.w, 0.0)) & 63
-                        var active = if mask_raw != 0 { mask_raw } else { 63 }
-                        for _p in 0..PATCHES_PER_LIGHT {
-                            if active == 0 {
-                                break
-                            }
-                            let f = active.trailing_zeros()
-                            active = active & (active - 1)
-                            let idx = base + f
-                            let (irrad, w_rep) = patch_irradiance_at(patches, idx, p, n)
-                            let iw = irrad.x + irrad.y + irrad.z
-                            if iw > 0.0 {
-                                irrad_sum += irrad
-                                w_sum += w_rep * iw
-                                if sharp_spec {
-                                    let (w_mrp, ang_r) = patch_mrp(patches[idx], p, refl)
-                                    let ndl_mrp = dot(n, w_mrp)
-                                    let mrp_blend = clamp((ndl_mrp - 0.05) * (1.0 / 0.15), 0.0, 1.0)
-                                    let w_use = normalize(mix(w_rep, w_mrp, mrp_blend))
-                                    let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(dot(n, w_rep), 0.05), 0.0, 1.25)
-                                    spec_sum += s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
-                                }
-                            }
-                        }
-                        if irrad_sum.x + irrad_sum.y + irrad_sum.z > 0.0 {
-                            let wl = length(w_sum)
-                            let w_avg = if wl > 1.0e-9 { w_sum / wl } else { d_vec / dist }
-                            if sharp_spec {
-                                e += (s.scatters_diff(n, w_avg, to) * irrad_sum + spec_sum) * vis
-                            } else {
-                                e += s.scatters(n, w_avg, to) * (irrad_sum * vis)
-                            }
-                        }
-                    }
-                    if need_sss {
-                        let light_rad = l.power / eff_d2
-                        e += s.subsurface_direct(n, d_vec / dist, to, light_rad, thick)
-                    }
-                }
-            }
+        e += light_scatter_one(s, p, n, to, refl, has_spec, sharp_spec, smooth_trans, j, lights[j], patches, depth)
+    }
+    e
+}
+
+/// Same as `lights_scattered`, reading lights cooperatively cached in workgroup SRAM (`sh_lights`)
+/// with a compile-time loop bound `MAX_L` (`<= LIGHTS_MOST`) so `lit_cs` dispatches in a single
+/// pass on frames with `<= 4` local lights.
+pub fn lights_scattered_sh<const MAX_L: u32>(
+    s: Substance,
+    p: vec3,
+    n: vec3,
+    to: vec3,
+    sh_lights: Shared<Light, 16>,
+    patches: [LightPatch],
+    count: u32,
+    tile_mask: u32,
+    depth: Texture3d<R32Float>,
+) -> vec3 {
+    var e = vec3(0.0)
+    let n_lights = min(count, MAX_L)
+    var m = tile_mask & ((1 << n_lights) - 1)
+    if m == 0 {
+        return e
+    }
+    let has_spec = s.spec_weight() > 1.0e-4 || s.coat > 1.0e-4
+    let sharp_spec = (s.roughness < 0.45 && s.spec_weight() > 1.0e-4) || s.coat > 0.01 || s.metallic > 0.1
+    let refl = n * (2.0 * dot(n, to)) - to
+    let smooth_trans = s.transmission > 0.80 && s.roughness < 0.15
+    for _l in 0..MAX_L {
+        if m == 0 {
+            break
         }
+        let j = m.trailing_zeros()
+        m = m & (m - 1)
+        e += light_scatter_one(s, p, n, to, refl, has_spec, sharp_spec, smooth_trans, j, sh_lights.get(j), patches, depth)
     }
     e
 }
