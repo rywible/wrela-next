@@ -7,6 +7,7 @@
 // Zero runtime CPU tape expansion, scheduling, or `Taped<20480, 512>` stack frames exist here.
 // One fixed set of universal GPU kernels evaluates any kind under all seven algebras (`O(1)` pipelines).
 
+use march::store::tape_v4c::{tape_box_noise_fast_v4, tape_fetch_op}
 use matter::substance::Substance
 use std::field::{hash_u32, lattice, smin, value_noise}
 use std::hash::pcg
@@ -192,40 +193,7 @@ pub fn tape_integer(code: u32, c: f32, x: u32, y: u32) -> f32 {
 /// Fast analytical band-limited 3D box-filtered value noise using 14 shared PCG hashes (bit-exact
 /// with `emit_box_noise`, zero loops, ~60x fewer GPU ALU ops than expanded scalar Tape ops).
 pub fn tape_box_noise_fast(p: vec3, half: vec3) -> f32 {
-    let ah = abs(half)
-    let atten = saturate(1.0 - ah.x) * saturate(1.0 - ah.y) * saturate(1.0 - ah.z)
-    if atten <= 0.0 {
-        return 0.0
-    }
-    let fl = floor(p)
-    let f = p - fl
-    let u0 = saturate(f * f * f * (f * (f * 6.0 - 15.0) + 10.0))
-    let u = mix(u0, vec3(0.5), saturate(ah * 2.0))
-    let ix = i32(fl.x)
-    let iy = i32(fl.y)
-    let iz = i32(fl.z)
-    let ux = u32(ix)
-    let uy = u32(iy)
-    let uz = u32(iz)
-    let vx = u32(ix.wrapping_add(1))
-    let vy = u32(iy.wrapping_add(1))
-    let vz = u32(iz.wrapping_add(1))
-    let hz0 = hash_u32(uz)
-    let hz1 = hash_u32(vz)
-    let hy00 = hash_u32(uy.wrapping_add(hz0))
-    let hy10 = hash_u32(vy.wrapping_add(hz0))
-    let hy01 = hash_u32(uy.wrapping_add(hz1))
-    let hy11 = hash_u32(vy.wrapping_add(hz1))
-    let s = 2.0 / 4294967295.0
-    let a = f32(hash_u32(ux.wrapping_add(hy00))) * s - 1.0
-    let b = f32(hash_u32(vx.wrapping_add(hy00))) * s - 1.0
-    let c = f32(hash_u32(ux.wrapping_add(hy10))) * s - 1.0
-    let d = f32(hash_u32(vx.wrapping_add(hy10))) * s - 1.0
-    let e = f32(hash_u32(ux.wrapping_add(hy01))) * s - 1.0
-    let f1 = f32(hash_u32(vx.wrapping_add(hy01))) * s - 1.0
-    let g = f32(hash_u32(ux.wrapping_add(hy11))) * s - 1.0
-    let h = f32(hash_u32(vx.wrapping_add(hy11))) * s - 1.0
-    atten * mix(mix(mix(a, b, u.x), mix(c, d, u.x), u.y), mix(mix(e, f1, u.x), mix(g, h, u.x), u.y), u.z)
+    tape_box_noise_fast_v4(p, half)
 }
 
 pub fn tape_norm_comp(u: vec3, c: f32) -> f32 {
@@ -453,6 +421,64 @@ fn tape_mat4_act(tapes: [vec4u], base_w: u32, x4: vec4) -> f32 {
 /// Evaluates one packed 64-bit Tape ISA v3 distance tape (`<= MAX_DIST_OPS`) at point `p` and
 /// query footprint `sigma` (`SKIP_IF_SCALE_LT`, `FOLD_SYMM`, `MOD_CELL`, `MOD_POLAR`,
 /// `CALL_SUBTAPE`/`RET_SUBTAPE`, plus 3-deep `acc`/`tos`/`nos`).
+/// Evaluates a compact-32 scalar tape (`<= 2048` ops) directly into caller's existing `r` array
+/// (zero extra stack allocation; `<= 2048` static bound keeps `store_brick_meta_cs` well under 50 ms).
+pub fn eval_scalar_c32_into(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    use_acc: bool,
+    p: vec3,
+    w: vec3,
+    r: mut [f32; DIST_REGS],
+) {
+    let lim = min(op_len, 2048)
+    for pc in 0..2048 {
+        if pc >= lim {
+            break
+        }
+        let (w0, w1) = tape_fetch_op(tapes, const_off, op_off, pc, true)
+        let code = w0 & 0x7F
+        let dst = (w0 >> 7) & 63
+        let a = (w0 >> 16) & 63
+        let b = (w0 >> 24) & 63
+        let t = w1 & 63
+        if code == FOLD_SYMM {
+            let a0 = r[a]
+            let a1 = r[(a + 1) & 63]
+            let a2 = r[(a + 2) & 63]
+            r[dst] = if (b & 1) != 0 { abs(a0) } else { a0 }
+            r[(dst + 1) & 63] = if (b & 2) != 0 { abs(a1) } else { a1 }
+            r[(dst + 2) & 63] = if (b & 4) != 0 { abs(a2) } else { a2 }
+        } else {
+            let val = if code >= AFFINE_P && code <= SIN_C {
+                tape_v4_const_scalar(code, tapes, const_off, w1, p, r[a])
+            } else if tape_vector_op(code) {
+                let u = vec3(r[a], r[(a + 1) & 63], r[(a + 2) & 63])
+                if code == DOT3 {
+                    dot(u, vec3(r[b], r[(b + 1) & 63], r[(b + 2) & 63]))
+                } else if code == LEN3 {
+                    length(u)
+                } else if code == BOXNOISE3 {
+                    tape_box_noise_fast(u, vec3(r[b], r[(b + 1) & 63], r[(b + 2) & 63]))
+                } else {
+                    tape_norm_comp(u, bitcast_f32(w1))
+                }
+            } else {
+                tape_apply_scalar(code, bitcast_f32(w1), p, w, r[a], r[b], r[t])
+            }
+            if use_acc && dst == REG_ACC {
+                r[REG_NOS] = r[REG_TOS]
+                r[REG_TOS] = r[REG_ACC]
+                r[REG_ACC] = val
+            } else {
+                r[dst] = val
+            }
+        }
+    }
+}
+
 pub fn eval_dist_tape(
     tapes: [vec4u],
     op_off: u32,
@@ -468,6 +494,34 @@ pub fn eval_dist_tape(
     var r = [0.0; DIST_REGS]
     let m = DIST_REGS - 1
     let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    if (out_reg & FLAG_COMPACT_32) != 0 {
+        eval_scalar_c32_into(tapes, op_off, op_len, const_off, use_acc, p, vec3(0.0), mut r)
+        return r[out_reg & 63]
+    }
+    let first_pair = tapes[op_off]
+    if (first_pair.x & 0x7F) == CALL_SUBTAPE && (first_pair.y & 0x8000) != 0 {
+        eval_scalar_c32_into(tapes, first_pair.y >> 16, first_pair.y & 0x7FFF, const_off, use_acc, p, vec3(0.0), mut r)
+        let lim_s = min(op_len, 128)
+        for spc in 1..128 {
+            if spc >= lim_s {
+                break
+            }
+            let sp = tapes[op_off + (spc >> 1)]
+            let sw0 = if (spc & 1) == 0 { sp.x } else { sp.z }
+            let sw1 = if (spc & 1) == 0 { sp.y } else { sp.w }
+            let sc = sw0 & 0x7F
+            let sdst = (sw0 >> 7) & m
+            let sa = (sw0 >> 16) & m
+            let sb = (sw0 >> 24) & m
+            let st = sw1 & m
+            r[sdst] = if sc == LEN3 {
+                length(vec3(r[sa], r[(sa + 1) & m], r[(sa + 2) & m]))
+            } else {
+                tape_apply_scalar(sc, bitcast_f32(sw1), p, vec3(0.0), r[sa], r[sb], r[st])
+            }
+        }
+        return r[out_reg & m]
+    }
     var pc: u32 = 0
     var cur_off = op_off
     var cur_lim = min(op_len, MAX_DIST_OPS)
@@ -641,6 +695,11 @@ pub fn eval_mass_tape(
     var r = [0.0; DIST_REGS]
     let m = DIST_REGS - 1
     let use_acc = (out_base & FLAG_ACC_V3) != 0
+    if (out_base & FLAG_COMPACT_32) != 0 {
+        eval_scalar_c32_into(tapes, op_off, op_len, const_off, use_acc, p, vec3(0.0), mut r)
+        let s = out_base & 63
+        return (r[s], r[(s + 1) & 63])
+    }
     var pc: u32 = 0
     var cur_off = op_off
     var cur_lim = min(op_len, MAX_DIST_OPS)
@@ -921,23 +980,12 @@ pub fn eval_finish_tape_32(
     var nos: f32 = 0.0
     let lim = min(op_len & 0xFFFF, MAX_FIN_OPS)
     let smask = op_len >> 16
-    let lim_pairs = (lim + 1) >> 1
-    var cur_pair = if lim_pairs > 0 { tapes[op_off] } else { vec4u(0) }
-    var next_pair = if lim_pairs > 1 { tapes[op_off + 1] } else { vec4u(0) }
+    let is_compact = (out_base & FLAG_COMPACT_32) != 0
     for step in 0..MAX_FIN_OPS {
         if step >= lim {
             break
         }
-        let odd = (step & 1) != 0
-        let w0 = if !odd { cur_pair.x } else { cur_pair.z }
-        let w1 = if !odd { cur_pair.y } else { cur_pair.w }
-        if odd {
-            cur_pair = next_pair
-            let p_idx = (step >> 1) + 2
-            if p_idx < lim_pairs {
-                next_pair = tapes[op_off + p_idx]
-            }
-        }
+        let (w0, w1) = tape_fetch_op(tapes, const_off, op_off, step, is_compact)
         let (dst, val) = tape32_step(tapes, const_off, p, w, w0, w1, g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos)
         if dst == REG_ACC {
             nos = tos
@@ -1017,23 +1065,12 @@ pub fn eval_sub_tape_4(
     let pz = vec4(p0.z, p1.z, p2.z, p3.z)
     let lim = min(op_len & 0xFFFF, MAX_FIN_4_OPS)
     let smask = op_len >> 16
-    let lim_pairs = (lim + 1) >> 1
-    var cur_pair = if lim_pairs > 0 { tapes[op_off] } else { vec4u(0) }
-    var next_pair = if lim_pairs > 1 { tapes[op_off + 1] } else { vec4u(0) }
+    let is_compact = (out_base & FLAG_COMPACT_32) != 0
     for step in 0..MAX_FIN_4_OPS {
         if step >= lim {
             break
         }
-        let odd = (step & 1) != 0
-        let w0 = if !odd { cur_pair.x } else { cur_pair.z }
-        let w1 = if !odd { cur_pair.y } else { cur_pair.w }
-        if odd {
-            cur_pair = next_pair
-            let p_idx = (step >> 1) + 2
-            if p_idx < lim_pairs {
-                next_pair = tapes[op_off + p_idx]
-            }
-        }
+        let (w0, w1) = tape_fetch_op(tapes, const_off, op_off, step, is_compact)
         let code = w0 & 0x7F
         let dst = (w0 >> 7) & 63
         let c = bitcast_f32(w1)
@@ -1224,14 +1261,17 @@ pub fn eval_finish_tape(
     var pc: u32 = 0
     var cur_off = op_off
     var cur_lim = min(op_len & 0xFFFF, MAX_FIN_OPS)
+    var cur_compact = (out_base & FLAG_COMPACT_32) != 0
     let smask = op_len >> 16
     var call_sp: u32 = 0
     var ret_off0: u32 = 0
     var ret_pc0: u32 = 0
     var ret_lim0: u32 = 0
+    var ret_c0 = false
     var ret_off1: u32 = 0
     var ret_pc1: u32 = 0
     var ret_lim1: u32 = 0
+    var ret_c1 = false
     for _step in 0..MAX_FIN_OPS {
         if pc >= cur_lim {
             if call_sp == 0 {
@@ -1242,18 +1282,18 @@ pub fn eval_finish_tape(
                 cur_off = ret_off0
                 pc = ret_pc0
                 cur_lim = ret_lim0
+                cur_compact = ret_c0
             } else {
                 cur_off = ret_off1
                 pc = ret_pc1
                 cur_lim = ret_lim1
+                cur_compact = ret_c1
             }
         }
         if pc >= cur_lim {
             break
         }
-        let pair = tapes[cur_off + (pc >> 1)]
-        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
-        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+        let (w0, w1) = tape_fetch_op(tapes, const_off, cur_off, pc, cur_compact)
         let code = w0 & 0x7F
         let dst = (w0 >> 7) & m
         let c = bitcast_f32(w1)
@@ -1265,15 +1305,18 @@ pub fn eval_finish_tape(
                         ret_off0 = cur_off
                         ret_pc0 = pc
                         ret_lim0 = cur_lim
+                        ret_c0 = cur_compact
                     } else {
                         ret_off1 = cur_off
                         ret_pc1 = pc
                         ret_lim1 = cur_lim
+                        ret_c1 = cur_compact
                     }
                     call_sp += 1
                     cur_off = w1 >> 16
                     pc = 0
-                    cur_lim = min(w1 & 0xFFFF, MAX_FIN_OPS)
+                    cur_compact = (w1 & 0x8000) != 0
+                    cur_lim = min(w1 & 0x7FFF, MAX_FIN_OPS)
                 }
             } else if code == RET_SUBTAPE {
                 if call_sp > 0 {
@@ -1282,10 +1325,12 @@ pub fn eval_finish_tape(
                         cur_off = ret_off0
                         pc = ret_pc0
                         cur_lim = ret_lim0
+                        cur_compact = ret_c0
                     } else {
                         cur_off = ret_off1
                         pc = ret_pc1
                         cur_lim = ret_lim1
+                        cur_compact = ret_c1
                     }
                 } else {
                     pc = cur_lim

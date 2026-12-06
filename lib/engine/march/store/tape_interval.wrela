@@ -3,12 +3,13 @@
 
 use march::lights::{LightGrid, normal_face}
 use march::store::tape_core::{
-    DIST_CHUNKS, DIST_CHUNK_LEN, DIST_REGS, FIN_REGS, FLAG_ACC_V3, KIND_TAPE_VECS, MAX_DIST_OPS,
-    MAX_FIN_OPS, REG_ACC, REG_NOS, REG_TOS, SUB_REGS, WPROF_KIND_SLOTS, WPROF_PAIR_SLOTS,
-    WPROF_SKIP_SLOTS, WPROF_TRACE, eval_dist_tape, eval_finish_tape, eval_mass_tape,
-    tape_apply_scalar, tape_is_ctrl, tape_lut,
+    DIST_CHUNKS, DIST_CHUNK_LEN, DIST_REGS, FIN_REGS, FLAG_ACC_V3, FLAG_COMPACT_32, KIND_TAPE_VECS,
+    MAX_DIST_OPS, MAX_FIN_OPS, REG_ACC, REG_NOS, REG_TOS, SUB_REGS, WPROF_KIND_SLOTS,
+    WPROF_PAIR_SLOTS, WPROF_SKIP_SLOTS, WPROF_TRACE, eval_dist_tape, eval_finish_tape,
+    eval_mass_tape, tape_apply_scalar, tape_is_ctrl, tape_lut,
 }
 use march::store::tape_filtered::{eval_finish_filtered_tape, eval_sub_tape}
+use march::store::tape_v4c::tape_fetch_op
 use matter::mass::{Grid, MOMENT_WORDS, SLAB}
 use matter::substance::Substance
 use matter::thermal::luminance
@@ -63,6 +64,7 @@ pub fn eval_dist_interval_tape(
     var r_hi = [0.0; DIST_REGS]
     let m = DIST_REGS - 1
     let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    var cur_compact = (out_reg & FLAG_COMPACT_32) != 0
     let wide = vec2(-1.0e20, 1.0e20)
     var pc: u32 = 0
     var cur_off = op_off
@@ -71,9 +73,11 @@ pub fn eval_dist_interval_tape(
     var ret_off0: u32 = 0
     var ret_pc0: u32 = 0
     var ret_lim0: u32 = 0
+    var ret_c0 = false
     var ret_off1: u32 = 0
     var ret_pc1: u32 = 0
     var ret_lim1: u32 = 0
+    var ret_c1 = false
     for _chunk in 0..2 {
         if pc < cur_lim || call_sp > 0 {
             for _step in 0..DIST_CHUNK_LEN {
@@ -84,16 +88,16 @@ pub fn eval_dist_interval_tape(
                             cur_off = ret_off0
                             pc = ret_pc0
                             cur_lim = ret_lim0
+                            cur_compact = ret_c0
                         } else {
                             cur_off = ret_off1
                             pc = ret_pc1
                             cur_lim = ret_lim1
+                            cur_compact = ret_c1
                         }
                     }
                     if pc < cur_lim {
-                        let pair = tapes[cur_off + (pc >> 1)]
-                        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
-                        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+                        let (w0, w1) = tape_fetch_op(tapes, const_off, cur_off, pc, cur_compact)
                         let code = w0 & 0x7F
                         let dst = (w0 >> 7) & m
                         let a = (w0 >> 16) & m
@@ -113,15 +117,18 @@ pub fn eval_dist_interval_tape(
                                         ret_off0 = cur_off
                                         ret_pc0 = pc
                                         ret_lim0 = cur_lim
+                                        ret_c0 = cur_compact
                                     } else {
                                         ret_off1 = cur_off
                                         ret_pc1 = pc
                                         ret_lim1 = cur_lim
+                                        ret_c1 = cur_compact
                                     }
                                     call_sp += 1
                                     cur_off = w1 >> 16
                                     pc = 0
-                                    cur_lim = min(w1 & 0xFFFF, MAX_DIST_OPS)
+                                    cur_compact = (w1 & 0x8000) != 0
+                                    cur_lim = min(w1 & 0x7FFF, MAX_DIST_OPS)
                                 }
                             } else if code == RET_SUBTAPE {
                                 if call_sp > 0 {
@@ -130,10 +137,12 @@ pub fn eval_dist_interval_tape(
                                         cur_off = ret_off0
                                         pc = ret_pc0
                                         cur_lim = ret_lim0
+                                        cur_compact = ret_c0
                                     } else {
                                         cur_off = ret_off1
                                         pc = ret_pc1
                                         cur_lim = ret_lim1
+                                        cur_compact = ret_c1
                                     }
                                 } else {
                                     pc = cur_lim
@@ -404,6 +413,7 @@ pub fn eval_dist_affine_tape(
         var rc = [vec4(0.0); 36]
         var re = [0.0; 36]
         let use_acc = (out_reg & FLAG_ACC_V3) != 0
+        var cur_compact = (out_reg & FLAG_COMPACT_32) != 0
         let mid = 0.5 * (box_lo + box_hi)
         let rad = max(0.5 * (box_hi - box_lo), vec3(0.0))
         var pc: u32 = 0
@@ -413,6 +423,7 @@ pub fn eval_dist_affine_tape(
         var ret_off0: u32 = 0
         var ret_pc0: u32 = 0
         var ret_lim0: u32 = 0
+        var ret_c0 = false
         for _step in 0..512 {
             if !fallback && (pc < cur_lim || call_sp > 0) {
                 if pc >= cur_lim {
@@ -420,11 +431,10 @@ pub fn eval_dist_affine_tape(
                     cur_off = ret_off0
                     pc = ret_pc0
                     cur_lim = ret_lim0
+                    cur_compact = ret_c0
                 }
                 if pc < cur_lim {
-                    let pair = tapes[cur_off + (pc >> 1)]
-                    let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
-                    let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+                    let (w0, w1) = tape_fetch_op(tapes, const_off, cur_off, pc, cur_compact)
                     let code = w0 & 0x7F
                     let dst = min((w0 >> 7) & 63, 35)
                     let a = min((w0 >> 16) & 63, 35)
@@ -442,15 +452,18 @@ pub fn eval_dist_affine_tape(
                             ret_off0 = cur_off
                             ret_pc0 = pc
                             ret_lim0 = cur_lim
+                            ret_c0 = cur_compact
                             call_sp = 1
                             cur_off = w1 >> 16
                             pc = 0
-                            cur_lim = min(w1 & 0xFFFF, 512)
+                            cur_compact = (w1 & 0x8000) != 0
+                            cur_lim = min(w1 & 0x7FFF, 512)
                         } else if code == RET_SUBTAPE && call_sp > 0 {
                             call_sp = 0
                             cur_off = ret_off0
                             pc = ret_pc0
                             cur_lim = ret_lim0
+                            cur_compact = ret_c0
                         } else if code == FOLD_SYMM {
                             let a0 = a
                             let a1 = min(a + 1, 35)
@@ -683,6 +696,7 @@ pub fn eval_dist_grad_tape(
     var r = [vec4(0.0); 64]
     let m: u32 = 63
     let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    var cur_compact = (out_reg & FLAG_COMPACT_32) != 0
     var pc: u32 = 0
     var cur_off = op_off
     var cur_lim = min(op_len, 2 * DIST_CHUNK_LEN)
@@ -690,9 +704,11 @@ pub fn eval_dist_grad_tape(
     var ret_off0: u32 = 0
     var ret_pc0: u32 = 0
     var ret_lim0: u32 = 0
+    var ret_c0 = false
     var ret_off1: u32 = 0
     var ret_pc1: u32 = 0
     var ret_lim1: u32 = 0
+    var ret_c1 = false
     for _chunk in 0..2 {
         if pc < cur_lim || call_sp > 0 {
             for _step in 0..DIST_CHUNK_LEN {
@@ -703,16 +719,16 @@ pub fn eval_dist_grad_tape(
                             cur_off = ret_off0
                             pc = ret_pc0
                             cur_lim = ret_lim0
+                            cur_compact = ret_c0
                         } else {
                             cur_off = ret_off1
                             pc = ret_pc1
                             cur_lim = ret_lim1
+                            cur_compact = ret_c1
                         }
                     }
                     if pc < cur_lim {
-                        let pair = tapes[cur_off + (pc >> 1)]
-                        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
-                        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+                        let (w0, w1) = tape_fetch_op(tapes, const_off, cur_off, pc, cur_compact)
                         let code = w0 & 0x7F
                         let dst = (w0 >> 7) & m
                         let a = (w0 >> 16) & m
@@ -736,15 +752,18 @@ pub fn eval_dist_grad_tape(
                                         ret_off0 = cur_off
                                         ret_pc0 = pc
                                         ret_lim0 = cur_lim
+                                        ret_c0 = cur_compact
                                     } else {
                                         ret_off1 = cur_off
                                         ret_pc1 = pc
                                         ret_lim1 = cur_lim
+                                        ret_c1 = cur_compact
                                     }
                                     call_sp += 1
                                     cur_off = w1 >> 16
                                     pc = 0
-                                    cur_lim = min(w1 & 0xFFFF, 2 * DIST_CHUNK_LEN)
+                                    cur_compact = (w1 & 0x8000) != 0
+                                    cur_lim = min(w1 & 0x7FFF, 2 * DIST_CHUNK_LEN)
                                 }
                             } else if code == RET_SUBTAPE {
                                 if call_sp > 0 {
@@ -753,10 +772,12 @@ pub fn eval_dist_grad_tape(
                                         cur_off = ret_off0
                                         pc = ret_pc0
                                         cur_lim = ret_lim0
+                                        cur_compact = ret_c0
                                     } else {
                                         cur_off = ret_off1
                                         pc = ret_pc1
                                         cur_lim = ret_lim1
+                                        cur_compact = ret_c1
                                     }
                                 } else {
                                     pc = cur_lim
@@ -937,6 +958,7 @@ pub fn eval_dist_ray_jet_tape(
     var r = [vec3(0.0); 128]
     let m: u32 = 127
     let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    var cur_compact = (out_reg & FLAG_COMPACT_32) != 0
     var pc: u32 = 0
     var cur_off = op_off
     var cur_lim = min(op_len, 2048)
@@ -944,6 +966,7 @@ pub fn eval_dist_ray_jet_tape(
     var ret_off0: u32 = 0
     var ret_pc0: u32 = 0
     var ret_lim0: u32 = 0
+    var ret_c0 = false
     for _step in 0..2048 {
         if pc >= cur_lim {
             if call_sp == 0 {
@@ -953,13 +976,12 @@ pub fn eval_dist_ray_jet_tape(
             cur_off = ret_off0
             pc = ret_pc0
             cur_lim = ret_lim0
+            cur_compact = ret_c0
         }
         if pc >= cur_lim {
             break
         }
-        let pair = tapes[cur_off + (pc >> 1)]
-        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
-        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+        let (w0, w1) = tape_fetch_op(tapes, const_off, cur_off, pc, cur_compact)
         let code = w0 & 0x7F
         let dst = (w0 >> 7) & m
         let a = (w0 >> 16) & m
@@ -981,15 +1003,18 @@ pub fn eval_dist_ray_jet_tape(
                 ret_off0 = cur_off
                 ret_pc0 = pc
                 ret_lim0 = cur_lim
+                ret_c0 = cur_compact
                 call_sp = 1
                 cur_off = w1 >> 16
                 pc = 0
-                cur_lim = min(w1 & 0xFFFF, 2048)
+                cur_compact = (w1 & 0x8000) != 0
+                cur_lim = min(w1 & 0x7FFF, 2048)
             } else if code == RET_SUBTAPE && call_sp > 0 {
                 call_sp = 0
                 cur_off = ret_off0
                 pc = ret_pc0
                 cur_lim = ret_lim0
+                cur_compact = ret_c0
             } else if code == FOLD_SYMM {
                 for k in 0..3 {
                     let ak = r[(a + k) & m]
@@ -1219,6 +1244,7 @@ pub fn eval_dist_tape_4(
     var r = [vec4(0.0); 64]
     let m: u32 = 63
     let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    var cur_compact = (out_reg & FLAG_COMPACT_32) != 0
     let px = vec4(p0.x, p1.x, p2.x, p3.x)
     let py = vec4(p0.y, p1.y, p2.y, p3.y)
     let pz = vec4(p0.z, p1.z, p2.z, p3.z)
@@ -1229,6 +1255,7 @@ pub fn eval_dist_tape_4(
     var ret_off0: u32 = 0
     var ret_pc0: u32 = 0
     var ret_lim0: u32 = 0
+    var ret_c0 = false
     for _step in 0..2048 {
         if pc >= cur_lim {
             if call_sp == 0 {
@@ -1238,13 +1265,12 @@ pub fn eval_dist_tape_4(
             cur_off = ret_off0
             pc = ret_pc0
             cur_lim = ret_lim0
+            cur_compact = ret_c0
         }
         if pc >= cur_lim {
             break
         }
-        let pair = tapes[cur_off + (pc >> 1)]
-        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
-        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+        let (w0, w1) = tape_fetch_op(tapes, const_off, cur_off, pc, cur_compact)
         let code = w0 & 0x7F
         let dst = (w0 >> 7) & m
         let a = (w0 >> 16) & m
@@ -1268,15 +1294,18 @@ pub fn eval_dist_tape_4(
                 ret_off0 = cur_off
                 ret_pc0 = pc
                 ret_lim0 = cur_lim
+                ret_c0 = cur_compact
                 call_sp = 1
                 cur_off = w1 >> 16
                 pc = 0
-                cur_lim = min(w1 & 0xFFFF, 2048)
+                cur_compact = (w1 & 0x8000) != 0
+                cur_lim = min(w1 & 0x7FFF, 2048)
             } else if code == RET_SUBTAPE && call_sp > 0 {
                 call_sp = 0
                 cur_off = ret_off0
                 pc = ret_pc0
                 cur_lim = ret_lim0
+                cur_compact = ret_c0
             } else if code == FOLD_SYMM {
                 for k in 0..3 {
                     let ak = r[(a + k) & m]

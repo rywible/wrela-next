@@ -184,11 +184,12 @@ pub(package) fn splice_kind_edit(
     let out_reg = out_packed & 0xFF
     let old_peak = (out_packed >> 16) & 0x03FF
     let flags = out_packed & 0xFC000000
+    let old_compact_bit: u32 = if (flags & 0x20000000) != 0 { 0x8000 } else { 0 }
     // Place 4 scratch regs strictly outside `out_reg` and within `<= 64` so Algebra 2 exact
     // analytical normal evaluation (`eval_dist_grad_tape`) executes with zero fallback!
     let base: u32 = if out_reg <= 58 { out_reg + 1 } else { 0 }
     let new_peak = max(old_peak, base + 4)
-    let new_out_packed = flags | ((new_peak & 0x03FF) << 16) | out_reg
+    let new_out_packed = (flags & 0xDFFFFFFF) | ((new_peak & 0x03FF) << 16) | out_reg
 
     let add_ops: u32 = if mode == SPLICE_SUBTRACT { 7 } else { 6 }
     let (first_w0, first_w1) = tape_load_op(tapes, old_off, 0)
@@ -223,7 +224,7 @@ pub(package) fn splice_kind_edit(
     } else {
         // First splice on this Kind: emit `CALL_SUBTAPE(old_off, old_len)` at Op 0!
         let call_w0 = tape_w0(CALL_SUBTAPE, 0, 0, 0)
-        let call_w1 = ((old_off & 0xFFFF) << 16) | (old_len & 0xFFFF)
+        let call_w1 = ((old_off & 0xFFFF) << 16) | (old_len & 0x7FFF) | old_compact_bit
         tape_store_op(mut tapes, dst_vec, 0, call_w0, call_w1)
     }
     let final_len = emit_sphere_splice_ops(mut tapes, dst_vec, prefix_ops, out_reg, base, center, radius, smooth_k, mode)
@@ -238,6 +239,7 @@ fn splice_tail_op(
     prefix_ops: u32,
     old_off: u32,
     old_len: u32,
+    old_compact_bit: u32,
     already_spliced: bool,
     out_reg: u32,
     base: u32,
@@ -249,7 +251,7 @@ fn splice_tail_op(
 ) -> (u32, u32) {
     if op_idx < prefix_ops {
         if op_idx == 0 && !already_spliced {
-            return (tape_w0(CALL_SUBTAPE, 0, 0, 0), ((old_off & 0xFFFF) << 16) | (old_len & 0xFFFF))
+            return (tape_w0(CALL_SUBTAPE, 0, 0, 0), ((old_off & 0xFFFF) << 16) | (old_len & 0x7FFF) | old_compact_bit)
         }
         return tape_load_op(src_tapes, old_off, op_idx)
     }
@@ -327,9 +329,10 @@ pub(package) fn splice_tape_cs(
     let out_reg = out_packed & 0xFF
     let old_peak = (out_packed >> 16) & 0x03FF
     let flags = out_packed & 0xFC000000
+    let old_compact_bit: u32 = if (flags & 0x20000000) != 0 { 0x8000 } else { 0 }
     let base: u32 = if out_reg <= 58 { out_reg + 1 } else { 0 }
     let new_peak = max(old_peak, base + 4)
-    let new_out_packed = flags | ((new_peak & 0x03FF) << 16) | out_reg
+    let new_out_packed = (flags & 0xDFFFFFFF) | ((new_peak & 0x03FF) << 16) | out_reg
 
     let add_ops: u32 = if mode == SPLICE_SUBTRACT { 7 } else { 6 }
     let first_pair = src_tapes[old_off]
@@ -347,12 +350,12 @@ pub(package) fn splice_tape_cs(
     let op0 = vi * 2
     let op1 = op0 + 1
     let (w0, w1) = if op0 < new_len {
-        splice_tail_op(op0, prefix_ops, old_off, old_len, already_spliced, out_reg, base, center, radius, smooth_k, mode, src_tapes)
+        splice_tail_op(op0, prefix_ops, old_off, old_len, old_compact_bit, already_spliced, out_reg, base, center, radius, smooth_k, mode, src_tapes)
     } else {
         (0, 0)
     }
     let (w2, w3) = if op1 < new_len {
-        splice_tail_op(op1, prefix_ops, old_off, old_len, already_spliced, out_reg, base, center, radius, smooth_k, mode, src_tapes)
+        splice_tail_op(op1, prefix_ops, old_off, old_len, old_compact_bit, already_spliced, out_reg, base, center, radius, smooth_k, mode, src_tapes)
     } else {
         (0, 0)
     }

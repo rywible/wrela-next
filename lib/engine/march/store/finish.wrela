@@ -6,12 +6,18 @@ use march::baked::{BRICK, IndexLayout, PLACE_WORDS, TEX, WorldLayout, placing_of
 use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
 use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
 use march::store::cache::KINDS
-use march::store::tape::{KIND_TAPE_VECS, eval_finish_filtered_tape, eval_finish_filtered_tape_32}
+use march::store::tape::{FLAG_COMPACT_32, KIND_TAPE_VECS, MAX_FIN_OPS}
+use march::store::tape_filtered::{
+    eval_finish_filtered_tape_32_v3_into, eval_finish_filtered_tape_v3_into,
+}
+use march::store::tape_v4c::{
+    eval_c32_quad_32_sh, eval_c32_quad_64_sh, unpack_substance_32h, unpack_substance_64h,
+}
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
 use picture::eye::View
 use std::gpu::{
-    LocalId, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics,
-    TexelsArray, Texture, Texture3d, TextureArray, WorkgroupId,
+    LocalId, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Shared, SharedAtomics,
+    TexelsArray, Texture, Texture3d, TextureArray, WorkgroupId, barrier,
 }
 
 /// The most work a kind's finish may be asked at each pixel of its (`Store::finished`): over it,
@@ -104,9 +110,8 @@ fn try_reuse_finish(
     false
 }
 
-/// Evaluates zero-level-set surface pull + Tape ISA v3 substance shader for pixel `(x, y)` and
-/// writes all 4 G-buffer layers directly to `gbuf`.
-fn finish_eval_pixel(
+/// Prepares zero-level-set pulled surface coordinates and filter footprint for pixel `(x, y)`.
+fn finish_prepare_pixel(
     x: u32,
     y: u32,
     tapes: [vec4u],
@@ -125,16 +130,11 @@ fn finish_eval_pixel(
     atlas: Texture3d<R16Float>,
     smp: Sampler,
     vis_slot: Texture<Rg32Uint>,
-    strain: Texture<Rgba16Float>,
-    has_strain: u32,
-    tier: u32,
-    gbuf: mut TexelsArray<Rgba16Float>,
-) {
+) -> (u32, vec3, vec3, f32) {
     let w = which.load(x, y)
     let at = place.load(x, y)
     let i = if w > 0 { w - 1 } else { 0 }
     let pl = placing_of(world, wl, i)
-    let st = if has_strain != 0 { strain.load(x, y).xy } else { vec2(0.0) }
     let fp = v.pixel() * at.w
     let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let p = v.at + d * at.w
@@ -186,13 +186,26 @@ fn finish_eval_pixel(
     let dp_x = pl.way_to_store((v.right - d * (dot(v.right, n_world) / nd)) * fp)
     let dp_y = pl.way_to_store((v.up - d * (dot(v.up, n_world) / nd)) * fp)
     let width = sqrt(dp_x * dp_x + dp_y * dp_y)
-    let shdr = tapes[hdr + 3]
-    let s = if tier == 32 {
-        eval_finish_filtered_tape_32(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
-    } else {
-        eval_finish_filtered_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
-    }
-    let p_surf = p + d * pull_t
+    (hdr, q, width, pull_t)
+}
+
+/// Writes all 4 G-buffer layers for pixel `(x, y)` from evaluated `Substance`.
+fn finish_write_gbuf(
+    x: u32,
+    y: u32,
+    s: Substance,
+    pull_t: f32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    strain: Texture<Rgba16Float>,
+    has_strain: u32,
+    gbuf: mut TexelsArray<Rgba16Float>,
+) {
+    let at = place.load(x, y)
+    let st = if has_strain != 0 { strain.load(x, y).xy } else { vec2(0.0) }
+    let fp = v.pixel() * at.w
+    let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+    let p_surf = v.at + d * (at.w + pull_t)
     let m_tilt = if s.micro > 0.01 { pack_tilt(at.xyz, micro_grad(p_surf, s.micro, fp)) } else { vec2(0.0) }
     let r_filt = if s.micro > 0.01 {
         let m_var = micro_rough_var(s.micro, fp)
@@ -211,11 +224,11 @@ fn finish_eval_pixel(
     gbuf.store_at(x, y, GBUF_N, gbuf_n)
 }
 
-/// 1-pass `var<workgroup>` warp-binned lockstep deferred finish pass (`8x8` tile = 64 threads):
-/// - Empty tiles early-out immediately after 1 shared-memory OR.
-/// - Single-kind tiles (~92%+ of screen) bypass sorting completely and run in 100% uniform lockstep.
-/// - Multi-kind tiles run a 1-pass `var<workgroup>` histogram + prefix-sum sort by `kind` so every
-///   warp executes identical `pc` and `opcode` with zero `discard()` lanes.
+/// Unified 1-pass `var<workgroup>` warp-binned + cooperative SRAM Tape v4-C deferred finish pass:
+/// - Single-kind `8x8` tiles (`!mixed`) cooperatively cache `sh_consts` (`1 KiB`) + streaming
+///   `256`-op `sh_ops` (`1 KiB`) chunks in `Shared<vec4u, 128>` SRAM with workgroup-uniform barriers.
+/// - Mixed tiles run through the exact same compact-32 quad loop (zero duplicate VM codegen!).
+/// - Rare 64-bit fallback kinds (e.g. `FBM3`/`LOAD`) dispatch to `eval_finish_filtered_tape*_v3`.
 fn finish_binned_body(
     tapes: [vec4u],
     patterned: u32,
@@ -249,6 +262,7 @@ fn finish_binned_body(
     fresh: u32,
     tier: u32,
     sh: mut SharedAtomics<98>,
+    sh_mem: mut Shared<vec4u, 128>,
     gbuf: mut TexelsArray<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
@@ -264,8 +278,7 @@ fn finish_binned_body(
     sh.barrier()
     let x = wid.x * FIN_TILE + lid.x
     let y = y_off + wid.y * FIN_TILE + lid.y
-    var need_eval = false
-    var kind: u32 = 0
+    var kind: u32 = KINDS
     if x < width && y < height {
         let w = which.load(x, y)
         if w > 0 {
@@ -276,7 +289,6 @@ fn finish_binned_body(
                 if at.w > 0.0 {
                     let st_y = if has_strain != 0 { strain.load(x, y).y } else { 0.0 }
                     if !try_reuse_finish(x, y, w, at.xyz, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, st_y, same_view, fresh, mut gbuf) {
-                        need_eval = true
                         kind = k
                         let _ = sh.or(0, 1 << k)
                         let _ = sh.add(1, 1)
@@ -298,34 +310,117 @@ fn finish_binned_body(
         }
     }
     sh.barrier()
-    if mixed && need_eval {
+    if mixed && kind < KINDS {
         let dst = sh.add(2 + kind, 1)
         if dst < 64 {
             sh.store(34 + dst, lid.x | (lid.y << 3))
         }
     }
     sh.barrier()
-    if mask == 0 {
-        return
-    }
+
+    // Resolve active pixel coordinates `(ex, ey)` once for both single-kind and warp-binned tiles.
+    let eval_me = if mixed { tid < sh.load(1) } else { kind < KINDS }
     var ex = x
     var ey = y
-    var eval_me = need_eval
-    if mixed {
-        let n_act = sh.load(1)
-        eval_me = tid < n_act
-        if eval_me {
-            let packed = sh.load(34 + tid)
-            ex = wid.x * FIN_TILE + (packed & 7)
-            ey = y_off + wid.y * FIN_TILE + ((packed >> 3) & 7)
-        }
+    if mixed && eval_me {
+        let packed = sh.load(34 + tid)
+        ex = wid.x * FIN_TILE + (packed & 7)
+        ey = y_off + wid.y * FIN_TILE + ((packed >> 3) & 7)
     }
+    let use_sram = mask != 0 && !mixed
+    let single_kind = if use_sram { mask.trailing_zeros() } else { 0 }
+    var px_hdr: u32 = single_kind * KIND_TAPE_VECS
+    var sq = vec3(0.0)
+    var swidth = vec3(0.0)
+    var spull: f32 = 0.0
     if eval_me {
-        finish_eval_pixel(ex, ey, tapes, v, place, which, world, wl, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, tier, mut gbuf)
+        let (ph, pq, pw, ppull) = finish_prepare_pixel(ex, ey, tapes, v, place, which, world, wl, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot)
+        px_hdr = ph
+        sq = pq
+        swidth = pw
+        spull = ppull
+    }
+    let hdr = if use_sram { single_kind * KIND_TAPE_VECS } else { px_hdr }
+    let shdr0 = if use_sram || eval_me { tapes[hdr + 3] } else { vec4u(0) }
+    let op_off0 = shdr0.x
+    let const_off0 = shdr0.z
+    let use_sram_c32 = use_sram && (shdr0.w & FLAG_COMPACT_32) != 0
+    let n_quads = if (shdr0.w & FLAG_COMPACT_32) != 0 { (min(shdr0.y & 0xFFFF, MAX_FIN_OPS) + 3) >> 2 } else { 0 }
+    let const_v4 = if use_sram_c32 && op_off0 >= const_off0 { min(op_off0 - const_off0, 64) } else { 0 }
+    if use_sram_c32 && tid < const_v4 {
+        sh_mem.write(sh_mem.chunk(lid), 0, tapes[const_off0 + tid])
+    }
+    barrier(mut sh_mem)
+
+    if tier == 32 {
+        var r = [vec2(0.0); 32]
+        var acc = vec2(0.0)
+        var tos = vec2(0.0)
+        var nos = vec2(0.0)
+        for chunk in 0..4 {
+            let cbase = chunk * 64
+            if use_sram_c32 && cbase < n_quads {
+                let lt = lid.y * 8 + lid.x
+                let qw = if cbase + lt < n_quads { tapes[op_off0 + cbase + lt] } else { vec4u(0) }
+                sh_mem.write(sh_mem.chunk(lid), 1, qw)
+            }
+            barrier(mut sh_mem)
+            if eval_me && cbase < n_quads {
+                let cnt = min(64, n_quads - cbase)
+                for q in 0..64 {
+                    if q >= cnt {
+                        break
+                    }
+                    let quad = if use_sram_c32 { sh_mem.get(64 + q) } else { tapes[op_off0 + cbase + q] }
+                    eval_c32_quad_32_sh(quad, mut r, mut acc, mut tos, mut nos, use_sram_c32, sh_mem, tapes, const_off0, sq, swidth)
+                }
+            }
+            barrier(mut sh_mem)
+        }
+        if !eval_me {
+            return
+        }
+        let shdr = tapes[hdr + 3]
+        if (shdr.w & FLAG_COMPACT_32) == 0 {
+            eval_finish_filtered_tape_32_v3_into(tapes, shdr.x, shdr.y, shdr.z, sq, swidth, mut r, mut acc, mut tos, mut nos)
+        }
+        let s = unpack_substance_32h(mut r, shdr.w, shdr.y >> 16, swidth)
+        finish_write_gbuf(ex, ey, s, spull, v, place, strain, has_strain, mut gbuf)
+    } else {
+        var r = [vec2(0.0); 64]
+        for chunk in 0..4 {
+            let cbase = chunk * 64
+            if use_sram_c32 && cbase < n_quads {
+                let lt = lid.y * 8 + lid.x
+                let qw = if cbase + lt < n_quads { tapes[op_off0 + cbase + lt] } else { vec4u(0) }
+                sh_mem.write(sh_mem.chunk(lid), 1, qw)
+            }
+            barrier(mut sh_mem)
+            if eval_me && cbase < n_quads {
+                let cnt = min(64, n_quads - cbase)
+                for q in 0..64 {
+                    if q >= cnt {
+                        break
+                    }
+                    let quad = if use_sram_c32 { sh_mem.get(64 + q) } else { tapes[op_off0 + cbase + q] }
+                    eval_c32_quad_64_sh(quad, mut r, use_sram_c32, sh_mem, tapes, const_off0, sq, swidth)
+                }
+            }
+            barrier(mut sh_mem)
+        }
+        if !eval_me {
+            return
+        }
+        let shdr = tapes[hdr + 3]
+        if (shdr.w & FLAG_COMPACT_32) == 0 {
+            eval_finish_filtered_tape_v3_into(tapes, shdr.x, shdr.y, shdr.z, sq, swidth, mut r)
+        }
+        let s = unpack_substance_64h(mut r, shdr.w, shdr.y >> 16, swidth)
+        finish_write_gbuf(ex, ey, s, spull, v, place, strain, has_strain, mut gbuf)
     }
 }
 
-/// Zero-spill Tape ISA v3 `tape_32` (`8 x vec4` + `acc`/`tos`/`nos`) 1-pass warp-binned finish kernel.
+/// Zero-spill Tape ISA v4-C `tape_32` (`8 x vec4u` Half2 VGPR + `acc`/`tos`/`nos`, cooperative SRAM) finish kernel.
 @compute(8, 8)
 pub(package) fn finish_binned_cs(
     tapes: [vec4u],
@@ -359,14 +454,15 @@ pub(package) fn finish_binned_cs(
     same_view: u32,
     fresh: u32,
     sh: mut SharedAtomics<98>,
+    sh_mem: mut Shared<vec4u, 128>,
     gbuf: mut TexelsArray<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32, mut sh, mut gbuf, lid, wid)
+    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32, mut sh, mut sh_mem, mut gbuf, lid, wid)
 }
 
-/// Fallback `tape_128` (`[f32; 128]` = `512 B`) 1-pass warp-binned finish kernel for rare >32-reg kinds.
+/// Compact `tape_64` (`[u32; 64]` Half2 = `256 B`, cooperative SRAM) 1-pass warp-binned finish kernel for >32-reg kinds.
 @compute(8, 8)
 pub(package) fn finish_binned_128_cs(
     tapes: [vec4u],
@@ -400,9 +496,10 @@ pub(package) fn finish_binned_128_cs(
     same_view: u32,
     fresh: u32,
     sh: mut SharedAtomics<98>,
+    sh_mem: mut Shared<vec4u, 128>,
     gbuf: mut TexelsArray<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 128, mut sh, mut gbuf, lid, wid)
+    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 128, mut sh, mut sh_mem, mut gbuf, lid, wid)
 }

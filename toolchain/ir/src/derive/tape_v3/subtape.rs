@@ -43,8 +43,8 @@ pub struct PendingTapeV3 {
     pub is_distance: bool,
 }
 
-/// Flip to `true` in Phase 3 once the Core WebGPU Tape VM decodes `FLAG_COMPACT_32`.
-pub(super) const EMIT_LIVE_COMPACT_32: bool = false;
+/// Live compact 32-bit Tape ISA v4-C emission (`FLAG_COMPACT_32`, 4 ops per `vec4u`).
+pub(super) const EMIT_LIVE_COMPACT_32: bool = true;
 
 /// Module-wide pool accumulating all build-time compiled Tape v3 programs and finalizing shared
 /// SHA-256 deduplicated subtapes (`CALL_SUBTAPE`/`RET_SUBTAPE`) in one pass at the end of `drain()`.
@@ -173,12 +173,32 @@ impl TapeV3Pool {
             subtape_map.insert(hash, (sub_off, sub_len));
         }
 
-        // 2. Rewrite pending tapes with `CALL_SUBTAPE` where interned, emit static `Data`, and
-        //    populate each wrapper function's body.
+        // 2. Emit call-stack-free compact 32-bit Tape v4-C when eligible (2x smaller bytecode,
+        //    zero call stack); otherwise rewrite 64-bit tapes with SHA-256 `CALL_SUBTAPE`.
         let pending = std::mem::take(&mut self.pending);
         for (pi, mut p) in pending.into_iter().enumerate() {
             let pset = &patch_sets[pi];
             let orig_len = p.insts.len();
+            let compact = if EMIT_LIVE_COMPACT_32 && orig_len <= 2048 {
+                crate::tape::v4c::try_encode_compact_from_v3(
+                    &p.insts,
+                    &p.cap_patches,
+                    &p.consts,
+                    p.peak_regs,
+                    p.use_acc,
+                    p.has_int,
+                )
+            } else {
+                None
+            };
+            if let Some(comp) = compact {
+                let v3_v4 = (p.insts.len() + 1) / 2 + (p.consts.len() + 3) / 4;
+                let c_v4 = comp.quads.len() + (comp.consts.len() + 3) / 4;
+                self.compact_tapes += 1;
+                self.compact_vec4s_saved += v3_v4.saturating_sub(c_v4) as u32;
+                emit_wrapper_body(m, p, &[], Some(comp));
+                continue;
+            }
             let mut subtape_call_indices: Vec<u32> = Vec::new();
             if !p.use_acc && !subtape_map.is_empty() && orig_len >= BLOCK_LEN * 2 {
                 let mut new_insts: Vec<(u32, u32)> = Vec::with_capacity(orig_len);
@@ -222,28 +242,7 @@ impl TapeV3Pool {
                     p.insts = new_insts;
                 }
             }
-            let compact = if subtape_call_indices.is_empty() {
-                crate::tape::v4c::try_encode_compact_from_v3(
-                    &p.insts,
-                    &p.cap_patches,
-                    &p.consts,
-                    p.peak_regs,
-                    p.use_acc,
-                    p.has_int,
-                )
-            } else {
-                None
-            };
-            let live_compact = if let Some(comp) = compact {
-                let v3_v4 = (p.insts.len() + 1) / 2 + (p.consts.len() + 3) / 4;
-                let c_v4 = comp.quads.len() + (comp.consts.len() + 3) / 4;
-                self.compact_tapes += 1;
-                self.compact_vec4s_saved += v3_v4.saturating_sub(c_v4) as u32;
-                if EMIT_LIVE_COMPACT_32 { Some(comp) } else { None }
-            } else {
-                None
-            };
-            emit_wrapper_body(m, p, &subtape_call_indices, live_compact);
+            emit_wrapper_body(m, p, &subtape_call_indices, None);
         }
 
         // 3. Emit the shared `SubtapeTable` into every `tape_v3_subtapes` call site.

@@ -1329,7 +1329,9 @@ fn is_zero_ir_val(fl: &Fl, v: ir::ValueId, depth: u32) -> bool {
                         ir::Const::F64(f) => f == 0.0 && f.is_sign_positive(),
                         _ => false,
                     },
-                    ir::Expr::Splat(inner, _) => is_zero_ir_val(fl, *inner, depth + 1),
+                    ir::Expr::Splat(inner, _)
+                    | ir::Expr::Convert(inner, _)
+                    | ir::Expr::Bitcast(inner, _) => is_zero_ir_val(fl, *inner, depth + 1),
                     ir::Expr::Construct(_, parts) => {
                         parts.iter().all(|&p| is_zero_ir_val(fl, p, depth + 1))
                     }

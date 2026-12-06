@@ -384,7 +384,9 @@ impl BuiltinFn {
             },
             WrappingAdd | WrappingSub | WrappingMul => {
                 let t = same(args)?;
-                takes(types.is_int(t), "integers", t)
+                let ok = types.is_int(t)
+                    || matches!(types.kind(t), TyKind::Vec(VecElem::I32 | VecElem::U32, _));
+                takes(ok, "integers or integer vectors", t)
             }
             CountOnes | LeadingZeros | TrailingZeros => {
                 let wide = matches!(types.kind(args[0]), TyKind::Int(i) if i.bits() >= 32);

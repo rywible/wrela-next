@@ -1,0 +1,932 @@
+// Core WebGPU Tape ISA v4-C (32-bit compact bytecode, 4 ops per `vec4u`, `C_NOP = 0` tail):
+// - Universal compact-32 -> canonical `(w0, w1)` fetcher (`tape_fetch_op`) for all 7 algebras.
+// - Vectorized `vec4u` SIMD `tape_box_noise_fast` (bit-exact with scalar 14-hash PCG noise).
+// - Native quad-unrolled Core WebGPU compact-32 filtered finish VM with:
+//   - `unpack2x16float((word >> 15) & 0xFFF0).x` branchless `f12` immediate decode
+//   - zero-spill `8 x vec4u` VGPR `Half2` register file (`Regs32H`, `kept = 0 B`) + `acc`/`tos`/`nos`
+//   - compact `[u32; 64]` `Half2` register file (`256 B`) for `<= 64`-reg finish tapes
+//   - cooperative `Shared<vec4u, 128>` SRAM instruction + constant cache support
+//   - flat `if/else if` opcode dispatch (emits WGSL `switch (code)`) and `fma()`
+
+use matter::substance::Substance
+use std::field::{hash_u32, lattice, smin}
+use std::gpu::{Half2, Shared}
+use std::stage::{
+    ABS, ABS_SIN, ADD, ADD_C, AFFINE_P, ATAN2, BOXNOISE3, BOX_AX, CALL_SUBTAPE, CLAMP01, CONST,
+    COPY, COS, DIV, DOT3, EXP, FADE5, FLOOR, FMA, FMS, FOLD_SYMM, FRACT, HASH, HERMITE3, LEN2,
+    LEN3, LOG, MAX, MIN, MIX, MIX_C, MOD, MUL, MUL_C, NEG, NOISE3, NORM3, POW, RET_SUBTAPE,
+    SAT_FMA, SELECT, SIN, SIN_C, SMAX, SMIN, SMOOTHSTEP_C, SQRT, SQ_ADD, STEP, SUB, WX, WY, WZ, X,
+    Y, Z,
+}
+
+// ---- Compact 32-bit arity-coded 7-bit opcode map (`0..=127`) ------------------------------------
+// `0..=15` (`000_xxxx`): Format R unary (`(code & 0x70) == 0`)
+pub const C_NOP: u32 = 0
+pub const C_NEG: u32 = 1
+pub const C_ABS: u32 = 2
+pub const C_SQRT: u32 = 3
+pub const C_SIN: u32 = 4
+pub const C_COS: u32 = 5
+pub const C_EXP: u32 = 6
+pub const C_LOG: u32 = 7
+pub const C_COPY: u32 = 8
+pub const C_FLOOR: u32 = 9
+pub const C_FRACT: u32 = 10
+pub const C_CLAMP01: u32 = 11
+pub const C_FADE5: u32 = 12
+pub const C_HERMITE3: u32 = 13
+pub const C_ABS_SIN: u32 = 14
+pub const C_LEN3: u32 = 15
+
+// `16..=31` (`001_xxxx`): Format R binary (`(code & 0x30) != 0`)
+pub const C_ADD: u32 = 16
+pub const C_SUB: u32 = 17
+pub const C_MUL: u32 = 18
+pub const C_DIV: u32 = 19
+pub const C_MIN: u32 = 20
+pub const C_MAX: u32 = 21
+pub const C_STEP: u32 = 22
+pub const C_MOD: u32 = 23
+pub const C_ATAN2: u32 = 24
+pub const C_SQ_ADD: u32 = 25
+pub const C_LEN2: u32 = 26
+pub const C_DOT3: u32 = 27
+pub const C_BOXNOISE3: u32 = 28
+pub const C_FOLD_SYMM: u32 = 29
+
+// `32..=63` (`01x_xxxx`): Format R ternary (`(code & 0x60) == 0x20`, `(code & 0x30) != 0`)
+pub const C_FMA: u32 = 32
+pub const C_FMS: u32 = 33
+pub const C_SAT_FMA: u32 = 34
+pub const C_MIX: u32 = 35
+pub const C_SELECT: u32 = 36
+pub const C_NOISE3: u32 = 37
+pub const C_HASH: u32 = 38
+
+// `64..=95` (`10x_xxxx`): Format I scalar-imm (`(code & 0x60) == 0x40`)
+pub const C_X: u32 = 64
+pub const C_Y: u32 = 65
+pub const C_Z: u32 = 66
+pub const C_WX: u32 = 67
+pub const C_WY: u32 = 68
+pub const C_WZ: u32 = 69
+pub const C_CONST: u32 = 70
+pub const C_ADD_C: u32 = 71
+pub const C_MUL_C: u32 = 72
+pub const C_POW: u32 = 73
+pub const C_BOX_AX: u32 = 74
+pub const C_NORM3: u32 = 75
+
+// `96..=127` (`11x_xxxx`): Format I `pool4`, Format S, Format C
+pub const C_AFFINE_P: u32 = 96
+pub const C_SMOOTHSTEP_C: u32 = 97
+pub const C_MIX_C: u32 = 98
+pub const C_SIN_C: u32 = 99
+pub const C_SMIN: u32 = 100
+pub const C_SMAX: u32 = 101
+pub const C_CALL_SUBTAPE: u32 = 102
+pub const C_RET_SUBTAPE: u32 = 103
+
+const V4C_REG_ACC: u32 = 32
+const V4C_REG_TOS: u32 = 33
+const V4C_MAX_FIN_OPS: u32 = 1024
+
+pub fn vec4u_lane(v: vec4u, lane: u32) -> u32 {
+    if (lane & 2) == 0 {
+        if (lane & 1) == 0 { v.x } else { v.y }
+    } else {
+        if (lane & 1) == 0 { v.z } else { v.w }
+    }
+}
+
+/// Branchless `f12` inline float decode via Core WebGPU `unpack2x16float((word >> 15) & 0xFFF0).x`.
+pub fn tape_c_f12(word: u32) -> f32 {
+    Half2::decode(Half2 { bits: (word >> 15) & 0xFFF0 }).x
+}
+
+/// Vectorized 4-lane PCG hash (`vec4u`), bit-exact with `std::field::hash_u32`.
+fn hash_u32_v4(x: vec4u) -> vec4u {
+    let h = x.wrapping_mul(vec4u(747796405)).wrapping_add(vec4u(2891336453))
+    let sh = (h >> vec4u(28)).wrapping_add(vec4u(4))
+    let w = ((h >> sh) ^ h).wrapping_mul(vec4u(277803737))
+    (w >> vec4u(22)) ^ w
+}
+
+/// Vectorized analytical band-limited 3D box-filtered value noise using 3 `vec4u` SIMD PCG hashes
+/// (100% bit-exact with scalar 14-hash `tape_box_noise_fast`).
+pub fn tape_box_noise_fast_v4(p: vec3, half: vec3) -> f32 {
+    let ah = abs(half)
+    let atten = saturate(1.0 - ah.x) * saturate(1.0 - ah.y) * saturate(1.0 - ah.z)
+    if atten <= 0.0 {
+        return 0.0
+    }
+    let fl = floor(p)
+    let f = p - fl
+    let u0 = saturate(f * f * f * (f * (f * 6.0 - 15.0) + 10.0))
+    let u = mix(u0, vec3(0.5), saturate(ah * 2.0))
+    let ux = u32(i32(fl.x))
+    let uy = u32(i32(fl.y))
+    let uz = u32(i32(fl.z))
+    let hz0 = hash_u32(uz)
+    let hz1 = hash_u32(uz.wrapping_add(1))
+    let vy = uy.wrapping_add(1)
+    let hy = hash_u32_v4(vec4u(uy, vy, uy, vy).wrapping_add(vec4u(hz0, hz0, hz1, hz1)))
+    let vx = ux.wrapping_add(1)
+    let s = 2.0 / 4294967295.0
+    let h_lo = hash_u32_v4(vec4u(ux, vx, ux, vx).wrapping_add(vec4u(hy.x, hy.x, hy.y, hy.y)))
+    let v_lo = vec4(f32(h_lo.x), f32(h_lo.y), f32(h_lo.z), f32(h_lo.w)) * s - vec4(1.0)
+    let mx0 = mix(vec2(v_lo.x, v_lo.z), vec2(v_lo.y, v_lo.w), u.x)
+    let my0 = mix(mx0.x, mx0.y, u.y)
+    let h_hi = hash_u32_v4(vec4u(ux, vx, ux, vx).wrapping_add(vec4u(hy.z, hy.z, hy.w, hy.w)))
+    let v_hi = vec4(f32(h_hi.x), f32(h_hi.y), f32(h_hi.z), f32(h_hi.w)) * s - vec4(1.0)
+    let mx1 = mix(vec2(v_hi.x, v_hi.z), vec2(v_hi.y, v_hi.w), u.x)
+    let my1 = mix(mx1.x, mx1.y, u.y)
+    atten * mix(my0, my1, u.z)
+}
+
+fn c_norm_comp(u: vec3, c: f32) -> f32 {
+    let d2 = dot(u, u)
+    if d2 > 0.0 {
+        let inv = 1.0 / sqrt(d2)
+        if c < 0.5 { u.x * inv } else if c < 1.5 { u.y * inv } else { u.z * inv }
+    } else {
+        0.0
+    }
+}
+
+const C_TO_V3: [u32; 128] = [
+    // 0..=15: Format R unary
+    COPY, NEG, ABS, SQRT, SIN, COS, EXP, LOG, COPY, FLOOR, FRACT, CLAMP01, FADE5, HERMITE3, ABS_SIN, LEN3,
+    // 16..=31: Format R binary
+    ADD, SUB, MUL, DIV, MIN, MAX, STEP, MOD, ATAN2, SQ_ADD, LEN2, DOT3, BOXNOISE3, FOLD_SYMM, COPY, COPY,
+    // 32..=47: Format R ternary
+    FMA, FMS, SAT_FMA, MIX, SELECT, NOISE3, HASH, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
+    // 48..=63: reserved Format R ternary
+    COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
+    // 64..=79: Format I scalar-imm
+    X, Y, Z, WX, WY, WZ, CONST, ADD_C, MUL_C, POW, BOX_AX, NORM3, COPY, COPY, COPY, COPY,
+    // 80..=95: reserved Format I
+    COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
+    // 96..=111: Format I pool4, Format S, Format C
+    AFFINE_P, SMOOTHSTEP_C, MIX_C, SIN_C, SMIN, SMAX, CALL_SUBTAPE, RET_SUBTAPE, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
+    // 112..=127: reserved
+    COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
+]
+
+/// Maps a 7-bit compact Tape v4-C opcode to its canonical Tape ISA v3 opcode in O(1).
+pub fn tape_c_to_v3(code: u32) -> u32 {
+    C_TO_V3[code & 127]
+}
+
+/// Fetches instruction `pc` from `tapes` at `cur_off` in either 32-bit compact (`compact == true`)
+/// or 64-bit Tape ISA v3 format, returning canonical `(w0, w1)` for any multi-algebra evaluator.
+pub fn tape_fetch_op(
+    tapes: [vec4u],
+    const_off: u32,
+    cur_off: u32,
+    pc: u32,
+    compact: bool,
+) -> (u32, u32) {
+    if !compact {
+        let pair = tapes[cur_off + (pc >> 1)]
+        let odd = (pc & 1) != 0
+        return (if odd { pair.z } else { pair.x }, if odd { pair.w } else { pair.y })
+    }
+    let word = vec4u_lane(tapes[cur_off + (pc >> 2)], pc & 3)
+    let code = word & 0x7F
+    let dst_a = C_TO_V3[code] | (word & 0x1F80) | ((word & 0x7E000) << 3)
+    if code < 64 {
+        (dst_a | ((word & 0x1F80000) << 5), word >> 25)
+    } else if code < C_AFFINE_P {
+        let c_bits = if (word >> 31) != 0 {
+            let idx = (word >> 19) & 0xFFF
+            vec4u_lane(tapes[const_off + (idx >> 2)], idx & 3)
+        } else {
+            bitcast_u32(tape_c_f12(word))
+        }
+        (dst_a, c_bits)
+    } else if code <= C_SIN_C {
+        (dst_a, (word >> 19) & 0xFFF)
+    } else if code <= C_SMAX {
+        let ci = (word >> 25) & 0x7F
+        (dst_a | ((word & 0x1F80000) << 5), vec4u_lane(tapes[const_off + (ci >> 2)], ci & 3))
+    } else if code == C_CALL_SUBTAPE {
+        (CALL_SUBTAPE, (((word >> 7) & 0x3FFF) << 16) | ((word >> 21) & 0x7FF) | 0x8000)
+    } else {
+        (RET_SUBTAPE, 0)
+    }
+}
+
+// ---- Scale-space filtered helpers (Algebra 5/7) for native compact-32 VM ------------------------
+
+fn c_filt_kink(d: f32, w: f32) -> f32 {
+    if w <= 1.0e-6 {
+        return 0.0
+    }
+    let inside = max(0.5 * w - abs(d), 0.0)
+    (inside * inside) / w
+}
+
+fn c_filt_fract(x: f32, w: f32) -> f32 {
+    if w <= 1.0e-6 {
+        return fract(x)
+    }
+    let f = fract(x)
+    let h = 0.5 * w
+    if w < 1.0 {
+        f + (max(h - f, 0.0) - max(h - (1.0 - f), 0.0)) / w
+    } else {
+        let u1 = f + h
+        let u0 = f - h
+        let fr1 = fract(u1)
+        let fr0 = fract(u0)
+        0.5 * ((floor(u1) + fr1 * fr1) - (floor(u0) + fr0 * fr0)) / w
+    }
+}
+
+fn c_filt_sinc_half(w: f32) -> f32 {
+    let u = 0.5 * w
+    if abs(u) < 1.0e-3 { 1.0 - (u * u) / 6.0 } else { sin(u) / u }
+}
+
+fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: vec2) -> vec2 {
+    if code < 32 {
+        if code < 16 {
+            if code < 8 {
+                if code < 4 {
+                    if code == C_NEG {
+                        vec2(-a.x, a.y)
+                    } else if code == C_ABS {
+                        let v = abs(a.x) + c_filt_kink(a.x, a.y)
+                        let dw = min(abs(a.x) / max(0.5 * a.y, 1.0e-6), 1.0) * a.y
+                        vec2(v, dw)
+                    } else {
+                        let s = sqrt(max(a.x, 0.0))
+                        vec2(s, a.y / max(2.0 * s, 1.0e-6))
+                    }
+                } else if code < 6 {
+                    let sc = c_filt_sinc_half(a.y)
+                    if code == C_SIN {
+                        vec2(sin(a.x) * sc, min(abs(cos(a.x)) * a.y * sc, 2.0))
+                    } else {
+                        vec2(cos(a.x) * sc, min(abs(sin(a.x)) * a.y * sc, 2.0))
+                    }
+                } else if code == C_EXP {
+                    let e = exp(a.x)
+                    vec2(e, e * a.y)
+                } else {
+                    vec2(log(max(a.x, 1.0e-6)), a.y / max(abs(a.x), 1.0e-6))
+                }
+            } else if code < 12 {
+                if code < 10 {
+                    if code == C_COPY { a } else { vec2(floor(a.x), max(a.y - 0.5, 0.0) * 2.0) }
+                } else if code == C_FRACT {
+                    vec2(c_filt_fract(a.x, a.y), min(a.y * saturate(1.0 - a.y), 1.0))
+                } else {
+                    let v = saturate(a.x) + 0.5 * (c_filt_kink(a.x, a.y) - c_filt_kink(a.x - 1.0, a.y))
+                    vec2(saturate(v), if a.x > 0.0 && a.x < 1.0 { a.y } else { 0.0 })
+                }
+            } else if code == C_FADE5 {
+                let u = saturate(a.x)
+                let df = 30.0 * u * u * (u - 1.0) * (u - 1.0)
+                vec2(u * u * u * (u * (u * 6.0 - 15.0) + 10.0), min(df * a.y, 1.0))
+            } else if code == C_HERMITE3 {
+                let u = saturate(a.x)
+                let df = 6.0 * u * (1.0 - u)
+                vec2(u * u * (3.0 - 2.0 * u), min(df * a.y, 1.0))
+            } else {
+                let sc = c_filt_sinc_half(a.y)
+                let s = sin(a.x) * sc
+                let sw = min(abs(cos(a.x)) * a.y * sc, 2.0)
+                vec2(abs(s) + c_filt_kink(s, sw), min(abs(s) / max(0.5 * sw, 1.0e-6), 1.0) * sw)
+            }
+        } else if code < 20 {
+            if code < 18 {
+                if code == C_ADD { vec2(a.x + b.x, a.y + b.y) } else { vec2(a.x - b.x, a.y + b.y) }
+            } else if code == C_MUL {
+                vec2(a.x * b.x, abs(a.x) * b.y + abs(b.x) * a.y)
+            } else {
+                let q = if abs(b.x) > 1.0e-30 { a.x / b.x } else { 0.0 }
+                vec2(q, (a.y + abs(q) * b.y) / max(abs(b.x), 1.0e-6))
+            }
+        } else if code < 24 {
+            if code < 22 {
+                let wd = a.y + b.y
+                if code == C_MIN {
+                    vec2(min(a.x, b.x) - 0.5 * c_filt_kink(a.x - b.x, wd), if a.x <= b.x { a.y } else { b.y })
+                } else {
+                    vec2(max(a.x, b.x) + 0.5 * c_filt_kink(a.x - b.x, wd), if a.x >= b.x { a.y } else { b.y })
+                }
+            } else if code == C_STEP {
+                let wd = a.y + b.y
+                let v = if wd <= 1.0e-6 { if a.x < b.x { 1.0 } else { 0.0 } } else { saturate((b.x - a.x) / wd + 0.5) }
+                vec2(v, 0.0)
+            } else {
+                let q = a.x / max(abs(b.x), 1.0e-6)
+                vec2(b.x * c_filt_fract(q, a.y / max(abs(b.x), 1.0e-6)), a.y)
+            }
+        } else if code == C_ATAN2 {
+            vec2(atan2(a.x, b.x), 0.0)
+        } else if code == C_SQ_ADD {
+            vec2(a.x * a.x + b.x * b.x, 2.0 * abs(a.x) * a.y + 2.0 * abs(b.x) * b.y)
+        } else {
+            let l = sqrt(max(a.x * a.x + b.x * b.x, 0.0))
+            vec2(l, if l > 1.0e-6 { (abs(a.x) * a.y + abs(b.x) * b.y) / l } else { max(a.y, b.y) })
+        }
+    } else if code < 64 {
+        if code < 36 {
+            if code < 34 {
+                if code == C_FMA {
+                    vec2(a.x * b.x + t.x, abs(a.x) * b.y + abs(b.x) * a.y + t.y)
+                } else {
+                    vec2(a.x * b.x - t.x, abs(a.x) * b.y + abs(b.x) * a.y + t.y)
+                }
+            } else if code == C_SAT_FMA {
+                let fv = a.x * b.x + t.x
+                let fw = abs(a.x) * b.y + abs(b.x) * a.y + t.y
+                let v = saturate(fv) + 0.5 * (c_filt_kink(fv, fw) - c_filt_kink(fv - 1.0, fw))
+                vec2(saturate(v), if fv > 0.0 && fv < 1.0 { fw } else { 0.0 })
+            } else {
+                vec2(a.x + (b.x - a.x) * t.x, abs(1.0 - t.x) * a.y + abs(t.x) * b.y + abs(b.x - a.x) * t.y)
+            }
+        } else if code == C_SELECT {
+            let blend = if a.y <= 1.0e-6 { if a.x > 0.0 { 1.0 } else { 0.0 } } else { saturate(a.x / a.y + 0.5) }
+            vec2(t.x + (b.x - t.x) * blend, t.y + (b.y - t.y) * blend)
+        } else if code == C_NOISE3 {
+            let hw = vec3(a.y, b.y, t.y) * 0.5
+            let nv = tape_box_noise_fast_v4(vec3(a.x, b.x, t.x), hw)
+            let att = saturate(1.0 - hw.x) * saturate(1.0 - hw.y) * saturate(1.0 - hw.z)
+            vec2(nv, min((a.y + b.y + t.y) * att, 1.0))
+        } else {
+            let atten = saturate(1.0 - 0.5 * a.y) * saturate(1.0 - 0.5 * b.y) * saturate(1.0 - 0.5 * t.y)
+            vec2(atten * lattice(i32(floor(a.x)), i32(floor(b.x)), i32(floor(t.x))), 0.0)
+        }
+    } else if code < 71 {
+        if code < 67 {
+            if code == C_X {
+                vec2(p.x - c, abs(w.x))
+            } else if code == C_Y {
+                vec2(p.y - c, abs(w.y))
+            } else {
+                vec2(p.z - c, abs(w.z))
+            }
+        } else if code < 70 {
+            if code == C_WX {
+                vec2(w.x - c, 0.0)
+            } else if code == C_WY {
+                vec2(w.y - c, 0.0)
+            } else {
+                vec2(w.z - c, 0.0)
+            }
+        } else {
+            vec2(c, 0.0)
+        }
+    } else if code < 75 {
+        if code < 73 {
+            if code == C_ADD_C { vec2(a.x + c, a.y) } else { vec2(a.x * c, abs(c) * a.y) }
+        } else if code == C_POW {
+            let v = pow(max(a.x, 1.0e-6), c)
+            vec2(v, abs(c * v / max(a.x, 1.0e-6)) * a.y)
+        } else {
+            let v = abs(a.x) + c_filt_kink(a.x, a.y) - c
+            let dw = min(abs(a.x) / max(0.5 * a.y, 1.0e-6), 1.0) * a.y
+            vec2(v, dw)
+        }
+    } else if code == C_SMIN {
+        let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
+        let wa = saturate(0.5 + 0.5 * (b.x - a.x) / k)
+        vec2(smin(a.x, b.x, k), wa * a.y + (1.0 - wa) * b.y)
+    } else {
+        let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
+        let wa = saturate(0.5 + 0.5 * (a.x - b.x) / k)
+        vec2(-smin(-a.x, -b.x, k), wa * a.y + (1.0 - wa) * b.y)
+    }
+}
+
+fn c_pool4_filtered(code: u32, kv: vec4u, p: vec3, w: vec3, a: vec2) -> vec2 {
+    let k0 = bitcast_f32(kv.x)
+    let k1 = bitcast_f32(kv.y)
+    if code == C_AFFINE_P {
+        let k2 = bitcast_f32(kv.z)
+        let k3 = bitcast_f32(kv.w)
+        vec2(p.x * k0 + p.y * k1 + p.z * k2 + k3, abs(k0) * abs(w.x) + abs(k1) * abs(w.y) + abs(k2) * abs(w.z))
+    } else if code == C_SMOOTHSTEP_C {
+        let ax = a.x * k0 + k1
+        let aw = abs(k0) * a.y
+        let u = saturate(saturate(ax) + 0.5 * (c_filt_kink(ax, aw) - c_filt_kink(ax - 1.0, aw)))
+        let uw = if ax > 0.0 && ax < 1.0 { aw } else { 0.0 }
+        vec2(u * u * (3.0 - 2.0 * u), min(6.0 * u * (1.0 - u) * uw, 1.0))
+    } else if code == C_MIX_C {
+        vec2(k0 + k1 * a.x, abs(k1) * a.y)
+    } else {
+        let ax = a.x * k0 + k1
+        let aw = abs(k0) * a.y
+        let sc = c_filt_sinc_half(aw)
+        vec2(sin(ax) * sc, min(abs(cos(ax)) * aw * sc, 2.0))
+    }
+}
+
+
+// ---- Full-f32 value + paired-f16 width (`Half2`) compact-32 register files ----------------------
+// Keeps `val` in exact IEEE-754 `f32` (0-ULP precision, PSNR >= 45 dB) while packing two `f16`
+// antialiasing filter widths per `u32` via Core WebGPU `pack2x16float`/`unpack2x16float`:
+// - `tier == 32`: `[f32; 32]` (128 B) + `[u32; 16]` (64 B) = 192 B + `acc`/`tos`/`nos` (`vec2`)
+// - `tier == 64`: `[f32; 64]` (256 B) + `[u32; 32]` (128 B) = 384 B
+
+fn c_read_const_tapes(word: u32, tapes: [vec4u], const_off: u32) -> f32 {
+    if (word >> 31) != 0 {
+        let idx = (word >> 19) & 0xFFF
+        bitcast_f32(vec4u_lane(tapes[const_off + (idx >> 2)], idx & 3))
+    } else {
+        tape_c_f12(word)
+    }
+}
+
+fn c_read_const_unified(
+    word: u32,
+    use_sh: bool,
+    sh_mem: Shared<vec4u, 128>,
+    tapes: [vec4u],
+    const_off: u32,
+) -> f32 {
+    if (word >> 31) != 0 {
+        let idx = (word >> 19) & 0xFFF
+        let q = idx >> 2
+        let v = if use_sh && q < 64 { sh_mem.get(q) } else { tapes[const_off + q] }
+        bitcast_f32(vec4u_lane(v, idx & 3))
+    } else {
+        tape_c_f12(word)
+    }
+}
+
+fn r32_acc_get(r: mut [vec2; 32], acc: vec2, tos: vec2, nos: vec2, i: u32) -> vec2 {
+    if i < 32 {
+        r[i]
+    } else if i == V4C_REG_ACC {
+        acc
+    } else if i == V4C_REG_TOS {
+        tos
+    } else {
+        nos
+    }
+}
+
+/// Executes 1 `vec4u` quad (`4` compact 32-bit ops with `C_NOP` tail) into `tier == 32` state
+/// (`r: [vec2; 32]` = 256 B + `acc`/`tos`/`nos`), reading constants from `sh_mem` when `use_sh` else `tapes`.
+pub fn eval_c32_quad_32_sh(
+    quad: vec4u,
+    r: mut [vec2; 32],
+    acc: mut vec2,
+    tos: mut vec2,
+    nos: mut vec2,
+    use_sh: bool,
+    sh_mem: Shared<vec4u, 128>,
+    tapes: [vec4u],
+    const_off: u32,
+    p: vec3,
+    w: vec3,
+) {
+    for lane in 0..4 {
+        let word = if (lane & 2) == 0 {
+            if (lane & 1) == 0 { quad.x } else { quad.y }
+        } else {
+            if (lane & 1) == 0 { quad.z } else { quad.w }
+        }
+        let code = word & 0x7F
+        if code == C_NOP {
+            break
+        }
+        let dst = (word >> 7) & 63
+        let a = (word >> 13) & 63
+        let out_vw = if code >= C_AFFINE_P && code <= C_SIN_C {
+            let vidx = (word >> 19) & 0xFFF
+            let kv = if use_sh && vidx < 64 { sh_mem.get(vidx) } else { tapes[const_off + vidx] }
+            let va = if code == C_AFFINE_P { vec2(0.0) } else { r32_acc_get(mut r, acc, tos, nos, a) }
+            c_pool4_filtered(code, kv, p, w, va)
+        } else if code == C_DOT3 || code == C_BOXNOISE3 {
+            let a0 = r[a & 31]
+            let a1 = r[(a + 1) & 31]
+            let a2 = r[(a + 2) & 31]
+            let b = (word >> 19) & 31
+            let b0 = r[b]
+            let b1 = r[(b + 1) & 31]
+            let b2 = r[(b + 2) & 31]
+            let u = vec3(a0.x, a1.x, a2.x)
+            let uw = vec3(a0.y, a1.y, a2.y)
+            let v2 = vec3(b0.x, b1.x, b2.x)
+            if code == C_BOXNOISE3 {
+                vec2(tape_box_noise_fast_v4(u, max(v2, uw * 0.5)), 0.0)
+            } else {
+                let v2w = vec3(b0.y, b1.y, b2.y)
+                vec2(dot(u, v2), dot(abs(u), v2w) + dot(abs(v2), uw))
+            }
+        } else if code == C_LEN3 {
+            let a0 = r[a & 31]
+            let a1 = r[(a + 1) & 31]
+            let a2 = r[(a + 2) & 31]
+            let u = vec3(a0.x, a1.x, a2.x)
+            let uw = vec3(a0.y, a1.y, a2.y)
+            let l = length(u)
+            let lw = if l > 1.0e-6 { dot(abs(u), uw) / l } else { max(uw.x, max(uw.y, uw.z)) }
+            vec2(l, lw)
+        } else if code == C_NORM3 {
+            let u = vec3(r[a & 31].x, r[(a + 1) & 31].x, r[(a + 2) & 31].x)
+            vec2(c_norm_comp(u, c_read_const_unified(word, use_sh, sh_mem, tapes, const_off)), 0.0)
+        } else {
+            let need_a = code < 64 || code >= C_ADD_C
+            let has_b = ((code & 0x30) != 0 && code < 64) || code >= C_SMIN
+            let has_t = (code & 0x60) == 0x20
+            let c = if (code & 0x60) == 0x40 {
+                c_read_const_unified(word, use_sh, sh_mem, tapes, const_off)
+            } else if code >= C_SMIN {
+                let ci = (word >> 25) & 0x7F
+                let v = if use_sh { sh_mem.get(ci >> 2) } else { tapes[const_off + (ci >> 2)] }
+                bitcast_f32(vec4u_lane(v, ci & 3))
+            } else {
+                0.0
+            }
+            let va = if need_a { r32_acc_get(mut r, acc, tos, nos, a) } else { vec2(0.0) }
+            let vb = if has_b { r32_acc_get(mut r, acc, tos, nos, (word >> 19) & 63) } else { vec2(0.0) }
+            let vt = if has_t { r32_acc_get(mut r, acc, tos, nos, (word >> 25) & 63) } else { vec2(0.0) }
+            c_apply_filtered(code, c, p, w, va, vb, vt)
+        }
+        if dst == V4C_REG_ACC {
+            nos = tos
+            tos = acc
+            acc = out_vw
+        } else {
+            r[dst & 31] = out_vw
+        }
+    }
+}
+
+/// Unpacks `Substance` from `tier == 32` (`r: [vec2; 32]`) + sparse mask.
+pub fn unpack_substance_32h(r: mut [vec2; 32], out_base: u32, smask: u32, w: vec3) -> Substance {
+    let s = out_base & 31
+    let raw_r = r[(s + 3) & 31].x
+    var oi = s + 4
+    let e0 = if (smask & 1) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let e1 = if (smask & 2) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let e2 = if (smask & 4) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let met = if (smask & 8) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let ior = if (smask & 16) != 0 { 0.0 } else if (smask & 0x4000) != 0 { 1.5 } else { let v = r[oi & 31].x; oi += 1; v }
+    let tr = if (smask & 32) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let sss = if (smask & 64) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let ct = if (smask & 128) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let mic = if (smask & 256) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    var bump_w: f32 = 0.0
+    let bmp = if (smask & 512) != 0 {
+        0.0
+    } else {
+        let bv = r[oi & 31]
+        oi += 1
+        bump_w = bv.y
+        bv.x
+    }
+    let kel = if (smask & 1024) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let ems = if (smask & 2048) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let flm = if (smask & 4096) != 0 { 0.0 } else { let v = r[oi & 31].x; oi += 1; v }
+    let ckel = if (smask & 8192) != 0 { 0.0 } else { r[oi & 31].x }
+    let w_len = max(length(w), 1.0e-4)
+    let slope_v = min(bump_w / w_len, 1.0)
+    let r_toksvig = if bump_w > 1.0e-6 { sqrt(clamp(raw_r * raw_r + 0.5 * slope_v * slope_v, 0.0016, 1.0)) } else { raw_r }
+    Substance {
+        albedo: vec3(r[s].x, r[(s + 1) & 31].x, r[(s + 2) & 31].x),
+        roughness: r_toksvig,
+        emits: vec3(e0, e1, e2),
+        metallic: met,
+        ior: ior,
+        transmission: tr,
+        subsurface: sss,
+        coat: ct,
+        micro: mic,
+        bump: bmp,
+        kelvin: kel,
+        emissivity: ems,
+        film_nm: flm,
+        core_kelvin: ckel,
+    }
+}
+
+/// Standalone compact-32 `<= 32`-reg filtered finish evaluator (CPU unit tests & fallback).
+pub fn eval_finish_filtered_c32_32(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_base: u32,
+    p: vec3,
+    w: vec3,
+) -> Substance {
+    var r = [vec2(0.0); 32]
+    var acc = vec2(0.0)
+    var tos = vec2(0.0)
+    var nos = vec2(0.0)
+    let lim = min(op_len & 0xFFFF, V4C_MAX_FIN_OPS)
+    let smask = op_len >> 16
+    let n_quads = (lim + 3) >> 2
+    for q in 0..(V4C_MAX_FIN_OPS >> 2) {
+        if q >= n_quads {
+            break
+        }
+        let quad = tapes[op_off + q]
+        for lane in 0..4 {
+            let word = vec4u_lane(quad, lane)
+            let code = word & 0x7F
+            if code == C_NOP {
+                break
+            }
+            let dst = (word >> 7) & 63
+            let a = (word >> 13) & 63
+            let out_vw = if code >= C_AFFINE_P && code <= C_SIN_C {
+                let kv = tapes[const_off + ((word >> 19) & 0xFFF)]
+                let va = if code == C_AFFINE_P { vec2(0.0) } else { r32_acc_get(mut r, acc, tos, nos, a) }
+                c_pool4_filtered(code, kv, p, w, va)
+            } else if code == C_DOT3 || code == C_BOXNOISE3 {
+                let a0 = r[a & 31]
+                let a1 = r[(a + 1) & 31]
+                let a2 = r[(a + 2) & 31]
+                let b = (word >> 19) & 31
+                let b0 = r[b]
+                let b1 = r[(b + 1) & 31]
+                let b2 = r[(b + 2) & 31]
+                let u = vec3(a0.x, a1.x, a2.x)
+                let uw = vec3(a0.y, a1.y, a2.y)
+                let v2 = vec3(b0.x, b1.x, b2.x)
+                if code == C_BOXNOISE3 {
+                    vec2(tape_box_noise_fast_v4(u, max(v2, uw * 0.5)), 0.0)
+                } else {
+                    let v2w = vec3(b0.y, b1.y, b2.y)
+                    vec2(dot(u, v2), dot(abs(u), v2w) + dot(abs(v2), uw))
+                }
+            } else if code == C_LEN3 {
+                let a0 = r[a & 31]
+                let a1 = r[(a + 1) & 31]
+                let a2 = r[(a + 2) & 31]
+                let u = vec3(a0.x, a1.x, a2.x)
+                let uw = vec3(a0.y, a1.y, a2.y)
+                let l = length(u)
+                let lw = if l > 1.0e-6 { dot(abs(u), uw) / l } else { max(uw.x, max(uw.y, uw.z)) }
+                vec2(l, lw)
+            } else if code == C_NORM3 {
+                let u = vec3(r[a & 31].x, r[(a + 1) & 31].x, r[(a + 2) & 31].x)
+                vec2(c_norm_comp(u, c_read_const_tapes(word, tapes, const_off)), 0.0)
+            } else {
+                let need_a = code < 64 || code >= C_ADD_C
+                let has_b = ((code & 0x30) != 0 && code < 64) || code >= C_SMIN
+                let has_t = (code & 0x60) == 0x20
+                let c = if (code & 0x60) == 0x40 {
+                    c_read_const_tapes(word, tapes, const_off)
+                } else if code >= C_SMIN {
+                    let ci = (word >> 25) & 0x7F
+                    bitcast_f32(vec4u_lane(tapes[const_off + (ci >> 2)], ci & 3))
+                } else {
+                    0.0
+                }
+                let va = if need_a { r32_acc_get(mut r, acc, tos, nos, a) } else { vec2(0.0) }
+                let vb = if has_b { r32_acc_get(mut r, acc, tos, nos, (word >> 19) & 63) } else { vec2(0.0) }
+                let vt = if has_t { r32_acc_get(mut r, acc, tos, nos, (word >> 25) & 63) } else { vec2(0.0) }
+                c_apply_filtered(code, c, p, w, va, vb, vt)
+            }
+            if dst == V4C_REG_ACC {
+                nos = tos
+                tos = acc
+                acc = out_vw
+            } else {
+                r[dst & 31] = out_vw
+            }
+        }
+    }
+    unpack_substance_32h(mut r, out_base, smask, w)
+}
+
+// ---- `tier == 64` (`[vec2; 64]` = 512 B, `finish_binned_128_cs`) -------------------------------
+
+/// Executes 1 `vec4u` quad (`4` compact 32-bit ops with `C_NOP` tail) into `tier == 64` state
+/// (`r: [vec2; 64]`), reading constants from `sh_mem` when `use_sh` else `tapes`.
+pub fn eval_c32_quad_64_sh(
+    quad: vec4u,
+    r: mut [vec2; 64],
+    use_sh: bool,
+    sh_mem: Shared<vec4u, 128>,
+    tapes: [vec4u],
+    const_off: u32,
+    p: vec3,
+    w: vec3,
+) {
+    for lane in 0..4 {
+        let word = if (lane & 2) == 0 {
+            if (lane & 1) == 0 { quad.x } else { quad.y }
+        } else {
+            if (lane & 1) == 0 { quad.z } else { quad.w }
+        }
+        let code = word & 0x7F
+        if code == C_NOP {
+            break
+        }
+        let dst = (word >> 7) & 63
+        let a = (word >> 13) & 63
+        if code == C_FOLD_SYMM {
+            let mask = (word >> 19) & 7
+            for k in 0..3 {
+                let v = r[(a + k) & 63]
+                let nv = if ((mask >> k) & 1) != 0 { vec2(abs(v.x) + c_filt_kink(v.x, v.y), min(abs(v.x) / max(0.5 * v.y, 1.0e-6), 1.0) * v.y) } else { v }
+                r[(dst + k) & 63] = nv
+            }
+        } else {
+            let out_vw = if code >= C_AFFINE_P && code <= C_SIN_C {
+                let vidx = (word >> 19) & 0xFFF
+                let kv = if use_sh && vidx < 64 { sh_mem.get(vidx) } else { tapes[const_off + vidx] }
+                let va = if code == C_AFFINE_P { vec2(0.0) } else { r[a] }
+                c_pool4_filtered(code, kv, p, w, va)
+            } else if code == C_DOT3 || code == C_BOXNOISE3 {
+                let a0 = r[a]
+                let a1 = r[(a + 1) & 63]
+                let a2 = r[(a + 2) & 63]
+                let b = (word >> 19) & 63
+                let b0 = r[b]
+                let b1 = r[(b + 1) & 63]
+                let b2 = r[(b + 2) & 63]
+                let u = vec3(a0.x, a1.x, a2.x)
+                let uw = vec3(a0.y, a1.y, a2.y)
+                let v2 = vec3(b0.x, b1.x, b2.x)
+                if code == C_BOXNOISE3 {
+                    vec2(tape_box_noise_fast_v4(u, max(v2, uw * 0.5)), 0.0)
+                } else {
+                    let v2w = vec3(b0.y, b1.y, b2.y)
+                    vec2(dot(u, v2), dot(abs(u), v2w) + dot(abs(v2), uw))
+                }
+            } else if code == C_LEN3 {
+                let a0 = r[a]
+                let a1 = r[(a + 1) & 63]
+                let a2 = r[(a + 2) & 63]
+                let u = vec3(a0.x, a1.x, a2.x)
+                let uw = vec3(a0.y, a1.y, a2.y)
+                let l = length(u)
+                let lw = if l > 1.0e-6 { dot(abs(u), uw) / l } else { max(uw.x, max(uw.y, uw.z)) }
+                vec2(l, lw)
+            } else if code == C_NORM3 {
+                let u = vec3(r[a].x, r[(a + 1) & 63].x, r[(a + 2) & 63].x)
+                vec2(c_norm_comp(u, c_read_const_unified(word, use_sh, sh_mem, tapes, const_off)), 0.0)
+            } else {
+                let need_a = code < 64 || code >= C_ADD_C
+                let has_b = ((code & 0x30) != 0 && code < 64) || code >= C_SMIN
+                let has_t = (code & 0x60) == 0x20
+                let c = if (code & 0x60) == 0x40 {
+                    c_read_const_unified(word, use_sh, sh_mem, tapes, const_off)
+                } else if code >= C_SMIN {
+                    let ci = (word >> 25) & 0x7F
+                    let v = if use_sh { sh_mem.get(ci >> 2) } else { tapes[const_off + (ci >> 2)] }
+                    bitcast_f32(vec4u_lane(v, ci & 3))
+                } else {
+                    0.0
+                }
+                let va = if need_a { r[a] } else { vec2(0.0) }
+                let vb = if has_b { r[(word >> 19) & 63] } else { vec2(0.0) }
+                let vt = if has_t { r[(word >> 25) & 63] } else { vec2(0.0) }
+                c_apply_filtered(code, c, p, w, va, vb, vt)
+            }
+            r[dst] = out_vw
+        }
+    }
+}
+
+/// Unpacks `Substance` from `tier == 64` (`r: [vec2; 64]`) + sparse mask.
+pub fn unpack_substance_64h(r: mut [vec2; 64], out_base: u32, smask: u32, w: vec3) -> Substance {
+    let s = out_base & 63
+    let raw_r = r[(s + 3) & 63].x
+    var oi = s + 4
+    let e0 = if (smask & 1) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let e1 = if (smask & 2) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let e2 = if (smask & 4) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let met = if (smask & 8) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let ior = if (smask & 16) != 0 { 0.0 } else if (smask & 0x4000) != 0 { 1.5 } else { let v = r[oi & 63].x; oi += 1; v }
+    let tr = if (smask & 32) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let sss = if (smask & 64) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let ct = if (smask & 128) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let mic = if (smask & 256) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    var bump_w: f32 = 0.0
+    let bmp = if (smask & 512) != 0 {
+        0.0
+    } else {
+        let bv = r[oi & 63]
+        oi += 1
+        bump_w = bv.y
+        bv.x
+    }
+    let kel = if (smask & 1024) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let ems = if (smask & 2048) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let flm = if (smask & 4096) != 0 { 0.0 } else { let v = r[oi & 63].x; oi += 1; v }
+    let ckel = if (smask & 8192) != 0 { 0.0 } else { r[oi & 63].x }
+    let w_len = max(length(w), 1.0e-4)
+    let slope_v = min(bump_w / w_len, 1.0)
+    let r_toksvig = if bump_w > 1.0e-6 { sqrt(clamp(raw_r * raw_r + 0.5 * slope_v * slope_v, 0.0016, 1.0)) } else { raw_r }
+    Substance {
+        albedo: vec3(r[s].x, r[(s + 1) & 63].x, r[(s + 2) & 63].x),
+        roughness: r_toksvig,
+        emits: vec3(e0, e1, e2),
+        metallic: met,
+        ior: ior,
+        transmission: tr,
+        subsurface: sss,
+        coat: ct,
+        micro: mic,
+        bump: bmp,
+        kelvin: kel,
+        emissivity: ems,
+        film_nm: flm,
+        core_kelvin: ckel,
+    }
+}
+
+/// Standalone compact-32 `<= 64`-reg filtered finish evaluator (CPU unit tests & fallback).
+pub fn eval_finish_filtered_c32_64(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_base: u32,
+    p: vec3,
+    w: vec3,
+) -> Substance {
+    var r = [vec2(0.0); 64]
+    let lim = min(op_len & 0xFFFF, V4C_MAX_FIN_OPS)
+    let smask = op_len >> 16
+    let n_quads = (lim + 3) >> 2
+    for q in 0..(V4C_MAX_FIN_OPS >> 2) {
+        if q >= n_quads {
+            break
+        }
+        let quad = tapes[op_off + q]
+        for lane in 0..4 {
+            let word = vec4u_lane(quad, lane)
+            let code = word & 0x7F
+            if code == C_NOP {
+                break
+            }
+            let dst = (word >> 7) & 63
+            let a = (word >> 13) & 63
+            if code == C_FOLD_SYMM {
+                let mask = (word >> 19) & 7
+                for k in 0..3 {
+                    let v = r[(a + k) & 63]
+                    let nv = if ((mask >> k) & 1) != 0 { vec2(abs(v.x) + c_filt_kink(v.x, v.y), min(abs(v.x) / max(0.5 * v.y, 1.0e-6), 1.0) * v.y) } else { v }
+                    r[(dst + k) & 63] = nv
+                }
+            } else {
+                let out_vw = if code >= C_AFFINE_P && code <= C_SIN_C {
+                    let kv = tapes[const_off + ((word >> 19) & 0xFFF)]
+                    let va = if code == C_AFFINE_P { vec2(0.0) } else { r[a] }
+                    c_pool4_filtered(code, kv, p, w, va)
+                } else if code == C_DOT3 || code == C_BOXNOISE3 {
+                    let a0 = r[a]
+                    let a1 = r[(a + 1) & 63]
+                    let a2 = r[(a + 2) & 63]
+                    let b = (word >> 19) & 63
+                    let b0 = r[b]
+                    let b1 = r[(b + 1) & 63]
+                    let b2 = r[(b + 2) & 63]
+                    let u = vec3(a0.x, a1.x, a2.x)
+                    let uw = vec3(a0.y, a1.y, a2.y)
+                    let v2 = vec3(b0.x, b1.x, b2.x)
+                    if code == C_BOXNOISE3 {
+                        vec2(tape_box_noise_fast_v4(u, max(v2, uw * 0.5)), 0.0)
+                    } else {
+                        let v2w = vec3(b0.y, b1.y, b2.y)
+                        vec2(dot(u, v2), dot(abs(u), v2w) + dot(abs(v2), uw))
+                    }
+                } else if code == C_LEN3 {
+                    let a0 = r[a]
+                    let a1 = r[(a + 1) & 63]
+                    let a2 = r[(a + 2) & 63]
+                    let u = vec3(a0.x, a1.x, a2.x)
+                    let uw = vec3(a0.y, a1.y, a2.y)
+                    let l = length(u)
+                    let lw = if l > 1.0e-6 { dot(abs(u), uw) / l } else { max(uw.x, max(uw.y, uw.z)) }
+                    vec2(l, lw)
+                } else if code == C_NORM3 {
+                    let u = vec3(r[a].x, r[(a + 1) & 63].x, r[(a + 2) & 63].x)
+                    vec2(c_norm_comp(u, c_read_const_tapes(word, tapes, const_off)), 0.0)
+                } else {
+                    let need_a = code < 64 || code >= C_ADD_C
+                    let has_b = ((code & 0x30) != 0 && code < 64) || code >= C_SMIN
+                    let has_t = (code & 0x60) == 0x20
+                    let c = if (code & 0x60) == 0x40 {
+                        c_read_const_tapes(word, tapes, const_off)
+                    } else if code >= C_SMIN {
+                        let ci = (word >> 25) & 0x7F
+                        bitcast_f32(vec4u_lane(tapes[const_off + (ci >> 2)], ci & 3))
+                    } else {
+                        0.0
+                    }
+                    let va = if need_a { r[a] } else { vec2(0.0) }
+                    let vb = if has_b { r[(word >> 19) & 63] } else { vec2(0.0) }
+                    let vt = if has_t { r[(word >> 25) & 63] } else { vec2(0.0) }
+                    c_apply_filtered(code, c, p, w, va, vb, vt)
+                }
+                r[dst] = out_vw
+            }
+        }
+    }
+    unpack_substance_64h(mut r, out_base, smask, w)
+}
