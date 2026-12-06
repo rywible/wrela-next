@@ -148,6 +148,7 @@ pub(crate) fn usage() -> ExitCode {
         "wrela same <package-dir> --against <build-dir> [--set NAME=VALUE]... [--frames n] [--fps f] [--size WxH] [--input <script.json>] [--within x] [--no-gpu] [--json]",
         "wrela suite [fmt | allow | wrela::<package-path>::[<test-name>]] [--workspace <dir>]",
         "wrela verify-opt [--fuzz N] [--export-lean <path>] [--json]",
+        "wrela isa-check [--write] [<repo-root>]",
         "wrela tool (<package-dir> | <name>) [--read NAME=DIR]... [--write NAME=DIR]... [--secret NAME]... [--net HOST]... [--allow-run NAME[=PATH]]... [--browser] [--timeout S] [--workers N] [--blob-budget B] [-- args...]",
         "wrela --version",
     ];
@@ -252,6 +253,7 @@ fn main() -> ExitCode {
         "trace" => trace::trace(rest),
         "bisect" => trace::bisect(rest),
         "verify-opt" => verify_opt::run(rest),
+        "isa-check" => run_isa_check(rest),
         "--version" | "-V" if rest.is_empty() => {
             println!("{}", version_line());
             ExitCode::SUCCESS
@@ -261,6 +263,48 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => usage(),
+    }
+}
+
+/// `wrela isa-check [--write] [<repo-root>]`: verifies (or writes) all single-source generated
+/// `toolchain/isa/` artifacts (Rust tables, `DECK` WGSL VM tiers, and zero-Mathlib Lean 4 proofs).
+fn run_isa_check(args: &[String]) -> ExitCode {
+    let mut write = false;
+    let mut root: Option<PathBuf> = None;
+    for a in args {
+        if a == "--write" {
+            write = true;
+        } else if a.starts_with('-') {
+            return unknown(a);
+        } else {
+            root = Some(PathBuf::from(a));
+        }
+    }
+    let repo = root
+        .or_else(|| wrela_diag::checkout().map(PathBuf::from))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    if write {
+        match wrela_isa::codegen::write_all(&repo) {
+            Ok(files) => {
+                println!("isa-check: wrote {} files", files.len());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("isa-check: error: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    } else {
+        let drifted = wrela_isa::codegen::check_drift(&repo);
+        if drifted.is_empty() {
+            println!("isa-check: ok (0 drifted files)");
+            ExitCode::SUCCESS
+        } else {
+            for f in &drifted {
+                eprintln!("isa-check: FAIL drift: {f} differs from toolchain/isa/src/");
+            }
+            ExitCode::FAILURE
+        }
     }
 }
 

@@ -372,8 +372,15 @@ fn ext_operand_widths(ext_op: u16, writes_vec3: bool) -> (u8, u8, u8, u8) {
         ext::MBOIT4_RESOLVE => (1, 5, 1, 1),
         ext::SE3_EXP => (4, 3, 1, 1),
         ext::MOD_CELL | ext::MOD_POLAR => (3, 3, 1, 1),
-        ext::MAT4_ACT => (3, 3, 1, 1),
-        ext::LEAPFROG_STEP | ext::MODAL16_STEP => (1, 1, 1, 1),
+        ext::MAT4_ACT
+        | ext::TEX2D_ARR_SAMPLE_LVL
+        | ext::GGX_SGGX_EVAL
+        | ext::CATMULL_ROM_5TAP
+        | ext::YCOCG_HISTORY_CLIP
+        | ext::HI_Z_SSR_MARCH
+        | ext::SNELL_REFRACT_STEP
+        | ext::RAY_JET2_STEP => (3, 3, 1, 1),
+        ext::LEAPFROG_STEP | ext::MODAL16_STEP | ext::WG_SCAN => (1, 1, 1, 1),
         _ => (if writes_vec3 { 3 } else { 1 }, 1, 1, 1),
     }
 }

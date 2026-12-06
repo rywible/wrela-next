@@ -283,7 +283,9 @@ pub mod env {
     pub const GID_Y: u32 = 14;
     pub const GID_Z: u32 = 15;
     pub const LID: u32 = 16;
-    pub const POSE_BASE: u32 = 17;
+    /// Algebra 7 temporal filter footprint width `w_t` for 4D spatiotemporal pre-filtering.
+    pub const WT: u32 = 17;
+    pub const POSE_BASE: u32 = 18;
     pub const MAX_SLOTS: u32 = 256;
 }
 
@@ -427,6 +429,45 @@ pub mod ext {
     pub const MOD_POLAR: u16 = 17;
     pub const FBM3_LOD: u16 = 18;
     pub const KRAWCZYK_STEP: u16 = 19;
+    // Stage 0 tier-partitioned transport OP_EXT (`deck_tile` vs `deck_wide`)
+    pub const TEX2D_ARR_SAMPLE_LVL: u16 = 20;
+    pub const GGX_SGGX_EVAL: u16 = 21;
+    pub const CATMULL_ROM_5TAP: u16 = 22;
+    pub const YCOCG_HISTORY_CLIP: u16 = 23;
+    pub const HI_Z_SSR_MARCH: u16 = 24;
+    pub const SNELL_REFRACT_STEP: u16 = 25;
+    pub const RAY_JET2_STEP: u16 = 26;
+    pub const WG_SCAN: u16 = 27;
+}
+
+/// Which fixed `DECK` WGSL compute VM tier implements an `OP_EXT` sub-opcode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VmTier {
+    Micro12,
+    Fast32,
+    Tile,
+    Wide,
+    Admin,
+}
+
+/// Returns the minimum `DECK` WGSL VM tier that implements `ext_op` (strictly partitioned so
+/// `deck_tile` never compiles `deck_wide` ray/physics arms and `deck_micro12`/`deck_fast32`
+/// compile zero `OP_EXT` arms).
+#[inline]
+pub const fn ext_vm_tier(ext_op: u16) -> VmTier {
+    match ext_op {
+        ext::HERO_SPEC4
+        | ext::MBOIT4_ACCUM
+        | ext::MBOIT4_RESOLVE
+        | ext::RES_UPDATE_RIS
+        | ext::TEX2D_ARR_SAMPLE_LVL
+        | ext::GGX_SGGX_EVAL
+        | ext::CATMULL_ROM_5TAP
+        | ext::YCOCG_HISTORY_CLIP
+        | ext::HI_Z_SSR_MARCH
+        | ext::WG_SCAN => VmTier::Tile,
+        _ => VmTier::Wide,
+    }
 }
 
 // ---- Tape ISA v4-C compact 7-bit opcodes (Phase 0 byte-identical compatibility) -----------------
@@ -953,6 +994,14 @@ pub const EXT_SPECS: &[ExtSpec] = &[
     ExtSpec { name: "MOD_POLAR", ext_op: ext::MOD_POLAR, v3_legacy_code: Some(v3::MOD_POLAR as u8), cap: CapBits::GEO, accuracy: AccuracyClass::StrictPoly, algebras: AlgebraMask::ALL, writes_vec3: true, static_scalars: 6, static_cost: 18 },
     ExtSpec { name: "FBM3_LOD", ext_op: ext::FBM3_LOD, v3_legacy_code: Some(v3::FBM3 as u8), cap: CapBits::STOCH, accuracy: AccuracyClass::RelaxedEnv, algebras: AlgebraMask::POINT_FILTERED_SIMD, writes_vec3: false, static_scalars: 8, static_cost: 64 },
     ExtSpec { name: "KRAWCZYK_STEP", ext_op: ext::KRAWCZYK_STEP, v3_legacy_code: None, cap: CapBits::GEO, accuracy: AccuracyClass::CorrectlyRounded, algebras: AlgebraMask::ALL, writes_vec3: false, static_scalars: 8, static_cost: 28 },
+    ExtSpec { name: "TEX2D_ARR_SAMPLE_LVL", ext_op: ext::TEX2D_ARR_SAMPLE_LVL, v3_legacy_code: None, cap: CapBits::MEM, accuracy: AccuracyClass::RelaxedEnv, algebras: AlgebraMask::POINT_SIMD_ONLY, writes_vec3: true, static_scalars: 6, static_cost: 18 },
+    ExtSpec { name: "GGX_SGGX_EVAL", ext_op: ext::GGX_SGGX_EVAL, v3_legacy_code: None, cap: CapBits::SPECTRAL, accuracy: AccuracyClass::RelaxedEnv, algebras: AlgebraMask::POINT_SIMD_ONLY, writes_vec3: true, static_scalars: 8, static_cost: 24 },
+    ExtSpec { name: "CATMULL_ROM_5TAP", ext_op: ext::CATMULL_ROM_5TAP, v3_legacy_code: None, cap: CapBits::TEMPORAL, accuracy: AccuracyClass::RelaxedEnv, algebras: AlgebraMask::POINT_SIMD_ONLY, writes_vec3: true, static_scalars: 8, static_cost: 32 },
+    ExtSpec { name: "YCOCG_HISTORY_CLIP", ext_op: ext::YCOCG_HISTORY_CLIP, v3_legacy_code: None, cap: CapBits::TEMPORAL, accuracy: AccuracyClass::RelaxedEnv, algebras: AlgebraMask::POINT_SIMD_ONLY, writes_vec3: true, static_scalars: 6, static_cost: 16 },
+    ExtSpec { name: "HI_Z_SSR_MARCH", ext_op: ext::HI_Z_SSR_MARCH, v3_legacy_code: None, cap: CapBits::MEM, accuracy: AccuracyClass::RelaxedEnv, algebras: AlgebraMask::POINT_SIMD_ONLY, writes_vec3: true, static_scalars: 8, static_cost: 48 },
+    ExtSpec { name: "SNELL_REFRACT_STEP", ext_op: ext::SNELL_REFRACT_STEP, v3_legacy_code: None, cap: CapBits::SPECTRAL, accuracy: AccuracyClass::CorrectlyRounded, algebras: AlgebraMask::POINT_SIMD_ONLY, writes_vec3: true, static_scalars: 8, static_cost: 36 },
+    ExtSpec { name: "RAY_JET2_STEP", ext_op: ext::RAY_JET2_STEP, v3_legacy_code: None, cap: CapBits::GEO, accuracy: AccuracyClass::CorrectlyRounded, algebras: AlgebraMask::ALL, writes_vec3: true, static_scalars: 8, static_cost: 28 },
+    ExtSpec { name: "WG_SCAN", ext_op: ext::WG_SCAN, v3_legacy_code: None, cap: CapBits::CTRL, accuracy: AccuracyClass::ExactInt, algebras: AlgebraMask::POINT_SIMD_ONLY, writes_vec3: false, static_scalars: 4, static_cost: 12 },
 ];
 
 /// Looks up the [`InstSpec`] for a 7-bit primary Tape v5 opcode (`0..=127`).

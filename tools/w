@@ -1020,22 +1020,24 @@ def read_soak_alert():
 
 
 def _dirty_trees_status():
-    """Single `git status --porcelain -uall -- toolchain/ web/` returning `(dirty_rust_crates, web_dirty)`."""
+    """Single `git status --porcelain -uall -- toolchain/ web/ theory/` returning `(dirty_rust_crates, web_dirty, lean_dirty, deck_wgsl_dirty)`."""
     try:
         r = subprocess.run(
-            ["git", "status", "--porcelain", "-uall", "--", "toolchain/", "web/"],
+            ["git", "status", "--porcelain", "-uall", "--", "toolchain/", "web/", "theory/"],
             cwd=ROOT,
             capture_output=True,
             text=True,
             timeout=5,
         )
         if r.returncode != 0:
-            return [], False
+            return [], False, False, False
         lines = [ln for ln in r.stdout.splitlines() if len(ln) > 3]
     except Exception:
-        return [], False
+        return [], False, False, False
     dirs = set()
     web_dirty = False
+    lean_dirty = False
+    deck_wgsl_dirty = False
     for ln in lines:
         raw_p = ln[3:].strip()
         if " -> " in raw_p:
@@ -1045,6 +1047,17 @@ def _dirty_trees_status():
         if raw_p.startswith("web/"):
             web_dirty = True
             continue
+        if raw_p.startswith("theory/"):
+            lean_dirty = True
+            continue
+        if raw_p.startswith("toolchain/deck/wgsl/") and raw_p.endswith(".wgsl"):
+            deck_wgsl_dirty = True
+            continue
+        if raw_p.startswith("toolchain/isa/") or raw_p in (
+            "toolchain/ir/src/egraph.rs",
+            "toolchain/ir/src/lean_export.rs",
+        ):
+            lean_dirty = True
         if not (raw_p.endswith(".rs") or raw_p.endswith("Cargo.toml")):
             continue
         parts = raw_p.split("/")
@@ -1064,12 +1077,59 @@ def _dirty_trees_status():
                     pkgs.add((name, os.path.isfile(os.path.join(ROOT, "toolchain", d, "src", "lib.rs"))))
         except OSError:
             pass
-    return sorted(pkgs), web_dirty
+    return sorted(pkgs), web_dirty, lean_dirty, deck_wgsl_dirty
+
+
+def run_isa_and_lean_checks(lean_dirty, deck_wgsl_dirty):
+    """Checks `toolchain/isa/` generated-file drift, `deck_*.wgsl` naga validity, and zero-Mathlib Lean 4 proofs."""
+    t0 = time.monotonic()
+    r = subprocess.run(
+        [WRELA_BIN, "isa-check", ROOT],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if r.returncode != 0:
+        return False, (time.monotonic() - t0) * 1000.0, (r.stdout + r.stderr).strip()
+
+    if deck_wgsl_dirty or lean_dirty:
+        naga_bin = shutil.which("naga")
+        wgsl_dir = os.path.join(ROOT, "toolchain", "deck", "wgsl")
+        if naga_bin and os.path.isdir(wgsl_dir):
+            for fn in sorted(os.listdir(wgsl_dir)):
+                if fn.endswith(".wgsl"):
+                    fp = os.path.join(wgsl_dir, fn)
+                    rn = subprocess.run([naga_bin, fp], capture_output=True, text=True, timeout=30)
+                    if rn.returncode != 0:
+                        return False, (time.monotonic() - t0) * 1000.0, f"naga {fn}:\n{rn.stderr}{rn.stdout}"
+
+    if lean_dirty:
+        tape_isa_dir = os.path.join(ROOT, "theory", "Theory", "TapeISA")
+        if os.path.isdir(tape_isa_dir):
+            for fn in sorted(os.listdir(tape_isa_dir)):
+                if fn.endswith(".lean"):
+                    txt = open(os.path.join(tape_isa_dir, fn), encoding="utf-8").read()
+                    if re.search(r"\bsorry\b", txt):
+                        return False, (time.monotonic() - t0) * 1000.0, f"theory/Theory/TapeISA/{fn}: contains sorry"
+        lake_bin = shutil.which("lake")
+        tape_isa_toml = os.path.join(ROOT, "theory", "tape_isa.toml")
+        if lake_bin and os.path.isfile(tape_isa_toml):
+            rl = subprocess.run(
+                [lake_bin, "-f", "tape_isa.toml", "build"],
+                cwd=os.path.join(ROOT, "theory"),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if rl.returncode != 0:
+                return False, (time.monotonic() - t0) * 1000.0, (rl.stdout + rl.stderr).strip()
+    return True, (time.monotonic() - t0) * 1000.0, ""
 
 
 def dirty_rust_crates():
     """Returns sorted Cargo package names under toolchain/ with dirty or untracked .rs/Cargo.toml files."""
-    crates, _ = _dirty_trees_status()
+    crates, _, _, _ = _dirty_trees_status()
     return crates
 
 
@@ -1370,10 +1430,14 @@ def cmd_check(args):
         )
         t_build = (time.monotonic() - t_b0) * 1000.0
         layers_ok, t_layers, layers_out = fut_layers.result()
-        dirty_crates, is_web_dirty = fut_dirty.result()
+        dirty_crates, is_web_dirty, is_lean_dirty, is_deck_wgsl_dirty = fut_dirty.result()
 
     if not layers_ok:
         print(f"FAIL layers ({t_layers:.0f} ms):\n{layers_out}", file=sys.stderr)
+        return 1
+    isa_ok, t_isa, isa_err = run_isa_and_lean_checks(is_lean_dirty, is_deck_wgsl_dirty)
+    if not isa_ok:
+        print(f"FAIL isa/lean ({t_isa:.0f} ms):\n{isa_err}", file=sys.stderr)
         return 1
     if not bresp.get("ok"):
         print_build_errors(bresp)

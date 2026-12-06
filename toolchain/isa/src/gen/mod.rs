@@ -2,6 +2,7 @@
 
 pub mod lean;
 pub mod rust;
+pub mod wgsl;
 pub mod wrela_vm;
 
 use std::fs;
@@ -14,9 +15,9 @@ pub struct GeneratedFile {
     pub contents: String,
 }
 
-/// Generates all canonical artifacts from `spec.rs`.
+/// Generates all canonical artifacts from `spec.rs` and `phase.rs`.
 pub fn generate_all() -> Vec<GeneratedFile> {
-    vec![
+    let mut files = vec![
         GeneratedFile {
             rel_path: "toolchain/isa/src/generated_tables.rs",
             contents: rust::generate_rust_tables(),
@@ -33,7 +34,19 @@ pub fn generate_all() -> Vec<GeneratedFile> {
             rel_path: "theory/Theory/TapeISA/Encoding.lean",
             contents: lean::generate_encoding_lean(),
         },
-    ]
+        GeneratedFile {
+            rel_path: "theory/Theory/TapeISA/FluxEncoding.lean",
+            contents: lean::generate_flux_encoding_lean(),
+        },
+        GeneratedFile {
+            rel_path: "theory/Theory/TapeISA/PhaseEncoding.lean",
+            contents: lean::generate_phase_encoding_lean(),
+        },
+    ];
+    for (rel_path, contents) in wgsl::generate_all_deck_wgsl() {
+        files.push(GeneratedFile { rel_path, contents });
+    }
+    files
 }
 
 /// Writes all generated files under `repo_root`, creating parent directories as needed.

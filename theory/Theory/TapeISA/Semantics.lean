@@ -1,7 +1,7 @@
-/-!
-# Tape ISA v5 Relational IEEE-754 / WGSL Float & Raw `u32` Bit-Container Semantics
+/-
+Tape ISA v5 / FLUX Relational IEEE-754 / WGSL Float & Raw `u32` Bit-Container Semantics.
 
-Zero Mathlib dependencies (`docs/plans/universal-tape-isa.md` §5.4 & Phase 1).
+Zero Mathlib dependencies (`docs/plans/tape-native-architecture.md` §5.4).
 Models virtual register values as raw 32-bit bitvectors (`F32 := BitVec 32`) so integer hashes,
 `frame_id`, and fixed-point `Q16.16` ops are exact and never disturbed by subnormal FTZ or NaN
 canonicalization, while float ALU ops carry relational FTZ / WGSL accuracy-class envelopes.

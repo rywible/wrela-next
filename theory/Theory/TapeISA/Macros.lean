@@ -1,13 +1,14 @@
-/-!
-# Ring 2 Macro Expansion Bisimulation (`Theory.TapeISA.Macros`)
+/-
+Ring 2 Macro Expansion Bisimulation (`Theory.TapeISA.Macros`).
 
-Zero Mathlib dependencies (`docs/plans/universal-tape-isa.md` Phase 1).
-Proves uninterpreted-op bisimulation: executing a Tape v5 program containing a certified Ring 2
+Zero Mathlib dependencies (`docs/plans/tape-native-architecture.md` §5.1.1 & §5.4).
+Proves uninterpreted-op bisimulation: executing a FLUX program containing a certified Ring 2
 superinstruction (`96..=125`) produces bit-identical live register outputs to executing its
 MDT-expanded Ring 0+1 instruction sequence whenever:
 1. The macro body is acyclic (contains only Ring 0+1 ops).
-2. The macro writes only `dst` and caller-dead `scratch` registers (`Live ∩ Scratch = ∅`).
-3. Every jump target is relocated by the exact expansion prefix-sum offset.
+2. The macro writes only `dst` (`60`) and remapped/dead scratch registers (`58, 59` -> `peak_regs..`
+   with `Live ∩ Scratch = ∅`).
+3. `first_write(60) >= last_read(61..=63)` (no early-clobber even when call site aliases `dst == a/b/t`).
 -/
 module
 
@@ -70,7 +71,7 @@ theorem writes_outside_preserves (xs : List PrimInst) (allowed untouched : Nat �
       · rfl
       · have hEq' : r = x.dst := beq_iff_eq.mp hEq
         subst hEq'
-        have hf := hdisj r hx
+        have hf := hdisj x.dst hx
         rw [hr] at hf
         cases hf
     simp [hne]
@@ -90,12 +91,13 @@ theorem macro_expansion_bisimulation (m : CertifiedMacro) (rf : RegFile) :
     let rf_expanded := execSeq m.body rf
     let rf_fused : RegFile := fun r => if r == m.dst then rf_expanded m.dst else rf r
     AgreeOn (fun r => !m.scratch r) rf_expanded rf_fused := by
+  dsimp only
   intro r hr
   by_cases hd : r = m.dst
   · subst hd
     simp
   · have hnot : (r == m.dst) = false := beq_false_of_ne hd
-    simp only [hnot, ↓reduceIte]
+    simp only [hnot, Bool.false_eq_true, ↓reduceIte]
     have hpres := writes_outside_preserves m.body
       (fun k => (k == m.dst) || m.scratch k)
       (fun k => !(k == m.dst) && !m.scratch k)
@@ -106,5 +108,16 @@ theorem macro_expansion_bisimulation (m : CertifiedMacro) (rf : RegFile) :
     have hkeep : (!(r == m.dst) && !m.scratch r) = true := by
       simp [hnot, hr]
     exact hpres r hkeep
+
+/-- Early-clobber soundness (`first_write(60) >= last_read(61..=63)`):
+    If prefix `pre` writes only `scratch` (never `dst`) before `tail` writes `dst`, then all input
+    argument registers (including an aliased `dst == a/b/t`) keep their exact caller values across `pre`. -/
+theorem macro_no_early_clobber (pre : List PrimInst) (dst : Nat) (scratch : Nat → Bool)
+    (hdisj : scratch dst = false)
+    (hpre : WritesWithin scratch pre) (rf : RegFile) :
+    execSeq pre rf dst = rf dst := by
+  have hpres := writes_outside_preserves pre scratch (fun r => !scratch r)
+    (by intro r hr; simp [hr]) hpre rf
+  exact hpres dst (by simp [hdisj])
 
 end Theory.TapeISA.Macros

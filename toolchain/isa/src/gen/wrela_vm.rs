@@ -86,6 +86,7 @@ pub fn generate_std_tape_isa() -> String {
         ("ENV_GID_Y", env::GID_Y, "Global invocation ID Y (`u32`)."),
         ("ENV_GID_Z", env::GID_Z, "Global invocation ID Z (`u32`)."),
         ("ENV_LID", env::LID, "Local invocation index (`0..=255`, `u32`)."),
+        ("ENV_WT", env::WT, "Algebra 7 temporal filter width `w_t` for 4D spatiotemporal pre-filtering."),
         ("ENV_POSE_BASE", env::POSE_BASE, "Start of per-object pose/twist/param slots."),
     ] {
         let _ = writeln!(out, "/// {doc}");

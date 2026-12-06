@@ -13,13 +13,16 @@ pub mod certify;
 pub mod encode;
 pub mod eval_v5;
 pub mod generated_tables;
+pub mod gpu_ring;
 pub mod math;
 pub mod mdt;
+pub mod phase;
 #[cfg(feature = "std")]
 #[path = "gen/mod.rs"]
 pub mod codegen;
 pub mod semantics;
 pub mod spec;
+pub mod wreel;
 
 pub use encode::{
     decode_f12, decode_f12_from_word, decode_f12_v5, decode_v5_word, encode_f12, encode_f12_v5,

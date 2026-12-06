@@ -19,6 +19,7 @@ pub struct V5Env {
     pub t_lo: f32,
     pub dt: f32,
     pub w: [f32; 3],
+    pub w_t: f32,
     pub dir: [f32; 3],
     pub frame_id: u32,
     pub gid: [u32; 3],
@@ -37,6 +38,7 @@ impl Default for V5Env {
             t_lo: 0.0,
             dt: 1.0 / 60.0,
             w: [0.0; 3],
+            w_t: 0.0,
             dir: [0.0, 0.0, 1.0],
             frame_id: 0,
             gid: [0; 3],
@@ -69,6 +71,7 @@ impl V5Env {
             env::GID_Y => self.gid[1],
             env::GID_Z => self.gid[2],
             env::LID => self.lid,
+            env::WT => self.w_t.to_bits(),
             other if other >= env::POSE_BASE => {
                 let idx = (other - env::POSE_BASE) as usize;
                 self.pose.get(idx).copied().unwrap_or(0)

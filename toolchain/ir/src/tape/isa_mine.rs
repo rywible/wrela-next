@@ -512,12 +512,16 @@ struct Ring2Template {
 
 fn canonical_ring2_templates(scratch_base: u8) -> Vec<Ring2Template> {
     use wrela_isa::encode::{encode_f12_v5, pack_i, pack_r};
-    use wrela_isa::mdt::{MACRO_ARG_A, MACRO_ARG_B, MACRO_ARG_DST, MACRO_ARG_T};
+    use wrela_isa::mdt::{
+        MACRO_ARG_A, MACRO_ARG_B, MACRO_ARG_DST, MACRO_ARG_T, MACRO_SCRATCH_0, MACRO_SCRATCH_1,
+    };
     use wrela_isa::spec::v5;
     let dst = MACRO_ARG_DST as u32;
     let a = MACRO_ARG_A as u32;
     let b = MACRO_ARG_B as u32;
     let t = MACRO_ARG_T as u32;
+    let ms0 = MACRO_SCRATCH_0 as u32;
+    let ms1 = MACRO_SCRATCH_1 as u32;
     let s0 = (scratch_base.min(28)) as u32;
     let s1 = s0 + 1;
     let s2 = s0 + 2;
@@ -530,11 +534,11 @@ fn canonical_ring2_templates(scratch_base: u8) -> Vec<Ring2Template> {
             kind: SuperOpKind::Len2,
             ops_replaced: 3,
             eliminates_mem_roundtrip: false,
-            scratch_mask: 1u64 << s0,
-            // s0 = a*a; dst = fma(b, b, s0); dst = sqrt(dst)
+            scratch_mask: 0,
+            // ms0 = a*a; dst = fma(b, b, ms0); dst = sqrt(dst)
             body_words: vec![
-                pack_r(v5::MUL, s0, a, a, 0),
-                pack_r(v5::FMA, dst, b, b, s0),
+                pack_r(v5::MUL, ms0, a, a, 0),
+                pack_r(v5::FMA, dst, b, b, ms0),
                 pack_r(v5::SQRT, dst, dst, 0, 0),
             ],
         },
@@ -543,14 +547,14 @@ fn canonical_ring2_templates(scratch_base: u8) -> Vec<Ring2Template> {
             kind: SuperOpKind::Hermite3,
             ops_replaced: 5,
             eliminates_mem_roundtrip: false,
-            scratch_mask: (1u64 << s0) | (1u64 << s1),
-            // s0 = clamp01(a); s1 = s0 * s0; dst = s1 * (3 - 2 * s0)
+            scratch_mask: 0,
+            // ms0 = clamp01(a); ms1 = ms0 * ms0; dst = ms1 * (3 - 2 * ms0)
             body_words: vec![
-                pack_r(v5::CLAMP01, s0, a, 0, 0),
-                pack_r(v5::MUL, s1, s0, s0, 0),
-                pack_i(v5::MUL_C, dst, s0, f_neg_two, false),
+                pack_r(v5::CLAMP01, ms0, a, 0, 0),
+                pack_r(v5::MUL, ms1, ms0, ms0, 0),
+                pack_i(v5::MUL_C, dst, ms0, f_neg_two, false),
                 pack_i(v5::ADD_C, dst, dst, f_three, false),
-                pack_r(v5::MUL, dst, s1, dst, 0),
+                pack_r(v5::MUL, dst, ms1, dst, 0),
             ],
         },
         Ring2Template {
@@ -576,10 +580,10 @@ fn canonical_ring2_templates(scratch_base: u8) -> Vec<Ring2Template> {
             kind: SuperOpKind::SqAdd,
             ops_replaced: 2,
             eliminates_mem_roundtrip: false,
-            scratch_mask: 1u64 << s0,
+            scratch_mask: 0,
             body_words: vec![
-                pack_r(v5::MUL, s0, a, a, 0),
-                pack_r(v5::FMA, dst, b, b, s0),
+                pack_r(v5::MUL, ms0, a, a, 0),
+                pack_r(v5::FMA, dst, b, b, ms0),
             ],
         },
         Ring2Template {
@@ -587,15 +591,15 @@ fn canonical_ring2_templates(scratch_base: u8) -> Vec<Ring2Template> {
             kind: SuperOpKind::SatFma,
             ops_replaced: 6,
             eliminates_mem_roundtrip: false,
-            scratch_mask: (1u64 << s0) | (1u64 << s1),
+            scratch_mask: 0,
             // Smooth Hermite blend `mix(a, b, hermite3(t))`
             body_words: vec![
-                pack_r(v5::CLAMP01, s0, t, 0, 0),
-                pack_r(v5::MUL, s1, s0, s0, 0),
-                pack_i(v5::MUL_C, s0, s0, f_neg_two, false),
-                pack_i(v5::ADD_C, s0, s0, f_three, false),
-                pack_r(v5::MUL, s0, s1, s0, 0),
-                pack_r(v5::MIX, dst, a, b, s0),
+                pack_r(v5::CLAMP01, ms0, t, 0, 0),
+                pack_r(v5::MUL, ms1, ms0, ms0, 0),
+                pack_i(v5::MUL_C, ms0, ms0, f_neg_two, false),
+                pack_i(v5::ADD_C, ms0, ms0, f_three, false),
+                pack_r(v5::MUL, ms0, ms1, ms0, 0),
+                pack_r(v5::MIX, dst, a, b, ms0),
             ],
         },
     ]

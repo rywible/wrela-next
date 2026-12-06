@@ -1,8 +1,8 @@
-/-!
-# Tape ISA v5 Termination, WCET Fuel Soundness, and Executable `step` Oracle
+/-
+Tape ISA v5 / FLUX Termination, WCET Fuel Soundness, and Executable `step` Oracle.
 
-Zero Mathlib dependencies (`docs/plans/universal-tape-isa.md` Phase 1).
-Proves that every certified Tape v5 execution step strictly decreases a `Nat` fuel measure
+Zero Mathlib dependencies (`docs/plans/tape-native-architecture.md` §5.4).
+Proves that every certified FLUX execution step strictly decreases a `Nat` fuel measure
 (even under `NaN` or arbitrary bit patterns), guaranteeing total termination within static
 multiplicative WCET `W(tape) <= W_tier`, and provides the executable `step` differential oracle.
 -/
@@ -50,7 +50,7 @@ def step (prog : Array UInt32) (s : VmState) : VmState :=
     | 0 => { s with pc := s.pc + 1, fuel := fuel' } -- NOP
     | 9 => { s with pc := s.pc + 1, fuel := fuel', regs := setReg s dst (getReg s a) } -- COPY
     | 41 => { s with pc := s.pc + 1, fuel := fuel', regs := setReg s dst (getReg s a + getReg s b) } -- Q32_ADD
-    | 75 => -- SKIP_IF_FALSE (ExactInt `a == 0` advances by `1 + skip`)
+    | 78 => -- SKIP_IF_FALSE (ExactInt `a == 0` advances by `1 + skip`)
       let nextPc := if getReg s a == 0 then s.pc + 1 + skip else s.pc + 1
       { s with pc := nextPc, fuel := fuel' }
     | 79 => { s with pc := s.pc + 1, fuel := fuel', halted := true } -- SEG_END
@@ -62,9 +62,9 @@ theorem step_decreases_fuel (prog : Array UInt32) (s : VmState)
     (hrun : s.halted = false) (hf : s.fuel > 0) (hpc : s.pc < prog.size) :
     (step prog s).fuel < s.fuel := by
   have hne : (s.fuel == 0) = false := beq_false_of_ne (Nat.ne_of_gt hf)
-  have hge : (s.pc >= prog.size) = false := decide_eq_false (Nat.not_le.mpr hpc)
+  have hnotge : ¬ (s.pc ≥ prog.size) := Nat.not_le.mpr hpc
   unfold step
-  simp only [hrun, hne, hge, Bool.false_or, ↓reduceIte]
+  simp only [hrun, hne, hnotge, Bool.false_or, decide_false, Bool.false_eq_true, ↓reduceIte]
   split <;> exact Nat.sub_lt hf (Nat.zero_lt_one)
 
 /-- Total multi-step execution bounded by `s.fuel` (guaranteed terminating by structural recursion on `n`). -/
@@ -81,6 +81,7 @@ theorem runFuel_always_halts (prog : Array UInt32) (n : Nat) (s : VmState) :
   | zero => rfl
   | succ k ih =>
     unfold runFuel
+    dsimp only
     split
     · assumption
     · exact ih (step prog s)
