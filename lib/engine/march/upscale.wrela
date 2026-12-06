@@ -15,8 +15,9 @@ use march::common::{GBUF_C, load_place_t, unpack_gbuf_motion, unpack_rgb9e5}
 use picture::eye::View
 use std::derive::surface_velocity
 use std::gpu::{
-    Address, Filter, GlobalId, GpuSpan, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler, Texels,
-    Texture, TextureArray, dispatch, label, sampler, writable_texture,
+    Address, Filter, GlobalId, GpuSpan, LocalId, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler,
+    Shared, Texels, Texture, TextureArray, WorkgroupId, barrier, dispatch, label, sampler,
+    writable_texture,
 }
 use std::quat::Quat
 
@@ -219,12 +220,33 @@ fn finish_pixel(
     vec4(out_hdr, min(total, HISTORY_MOST))
 }
 
-/// Compute temporal upscaler: when `scale_2x` is true (`SCALE=2`), each thread owns one internal
-/// pixel `(ix, iy)` and writes its `2x2` display quad, sharing the 9 `low` loads, YCoCg moments,
-/// and 5-tap depth dilation across all 4 display pixels (4x less ALU and texture traffic).
-/// When `scale_2x` is false (`SCALE=1` or arbitrary scale), each thread writes one display pixel.
+/// Compile-time specialization mode for `upscaled_cs` (eliminates dynamic branching and dead
+/// shared-memory reservations across 2x quad vs 1x/arbitrary-scale dispatches).
+trait UpscaleMode: Copy + GpuData {
+    fn is_2x(self) -> bool
+}
+
+struct Upscale2x: Copy + GpuData {}
+impl UpscaleMode for Upscale2x {
+    fn is_2x(self) -> bool {
+        true
+    }
+}
+
+struct Upscale1x: Copy + GpuData {}
+impl UpscaleMode for Upscale1x {
+    fn is_2x(self) -> bool {
+        false
+    }
+}
+
+/// Compute temporal upscaler: in `Upscale2x` (`SCALE=2`), each `@compute(8, 8)` workgroup
+/// cooperatively stages the padded `10x10` internal `low` (decoded YCoCg + raw luma) and `place`
+/// depth neighborhood into `var<workgroup>` SRAM once (`5.76x` less DRAM and YCoCg ALU), and each
+/// thread writes its `2x2` display quad from SRAM. In `Upscale1x`, each thread writes one pixel.
 @compute(8, 8)
-fn upscaled_cs(
+fn upscaled_cs<M: UpscaleMode>(
+    mode: M,
     fw: u32,
     fh: u32,
     low: Texture<R32Uint>,
@@ -244,14 +266,42 @@ fn upscaled_cs(
     gbuf_motion: [u32],
     has_motion: u32,
     same_cam: u32,
-    scale_2x: bool,
+    tile_y: mut Shared<vec4, 100>,
+    tile_t: mut Shared<f32, 100>,
     out: mut Texels<Rgba16Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
     id: GlobalId,
 ) {
     let lw = i32(low_v.size.x)
     let lh = i32(low_v.size.y)
     let inv_scale = vec2(1.0) / scale
-    if scale_2x {
+    if mode.is_2x() {
+        // Cooperatively load the 10x10 padded internal neighborhood into workgroup SRAM before any
+        // per-thread bounds return so every lane reaches the workgroup barrier uniformly.
+        let ch_y = tile_y.chunk(lid)
+        let ch_t = tile_t.chunk(lid)
+        let ox = i32(wid.x * 8) - 1
+        let oy = i32(wid.y * 8) - 1
+        for k in 0..2 {
+            let s = ch_y.index(k)
+            if s < 100 {
+                // Exact division-free `s / 10` for `0 <= s < 100` (`(s * 205) >> 11`).
+                let ty = (s * 205) >> 11
+                let tx = s - ty * 10
+                let gx = u32(clamp(ox + i32(tx), 0, lw - 1))
+                let gy = u32(clamp(oy + i32(ty), 0, lh - 1))
+                let raw_c = unpack_rgb9e5(low.load(gx, gy))
+                let raw_l = squash_luma(raw_c)
+                let inv_s = 1.0 / (1.0 + 0.25 * raw_l)
+                let cy = raw_l * inv_s
+                tile_y.write(ch_y, k, vec4(cy, 0.5 * (raw_c.x - raw_c.z) * inv_s, raw_c.y * inv_s - cy, raw_l))
+                tile_t.write(ch_t, k, load_place_t(place, gx, gy))
+            }
+        }
+        barrier(mut tile_y)
+        barrier(mut tile_t)
+
         let bx = id.x * 2
         let by = id.y * 2
         if bx >= fw || by >= fh {
@@ -284,25 +334,26 @@ fn upscaled_cs(
         let wx1_1 = exp2(-3.30377 * dx1_1 * dx1_1)
         let wx2_1 = exp2(-3.30377 * dx2_1 * dx2_1)
 
-        // Shared 5-tap cross depth dilation for the 2x2 quad.
+        // Shared 5-tap cross depth dilation directly from workgroup SRAM.
+        let c_idx = (lid.y + 1) * 10 + (lid.x + 1)
         var best_t: f32 = 1.0e30
-        let center_t: f32 = load_place_t(place, kx1, ky1)
+        let center_t: f32 = tile_t.get(c_idx)
         var best_k = vec2u(kx1, ky1)
         if same_cam == 0 || moves_n > 0 || has_motion != 0 {
             if center_t > 0.0 {
                 best_t = center_t
             }
-            let t_l = load_place_t(place, kx0, ky1)
+            let t_l = tile_t.get(c_idx - 1)
             if t_l > 0.0 && t_l < best_t { best_t = t_l; best_k = vec2u(kx0, ky1) }
-            let t_r = load_place_t(place, kx2, ky1)
+            let t_r = tile_t.get(c_idx + 1)
             if t_r > 0.0 && t_r < best_t { best_t = t_r; best_k = vec2u(kx2, ky1) }
-            let t_u = load_place_t(place, kx1, ky0)
+            let t_u = tile_t.get(c_idx - 10)
             if t_u > 0.0 && t_u < best_t { best_t = t_u; best_k = vec2u(kx1, ky0) }
-            let t_d = load_place_t(place, kx1, ky2)
+            let t_d = tile_t.get(c_idx + 10)
             if t_d > 0.0 && t_d < best_t { best_t = t_d; best_k = vec2u(kx1, ky2) }
         }
 
-        // Single 3x3 load & YCoCg pass shared across all 4 output pixels.
+        // Single 3x3 SRAM neighborhood gather shared across all 4 output pixels.
         var sum00 = vec3(0.0)
         var sum10 = vec3(0.0)
         var sum01 = vec3(0.0)
@@ -323,16 +374,13 @@ fn upscaled_cs(
             let dy_1 = (f32(ky) + 0.5 - at_y1) * scale.y
             let wy0 = exp2(-3.30377 * dy_0 * dy_0)
             let wy1 = exp2(-3.30377 * dy_1 * dy_1)
+            let row_base = (lid.y + ry) * 10 + lid.x
             for rx in 0..3 {
-                let kx = if rx == 0 { kx0 } else if rx == 1 { kx1 } else { kx2 }
                 let wx0 = if rx == 0 { wx0_0 } else if rx == 1 { wx1_0 } else { wx2_0 }
                 let wx1 = if rx == 0 { wx0_1 } else if rx == 1 { wx1_1 } else { wx2_1 }
-                let raw_c = unpack_rgb9e5(low.load(kx, ky))
-                let raw_l = squash_luma(raw_c)
-                max_luma = max(max_luma, raw_l)
-                let inv_s = 1.0 / (1.0 + 0.25 * raw_l)
-                let cy = raw_l * inv_s
-                let y = vec3(cy, 0.5 * (raw_c.x - raw_c.z) * inv_s, raw_c.y * inv_s - cy)
+                let tyv = tile_y.get(row_base + rx)
+                let y = tyv.xyz
+                max_luma = max(max_luma, tyv.w)
                 let k00 = wx0 * wy0
                 let k10 = wx1 * wy0
                 let k01 = wx0 * wy1
@@ -552,17 +600,34 @@ impl Upscale {
         let lw = u32(low_v.size.x)
         let lh = u32(low_v.size.y)
         let is_2x = w > lw && h > lh && w <= lw * 2 && h <= lh * 2
-        let (gw, gh) = if is_2x { ((w + 1) / 2, (h + 1) / 2) } else { (w, h) }
-        if self.into_a {
-            dispatch(
-                upscaled_cs.bind(fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_a),
-                over: (gw, gh),
-            )
+        if is_2x {
+            let gx = ((w + 1) / 2 + 7) / 8
+            let gy = ((h + 1) / 2 + 7) / 8
+            if self.into_a {
+                dispatch(
+                    upscaled_cs.bind(mode: Upscale2x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, out: mut self.hist_a),
+                    groups: (gx, gy, 1),
+                )
+            } else {
+                dispatch(
+                    upscaled_cs.bind(mode: Upscale2x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, out: mut self.hist_b),
+                    groups: (gx, gy, 1),
+                )
+            }
         } else {
-            dispatch(
-                upscaled_cs.bind(fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, scale_2x: is_2x, out: mut self.hist_b),
-                over: (gw, gh),
-            )
+            let gx = (w + 7) / 8
+            let gy = (h + 7) / 8
+            if self.into_a {
+                dispatch(
+                    upscaled_cs.bind(mode: Upscale1x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, out: mut self.hist_a),
+                    groups: (gx, gy, 1),
+                )
+            } else {
+                dispatch(
+                    upscaled_cs.bind(mode: Upscale1x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, out: mut self.hist_b),
+                    groups: (gx, gy, 1),
+                )
+            }
         }
         self.into_a = !self.into_a
         self.valid = true
