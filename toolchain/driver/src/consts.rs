@@ -125,15 +125,19 @@ pub fn compute(
         Ok(s) => s,
         Err(e) => return (vec![Diagnostic::internal(format!("{e}"))], stats),
     };
+    let had_empty_values = data.values.is_empty();
     let mut pending: Vec<(ConstId, BTreeSet<ConstId>)> = (0..checked.program.consts.len())
         .map(|i| ConstId(i as u32))
         .filter(|&c| wrela_lower::is_computed(checked, c))
         .map(|c| (c, BTreeSet::new()))
         .collect();
     let mut failed = BTreeSet::new();
-    // Each embedded file's digest for the keys, once a build.
-    let mut digests: std::collections::HashMap<std::sync::Arc<str>, [u8; 32]> =
-        std::collections::HashMap::new();
+    // Each embedded file's digest for the keys, once a build (shared read-only across workers).
+    let digests: std::collections::HashMap<std::sync::Arc<str>, [u8; 32]> = data
+        .embeds
+        .iter()
+        .map(|(path, bytes)| (Arc::clone(path), const_cache::digest(bytes)))
+        .collect();
     let simd = !data.no_simd;
     // The build's options that change what CPU code does, in every key.
     let options = format!(
@@ -175,31 +179,187 @@ pub fn compute(
                 },
             );
         }
+        // Persistent constant-set index on disk: when the whole constant-reachable closure is
+        // unchanged since a previous build, load all individual `.wcv` entries in parallel
+        // without re-lowering or re-emitting 180+ WASM modules.
+        if had_empty_values
+            && crate::pipeline_cache::exe_sha256().is_some()
+            && let set_key = const_cache::hex_key(key)
+            && let Some(entries) = const_cache::get_set_in(cache, &set_key)
+            && entries.len() == pending_ids.len()
+        {
+            let expected: BTreeSet<u32> = pending_ids.iter().map(|c| c.0).collect();
+            let mut seen = BTreeSet::new();
+            let ids_match =
+                entries.iter().all(|(cid, _)| expected.contains(cid) && seen.insert(*cid));
+            if ids_match {
+                let loaded = each_at_once(&entries, |(cid, ckey)| {
+                    let started = std::time::Instant::now();
+                    let (e, bytes) = const_cache::get_in(cache, ckey)?;
+                    Some((ConstId(*cid), ckey.clone(), e, bytes, started.elapsed().as_secs_f64()))
+                });
+                if loaded.iter().all(Option::is_some) {
+                    let mut vals = Vec::with_capacity(loaded.len());
+                    for item in loaded.into_iter().flatten() {
+                        let (cid, ckey, e, bytes, seconds) = item;
+                        let v = Arc::new(e.value);
+                        data.values.insert(cid, Arc::clone(&v));
+                        vals.push((cid, v));
+                        stats.cached += 1;
+                        stats.runs.push(ConstRun {
+                            name: checked.program.const_(cid).name.clone(),
+                            bytes,
+                            fuel: e.fuel,
+                            seconds,
+                            cached: true,
+                            key: ckey,
+                        });
+                    }
+                    for dir in cache {
+                        const_cache::clean_if_due(dir);
+                    }
+                    let cap = if wrela_host::low_ram_machine() { 2 } else { 4 };
+                    if let Ok(mut guard) = memo.lock() {
+                        while guard.len() >= cap {
+                            guard.remove(0);
+                        }
+                        guard.push((key, vals, stats.clone(), Vec::new()));
+                    }
+                    return (Vec::new(), stats);
+                }
+            }
+        }
+    }
+    let mut run_cids: Vec<ConstId> = Vec::with_capacity(pending_ids.len());
+    enum RoundItem {
+        Cancelled,
+        Needs(BTreeSet<ConstId>),
+        LowerErr(Vec<Diagnostic>),
+        EmitErr(Vec<Diagnostic>, Diagnostic),
+        Hit {
+            lower_diags: Vec<Diagnostic>,
+            value: wrela_lower::Value,
+            bytes: u64,
+            fuel: u64,
+            key: String,
+            seconds: f64,
+        },
+        Miss {
+            lower_diags: Vec<Diagnostic>,
+            export: String,
+            out: wrela_wasm::Emitted,
+            key: String,
+            fuel: u64,
+            started: std::time::Instant,
+        },
     }
     while !pending.is_empty() && !cancelled() {
         // Each constant in a module of its own, which holds only what it reads: its key. Those
-        // that need a constant still to compute wait for the next round.
-        let mut ready = Vec::new();
-        let mut rest = Vec::new();
-        for (c, needs) in pending {
+        // that need a constant still to compute wait for the next round. Lower, emit WASM, and
+        // probe the disk cache in one fused parallel pass per round (dropping `ConstModule` and
+        // WASM bytes immediately on cache hits), then apply hits and run misses in deterministic
+        // order.
+        let round = each_at_once(&pending, |(c, needs)| {
+            if cancelled() {
+                return (*c, RoundItem::Cancelled);
+            }
             // Lowering recorded every value it was missing. If none became available, it
             // would do the same work again. Retry as soon as *any* is known: it may change
             // which other constants are needed. Keep the rounds and their ordering intact.
-            let lowered = if !needs.is_empty() && needs.iter().all(|n| !data.values.contains_key(n))
-            {
-                (ConstLowering::Needs(needs), Vec::new())
-            } else {
-                wrela_lower::lower_consts(checked, &[c], data)
+            if !needs.is_empty() && needs.iter().all(|n| !data.values.contains_key(n)) {
+                return (*c, RoundItem::Needs(needs.clone()));
+            }
+            let (lowered, lower_diags) = wrela_lower::lower_consts(checked, &[*c], data);
+            let module = match lowered {
+                ConstLowering::Needs(n) => return (*c, RoundItem::Needs(n)),
+                ConstLowering::Ready(m) => m,
             };
-            match lowered {
-                (ConstLowering::Ready(m), d) => ready.push((c, m, d)),
-                // One that needs a constant the build couldn't compute: that one's error says
-                // why.
-                (ConstLowering::Needs(n), _) if n.iter().any(|x| failed.contains(x)) => {
+            if wrela_diag::has_errors(&lower_diags) {
+                return (*c, RoundItem::LowerErr(lower_diags));
+            }
+            if cancelled() {
+                return (*c, RoundItem::Cancelled);
+            }
+            let fuel = checked.program.const_(*c).fuel.unwrap_or(FUEL);
+            let started = std::time::Instant::now();
+            // The key is the module's WASM, so the cache is read before wasmtime compiles it:
+            // a constant read from the cache isn't compiled at all.
+            let out = match emit(&module.module, simd, true) {
+                Ok(out) => out,
+                Err(msg) => return (*c, RoundItem::EmitErr(lower_diags, Diagnostic::internal(msg))),
+            };
+            let embeds = module.embeds.iter().filter_map(|path| {
+                let d = *digests.get(path)?;
+                Some((path.as_ref(), d))
+            });
+            // How its value is read back is part of what it is: an enum's variants are
+            // cached by index, which a reordering moves (the WASM may not change).
+            let schema = checked.consts.get(c).map(|(t, _)| schema(checked, *t));
+            let options = format!("{options} schema={}", schema.unwrap_or_default());
+            let inputs = const_cache::inputs(&options, embeds);
+            let key = const_cache::key(&out.wasm, fuel, &inputs);
+            let found = const_cache::get_in(cache, &key).or_else(|| {
+                let legacy = const_cache::legacy_key(&out.wasm, fuel, &inputs)?;
+                const_cache::adopt(cache, &key, &legacy)
+            });
+            match found {
+                Some((e, bytes)) => (
+                    *c,
+                    RoundItem::Hit {
+                        lower_diags,
+                        value: e.value,
+                        bytes,
+                        fuel: e.fuel,
+                        key,
+                        seconds: started.elapsed().as_secs_f64(),
+                    },
+                ),
+                None => (
+                    *c,
+                    RoundItem::Miss {
+                        lower_diags,
+                        export: module.exports[0].1.clone(),
+                        out,
+                        key,
+                        fuel,
+                        started,
+                    },
+                ),
+            }
+        });
+        if cancelled() {
+            break;
+        }
+        let mut ready = Vec::new();
+        let mut rest = Vec::new();
+        let mut errors = false;
+        for (c, item) in round {
+            match item {
+                RoundItem::Cancelled => break,
+                RoundItem::Needs(n) if n.iter().any(|x| failed.contains(x)) => {
                     failed.insert(c);
                 }
-                (ConstLowering::Needs(n), _) => rest.push((c, n)),
+                RoundItem::Needs(n) => rest.push((c, n)),
+                RoundItem::LowerErr(mut d) => {
+                    errors = true;
+                    diags.append(&mut d);
+                }
+                RoundItem::EmitErr(mut d, err) => {
+                    diags.append(&mut d);
+                    ready.push((c, Err(err)));
+                }
+                RoundItem::Hit { mut lower_diags, value, bytes, fuel, key, seconds } => {
+                    diags.append(&mut lower_diags);
+                    ready.push((c, Ok(Ok((value, bytes, fuel, key, seconds)))));
+                }
+                RoundItem::Miss { mut lower_diags, export, out, key, fuel, started } => {
+                    diags.append(&mut lower_diags);
+                    ready.push((c, Ok(Err((export, out, key, fuel, started)))));
+                }
             }
+        }
+        if errors {
+            break;
         }
         if ready.is_empty() {
             if let Some(d) = cycle(checked, &rest) {
@@ -207,102 +367,90 @@ pub fn compute(
             }
             break;
         }
-        let mut errors = false;
-        for (_, _, d) in &mut ready {
-            errors |= wrela_diag::has_errors(d);
-            diags.append(d);
-        }
-        if errors {
-            break;
-        }
-        for (c, module, _) in ready {
+        for (c, probe) in ready {
             if cancelled() {
                 break;
             }
-            let fuel = checked.program.const_(c).fuel.unwrap_or(FUEL);
-            let started = std::time::Instant::now();
             let name = checked.program.const_(c).name.clone();
-            let ran = |stats: &mut ConstStats, bytes, used, cached, key: &str| {
-                stats.runs.push(ConstRun {
-                    name: name.clone(),
-                    bytes,
-                    fuel: used,
-                    seconds: started.elapsed().as_secs_f64(),
-                    cached,
-                    key: key.to_string(),
-                })
-            };
-            // The key is the module's WASM, so the cache is read before wasmtime compiles it:
-            // a constant read from the cache isn't compiled at all.
-            let result = match emit(&module.module, simd, true) {
-                Err(msg) => Err(Diagnostic::internal(msg)),
-                Ok(out) => {
-                    let embeds = module.embeds.iter().filter_map(|path| {
-                        let bytes = data.embeds.get(path)?;
-                        let d = *digests
-                            .entry(path.clone())
-                            .or_insert_with(|| const_cache::digest(bytes));
-                        Some((path.as_ref(), d))
+            let result = match probe {
+                Err(d) => Err(d),
+                Ok(Ok((value, bytes, used, key, seconds))) => {
+                    stats.cached += 1;
+                    run_cids.push(c);
+                    stats.runs.push(ConstRun {
+                        name,
+                        bytes,
+                        fuel: used,
+                        seconds,
+                        cached: true,
+                        key,
                     });
-                    // How its value is read back is part of what it is: an enum's variants are
-                    // cached by index, which a reordering moves (the WASM may not change).
-                    let schema = checked.consts.get(&c).map(|(t, _)| schema(checked, *t));
-                    let options = format!("{options} schema={}", schema.unwrap_or_default());
-                    let inputs = const_cache::inputs(&options, embeds);
-                    let key = const_cache::key(&out.wasm, fuel, &inputs);
-                    let found = const_cache::get_in(cache, &key).or_else(|| {
-                        let legacy = const_cache::legacy_key(&out.wasm, fuel, &inputs)?;
-                        const_cache::adopt(cache, &key, &legacy)
-                    });
-                    match found {
-                        Some((e, bytes)) => {
-                            stats.cached += 1;
-                            ran(&mut stats, bytes, e.fuel, true, &key);
-                            Ok(e.value)
-                        }
-                        None => {
-                            stats.computed += 1;
-                            let export = &module.exports[0].1;
-                            let trace = wrela_host::Trace::new(Some(format!("{name}: ")));
-                            let profile = Profile::start();
-                            let r = Compiled::of(engine(stop.is_some()), out)
-                                .map_err(|msg| Box::new(Diagnostic::internal(msg)))
-                                .and_then(|compiled| {
-                                    let at = (c, fuel);
-                                    let compiled_at = profile.as_ref().map(Profile::now);
-                                    let r = run_one(
-                                        checked,
-                                        sources,
-                                        &compiled,
-                                        export,
-                                        at,
-                                        &trace,
-                                        stop.as_ref(),
-                                    );
-                                    if let (Some(p), Some(at)) = (&profile, compiled_at) {
-                                        p.say(&name, at);
-                                    }
-                                    r
-                                })
-                                .map(|(v, helped, used)| {
-                                    stats.helped += u64::from(helped);
-                                    (v, used)
-                                })
-                                .map_err(|d| *d);
-                            let traced = trace.take();
-                            if !traced.phases.is_empty() {
-                                eprintln!("{name}'s phases: {}", traced.phases_line());
-                            }
-                            if !traced.is_empty() {
-                                stats.traced.push((name.clone(), traced));
-                            }
-                            r.map(|(value, fuel)| {
-                                let entry = const_cache::Entry { value, fuel };
-                                let bytes = const_cache::put_in(cache, &key, &entry);
-                                ran(&mut stats, bytes, fuel, false, &key);
-                                entry.value
+                    Ok(value)
+                }
+                Ok(Err((export, out, key, fuel, started))) => {
+                    // Two constants in the same round with identical WASM/inputs share one entry
+                    // once the first writes it.
+                    if let Some((e, bytes)) = const_cache::get_in(cache, &key) {
+                        stats.cached += 1;
+                        run_cids.push(c);
+                        stats.runs.push(ConstRun {
+                            name,
+                            bytes,
+                            fuel: e.fuel,
+                            seconds: started.elapsed().as_secs_f64(),
+                            cached: true,
+                            key,
+                        });
+                        Ok(e.value)
+                    } else {
+                        stats.computed += 1;
+                        let trace = wrela_host::Trace::new(Some(format!("{name}: ")));
+                        let profile = Profile::start();
+                        let r = Compiled::of(engine(stop.is_some()), out)
+                            .map_err(|msg| Box::new(Diagnostic::internal(msg)))
+                            .and_then(|compiled| {
+                                let at = (c, fuel);
+                                let compiled_at = profile.as_ref().map(Profile::now);
+                                let r = run_one(
+                                    checked,
+                                    sources,
+                                    &compiled,
+                                    &export,
+                                    at,
+                                    &trace,
+                                    stop.as_ref(),
+                                );
+                                if let (Some(p), Some(at)) = (&profile, compiled_at) {
+                                    p.say(&name, at);
+                                }
+                                r
                             })
+                            .map(|(v, helped, used)| {
+                                stats.helped += u64::from(helped);
+                                (v, used)
+                            })
+                            .map_err(|d| *d);
+                        let traced = trace.take();
+                        if !traced.phases.is_empty() {
+                            eprintln!("{name}'s phases: {}", traced.phases_line());
                         }
+                        if !traced.is_empty() {
+                            stats.traced.push((name.clone(), traced));
+                        }
+                        r.map(|(value, used)| {
+                            let entry = const_cache::Entry { value, fuel: used };
+                            let bytes = const_cache::put_in(cache, &key, &entry);
+                            run_cids.push(c);
+                            stats.runs.push(ConstRun {
+                                name,
+                                bytes,
+                                fuel: used,
+                                seconds: started.elapsed().as_secs_f64(),
+                                cached: false,
+                                key,
+                            });
+                            entry.value
+                        })
                     }
                 }
             };
@@ -323,12 +471,26 @@ pub fn compute(
         pending = rest;
     }
     for dir in cache {
-        const_cache::clean(dir);
+        const_cache::clean_if_due(dir);
     }
     if !wrela_diag::has_errors(&diags)
         && !cancelled()
         && let Some(key) = mem_key
     {
+        if had_empty_values
+            && diags.is_empty()
+            && stats.traced.is_empty()
+            && run_cids.len() == pending_ids.len()
+            && run_cids.len() == stats.runs.len()
+            && crate::pipeline_cache::exe_sha256().is_some()
+        {
+            let set_entries: Vec<(u32, &str)> = run_cids
+                .iter()
+                .zip(&stats.runs)
+                .map(|(cid, run)| (cid.0, run.key.as_str()))
+                .collect();
+            const_cache::put_set_in(cache, &const_cache::hex_key(key), &set_entries);
+        }
         let vals: Vec<(ConstId, Arc<wrela_lower::Value>)> = pending_ids
             .iter()
             .filter_map(|&cid| data.values.get(&cid).map(|v| (cid, Arc::clone(v))))
@@ -820,18 +982,33 @@ pub(crate) fn each_on<T: Sync, R: Send>(
     run: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
     let threads = threads.max(1).min(items.len());
+    if threads <= 1 || items.len() <= 1 {
+        return items.iter().map(run).collect();
+    }
     let next = AtomicUsize::new(0);
     let done = Mutex::new(Vec::with_capacity(items.len()));
     std::thread::scope(|s| {
+        let mut workers = Vec::with_capacity(threads);
         for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(i) else { break };
-                    let r = run(item);
-                    done.lock().unwrap_or_else(|p| p.into_inner()).push((i, r));
-                }
-            });
+            let w = std::thread::Builder::new()
+                .name("wrela-work".into())
+                .stack_size(64 << 20)
+                .spawn_scoped(s, || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        local.push((i, run(item)));
+                    }
+                    if !local.is_empty() {
+                        done.lock().unwrap_or_else(|p| p.into_inner()).extend(local);
+                    }
+                })
+                .expect("spawn worker thread");
+            workers.push(w);
+        }
+        for w in workers {
+            w.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
         }
     });
     let mut done = done.into_inner().unwrap_or_else(|p| p.into_inner());

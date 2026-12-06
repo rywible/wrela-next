@@ -24,6 +24,10 @@ use wrela_lower::Value;
 /// The format's first bytes and version: a file of another version is a miss.
 const MAGIC: &[u8; 8] = b"wrelac\x00\x04";
 
+/// The set-index format's magic and version: maps a whole-program constant-set digest to the
+/// ordered `(ConstId, key)` entries already cached as `.wcv` files.
+const MAGIC_SET: &[u8; 8] = b"wrelas\x00\x01";
+
 /// The toolchain's version: the name of the directory its entries are in.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -187,6 +191,62 @@ pub fn get(dir: &Path, key: &str) -> Option<Entry> {
     read(dir, key).map(|(e, _)| e)
 }
 
+/// Formats a 32-byte SHA-256 digest as a 64-character lowercase hex cache key.
+pub(crate) fn hex_key(digest: [u8; 32]) -> String {
+    let mut key = String::with_capacity(KEY_BYTES);
+    for b in digest {
+        write!(key, "{b:02x}").expect("write a cache key");
+    }
+    key
+}
+
+/// The constant-set index cached under `key` in the first of `dirs` that has it, mirrored into
+/// earlier `dirs` on hit.
+pub(crate) fn get_set_in(dirs: &[PathBuf], key: &str) -> Option<Vec<(u32, String)>> {
+    for (i, dir) in dirs.iter().enumerate() {
+        if let Some((entries, bytes)) = read_set(dir, key) {
+            for earlier in &dirs[..i] {
+                write_ext(earlier, key, "wcs", &bytes);
+            }
+            return Some(entries);
+        }
+    }
+    None
+}
+
+/// Stores the ordered `(ConstId, key)` set index under `key` in each of `dirs`.
+pub(crate) fn put_set_in(dirs: &[PathBuf], key: &str, entries: &[(u32, &str)]) {
+    let Some(bytes) = encode_set(key, entries) else { return };
+    for dir in dirs {
+        write_ext(dir, key, "wcs", &bytes);
+    }
+}
+
+fn read_set(dir: &Path, key: &str) -> Option<(Vec<(u32, String)>, Vec<u8>)> {
+    let path = dir.join(format!("{key}.wcs"));
+    safe_file(dir, &path)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let entries = decode_set(key, &bytes)?;
+    touch_if_old(&path);
+    Some((entries, bytes))
+}
+
+fn touch_if_old(path: &Path) {
+    // Touch entries at most once an hour (KEEP_FOR is 7 days) to avoid 180+ write syscalls per build.
+    let hour = std::time::Duration::from_secs(3600);
+    let old = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age >= hour);
+    if old {
+        let _ = std::fs::File::options()
+            .append(true)
+            .open(path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    }
+}
+
 /// The entry under `key` in `dir` and its bytes, if they read back whole. A hit marks the file
 /// used now, so it's kept.
 fn read(dir: &Path, key: &str) -> Option<(Entry, Vec<u8>)> {
@@ -194,11 +254,7 @@ fn read(dir: &Path, key: &str) -> Option<(Entry, Vec<u8>)> {
     safe_file(dir, &path)?;
     let bytes = std::fs::read(&path).ok()?;
     let entry = decode(key, &bytes)?;
-    // Touched, so cleaning keeps it.
-    let _ = std::fs::File::options()
-        .append(true)
-        .open(&path)
-        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    touch_if_old(&path);
     Some((entry, bytes))
 }
 
@@ -211,6 +267,10 @@ pub fn put(dir: &Path, key: &str, entry: &Entry) {
 
 /// Writes an entry's `bytes` under `key` in `dir`, whole: to a temporary name, renamed into place.
 fn write(dir: &Path, key: &str, bytes: &[u8]) {
+    write_ext(dir, key, "wcv", bytes);
+}
+
+fn write_ext(dir: &Path, key: &str, ext: &str, bytes: &[u8]) {
     if safe(dir).is_none() {
         return;
     }
@@ -229,10 +289,36 @@ fn write(dir: &Path, key: &str, bytes: &[u8]) {
         return;
     }
     if std::fs::write(&tmp, bytes).is_ok()
-        && std::fs::rename(&tmp, dir.join(format!("{key}.wcv"))).is_err()
+        && std::fs::rename(&tmp, dir.join(format!("{key}.{ext}"))).is_err()
     {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// Runs [`clean`] at most once per hour per cache directory (backgrounded when due) so builds do
+/// not rescan every cached `.wcv` file synchronously on every invocation.
+pub(crate) fn clean_if_due(dir: &Path) {
+    if safe(dir).is_none() {
+        return;
+    }
+    let marker = dir.join(SWEPT);
+    let hour = std::time::Duration::from_secs(3600);
+    let fresh = std::fs::metadata(&marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < hour);
+    if fresh {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(&marker, b"");
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new().name("wrela-const-prune".into()).spawn(move || {
+        clean(&dir);
+    });
 }
 
 /// Removes the entries in `dir` that no build has used for [`KEEP_FOR`], and temporary files
@@ -314,7 +400,7 @@ fn cache_name(name: &std::ffi::OsStr) -> Option<bool> {
         return None;
     }
     let rest = &name[KEY_BYTES..];
-    if rest == ".wcv" {
+    if rest == ".wcv" || rest == ".wcs" {
         return Some(false);
     }
     let unique = rest.strip_prefix('.')?.strip_suffix(".tmp")?;
@@ -359,6 +445,57 @@ pub fn decode(key: &str, bytes: &[u8]) -> Option<Entry> {
     let fuel = r.u64()?;
     let value = r.value(0)?;
     (r.at == r.bytes.len()).then_some(Entry { value, fuel })
+}
+
+/// Encodes an ordered `(ConstId, key)` constant-set index bound to `key` with a SHA-256 checksum.
+pub(crate) fn encode_set(key: &str, entries: &[(u32, &str)]) -> Option<Vec<u8>> {
+    if !is_key(key) || entries.iter().any(|(_, ck)| !is_key(ck)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(
+        MAGIC_SET.len() + KEY_BYTES + 4 + entries.len() * (4 + KEY_BYTES) + CHECKSUM_BYTES,
+    );
+    out.extend_from_slice(MAGIC_SET);
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for &(cid, ck) in entries {
+        out.extend_from_slice(&cid.to_le_bytes());
+        out.extend_from_slice(ck.as_bytes());
+    }
+    let checksum = Sha256::digest(&out);
+    out.extend_from_slice(&checksum);
+    Some(out)
+}
+
+/// Decodes a constant-set index bound to `key`, returning `None` on any corruption or mismatch.
+pub(crate) fn decode_set(key: &str, bytes: &[u8]) -> Option<Vec<(u32, String)>> {
+    if !is_key(key) {
+        return None;
+    }
+    let checksum_at = bytes.len().checked_sub(CHECKSUM_BYTES)?;
+    let (body, stored_checksum) = bytes.split_at(checksum_at);
+    let checksum: [u8; CHECKSUM_BYTES] = Sha256::digest(body).into();
+    if checksum.as_slice() != stored_checksum {
+        return None;
+    }
+    let rest = body.strip_prefix(MAGIC_SET.as_slice())?.strip_prefix(key.as_bytes())?;
+    let count_bytes: [u8; 4] = rest.get(..4)?.try_into().ok()?;
+    let count = u32::from_le_bytes(count_bytes) as usize;
+    let payload = &rest[4..];
+    let stride = 4 + KEY_BYTES;
+    if payload.len() != count.checked_mul(stride)? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for chunk in payload.chunks_exact(stride) {
+        let cid = u32::from_le_bytes(chunk[..4].try_into().ok()?);
+        let ck = std::str::from_utf8(&chunk[4..]).ok()?;
+        if !is_key(ck) {
+            return None;
+        }
+        out.push((cid, ck.to_string()));
+    }
+    Some(out)
 }
 
 /// Whether `s` is a key as [`key`] writes it: [`KEY_BYTES`] hex digits.
@@ -774,5 +911,28 @@ mod tests {
             "keep"
         );
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn set_index_roundtrips_and_rejects_corruption() {
+        let dir = std::env::temp_dir().join(format!("wrela-consts-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let set_key = hex_key(digest(b"set-key"));
+        let other_key = hex_key(digest(b"other-set-key"));
+        let k1 = key(b"\0asm one", 10, b"");
+        let k2 = key(b"\0asm two", 20, b"");
+        let entries = vec![(3u32, k1.as_str()), (7u32, k2.as_str())];
+        put_set_in(std::slice::from_ref(&dir), &set_key, &entries);
+        let got = get_set_in(std::slice::from_ref(&dir), &set_key).expect("set hit");
+        assert_eq!(got, vec![(3, k1.clone()), (7, k2.clone())]);
+        assert!(get_set_in(std::slice::from_ref(&dir), &other_key).is_none());
+
+        let path = dir.join(format!("{set_key}.wcs"));
+        let mut damaged = std::fs::read(&path).expect("set file");
+        let mid = MAGIC_SET.len() + KEY_BYTES + 2;
+        damaged[mid] ^= 1;
+        std::fs::write(&path, damaged).expect("damage");
+        assert!(get_set_in(std::slice::from_ref(&dir), &set_key).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
