@@ -92,9 +92,9 @@ pub fn sky_bake_cs<S: Sky>(
         for i in 0..(GATHER * GATHER) {
             let e = (vec2(f32(i % GATHER), f32(i / GATHER)) + vec2(0.5)) / f32(GATHER)
             let c = sqrt(1.0 - e.x)
-            let r = sqrt(max(1.0 - c * c, 0.0))
+            let r = sqrt(e.x)
             let turn = TAU * e.y
-            sum += sky.light(normalize(u * (r * cos(turn)) + v * (r * sin(turn)) + n * c))
+            sum += sky.light(u * (r * cos(turn)) + v * (r * sin(turn)) + n * c)
         }
         out.store_at(id.x, y, vec4(sum * (PI / f32(GATHER * GATHER)), 1.0))
         return
@@ -112,15 +112,18 @@ pub fn sky_bake_cs<S: Sky>(
     var sum = vec3(0.0)
     var total_w = 0.0
     for i in 0..n_samples {
-        let xi1 = (f32(i) + 0.5) / f32(n_samples)
         let xi2 = van_der_corput(i)
-        let phi = TAU * xi1
-        let cos_t = sqrt(clamp((1.0 - xi2) / max(1.0 + (a2 - 1.0) * xi2, 1.0e-5), 0.0, 1.0))
-        let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0))
-        let h = normalize(u * (cos(phi) * sin_t) + v * (sin(phi) * sin_t) + n * cos_t)
-        let l = normalize(h * (2.0 * dot(n, h)) - n)
-        let ndl = max(dot(n, l), 0.0)
+        let cos2 = clamp((1.0 - xi2) / max(1.0 + (a2 - 1.0) * xi2, 1.0e-5), 0.0, 1.0)
+        // Since `(u, v, n)` is orthonormal and `l = 2*(n·h)*h - n`, `n·l = 2*cos²θ - 1`; skip
+        // below-horizon samples before computing `sqrt`/`sin`/`cos`, and avoid redundant normalizes.
+        let ndl = 2.0 * cos2 - 1.0
         if ndl > 0.0 {
+            let xi1 = (f32(i) + 0.5) / f32(n_samples)
+            let phi = TAU * xi1
+            let cos_t = sqrt(cos2)
+            let sin_t = sqrt(max(1.0 - cos2, 0.0))
+            let h = u * (cos(phi) * sin_t) + v * (sin(phi) * sin_t) + n * cos_t
+            let l = h * (2.0 * cos_t) - n
             sum += sky.light(l) * ndl
             total_w += ndl
         }
@@ -290,7 +293,9 @@ pub fn far_ocean_blend(
     }
     let dist = min(max(origin_y, 0.2) / max(-way.y, 1.0e-5), horizon_km * 1000.0)
     let cos_v = clamp(-way.y, 0.0, 1.0)
-    let fresnel = 0.02 + 0.98 * pow(1.0 - cos_v, 5.0)
+    let omc = 1.0 - cos_v
+    let omc2 = omc * omc
+    let fresnel = 0.02 + 0.98 * (omc2 * omc2 * omc)
     let ocean_col = mix(deep_water, sky_refl, fresnel)
     let grazing_haze = 1.0 - smoothstep(0.0004, 0.018, cos_v)
     let fog = max(horizon_aerial_factor(dist, horizon_km), grazing_haze)
