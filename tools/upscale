@@ -41,8 +41,20 @@ SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "upscale")
 EDGE = 24
 
 
+_SRGB_U8_NORM = np.arange(256, dtype=np.float32) / np.float32(255.0)
+_SRGB_TO_LIN_LUT = np.where(
+    _SRGB_U8_NORM <= np.float32(0.04045),
+    _SRGB_U8_NORM / np.float32(12.92),
+    ((_SRGB_U8_NORM + np.float32(0.055)) / np.float32(1.055)) ** np.float32(2.4),
+).astype(np.float32)
+
+
 def load_rgb(path):
     return np.asarray(Image.open(path).convert("RGB"), dtype=np.float32)
+
+
+def load_rgb_u8(path):
+    return np.asarray(Image.open(path).convert("RGB"), dtype=np.uint8)
 
 
 def run_frames(build_dir, size, first, count, out_dir, last_only=False):
@@ -67,7 +79,9 @@ def run_frames(build_dir, size, first, count, out_dir, last_only=False):
 
 def linear(a):
     """An encoded (sRGB) picture's linear light, 0 to 1."""
-    c = a / 255.0
+    if a.dtype == np.uint8:
+        return _SRGB_TO_LIN_LUT[a]
+    c = a * np.float32(1.0 / 255.0)
     return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
 
 
@@ -78,17 +92,23 @@ def encoded(l):
 
 
 def stream_still_means(paths):
-    """Streams PNGs one at a time into running linear-light sums (first half, second half, all),
-    keeping peak memory at O(1) frames instead of O(count) frames."""
+    """Streams PNGs one at a time into running linear-light sums (first half, second half, all)
+    using a 256-entry sRGB-to-linear LUT and in-place accumulation (O(1) peak memory)."""
     half = len(paths) // 2
     s1 = None
     s2 = None
     for idx, p in enumerate(paths):
-        lin = linear(load_rgb(p))
+        lin = _SRGB_TO_LIN_LUT[load_rgb_u8(p)]
         if idx < half:
-            s1 = lin if s1 is None else (s1 + lin)
+            if s1 is None:
+                s1 = lin.copy()
+            else:
+                s1 += lin
         else:
-            s2 = lin if s2 is None else (s2 + lin)
+            if s2 is None:
+                s2 = lin.copy()
+            else:
+                s2 += lin
     n2 = len(paths) - half
     mean_all = encoded((s1 + s2) / float(len(paths)))
     mean_1 = encoded(s1 / float(half))
