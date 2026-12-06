@@ -403,16 +403,26 @@ pub fn box_of(world: [u32], wl: WorldLayout, i: u32) -> (vec3, vec3) {
     )
 }
 
-/// The box along the axes round the box `lo` to `hi` turned by `turn`: its low and high corners.
+/// The box along the axes round the box `lo` to `hi` turned by `turn`: its low and high corners
+/// (exact Arvo 1990 rotated-AABB identity: 1 center rotation + 3x3 absolute column extents).
 pub fn box_turned(turn: Quat, lo: vec3, hi: vec3) -> (vec3, vec3) {
-    var a = vec3(1.0e30)
-    var b = vec3(-1.0e30)
-    for c in 0..8 {
-        let q = turn.rotate(vec3(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z }))
-        a = min(a, q)
-        b = max(b, q)
-    }
-    (a, b)
+    let c = turn.rotate(0.5 * (lo + hi))
+    let h = 0.5 * (hi - lo)
+    let q = turn.v
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+    let rx = abs(vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)))
+    let ry = abs(vec3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)))
+    let rz = abs(vec3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)))
+    let ext = rx * h.x + ry * h.y + rz * h.z
+    (c - ext, c + ext)
 }
 
 /// The first word of an index's entry whose brick has gone: not free (a bucket's entries are
@@ -737,7 +747,9 @@ impl Baked {
     /// trilinear sample of the brick's 9³ atlas slot.
     fn brick_far(self, slot: u32, q: vec3, _v: f32) -> f32 {
         let dims = vec3(f32(self.ax * TEX), f32(self.ay * TEX), f32(self.az * TEX))
-        let s0 = vec3(f32(slot % self.ax), f32((slot / self.ax) % self.ay), f32(slot / (self.ax * self.ay))) * f32(TEX) + vec3(0.5)
+        let row = slot / self.ax
+        let sz = row / self.ay
+        let s0 = vec3(f32(slot - row * self.ax), f32(row - sz * self.ay), f32(sz)) * f32(TEX) + vec3(0.5)
         self.atlas.sample_level(self.smp, (s0 + q) / dims)
     }
 
@@ -761,9 +773,12 @@ impl Baked {
     fn brick_stuff_raw(self, kind: u32, slot: u32, q: vec3) -> (vec4, vec4, vec4) {
         let sm = self.stuff_slot(slot)
         let qa_slot = sm.x
+        let qh = q * 0.5 + vec3(0.5)
         let va = if is_real(qa_slot) {
             let sd = vec3(f32(self.qa_ax * STUFF_TEX), f32(self.qa_ay * STUFF_TEX), f32(self.qa_az * STUFF_TEX))
-            let st = (vec3(f32(qa_slot % self.qa_ax), f32((qa_slot / self.qa_ax) % self.qa_ay), f32(qa_slot / (self.qa_ax * self.qa_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / sd
+            let row = qa_slot / self.qa_ax
+            let sz = row / self.qa_ay
+            let st = (vec3(f32(qa_slot - row * self.qa_ax), f32(row - sz * self.qa_ay), f32(sz)) * f32(STUFF_TEX) + qh) / sd
             let raw = self.qa.sample_level(self.smp, st)
             vec4(raw.xyz * raw.xyz, raw.w)
         } else {
@@ -773,13 +788,17 @@ impl Baked {
         let qc_slot = sm.y >> 16
         let qbc_d = vec3(f32(self.qbc_ax * STUFF_TEX), f32(self.qbc_ay * STUFF_TEX), f32(self.qbc_az * STUFF_TEX))
         let vb = if qb_slot != NO_QBC {
-            let st = (vec3(f32(qb_slot % self.qbc_ax), f32((qb_slot / self.qbc_ax) % self.qbc_ay), f32(qb_slot / (self.qbc_ax * self.qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
+            let row = qb_slot / self.qbc_ax
+            let sz = row / self.qbc_ay
+            let st = (vec3(f32(qb_slot - row * self.qbc_ax), f32(row - sz * self.qbc_ay), f32(sz)) * f32(STUFF_TEX) + qh) / qbc_d
             self.qb.sample_level(self.smp, st)
         } else {
             self.kind_uniform_vec4(kind, 1)
         }
         let vc = if qc_slot != NO_QBC {
-            let st = (vec3(f32(qc_slot % self.qbc_ax), f32((qc_slot / self.qbc_ax) % self.qbc_ay), f32(qc_slot / (self.qbc_ax * self.qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
+            let row = qc_slot / self.qbc_ax
+            let sz = row / self.qbc_ay
+            let st = (vec3(f32(qc_slot - row * self.qbc_ax), f32(row - sz * self.qbc_ay), f32(sz)) * f32(STUFF_TEX) + qh) / qbc_d
             self.qc.sample_level(self.smp, st)
         } else {
             self.kind_uniform_vec4(kind, 2)
@@ -793,11 +812,20 @@ impl Baked {
         log2(foot / self.fine) + self.bias
     }
 
+    /// The level asked at `p` as `(want, fr, foot, l_asked)` so `instance_far` never recomputes
+    /// `length(p - self.eye) * self.pixel` or `log2`.
+    fn level_at_full(self, p: vec3) -> (u32, f32, f32, f32) {
+        let foot = length(p - self.eye) * self.pixel
+        let l_asked = log2(max(foot, 1.0e-9) / self.fine) + self.bias
+        let l = clamp(l_asked, 0.0, f32(LEVELS - 1))
+        let want = min(u32(floor(l)), LEVELS - 1)
+        (want, if want + 1 < LEVELS { l - f32(want) } else { 0.0 }, foot, l_asked)
+    }
+
     /// The level asked at `p` as a level and how far toward the next coarser it is blended.
     fn level_at(self, p: vec3) -> (u32, f32) {
-        let l = clamp(self.asked(p), 0.0, f32(LEVELS - 1))
-        let want = min(u32(floor(l)), LEVELS - 1)
-        (want, if want + 1 < LEVELS { l - f32(want) } else { 0.0 })
+        let (want, fr, _, _) = self.level_at_full(p)
+        (want, fr)
     }
 
     /// The finest brick at the store's `q` no finer than level `want`: its level, its place and
@@ -904,17 +932,17 @@ impl Baked {
     }
 
     /// How far matter of instance `i` is from the world's `p`, as its kind's tree and bricks say
-    /// (1.0e30 where the instance's part does not hold `p`), the cell word there, and `p` in the
-    /// store's space.
-    fn instance_far(self, i: u32, p: vec3, want: u32, fr: f32) -> (f32, u32, vec3) {
+    /// (1.0e30 where the instance's part does not hold `p`), the cell word there, `p` in the
+    /// store's space, and the instance's kind.
+    fn instance_far(self, i: u32, p: vec3, want: u32, fr: f32, foot: f32, l_asked: f32) -> (f32, u32, vec3, u32) {
         let pl = self.placing(i)
         let q = pl.to_store(p)
         if !pl.holds(q) {
-            return (1.0e30, OUTSIDE, q)
+            return (1.0e30, OUTSIDE, q, pl.kind)
         }
         let w = self.cell(pl.kind, q)
         if w == OUTSIDE {
-            return (1.0e30, OUTSIDE, q)
+            return (1.0e30, OUTSIDE, q, pl.kind)
         }
         let what = cell_what(w)
         if what == SAMPLES {
@@ -923,17 +951,17 @@ impl Baked {
             if want + 1 < LEVELS {
                 let np = self.node(cell_node(w), 0)
                 if np.w > 0.5 {
-                    let lc = clamp(curv_want(self.asked(p), length(p - self.eye) * self.pixel, np, self.fine), 0.0, f32(LEVELS - 1))
+                    let lc = clamp(curv_want(l_asked, foot, np, self.fine), 0.0, f32(LEVELS - 1))
                     sw = min(u32(floor(lc)), LEVELS - 1)
                     sf = if sw + 1 < LEVELS { lc - f32(sw) } else { 0.0 }
                 }
             }
-            return (self.samples_far(q, sw, sf), w, q)
+            return (self.samples_far(q, sw, sf), w, q, pl.kind)
         }
         let nd = cell_node(w)
         let n = self.node(nd, 0)
         if what == PLANE {
-            return (dot(n.xyz, q) + n.w, w, q)
+            return (dot(n.xyz, q) + n.w, w, q, pl.kind)
         }
         if is_bernstein(what) {
             let t4 = self.node(nd, 4)
@@ -941,18 +969,17 @@ impl Baked {
             let h_yz = if what >= BERNSTEIN_2 { self.node(nd, 3).y } else { 0.0 }
             let ca = if what == BERNSTEIN_3 { self.node(nd + NODE_TEXELS, 0) } else { vec4(0.0) }
             let cb = if what == BERNSTEIN_3 { self.node(nd + NODE_TEXELS, 1).x } else { 0.0 }
-            return (bernstein_distance_packed(what, n, vec2(t4.w, t5.w), h_yz, ca, cb, t4.xyz, t5.xyz, q), w, q)
+            return (bernstein_distance_packed(what, n, vec2(t4.w, t5.w), h_yz, ca, cb, t4.xyz, t5.xyz, q), w, q, pl.kind)
         }
         if is_analytic(what) {
             let aux = vec2(self.node(nd, 4).w, self.node(nd, 5).w)
-            return (analytic_distance(what, n, aux, q), w, q)
+            return (analytic_distance(what, n, aux, q), w, q, pl.kind)
         }
         if what == EMPTY {
             // Compact 4-texel EMPTY (`n.x < 0.5`) packs `middle` in `n.y` and `[blo, bhi]` in
             // texels 1..2 (1 single 64-byte cache line); full 6-texel EMPTY uses texels 2, 4, 5.
             let compact = n.x < 0.5
             let l = self.node(nd, 3)
-            let foot = length(p - self.eye) * self.pixel
             let blo = self.node(nd, if compact { 1 } else { 4 }).xyz
             let bhi = self.node(nd, if compact { 2 } else { 5 }).xyz
             let mid_d = if compact { n.y } else { self.node(nd, 2).w }
@@ -969,9 +996,9 @@ impl Baked {
                     near = max(near, self.brick_far(slot, self.within(q, k, c), v))
                 }
             }
-            return (max(near, MET_LESS * foot), w, q)
+            return (max(near, MET_LESS * foot), w, q, pl.kind)
         }
-        (n.w, w, q)
+        (n.w, w, q, pl.kind)
     }
 }
 
@@ -979,7 +1006,7 @@ impl Baked {
     /// Of the instances that hold `p`, the one whose tree says a surface is there (a plane or
     /// samples) and nearest: its cell's word and `p` in the store's space (`OUTSIDE` for none);
     /// and a solid node's word there, if any.
-    fn surface_at(self, p: vec3, want: u32, fr: f32) -> (u32, vec3, u32, u32) {
+    fn surface_at(self, p: vec3, want: u32, fr: f32, foot: f32, l_asked: f32) -> (u32, vec3, u32, u32) {
         var best: f32 = 1.0e30
         var w = OUTSIDE
         var solid = OUTSIDE
@@ -992,12 +1019,12 @@ impl Baked {
             for j in 0..HELD {
                 let i = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else if j == 3 { h.w } else if j == 4 { g.x } else if j == 5 { g.y } else if j == 6 { g.z } else { g.w }
                 if i != NO_CELL {
-                    let (d, wi, qi) = self.instance_far(i, p, want, fr)
+                    let (d, wi, qi, ki) = self.instance_far(i, p, want, fr, foot, l_asked)
                     if wi != OUTSIDE && cell_what(wi) >= PLANE && abs(d) < best {
                         best = abs(d)
                         w = wi
                         q = qi
-                        kind = self.placing(i).kind
+                        kind = ki
                     }
                     if wi != OUTSIDE && cell_what(wi) == SOLID {
                         solid = wi
@@ -1033,7 +1060,7 @@ impl Surface for Baked {
         if h.x == NO_CELL {
             return f
         }
-        let (want, fr) = self.level_at(p)
+        let (want, fr, foot, l_asked) = self.level_at_full(p)
         // Single-site `instance_far` loop (keeps SPIR-V/MSL code size and register pressure low so
         // occupancy stays high) with fast single-holder exit (~95% of queries skip sort + `joined`).
         let single = h.y == NO_CELL
@@ -1055,7 +1082,7 @@ impl Surface for Baked {
                 }
                 after = i + 1
             }
-            let (d, _, _) = self.instance_far(i, p, want, fr)
+            let (d, _, _, _) = self.instance_far(i, p, want, fr, foot, l_asked)
             if single {
                 return min(f, d)
             }
@@ -1133,14 +1160,14 @@ impl Field<Substance> for Baked {
     /// solid one), what is there one distance on down the slope, onto the surface; else a solid
     /// node's.
     fn channels(self, p: vec3) -> Substance {
-        let (want, fr) = self.level_at(p)
+        let (want, fr, foot, l_asked) = self.level_at_full(p)
         var w = OUTSIDE
         var q = p
         var solid = OUTSIDE
         var kind: u32 = 0
         var qp = p
         for attempt in 0..2 {
-            let (wi, qi, si, ki) = self.surface_at(qp, want, fr)
+            let (wi, qi, si, ki) = self.surface_at(qp, want, fr, foot, l_asked)
             if attempt == 0 {
                 solid = si
             }

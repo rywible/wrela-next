@@ -95,12 +95,17 @@ fn rc_quant_normal(n: vec3) -> u32 {
     qx + qy * 3 + qz * 9
 }
 
+/// Inverse cell size (1/m) of cascade `c` (`0`: 4.0, `1`: 1.0, `2`: 0.25 — exact power-of-2).
+fn rc_inv_step(c: u32) -> f32 {
+    if c == 0 { 4.0 } else if c == 1 { 1.0 } else { 0.25 }
+}
+
 /// Computes exact 64-bit spatial hash key `(k0, k1)` for surface point `p`, normal `n`, and
 /// cascade `c`. Bit 0 of `k0` is always `1` so `k0 == 0` unambiguously marks an empty slot.
 fn rc_key(p: vec3, n: vec3, c: u32) -> vec2u {
-    let step = rc_step(c)
+    let inv_step = rc_inv_step(c)
     // Small outward normal offset prevents opposite faces of a thin wall from sharing a cell.
-    let q = floor((p + n * (0.04 * step)) / step)
+    let q = floor(p * inv_step + n * 0.04)
     let cx = u32(i32(clamp(q.x, -16380.0, 16380.0)) + 16384) & 0x7FFF
     let cy = u32(i32(clamp(q.y, -16380.0, 16380.0)) + 16384) & 0x7FFF
     let cz = u32(i32(clamp(q.z, -16380.0, 16380.0)) + 16384) & 0x7FFF
@@ -190,25 +195,19 @@ fn rc_lookup_one(f: RadianceField, p: vec3, n: vec3, c: u32) -> (vec3, f32, bool
 
 /// Fast single-tap radiance cache lookup for secondary bounce rays inside `rc_shade_cs`:
 /// skips the tangent-plane neighbor smoothing tap needed only for primary-pixel shading.
+/// Uses a single `rc_lookup_one` call site across cascades for compact code and high occupancy.
 pub fn rc_read_fast(f: RadianceField, p: vec3, n: vec3) -> (vec3, f32, f32) {
     if f.on == 0 {
         return (vec3(0.0), 1.0, 0.0)
     }
     let c0 = rc_cascade_of(length(p - f.eye))
-    let (r0, s0, ok0) = rc_lookup_one(f, p, n, c0)
-    if ok0 {
-        return (r0, s0, 1.0)
-    }
-    if c0 < 1 {
-        let (rc1, sc1, ok1) = rc_lookup_one(f, p, n, 1)
-        if ok1 {
-            return (rc1, sc1, 1.0)
-        }
-    }
-    if c0 < 2 {
-        let (rc2, sc2, ok2) = rc_lookup_one(f, p, n, 2)
-        if ok2 {
-            return (rc2, sc2, 1.0)
+    for attempt in 0..3 {
+        let try_c = if attempt == 0 { c0 } else if attempt == 1 { 1 } else { 2 }
+        if attempt == 0 || (attempt == 1 && c0 < 1) || (attempt == 2 && c0 < 2) {
+            let (rv, sv, ok) = rc_lookup_one(f, p, n, try_c)
+            if ok {
+                return (rv, sv, 1.0)
+            }
         }
     }
     (vec3(0.0), 1.0, 0.0)
@@ -261,7 +260,7 @@ pub fn rc_read(f: RadianceField, p: vec3, n: vec3) -> (vec3, f32, f32) {
         let ref_v = if abs(n.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
         let t1 = normalize(cross(ref_v, n))
         let t2 = cross(n, t1)
-        let frac_p = fract((p + n * (0.04 * step0)) / step0) - vec3(0.5)
+        let frac_p = fract(p * rc_inv_step(c0) + n * 0.04) - vec3(0.5)
         let u = dot(frac_p, t1)
         let v = dot(frac_p, t2)
         let au = clamp(abs(u), 0.0, 0.5)
@@ -272,31 +271,17 @@ pub fn rc_read(f: RadianceField, p: vec3, n: vec3) -> (vec3, f32, f32) {
         var r_acc = r0 * w00
         var s_acc = s0 * w00
         var w_acc = w00
-        if au > 0.01 {
-            let w10 = au * (1.0 - av)
-            let (r1, s1, ok1) = rc_lookup_one(f, p + o1, n, c0)
-            if ok1 {
-                r_acc += r1 * w10
-                s_acc += s1 * w10
-                w_acc += w10
-            }
-        }
-        if av > 0.01 {
-            let w01 = (1.0 - au) * av
-            let (r2, s2, ok2) = rc_lookup_one(f, p + o2, n, c0)
-            if ok2 {
-                r_acc += r2 * w01
-                s_acc += s2 * w01
-                w_acc += w01
-            }
-        }
-        if au > 0.01 && av > 0.01 {
-            let w11 = au * av
-            let (r3, s3, ok3) = rc_lookup_one(f, p + o1 + o2, n, c0)
-            if ok3 {
-                r_acc += r3 * w11
-                s_acc += s3 * w11
-                w_acc += w11
+        for tap in 0..3 {
+            let run_t = if tap == 0 { au > 0.01 } else if tap == 1 { av > 0.01 } else { au > 0.01 && av > 0.01 }
+            if run_t {
+                let wt = if tap == 0 { au * (1.0 - av) } else if tap == 1 { (1.0 - au) * av } else { au * av }
+                let qp = if tap == 0 { p + o1 } else if tap == 1 { p + o2 } else { p + o1 + o2 }
+                let (rt, st, okt) = rc_lookup_one(f, qp, n, c0)
+                if okt {
+                    r_acc += rt * wt
+                    s_acc += st * wt
+                    w_acc += wt
+                }
             }
         }
         let inv_w = 1.0 / max(w_acc, 1.0e-5)
@@ -635,8 +620,8 @@ fn rc_hemi_ray(n: vec3, r: u32, slot: u32, turn: f32) -> vec3 {
     let u = (f32(r) + 0.5 + 0.45 * (fract(j * 1.618034) - 0.5)) / f32(RC_RAYS)
     let r_disk = sqrt(clamp(u, 0.02, 0.98))
     let phi = TAU * (f32(r) * 0.61803399 + j)
-    let z = sqrt(max(1.0 - r_disk * r_disk, 0.01))
-    normalize(t1 * (r_disk * cos(phi)) + t2 * (r_disk * sin(phi)) + n * z)
+    let z = sqrt(1.0 - r_disk * r_disk)
+    t1 * (r_disk * cos(phi)) + t2 * (r_disk * sin(phi)) + n * z
 }
 
 /// Checks whether any cascade `(c0..2)` holds a valid cached radiance entry at `(p, n)` using
@@ -708,24 +693,131 @@ fn rc_march_cs<S: Field<Substance>>(
     let w = rc_hemi_ray(n, r, slot, turn)
     let o = sd.xyz + n * max(0.12 * step, 0.035)
 
+    // Unified 4-phase state machine sharing ONE `stored.distance` call site across:
+    // phase 0 = hemisphere march, phase 1 = 3-tap normal, phase 2 = sun ray, phase 3 = sky probe.
+    var phase: u32 = 0
+    var step_i: u32 = 0
     var t: f32 = 0.0
     var last_h: f32 = 0.0
     var met = false
-    for _i in 0..RC_STEPS {
-        if t >= reach {
+    var back_hit = false
+    var q = vec3(0.0)
+    var eh: f32 = 0.0
+    var gq = vec3(0.0)
+    var nq = vec3(0.0, 1.0, 0.0)
+    var facing: f32 = 0.0
+    let sun_reach = min(reach, 16.0)
+    var from_s = vec3(0.0)
+    var u: f32 = 0.0
+    var last_hs: f32 = 0.0
+    var out_sun = true
+    var sun_v: f32 = 0.0
+    var up_o = vec3(0.0)
+    var up_d = vec3(0.0, 1.0, 0.0)
+    var uu: f32 = 0.0
+    var last_hu: f32 = 0.0
+    var up_ok = true
+    var est_sky: u32 = 0
+    var done = false
+
+    for _total in 0..(RC_STEPS + 3 + RC_SUN_STEPS + 6) {
+        if done {
             break
         }
-        let h = stored.distance(o + w * t)
-        last_h = h
-        if h < 0.008 + 0.0025 * t {
-            if _i < 3 && t < 0.18 {
-                t += max(0.06 - h, 0.05)
+        let tv = vec3(if step_i == 0 { 1.0 } else { 0.0 }, if step_i == 1 { 1.0 } else { 0.0 }, if step_i == 2 { 1.0 } else { 0.0 })
+        let q_eval = if phase == 0 {
+            o + w * t
+        } else if phase == 1 {
+            q + tv * eh
+        } else if phase == 2 {
+            from_s + star_way * u
+        } else {
+            up_o + up_d * uu
+        }
+        let d_val = stored.distance(q_eval)
+        if phase == 0 {
+            last_h = d_val
+            if d_val < 0.008 + 0.0025 * t {
+                if step_i < 3 && t < 0.18 {
+                    t += max(0.06 - d_val, 0.05)
+                    step_i += 1
+                    if t >= reach || step_i >= RC_STEPS {
+                        done = true
+                    }
+                } else {
+                    met = true
+                    q = o + w * t
+                    eh = min(0.014 * t + 0.004, 0.25 * step)
+                    phase = 1
+                    step_i = 0
+                }
             } else {
-                met = true
-                break
+                t += max(d_val, 0.015 + 0.025 * t)
+                step_i += 1
+                if t >= reach || step_i >= RC_STEPS {
+                    done = true
+                }
+            }
+        } else if phase == 1 {
+            gq += tv * (d_val - last_h)
+            step_i += 1
+            if step_i >= 3 {
+                nq = normalize(gq + (-w) * 1.0e-6)
+                if dot(nq, w) > 0.15 {
+                    back_hit = true
+                    done = true
+                } else {
+                    facing = dot(nq, star_way)
+                    if facing > 0.0 {
+                        from_s = q + nq * (0.02 + 0.002 * t)
+                        phase = 2
+                        step_i = 0
+                    } else if !rc_has_cached(prev_keys, prev_eye, prev_on, q, nq) {
+                        up_d = normalize(nq + vec3(0.0, 1.1, 0.0))
+                        up_o = q + nq * 0.04
+                        phase = 3
+                        step_i = 0
+                    } else {
+                        done = true
+                    }
+                }
+            }
+        } else if phase == 2 {
+            last_hs = d_val
+            var sun_done = false
+            if d_val < 0.005 + 0.0025 * u {
+                out_sun = false
+                sun_done = true
+            } else {
+                u += max(d_val, 0.02 + 0.03 * u)
+                step_i += 1
+                if u >= sun_reach || step_i >= RC_SUN_STEPS {
+                    sun_done = true
+                }
+            }
+            if sun_done {
+                sun_v = if out_sun && (u >= sun_reach * 0.5 || last_hs > 0.12) { facing } else { 0.0 }
+                if !rc_has_cached(prev_keys, prev_eye, prev_on, q, nq) {
+                    up_d = normalize(nq + vec3(0.0, 1.1, 0.0))
+                    up_o = q + nq * 0.04
+                    phase = 3
+                    step_i = 0
+                } else {
+                    done = true
+                }
             }
         } else {
-            t += max(h, 0.015 + 0.025 * t)
+            last_hu = d_val
+            if d_val < 0.015 {
+                up_ok = false
+                done = true
+            } else {
+                uu += max(d_val, 0.22 + 0.15 * uu)
+                step_i += 1
+                if uu >= 4.0 || step_i >= 6 {
+                    done = true
+                }
+            }
         }
     }
     if !met {
@@ -733,59 +825,11 @@ fn rc_march_cs<S: Field<Substance>>(
         hits_out.store_at(r, cell_i & 255, cell_i >> 8, vec4(0.0, 0.0, 0.0, bitcast_f32(if escaped { 0 } else { 1 })))
         return
     }
-    let q = o + w * t
-    let eh = min(0.014 * t + 0.004, 0.25 * step)
-    var gq = vec3(0.0)
-    for ci in 0..3 {
-        let tv = vec3(if ci == 0 { 1.0 } else { 0.0 }, if ci == 1 { 1.0 } else { 0.0 }, if ci == 2 { 1.0 } else { 0.0 })
-        gq += tv * (stored.distance(q + tv * eh) - last_h)
-    }
-    let nq = normalize(gq + (-w) * 1.0e-6)
-    if dot(nq, w) > 0.15 {
+    if back_hit {
         hits_out.store_at(r, cell_i & 255, cell_i >> 8, vec4(0.0, 0.0, 0.0, bitcast_f32(1)))
         return
     }
-    var sun_v = 0.0
-    let facing = dot(nq, star_way)
-    let sun_reach = min(reach, 16.0)
-    if facing > 0.0 {
-        let from_s = q + nq * (0.02 + 0.002 * t)
-        var u: f32 = 0.0
-        var last_hs: f32 = 0.0
-        var out_sun = true
-        for _j in 0..RC_SUN_STEPS {
-            if u >= sun_reach {
-                break
-            }
-            let hs = stored.distance(from_s + star_way * u)
-            last_hs = hs
-            if hs < 0.005 + 0.0025 * u {
-                out_sun = false
-                break
-            }
-            u += max(hs, 0.02 + 0.03 * u)
-        }
-        sun_v = if out_sun && (u >= sun_reach * 0.5 || last_hs > 0.12) { facing } else { 0.0 }
-    }
-    var est_sky: u32 = 0
-    if !rc_has_cached(prev_keys, prev_eye, prev_on, q, nq) {
-        let up_d = normalize(nq + vec3(0.0, 1.1, 0.0))
-        let up_o = q + nq * 0.04
-        var uu: f32 = 0.0
-        var last_hu: f32 = 0.0
-        var up_ok = true
-        for _u in 0..6 {
-            if uu >= 4.0 {
-                break
-            }
-            let hu = stored.distance(up_o + up_d * uu)
-            last_hu = hu
-            if hu < 0.015 {
-                up_ok = false
-                break
-            }
-            uu += max(hu, 0.22 + 0.15 * uu)
-        }
+    if phase == 3 {
         est_sky = if up_ok && (uu >= 2.2 || last_hu > 0.22) { 1 } else { 0 }
     }
     let sun_u8 = u32(clamp(floor(sun_v * 255.0 + 0.5), 0.0, 255.0))
