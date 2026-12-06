@@ -121,32 +121,35 @@ pub fn step_skiff_buoyancy(
 
 /// Pure field-authored Clinker-Built Oak & Brass Sailing Skiff (`5.4 m` hull, `4.2 m` mast,
 /// 4D billowing cloth sail, gimbaled bow brass lantern emitting 1,850 K warm light, stern grimoire).
+/// Stores the precomputed orthonormal 3x3 world-to-local rotation rows (`rot_x/y/z`) so `to_local`
+/// executes 3 dot products with zero per-step trig calls.
 pub struct SailingSkiff: Copy + GpuData + Eq + StateHash {
     pub pos: vec3,
-    pub yaw: f32,
-    pub pitch: f32,
-    pub roll: f32,
     pub sail_billow: f32,
+    pub rot_x: vec3,
     pub t: f32,
+    pub rot_y: vec3,
+    pub rot_z: vec3,
 }
 
 pub fn sailing_skiff(pos: vec3, yaw: f32, pitch: f32, roll: f32, sail_billow: f32, t: f32) -> SailingSkiff {
-    SailingSkiff { pos, yaw, pitch, roll, sail_billow: clamp(sail_billow, 0.1, 1.2), t }
+    let cy = cos(-yaw)
+    let sy = sin(-yaw)
+    let cp = cos(-pitch)
+    let sp = sin(-pitch)
+    let cr = cos(-roll)
+    let sr = sin(-roll)
+    let rot_x = vec3(cr * cy - sr * sp * sy, -sr * cp, cr * sy + sr * sp * cy)
+    let rot_y = vec3(sr * cy + cr * sp * sy, cr * cp, sr * sy - cr * sp * cy)
+    let rot_z = vec3(-cp * sy, sp, cp * cy)
+    SailingSkiff { pos, sail_billow: clamp(sail_billow, 0.1, 1.2), rot_x, t, rot_y, rot_z }
 }
 
 impl SailingSkiff {
     /// Transforms world point `p` into hull-local coordinates (`-Z` = bow, `+Y` = up, `+X` = starboard).
     fn to_local(self, p: vec3) -> vec3 {
         let r0 = p - self.pos
-        let cy = cos(-self.yaw)
-        let sy = sin(-self.yaw)
-        let r1 = vec3(cy * r0.x + sy * r0.z, r0.y, -sy * r0.x + cy * r0.z)
-        let cp = cos(-self.pitch)
-        let sp = sin(-self.pitch)
-        let r2 = vec3(r1.x, cp * r1.y - sp * r1.z, sp * r1.y + cp * r1.z)
-        let cr = cos(-self.roll)
-        let sr = sin(-self.roll)
-        vec3(cr * r2.x - sr * r2.y, sr * r2.x + cr * r2.y, r2.z)
+        vec3(dot(r0, self.rot_x), dot(r0, self.rot_y), dot(r0, self.rot_z))
     }
 
     fn hull_outer_sdf(q: vec3) -> f32 {
@@ -189,8 +192,8 @@ impl Surface for SailingSkiff {
         d = min(d, min(d_mast, d_boom))
 
         // 3. Thin 4D billowing woven canvas mainsail (`1.6 cm` crisp cloth shell, triangular taper).
-        let su = clamp((q.z + 0.38) / 2.42, 0.0, 1.0)
-        let sv = clamp((q.y - 1.20) / 2.88, 0.0, 1.0)
+        let su = clamp((q.z + 0.38) * (1.0 / 2.42), 0.0, 1.0)
+        let sv = clamp((q.y - 1.20) * (1.0 / 2.88), 0.0, 1.0)
         let flutter = 0.032 * sin(self.t * 4.2 - su * 5.2 + sv * 2.6) * su
         let curve_x = (0.14 + 0.48 * self.sail_billow) * sin(su * 3.14159265) * sin(sv * 3.14159265) + flutter
         let d_sail_slab = abs(q.x - curve_x) - 0.008
@@ -208,7 +211,11 @@ impl Surface for SailingSkiff {
     }
 
     fn bound(self) -> Bound {
-        Bound::round(self.pos + vec3(0.0, 1.75, 0.0), 4.8, 0.5)
+        // Exact rotated local bounding center `(0, 1.65, 0)` and half-extents `(1.12, 2.65, 2.82)`
+        // via transpose of orthonormal `rot_x/y/z` (cuts sphere volume 54% vs r=4.8 + tight AABB).
+        let world_c = self.pos + self.rot_y * 1.65
+        let world_h = abs(self.rot_x) * 1.12 + abs(self.rot_y) * 2.65 + abs(self.rot_z) * 2.82
+        Bound::round(world_c, 3.70, 0.5).within(world_c - world_h, world_c + world_h)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
@@ -231,7 +238,8 @@ impl Field<Substance> for SailingSkiff {
     fn channels(self, p: vec3) -> Substance {
         let q = self.to_local(p)
         // Bow brass lantern glowing at 1,880 K warm flame (f16-safe Planck chromaticity)!
-        if length(q - vec3(0.0, 0.72, -2.22)) < 0.14 {
+        let dl = q - vec3(0.0, 0.72, -2.22)
+        if dot(dl, dl) < 0.0196 {
             return Substance {
                 albedo: vec3(0.95, 0.78, 0.35),
                 roughness: 0.18,
@@ -244,14 +252,16 @@ impl Field<Substance> for SailingSkiff {
         if abs(q.x - 0.22) < 0.16 && abs(q.z - 1.05) < 0.20 && q.y > 0.18 && q.y < 0.32 {
             return dielectric(vec3(0.32, 0.14, 0.08), roughness: 0.58, micro: 0.25)
         }
+        let dm = q.xz - vec2(0.0, -0.45)
+        let dm2 = dot(dm, dm)
         // Billowing woven cream canvas sail (evaluated directly against the sail billow surface so
         // zero brown oak bleeds onto the luff edge, with subtle horizontal reefing seam bands).
-        if q.y > 1.17 && q.z > -0.39 && q.z < 2.06 {
-            let su = clamp((q.z + 0.38) / 2.42, 0.0, 1.0)
-            let sv = clamp((q.y - 1.20) / 2.88, 0.0, 1.0)
+        if q.y > 1.17 && q.z > -0.39 && q.z < 2.06 && dm2 > 0.003025 {
+            let su = clamp((q.z + 0.38) * (1.0 / 2.42), 0.0, 1.0)
+            let sv = clamp((q.y - 1.20) * (1.0 / 2.88), 0.0, 1.0)
             let flutter = 0.032 * sin(self.t * 4.2 - su * 5.2 + sv * 2.6) * su
             let curve_x = (0.14 + 0.48 * self.sail_billow) * sin(su * 3.14159265) * sin(sv * 3.14159265) + flutter
-            if abs(q.x - curve_x) < 0.032 && length(q.xz - vec2(0.0, -0.45)) > 0.055 {
+            if abs(q.x - curve_x) < 0.032 {
                 let weave = 0.003 * sin(q.y * 46.0) * sin(q.z * 46.0)
                 let seam_b = 1.0 - smoothstep(0.0, 0.04, abs(fract(sv * 4.0) - 0.5))
                 let canvas = mix(vec3(0.95, 0.89, 0.76), vec3(0.84, 0.75, 0.60), seam_b * 0.45)
@@ -266,7 +276,7 @@ impl Field<Substance> for SailingSkiff {
             }
         }
         // Brass fittings near mast collar, boom rings, and bow cap.
-        if (length(q.xz - vec2(0.0, -0.45)) < 0.075 && (abs(q.y - 1.15) < 0.14 || abs(q.y - 2.65) < 0.08)) || q.z < -2.30 {
+        if (dm2 < 0.005625 && (abs(q.y - 1.15) < 0.14 || abs(q.y - 2.65) < 0.08)) || q.z < -2.30 {
             return metal(vec3(0.88, 0.69, 0.30), roughness: 0.22)
         }
         // Clinker-built seasoned oak planking with overlapping lapstrake bevel grooves & wet waterline coat!
@@ -291,7 +301,7 @@ impl Field<Substance> for SailingSkiff {
 }
 
 const SAILING_SKIFF_FACTS: FieldFacts = prove_field_facts(
-    SailingSkiff { pos: vec3(0.0), yaw: 0.0, pitch: 0.0, roll: 0.0, sail_billow: 0.65, t: 0.5 },
+    sailing_skiff(vec3(0.0), 0.0, 0.0, 0.0, 0.65, 0.5),
 )
 
 @test
@@ -312,4 +322,16 @@ fn sailing_skiff_is_field_sound_and_buoyant_over_600_wave_ticks() {
     // Skiff must advance steadily forward (`-Z`), and tailwind gust must beat normal sailing speed!
     assert(st.pos.z < -12.0, f"skiff failed to sail forward: z={st.pos.z}")
     assert(st_gust.pos.z < st.pos.z - 10.0, f"SAIL_SPELL_GUST should boost forward speed: gust_z={st_gust.pos.z} base_z={st.pos.z}")
+
+    // Precomputed orthonormal 3x3 inverse rotation matches sequential yaw -> pitch -> roll Euler steps.
+    let sk_r = sailing_skiff(vec3(1.2, -0.3, 2.5), -0.47, 0.19, -0.23, 0.8, 1.5)
+    let p_test = vec3(2.9, 1.4, 0.6)
+    let r0 = p_test - sk_r.pos
+    let cy = cos(0.47); let sy = sin(0.47)
+    let r1 = vec3(cy * r0.x + sy * r0.z, r0.y, -sy * r0.x + cy * r0.z)
+    let cp = cos(-0.19); let sp = sin(-0.19)
+    let r2 = vec3(r1.x, cp * r1.y - sp * r1.z, sp * r1.y + cp * r1.z)
+    let cr = cos(0.23); let sr = sin(0.23)
+    let q_ref = vec3(cr * r2.x - sr * r2.y, sr * r2.x + cr * r2.y, r2.z)
+    assert(length(sk_r.to_local(p_test) - q_ref) < 1.0e-5, "precomputed to_local rotation mismatch")
 }
