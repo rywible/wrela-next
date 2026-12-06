@@ -1,0 +1,230 @@
+// Pure Wrela `DECK` 8-Module Frame Graph & 4D Rest-Space Transport (`lib/engine/deck_graph.wrela`).
+//
+// Consolidates the engine's render, transport, reference (`JUDGE=true`), and MPM simulation
+// passes onto the `<= 8` fixed Core WebGPU 1.0 `DECK` WGSL modules (`deck_visbuf`, `deck_trace`,
+// `deck_micro12`, `deck_fast32`, `deck_tile`, `deck_wide`, `deck_admin`, `deck_present`).
+//
+// Eliminates `moving_surface_cs` and `light_depths_moving` via 4D PGA `Motor` rest-space reuse
+// and Algebra 6 exact temporal velocity.
+
+use std::deck::{DeckTier, FrameGraph, MemToken, PassDesc, TileToken}
+use std::flux::{ChebAff, FluxHandle, Motor, Spectral4}
+
+/// Output slab slot indices inside `DECK`'s fixed Core WebGPU 1.0 ping/pong layout.
+pub const SLOT_VISBUF: u32 = 0
+pub const SLOT_ATMOS: u32 = 1
+pub const SLOT_ATLAS_SDF: u32 = 2
+pub const SLOT_TRACE_HITS: u32 = 3
+pub const SLOT_GBUF: u32 = 4
+pub const SLOT_SHADED: u32 = 5
+pub const SLOT_REFRACT: u32 = 6
+pub const SLOT_UPSCALED: u32 = 7
+pub const SLOT_JUDGE_TRUTH: u32 = 8
+
+/// 4D rigid-body motor rest-space coordinate transform (`MOTOR_XFORM`).
+/// Reuses static brick SDFs for rigid moving bodies without re-baking or `moving_surface_cs`.
+@exact
+pub field fn rigid_rest_sample_point(world_p: vec3, body_motor: Motor) -> vec3 {
+    body_motor.inverse_point(world_p)
+}
+
+/// Algebra 6 exact linear+angular temporal velocity at world point `p` for temporal reprojection
+/// and 4D spatiotemporal pre-filtering (`ENV(w_t)`).
+@exact
+pub field fn rigid_point_velocity(
+    world_p: vec3,
+    prev_motor: Motor,
+    curr_motor: Motor,
+    inv_dt: f32,
+) -> vec3 {
+    let rest_p = curr_motor.inverse_point(world_p)
+    let prev_world_p = prev_motor.transform_point(rest_p)
+    (world_p - prev_world_p) * inv_dt
+}
+
+/// 4D spatiotemporal filter kernel (`deck_micro12`) returning an exact pre-filtered signed distance
+/// enclosure over temporal aperture `wt`.
+pub kernel flux fn filter_distance_4d(
+    dist_center: f32,
+    spatial_width: f32,
+    vel_bound: f32,
+    wt: f32,
+    handle: FluxHandle,
+) -> f32 {
+    handle.enclose4d_lo(dist_center, spatial_width, vel_bound, wt)
+}
+
+/// 4-band hero-wavelength direct + indirect lighting combiner (`deck_tile`, `HERO_SPEC4`).
+pub kernel flux fn combine_spectral_tile(
+    direct: Spectral4,
+    indirect: Spectral4,
+    albedo: Spectral4,
+    ao: f32,
+    _tile: TileToken,
+) -> Spectral4 {
+    let ao_c = clamp(ao, 0.0, 1.0)
+    let amb = Spectral4 {
+        c0: indirect.c0 * ao_c,
+        c1: indirect.c1 * ao_c,
+        c2: indirect.c2 * ao_c,
+        c3: indirect.c3 * ao_c,
+    }
+    direct.add(amb).mul(albedo)
+}
+
+/// 2-stage Snell refraction + Beer-Lambert attenuation step (`deck_wide`, `SNELL_REFRACT_STEP`).
+pub kernel flux fn refract_attenuate_step(
+    radiance: Spectral4,
+    sigma_t: Spectral4,
+    path_len: f32,
+    _mem: MemToken,
+) -> Spectral4 {
+    let d = max(path_len, 0.0)
+    Spectral4 {
+        c0: radiance.c0 * exp(-sigma_t.c0 * d),
+        c1: radiance.c1 * exp(-sigma_t.c1 * d),
+        c2: radiance.c2 * exp(-sigma_t.c2 * d),
+        c3: radiance.c3 * exp(-sigma_t.c3 * d),
+    }
+}
+
+/// Builds the complete declarative `DECK` frame graph (`<= 8` fixed WGSL modules) for a frame of
+/// dimensions `(width, height)`, optionally including the `JUDGE=true` field-truth reference pass.
+pub fn build_deck_frame_graph(
+    frame_index: u32,
+    width: u32,
+    height: u32,
+    judge_truth: bool,
+    primary_field: FluxHandle,
+) -> u32 {
+    let wg_x8 = (width + 7) / 8
+    let wg_y8 = (height + 7) / 8
+    let wg_x16 = (width + 15) / 16
+    let wg_y16 = (height + 15) / 16
+
+    var g = FrameGraph::begin(frame_index)
+
+    // 1. Visibility buffer (`deck_visbuf`: vis_box + vis_plane + Targets2 vis_grain)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Visbuf,
+        flux: primary_field,
+        wg_x: width,
+        wg_y: height,
+        wg_z: 1,
+        out_slot: SLOT_VISBUF,
+    })
+
+    // 2. Atmosphere / LUT precompute (`deck_micro12`: <= 44 sc, kept = 0 B)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Micro12,
+        flux: primary_field,
+        wg_x: 8,
+        wg_y: 8,
+        wg_z: 1,
+        out_slot: SLOT_ATMOS,
+    })
+
+    // 3. Static & dynamic 4D Motor brick-atlas bake (`deck_fast32` + CMD_COPY_BUF_TO_TEX3D)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Fast32,
+        flux: primary_field,
+        wg_x: 4,
+        wg_y: 4,
+        wg_z: 4,
+        out_slot: SLOT_ATLAS_SDF,
+    })
+
+    // 4. Super-dispatch indirect compaction (`deck_admin`: Bernstein-checked task_wg_offsets)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Admin,
+        flux: primary_field,
+        wg_x: 1,
+        wg_y: 1,
+        wg_z: 1,
+        out_slot: SLOT_TRACE_HITS,
+    })
+
+    // 5. Silicon brick-octree + atlas raymarcher + MPM step (`deck_trace`: < 64 VGPRs)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Trace,
+        flux: primary_field,
+        wg_x: wg_x8,
+        wg_y: wg_y8,
+        wg_z: 1,
+        out_slot: SLOT_TRACE_HITS,
+    })
+
+    // 6. 4-wide homogeneous finish + G-buffer resolve (`deck_fast32`: preserves 7/8 last_gbuf reuse)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Fast32,
+        flux: primary_field,
+        wg_x: wg_x8,
+        wg_y: wg_y8,
+        wg_z: 1,
+        out_slot: SLOT_GBUF,
+    })
+
+    // 7. Screen-tile shading, AO, ReSTIR DI, Hi-Z SSR, TAA upscale + post (`deck_tile`: 8x vec4u + sh_prog)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Tile,
+        flux: primary_field,
+        wg_x: wg_x16,
+        wg_y: wg_y16,
+        wg_z: 1,
+        out_slot: SLOT_SHADED,
+    })
+
+    // 8. 2-stage active-tile Snell refraction + TIR + dispersion + dynamic fields (`deck_wide`)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Wide,
+        flux: primary_field,
+        wg_x: wg_x8,
+        wg_y: wg_y8,
+        wg_z: 1,
+        out_slot: SLOT_REFRACT,
+    })
+
+    // 9. Optional `JUDGE=true` field-truth paced verification (`deck_wide`)
+    if judge_truth {
+        g.add_pass(PassDesc {
+            tier: DeckTier::Wide,
+            flux: primary_field,
+            wg_x: wg_x8,
+            wg_y: wg_y8,
+            wg_z: 1,
+            out_slot: SLOT_JUDGE_TRUTH,
+        })
+    }
+
+    // 10. Fullscreen swapchain present (`deck_present`)
+    g.add_pass(PassDesc {
+        tier: DeckTier::Present,
+        flux: primary_field,
+        wg_x: width,
+        wg_y: height,
+        wg_z: 1,
+        out_slot: SLOT_UPSCALED,
+    })
+
+    (take g).commit()
+}
+
+@test
+fn test_deck_graph_4d_motor_velocity_and_schedule() {
+    let m0 = Motor::translation(vec3(1.0, 0.0, 0.0))
+    let m1 = Motor::translation(vec3(2.0, 0.0, 0.0))
+    let p = vec3(2.5, 0.0, 0.0)
+    let rest = rigid_rest_sample_point(p, m1)
+    assert(abs(rest.x - 0.5) < 1.0e-5)
+    let vel = rigid_point_velocity(p, m0, m1, 60.0)
+    assert(abs(vel.x - 60.0) < 1.0e-4)
+
+    let h = FluxHandle::empty()
+    let c = ChebAff::constant(0.5)
+    assert(abs(c.min_bound() - 0.5) < 1.0e-5)
+
+    let passes_norm = build_deck_frame_graph(0, 640, 360, false, h)
+    let passes_judge = build_deck_frame_graph(0, 640, 360, true, h)
+    assert(passes_norm == 9)
+    assert(passes_judge == 10)
+}

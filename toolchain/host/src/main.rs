@@ -737,6 +737,29 @@ fn main() -> ExitCode {
         && first == "--wreel"
     {
         let use_gpu = !argv.iter().any(|a| a == "--no-gpu");
+        if argv.get(1).map(String::as_str) == Some("--scenes") {
+            return match wrela_host::deck_host::run_wreel_scene_sweep(0, 22, 640, 360) {
+                Ok(r) => {
+                    println!(
+                        "deck --wreel --scenes ok | scenes={}/{} wgsl_modules={} mean_frame={:.2}ms judge_max={:.2}ms holes={} extras={} nans={} present_px={}",
+                        r.scenes_passed,
+                        r.total_scenes,
+                        r.wgsl_modules,
+                        r.mean_frame_ms,
+                        r.judge_ms,
+                        r.holes,
+                        r.extras,
+                        r.nans,
+                        r.present_pixels
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let res = match argv.get(1).map(String::as_str) {
             Some("--self-test") | None => wrela_host::deck_host::run_wreel_self_test(use_gpu),
             Some(path) => wrela_host::deck_host::run_wreel_path(

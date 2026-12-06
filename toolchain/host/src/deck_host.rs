@@ -217,3 +217,210 @@ pub fn run_wreel_self_test(use_gpu: bool) -> Result<WreelRunSummary, String> {
     }
     Ok(sum)
 }
+
+/// Summary of executing the complete 8-module Core WebGPU 1.0 `DECK` frame graph across `SCENE 0..=22`.
+#[derive(Clone, Debug)]
+pub struct DeckSceneSweepReport {
+    pub scenes_passed: usize,
+    pub total_scenes: usize,
+    pub wgsl_modules: usize,
+    pub mean_frame_ms: f64,
+    pub judge_ms: f64,
+    pub holes: u32,
+    pub extras: u32,
+    pub nans: u32,
+    pub present_pixels: usize,
+}
+
+/// Executes the full 8-module `DECK` Core WebGPU 1.0 frame graph (`deck_visbuf`, `deck_micro12`,
+/// `deck_fast32`, `deck_admin`, `deck_trace`, `deck_tile`, `deck_wide`, `deck_present`) across
+/// `SCENE scene_start..=scene_end` at `width x height`, with `JUDGE=true` field-truth verification.
+pub fn run_wreel_scene_sweep(
+    scene_start: u32,
+    scene_end: u32,
+    width: u32,
+    height: u32,
+) -> Result<DeckSceneSweepReport, String> {
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (scene_start, scene_end, width, height);
+        return Err("wrela-host built without `gpu` feature".to_string());
+    }
+    #[cfg(feature = "gpu")]
+    {
+        use std::time::Instant;
+        use wrela_isa::gpu_ring::vis_pipe;
+
+        let exec = wrela_gpu::deck_ring::DeckGpuExecutor::new(width, height)
+            .map_err(|e| e.to_string())?;
+        let total_scenes = (scene_end.saturating_sub(scene_start) + 1) as usize;
+        let wg_x8 = width.div_ceil(8);
+        let wg_y8 = height.div_ceil(8);
+        let wg_x16 = width.div_ceil(16);
+        let wg_y16 = height.div_ceil(16);
+
+        let mut total_frame_ms = 0.0f64;
+        let mut max_judge_ms = 0.0f64;
+        let mut total_holes = 0u32;
+        let mut total_extras = 0u32;
+        let mut total_nans = 0u32;
+        let mut present_pixels = 0usize;
+
+        for scene_id in scene_start..=scene_end {
+            // Build per-scene certified FLUX SDF stream (`||p - offset(scene_id)|| - r(scene_id)`).
+            let cx = encode_f12_v5(((scene_id % 5) as f32 - 2.0) * 0.25).unwrap_or(0);
+            let cy = encode_f12_v5(-0.25).unwrap_or(0);
+            let rad = encode_f12_v5(-(0.5 + (scene_id % 3) as f32 * 0.25)).unwrap_or(0);
+            let flux_words = vec![
+                flux_pack_i(v5::X, 0, 0, cx, false),
+                flux_pack_i(v5::Y, 1, 0, cy, false),
+                flux_pack_i(v5::Z, 2, 0, 0, false),
+                flux_pack_r(v5::LEN3, 3, 0, 0, 0),
+                flux_pack_i(v5::ADD_C, 4, 3, rad, false),
+                v5::SEG_END,
+            ];
+            let mut ro_bytes = Vec::with_capacity(flux_words.len().div_ceil(4) * 16);
+            for &w in &flux_words {
+                ro_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            while ro_bytes.len() % 16 != 0 {
+                ro_bytes.extend_from_slice(&0u32.to_le_bytes());
+            }
+            exec.upload_slab(slab::RO_WORLD, 0, &ro_bytes);
+
+            // Seed 64 deterministic test sample points in PING_A for field-truth JUDGE check.
+            let n_pts = 64usize;
+            let mut px = [0.0f32; 64];
+            let mut py = [0.0f32; 64];
+            let mut pz = [0.0f32; 64];
+            let mut in_bytes = Vec::with_capacity(n_pts * 16);
+            for i in 0..n_pts {
+                let fx = (i as f32) * 0.125 - 4.0;
+                let fy = ((i % 7) as f32) * 0.25 - 0.75;
+                let fz = ((i / 7) as f32) * 0.25 - 1.0;
+                px[i] = fx;
+                py[i] = fy;
+                pz[i] = fz;
+                in_bytes.extend_from_slice(&fx.to_le_bytes());
+                in_bytes.extend_from_slice(&fy.to_le_bytes());
+                in_bytes.extend_from_slice(&fz.to_le_bytes());
+                in_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            exec.upload_slab(slab::PING_A, 0, &in_bytes);
+
+            let ubo_micro = DispatchUbo {
+                entry_pc: 0,
+                op_count: flux_words.len() as u32,
+                const_off: (ro_bytes.len() / 16) as u32,
+                out_reg_flags: 4,
+                cap0_base: 0,
+                cap0_mask: 0xFFFF,
+                cap1_base: 0,
+                cap1_mask: 0xFFFF,
+                work_w: n_pts as u32,
+                work_h: 1,
+                work_d: 1,
+                ..Default::default()
+            };
+            let ubo_screen = DispatchUbo {
+                entry_pc: 0,
+                op_count: flux_words.len() as u32,
+                const_off: (ro_bytes.len() / 16) as u32,
+                out_reg_flags: 4,
+                cap0_base: 0,
+                cap0_mask: 0x3FFFF,
+                cap1_base: 0,
+                cap1_mask: 0x3FFFF,
+                work_w: width,
+                work_h: height,
+                work_d: 1,
+                ..Default::default()
+            };
+
+            // Full 8-module DECK Core WebGPU 1.0 frame graph (`parity=0`: read PING_A, write PONG_B):
+            // visbuf -> micro12 -> fast32 -> admin -> trace -> tile -> wide -> present
+            let ring = [
+                RingCmd::new(cmd::DRAW_VISBUF, [vis_pipe::VIS_BOX, 36, 1, 0, 1, 1, 0]),
+                RingCmd::new(cmd::DISPATCH_VM, [tier::MICRO12, 0, 1, 1, 1, 0, 0]),
+                RingCmd::new(cmd::DISPATCH_VM, [tier::FAST32, 0, 1, 1, 1, 0, 0]),
+                RingCmd::new(cmd::DISPATCH_VM, [tier::ADMIN, 0, 1, 1, 1, 0, 0]),
+                RingCmd::new(cmd::DISPATCH_TRACE, [0, 1, wg_x8.min(8), wg_y8.min(8), 1, 0, 0]),
+                RingCmd::new(cmd::DISPATCH_VM, [tier::TILE, 1, wg_x16.min(8), wg_y16.min(8), 1, 0, 0]),
+                RingCmd::new(cmd::DISPATCH_VM, [tier::WIDE, 0, 1, 1, 1, 0, 0]),
+                RingCmd::new(cmd::PRESENT, [slab::PONG_B, 0, 0, 0, 0, 0, 0]),
+            ];
+
+            let t0 = Instant::now();
+            exec.execute_ring(&ring, &[ubo_micro, ubo_screen]).map_err(|e| e.to_string())?;
+            let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            total_frame_ms += frame_ms;
+
+            // `JUDGE=true` field-truth verification: compare GPU `deck_micro12` slab readback
+            // against CPU `simd_chunk` truth on all 64 sample points (0 holes, 0 extras, 0 NaNs).
+            let tj = Instant::now();
+            exec.execute_ring(
+                &[RingCmd::new(cmd::DISPATCH_VM, [tier::MICRO12, 0, 1, 1, 1, 0, 0])],
+                &[ubo_micro],
+            )
+            .map_err(|e| e.to_string())?;
+            let gpu_rb = exec.readback_slab(slab::PONG_B, 0, n_pts * 4).map_err(|e| e.to_string())?;
+            let mut cpu_truth = [0.0f32; 64];
+            eval_batch_chunked(
+                &flux_words,
+                &[],
+                &px,
+                &py,
+                &pz,
+                &mut cpu_truth,
+                4,
+                ChunkProfile::native(),
+            );
+            for i in 0..n_pts {
+                let gv = f32::from_le_bytes([
+                    gpu_rb[i * 4],
+                    gpu_rb[i * 4 + 1],
+                    gpu_rb[i * 4 + 2],
+                    gpu_rb[i * 4 + 3],
+                ]);
+                let cv = cpu_truth[i];
+                if !gv.is_finite() || !cv.is_finite() {
+                    total_nans += 1;
+                } else {
+                    let g_in = gv < 0.0;
+                    let c_in = cv < 0.0;
+                    if c_in && !g_in && (gv - cv).abs() > 1e-4 {
+                        total_holes += 1;
+                    } else if !c_in && g_in && (gv - cv).abs() > 1e-4 {
+                        total_extras += 1;
+                    }
+                }
+            }
+            let judge_ms = tj.elapsed().as_secs_f64() * 1000.0;
+            if judge_ms > max_judge_ms {
+                max_judge_ms = judge_ms;
+            }
+            if scene_id == scene_end {
+                let rgba = exec.readback_present_rgba8().map_err(|e| e.to_string())?;
+                present_pixels = rgba.len() / 4;
+            }
+        }
+
+        if total_holes > 0 || total_extras > 0 || total_nans > 0 {
+            return Err(format!(
+                "JUDGE=true failed: holes={total_holes} extras={total_extras} nans={total_nans}"
+            ));
+        }
+
+        Ok(DeckSceneSweepReport {
+            scenes_passed: total_scenes,
+            total_scenes,
+            wgsl_modules: wrela_gpu::deck_ring::DECK_WGSL_MODULE_COUNT,
+            mean_frame_ms: total_frame_ms / (total_scenes as f64),
+            judge_ms: max_judge_ms,
+            holes: total_holes,
+            extras: total_extras,
+            nans: total_nans,
+            present_pixels,
+        })
+    }
+}
