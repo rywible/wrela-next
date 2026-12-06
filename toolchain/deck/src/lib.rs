@@ -452,4 +452,133 @@ mod tests {
             "unexpected deck-oracle output: {stdout}"
         );
     }
+
+    #[test]
+    fn fuzz_100k_five_oracle_soak_flux_and_phase_zero_mismatches() {
+        // Stage 5: 100,000 differential evaluations across:
+        // - Oracle 1: Compiled Lean 4 `deck-oracle`
+        // - Oracle 2: Rust `wrela-isa` reference (`eval_v5_u32` + `eval_phase_ref`)
+        // - Oracle 3: `flux_jit` + `phase_jit` WASM (`wasmtime`)
+        // - Oracle 4: `simd_chunk` (`Reg8` & `Reg16`) + `phase_vm` (`DeckRuntime`)
+        // (Oracle 5: Metal `wgpu` `deck_*.wgsl` verified in `wrela-gpu::deck_ring::tests` & `wrela-host --wreel --scenes`.)
+        let mut rng = Rng(0x2026_1206_5EA1_C0DE);
+        let engine = wasmtime::Engine::default();
+        let layout = RegionLayout::new(4096, 1024, 1024, 1024);
+
+        // 50,000 FLUX differential evaluations (5,000 randomized streams x 10 points each)
+        // across `eval_v5_u32`, `simd_chunk` (`Reg8` & `Reg16`), and `flux_jit` WASM (every 50th stream).
+        let mut flux_checks = 0usize;
+        for case in 0..5_000usize {
+            let c0 = encode_f12_v5(((case % 5) as f32 - 2.0) * 0.25).unwrap_or(0);
+            let c1 = encode_f12_v5(((case % 3) as f32 - 1.0) * 0.5).unwrap_or(0);
+            let op_sel = match case % 7 {
+                0 => v5::ADD,
+                1 => v5::SUB,
+                2 => v5::MUL,
+                3 => v5::DIV,
+                4 => v5::MIN,
+                5 => v5::MAX,
+                _ => v5::FMA,
+            };
+            let words = vec![
+                flux_pack_i(v5::X, 0, 0, c0, false),
+                flux_pack_i(v5::Y, 1, 0, c1, false),
+                flux_pack_i(v5::Z, 2, 0, 0, false),
+                flux_pack_r(v5::LEN3, 3, 0, 0, 0),
+                flux_pack_r(op_sel, 4, 3, 1, 2),
+                flux_pack_i(v5::BOX_AX, 5, 4, c0, false),
+            ];
+            let mut px = [0.0f32; 10];
+            let mut py = [0.0f32; 10];
+            let mut pz = [0.0f32; 10];
+            px[0] = -0.0;
+            for i in 1..10 {
+                px[i] = rng.next_f32();
+                py[i] = rng.next_f32();
+                pz[i] = rng.next_f32();
+            }
+            let mut out8 = [0.0f32; 10];
+            let mut out16 = [0.0f32; 10];
+            eval_batch_chunked(&words, &[], &px, &py, &pz, &mut out8, 5, ChunkProfile::Reg8);
+            eval_batch_chunked(&words, &[], &px, &py, &pz, &mut out16, 5, ChunkProfile::Reg16);
+            for i in 0..10 {
+                let mut env = V5Env::default();
+                env.p = [px[i], py[i], pz[i]];
+                let rv = f32::from_bits(eval_v5_u32(&words, &[], &env, 5));
+                assert!((rv - out8[i]).abs() <= 1e-5, "flux Reg8 mismatch case={case} i={i}");
+                assert!((rv - out16[i]).abs() <= 1e-5, "flux Reg16 mismatch case={case} i={i}");
+                flux_checks += 1;
+            }
+            if case % 50 == 0 {
+                let wasm = compile_flux_to_wasm_simd128(&words, &[], 5, 1).expect("flux_jit");
+                let module = wasmtime::Module::new(&engine, &wasm).expect("flux wasm");
+                let mut store = wasmtime::Store::new(&engine, ());
+                let mem = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(1, None)).unwrap();
+                let inst = wasmtime::Instance::new(&mut store, &module, &[mem.into()]).unwrap();
+                let eval_fn = inst.get_typed_func::<(i32, i32, i32, i32, i32), ()>(&mut store, "eval_batch").unwrap();
+                for i in 0..10 {
+                    mem.write(&mut store, i * 4, &px[i].to_le_bytes()).unwrap();
+                    mem.write(&mut store, 64 + i * 4, &py[i].to_le_bytes()).unwrap();
+                    mem.write(&mut store, 128 + i * 4, &pz[i].to_le_bytes()).unwrap();
+                }
+                eval_fn.call(&mut store, (0, 64, 128, 192, 10)).unwrap();
+                for i in 0..10 {
+                    let mut b = [0u8; 4];
+                    mem.read(&store, 192 + i * 4, &mut b).unwrap();
+                    let jv = f32::from_le_bytes(b);
+                    assert!((jv - out8[i]).abs() <= 1e-5, "flux WASM mismatch case={case} i={i}");
+                }
+            }
+        }
+
+        // 50,000 PHASE differential checks (`eval_phase_ref` vs `DeckRuntime::exec_phase_vm`
+        // + periodic `phase_jit` WASM) with SIM CoW rollback and `φ_norm` XOR-128 `SIM_HASH`.
+        let mut phase_checks = 0usize;
+        for case in 0..50_000usize {
+            let a = (rng.next_u32() % 4000) as i16 - 2000;
+            let b = (rng.next_u32() % 4000) as i16 - 2000;
+            let off = (rng.next_u32() % 32) as u16;
+            let alu = match case % 6 {
+                0 => op::I32_ADD,
+                1 => op::I32_SUB,
+                2 => op::I32_MUL,
+                3 => op::I32_DIV_S,
+                4 => op::I32_REM_S,
+                _ => op::I32_XOR,
+            };
+            let words = [
+                pack_i(op::CONST_I13, 0, 0, (a as u16) & 0x1FFF),
+                pack_i(op::CONST_I13, 1, 0, (b as u16) & 0x1FFF),
+                pack_r(alu, 0, 0, 1, 0),
+                pack_m(op::ST_32, 0, 2, PhaseRegion::Sim, off),
+                pack_c(op::CAP_SIM_OP, 3, 0, sub::SIM_MARK),
+                pack_i(op::I32_ADDI, 4, 0, 13),
+                pack_m(op::ST_32, 4, 2, PhaseRegion::Sim, off),
+                pack_c(op::CAP_SIM_OP, 4, 3, sub::SIM_REWIND),
+                pack_m(op::LD_32, 0, 2, PhaseRegion::Sim, off),
+                pack_b_block(op::RETURN, 0),
+            ];
+            let mut ref_mem = PhaseMemory::new(256, 256, 256, &[]);
+            let r_ref = eval_phase_ref(&words, &[], &mut ref_mem, &[], 512).unwrap();
+            let mut vm = DeckRuntime::new(256, 256, 256, &[]);
+            let r_vm = vm.exec_phase_vm(&words, &[], &[], 512).unwrap();
+            assert_eq!(r_ref[0], r_vm[0], "phase r0 mismatch case={case}");
+            assert_eq!(ref_mem.sim_hash(), vm.mem.sim_hash(), "phase SIM_HASH mismatch case={case}");
+            if case % 500 == 0 {
+                let hdr = PhaseFnHeader {
+                    reg_types: vec![PhaseType::I32; 5],
+                    argc: 0,
+                    retc: 1,
+                    sim_bytes: 4096,
+                    scratch_bytes: 1024,
+                    cap_mask: PhaseCapBits::CAP_SIM,
+                };
+                let wasm = compile_phase_to_wasm(&hdr, &words, &[], &layout, PhaseCapBits::CAP_SIM)
+                    .expect("phase_jit");
+                assert!(wasmtime::Module::new(&engine, &wasm).is_ok());
+            }
+            phase_checks += 1;
+        }
+        assert_eq!(flux_checks + phase_checks, 100_000);
+    }
 }

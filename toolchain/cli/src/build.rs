@@ -476,7 +476,8 @@ pub(crate) fn written_by_build(name: &str) -> bool {
         || name == wrela_driver::build::RELAXED_WASM
         || name == RELAXED_LINES
         || name == "manifest.json"
-        || name == "boot.wtape"
+        || name == "bundle.wreel"
+        || name == "bundle.wreel.json"
         || name == "lift.json"
         || name == wrela_driver::build::SERVER_WASM
         || name == wrela_driver::build::TOOL_WASM
