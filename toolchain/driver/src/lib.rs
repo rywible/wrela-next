@@ -31,7 +31,6 @@ pub mod script;
 pub mod shipped;
 pub mod suite;
 mod test_cache;
-pub mod tool_tests;
 pub mod workspace;
 pub mod wreel_build;
 
@@ -1044,9 +1043,14 @@ fn run_tests_in(
                 ran.push((f, Some(why), wrela_host::Traced::default()));
             }
         } else if !tools.is_empty() && !has_errors(&diagnostics) {
-            let (r, d) = tool_tests::run(&checked, &sources, &mut data, &tools, root);
-            ran.extend(r);
-            diagnostics.extend(d);
+            for &f in &tools {
+                let why = Diagnostic::new(
+                    codes::E0600,
+                    p.func(f).name_span,
+                    format!("`@test(tool)` `{}` is removed in Pure Wrela", p.func(f).name),
+                );
+                ran.push((f, Some(why), wrela_host::Traced::default()));
+            }
         }
         // In the order written. Function ids retain the collection order when spans tie,
         // as the stable sort of `tests` above does.

@@ -116,8 +116,6 @@ mod shaders;
 mod solve;
 mod suite;
 mod test;
-mod tool;
-mod toolchain;
 mod trace;
 mod verify_opt;
 
@@ -170,16 +168,6 @@ fn version_line() -> String {
 }
 
 fn main() -> ExitCode {
-    // A driven build's process (`wrela tool --drive <parent>`), which the tool host starts.
-    let mut args = std::env::args().skip(1);
-    if let (Some(tool), Some(drive), Some(parent), None) =
-        (args.next(), args.next(), args.next(), args.next())
-        && tool == "tool"
-        && drive == "--drive"
-        && let Ok(parent) = parent.parse()
-    {
-        wrela_host::tool::drive_child(parent);
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { return usage() };
     let rest = &args[1..];
@@ -220,29 +208,10 @@ fn main() -> ExitCode {
         "doc" => doc::run(rest),
         "pipelines" => pipelines::run(rest),
         "profile" => profile::run(rest),
-        "test" => {
-            // Each tool test runs in a process of this executable's (§13.2).
-            if let Ok(me) = std::env::current_exe() {
-                wrela_driver::tool_tests::set_runner(me);
-            }
-            // Ctrl-C ends the tool tests running, each with every process group it started,
-            // then the process: a tool test's processes aren't in the terminal's group.
-            let handled = ctrlc::set_handler(|| {
-                wrela_driver::tool_tests::stop_all();
-                std::process::exit(130);
-            });
-            if let Err(e) = handled {
-                eprintln!(
-                    "error: `wrela test` can't take Ctrl-C, so it couldn't end its tool tests: {e}"
-                );
-                return ExitCode::from(71);
-            }
-            test::run(rest)
-        }
+        "test" => test::run(rest),
         "suite" => suite::run(rest),
         "same" => same::run(rest),
         "shaders" => shaders::run(rest),
-        "tool" => tool::run(rest),
         "solve" => solve::run(rest),
         "precision" => precision::run(rest),
         "script" => script::run(rest),

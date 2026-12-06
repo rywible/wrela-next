@@ -1617,8 +1617,8 @@ mod tests {
             expand_ring2_macros,
         };
         use wrela_isa::spec::{CapBits, env, v5};
-        use wrela_tape_jit::simd_chunk::{ChunkProfile, eval_batch_chunked};
-        use wrela_tape_jit::wasm_jit::{compile_v5_to_wasm_simd128, contains_relaxed_simd};
+        use wrela_deck::flux_jit::{compile_flux_to_wasm_simd128, contains_relaxed_simd};
+        use wrela_deck::simd_chunk::{ChunkProfile, eval_batch_chunked};
 
         // Certified Ring 2 MDT: slot 0 = `(a * b) + t` using dead scratch reg 28.
         let mut mdt = MacroTable::new();
@@ -1817,13 +1817,14 @@ mod tests {
                 live += 1;
             }
             let out_reg = (live - 1) as u8;
-            let wasm = compile_v5_to_wasm_simd128(&words, &consts, out_reg, true)
+            let wasm = compile_flux_to_wasm_simd128(&words, &consts, out_reg, 1)
                 .expect("JIT compile valid fuzz program");
             assert!(!contains_relaxed_simd(&wasm));
             let module = wasmtime::Module::new(&engine, &wasm).expect("valid wasm module");
             let mut store = wasmtime::Store::new(&engine, ());
-            let inst = wasmtime::Instance::new(&mut store, &module, &[]).expect("instantiate");
-            let mem = inst.get_memory(&mut store, "memory").expect("memory");
+            let mem = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(1, None))
+                .expect("shared deck memory");
+            let inst = wasmtime::Instance::new(&mut store, &module, &[mem.into()]).expect("instantiate");
             let eval_batch = inst
                 .get_typed_func::<(i32, i32, i32, i32, i32), ()>(&mut store, "eval_batch")
                 .expect("eval_batch");

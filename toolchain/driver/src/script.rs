@@ -26,13 +26,6 @@ pub fn script(root: &Path, name: &str) -> ScriptOutput {
     script_of(root, name, Lang::Script)
 }
 
-/// The `std::tool::browser::Script` constant `name` of the package at `root`, computed as
-/// [`script`] computes an input script's, as its steps' JSON (`wrela_chrome::script`'s format):
-/// what the compiler's browser tests give a page.
-pub fn browser_script(root: &Path, name: &str) -> ScriptOutput {
-    script_of(root, name, Lang::BrowserScript)
-}
-
 /// A constant `name`, of the script type `lang`, of the package at `root`: its JSON.
 fn script_of(root: &Path, name: &str, lang: Lang) -> ScriptOutput {
     on_compiler_thread(|| {

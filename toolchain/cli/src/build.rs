@@ -484,7 +484,7 @@ pub(crate) fn written_by_build(name: &str) -> bool {
 
 /// The file in the output directory that lists the files the last build wrote there: the tool
 /// host's toolchain service keeps it by the same rules (`crate::toolchain`).
-const LIST: &str = wrela_host::tool::toolchain::LIST;
+const LIST: &str = ".wrela-build";
 
 /// A build output (or its ownership list) that's a symbolic link. Writing a symlink would
 /// replace its target, which isn't a file this build owns.

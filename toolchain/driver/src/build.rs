@@ -895,36 +895,6 @@ fn emit_in(
         diagnostics.push(Diagnostic::internal(format!("WebGPU core limit exceeded: {v}")));
     }
     let manifest_bytes = manifest.to_json().into_bytes();
-    if shaders.is_some() && !manifest.pipelines.is_empty() {
-        let surrogates: Vec<wrela_tape_jit::wtape::CoarseSurrogate> = manifest
-            .pipelines
-            .iter()
-            .enumerate()
-            .map(|(idx, p)| wrela_tape_jit::wtape::CoarseSurrogate {
-                kind_id: idx as u32,
-                bounds_min: [-4.0, -1.0, -4.0],
-                bounds_max: [4.0, 4.0, 4.0],
-                tape_op_len: (p.kept.min(u16::MAX as u32)) as u16,
-                peak_regs: p.static_cost.map_or(32, |sc| sc.peak_live_scalars.min(255) as u8),
-                flags: u8::from(p.conditional) | (u8::from(p.strict) << 1),
-                bernstein: [0.0, 0.25, 0.5, 1.0],
-            })
-            .collect();
-        let corpus: [&[u8]; 1] = [&manifest_bytes];
-        let (dict_id, dict) = wrela_tape_jit::wtape::train_tape_dict(
-            &corpus,
-            wrela_tape_jit::wtape::DEFAULT_DICT_BYTES,
-        );
-        let fine_slice = if manifest_bytes.len() > 64 * 1024 {
-            &manifest_bytes[..64 * 1024]
-        } else {
-            &manifest_bytes
-        };
-        let boot_wtape =
-            wrela_tape_jit::wtape::pack_wtape_bundle(&surrogates, fine_slice, dict_id, &dict);
-        debug_assert!(wrela_tape_jit::wtape::parse_wtape_header(&boot_wtape).is_ok());
-        files.push(("boot.wtape".to_string(), boot_wtape));
-    }
     files.push(("manifest.json".to_string(), manifest_bytes));
     let shader_time = shaders_began.elapsed();
     BuildOutput { files, diagnostics, lines: code_lines, wasm_time, shader_time }

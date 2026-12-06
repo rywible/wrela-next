@@ -3,7 +3,6 @@
 pub mod lean;
 pub mod rust;
 pub mod wgsl;
-pub mod wrela_vm;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,14 +20,6 @@ pub fn generate_all() -> Vec<GeneratedFile> {
         GeneratedFile {
             rel_path: "toolchain/isa/src/generated_tables.rs",
             contents: rust::generate_rust_tables(),
-        },
-        GeneratedFile {
-            rel_path: "lib/std/tape_isa.wrela",
-            contents: wrela_vm::generate_std_tape_isa(),
-        },
-        GeneratedFile {
-            rel_path: "lib/engine/march/store/tape_vm_gen.wrela",
-            contents: wrela_vm::generate_engine_vm_tiers(),
         },
         GeneratedFile {
             rel_path: "theory/Theory/TapeISA/Encoding.lean",

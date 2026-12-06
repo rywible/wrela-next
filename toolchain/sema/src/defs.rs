@@ -633,7 +633,6 @@ lang_items! {
     FlushCommands = "std::host::flush_commands",
     Shipped = "std::io::Shipped",
     Script = "std::input::Script",
-    BrowserScript = "std::tool::browser::Script",
     PrepareCommand = "std::reload::prepare_command",
     UnprepareCommand = "std::reload::unprepare_command",
     HandOverCommand = "std::reload::hand_over_command",

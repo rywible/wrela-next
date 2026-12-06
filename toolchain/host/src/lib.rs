@@ -83,7 +83,6 @@ pub mod voice;
 pub mod window;
 #[cfg(feature = "gpu")]
 pub use wrela_gpu::PresentMode;
-pub mod tool;
 mod trace;
 
 pub use error::{Error, Result};
