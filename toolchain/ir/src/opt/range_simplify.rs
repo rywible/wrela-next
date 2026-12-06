@@ -44,34 +44,53 @@ impl RangeSimp<'_> {
             match s {
                 Stmt::If { cond, then, else_, results } => {
                     let then_exits = crate::ranges::always_exits(&then);
-                    let else_exits = crate::ranges::always_exits(&else_);
                     let mut then_env = env.clone();
                     then_env.narrow_cond(&self.m.types, self.f, cond, true);
                     let then = self.block(then, &mut then_env);
-                    let mut else_env = env.clone();
-                    else_env.narrow_cond(&self.m.types, self.f, cond, false);
-                    let else_ = self.block(else_, &mut else_env);
-                    if then_exits && !else_exits {
-                        *env = else_env;
-                    } else if else_exits && !then_exits {
-                        *env = then_env;
+                    if else_.is_empty() {
+                        if then_exits {
+                            env.narrow_cond(&self.m.types, self.f, cond, false);
+                        } else {
+                            env.havoc_written(self.m, &then);
+                        }
+                        out.push(Stmt::If { cond, then, else_, results });
                     } else {
-                        env.havoc_written(self.m, &then);
-                        env.havoc_written(self.m, &else_);
+                        let else_exits = crate::ranges::always_exits(&else_);
+                        let mut else_env = env.clone();
+                        else_env.narrow_cond(&self.m.types, self.f, cond, false);
+                        let else_ = self.block(else_, &mut else_env);
+                        if then_exits && !else_exits {
+                            *env = else_env;
+                        } else if else_exits && !then_exits {
+                            *env = then_env;
+                        } else {
+                            env.havoc_written(self.m, &then);
+                            env.havoc_written(self.m, &else_);
+                        }
+                        out.push(Stmt::If { cond, then, else_, results });
                     }
-                    out.push(Stmt::If { cond, then, else_, results });
                 }
                 Stmt::Loop { iter_args, body, continuing, results } => {
-                    let ind = env.detect_loop_induction(&self.m.types, self.f, &body, &continuing);
+                    let ind = if continuing.is_empty() {
+                        None
+                    } else {
+                        env.detect_loop_induction(&self.m.types, self.f, &body, &continuing)
+                    };
                     env.havoc_written(self.m, &body);
-                    env.havoc_written(self.m, &continuing);
+                    if !continuing.is_empty() {
+                        env.havoc_written(self.m, &continuing);
+                    }
                     let mut loop_env = env.clone();
                     if let Some((local, range, _)) = ind {
                         loop_env.local_ints.insert(local, range);
                     }
                     let body = self.block(body, &mut loop_env);
-                    let mut cont_env = env.clone();
-                    let continuing = self.block(continuing, &mut cont_env);
+                    let continuing = if continuing.is_empty() {
+                        continuing
+                    } else {
+                        let mut cont_env = env.clone();
+                        self.block(continuing, &mut cont_env)
+                    };
                     out.push(Stmt::Loop { iter_args, body, continuing, results });
                 }
                 Stmt::Let(v, e) => {

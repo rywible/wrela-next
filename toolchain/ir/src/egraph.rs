@@ -19,7 +19,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// Fast non-cryptographic FxHasher (zero external deps, 100% safe Rust) for E-Graph hashconsing
 /// and block-local maps.
 #[derive(Default)]
-pub(crate) struct FxHasher(u64);
+pub struct FxHasher(u64);
 
 impl Hasher for FxHasher {
     #[inline]
@@ -62,8 +62,8 @@ impl Hasher for FxHasher {
     }
 }
 
-pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-pub(crate) type FxHashSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
+pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub type FxHashSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
 /// Hard cap on total e-nodes per block subgraph so saturation stays well under 1 ms per function.
 pub const MAX_ENODES: usize = 4096;

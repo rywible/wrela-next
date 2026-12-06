@@ -30,17 +30,41 @@ pub fn add_checks_stats(
     code: u32,
 ) -> (Option<ResourceId>, usize, usize) {
     let skip = vertex_reach(m);
-    let any = m.functions.iter().enumerate().any(|(i, f)| {
-        let mut found = false;
-        if !skip.contains(&FuncId(i as u32)) {
+    let func_scan: Vec<(bool, bool)> = m
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if skip.contains(&FuncId(i as u32)) {
+                return (false, false);
+            }
+            let mut has_index = false;
+            let mut needs_const_facts = false;
             visit::walk(&f.body, &mut |s| {
-                s.for_each_place(&mut |p| found |= p.has_index());
-                found |= matches!(s.expr(), Some(Expr::ExtractDyn(..)));
+                s.for_each_place(&mut |p| {
+                    if p.has_index() {
+                        has_index = true;
+                        if !needs_const_facts {
+                            let is_storage = matches!(&p.root, PlaceRoot::Resource(r)
+                                if matches!(m.resources[r.index()].kind,
+                                    ResourceKind::StorageRead | ResourceKind::StorageReadWrite));
+                            let has_nested_idx =
+                                p.path.iter().skip(1).any(|pr| matches!(pr, Proj::Index(_)));
+                            if !is_storage || has_nested_idx {
+                                needs_const_facts = true;
+                            }
+                        }
+                    }
+                });
+                if matches!(s.expr(), Some(Expr::ExtractDyn(..))) {
+                    has_index = true;
+                    needs_const_facts = true;
+                }
             });
-        }
-        found
-    });
-    if !any {
+            (has_index, needs_const_facts)
+        })
+        .collect();
+    if !func_scan.iter().any(|&(b, _)| b) {
         return (None, 0, 0);
     }
     let u32_ty = m.types.u32();
@@ -49,13 +73,23 @@ pub fn add_checks_stats(
     let mut emitted = 0usize;
     let mut erased = 0usize;
     for i in 0..m.functions.len() {
-        if skip.contains(&FuncId(i as u32)) {
+        let (has_index, needs_const_facts) = func_scan[i];
+        if !has_index {
             continue;
         }
         let mut f = std::mem::take(&mut m.functions[i]);
-        let facts = crate::facts::ValueFactMap::analyze(m, &f, &[]);
+        let facts = needs_const_facts.then(|| crate::facts::ValueFactMap::analyze(m, &f, &[]));
         let body = std::mem::take(&mut f.body);
-        let mut cx = Checks { m, f: &mut f, facts: &facts, flag, code, u32_ty, emitted: 0, erased: 0 };
+        let mut cx = Checks {
+            m,
+            f: &mut f,
+            facts: facts.as_ref(),
+            flag,
+            code,
+            u32_ty,
+            emitted: 0,
+            erased: 0,
+        };
         let mut env = FlowEnv::new();
         let new_body = cx.block(body, &mut env);
         emitted += cx.emitted;
@@ -93,7 +127,7 @@ fn vertex_reach(m: &Module) -> HashSet<FuncId> {
 struct Checks<'a> {
     m: &'a mut Module,
     f: &'a mut Function,
-    facts: &'a crate::facts::ValueFactMap,
+    facts: Option<&'a crate::facts::ValueFactMap>,
     flag: ResourceId,
     code: u32,
     u32_ty: TypeId,
@@ -122,29 +156,47 @@ impl Checks<'_> {
         match s {
             Stmt::If { cond, then, else_, results } => {
                 let then_exits = always_exits(&then);
-                let else_exits = always_exits(&else_);
                 let mut then_env = env.clone();
                 then_env.narrow_cond(&self.m.types, self.f, cond, true);
                 let then = self.block(then, &mut then_env);
-                let mut else_env = env.clone();
-                else_env.narrow_cond(&self.m.types, self.f, cond, false);
-                let else_ = self.block(else_, &mut else_env);
-                if then_exits && !else_exits {
-                    *env = else_env;
-                } else if else_exits && !then_exits {
-                    *env = then_env;
+                if else_.is_empty() {
+                    if then_exits {
+                        env.narrow_cond(&self.m.types, self.f, cond, false);
+                    } else {
+                        env.havoc_written(self.m, &then);
+                    }
+                    out.push(Stmt::If { cond, then, else_, results });
                 } else {
-                    env.havoc_written(self.m, &then);
-                    env.havoc_written(self.m, &else_);
+                    let else_exits = always_exits(&else_);
+                    let mut else_env = env.clone();
+                    else_env.narrow_cond(&self.m.types, self.f, cond, false);
+                    let else_ = self.block(else_, &mut else_env);
+                    if then_exits && !else_exits {
+                        *env = else_env;
+                    } else if else_exits && !then_exits {
+                        *env = then_env;
+                    } else {
+                        env.havoc_written(self.m, &then);
+                        env.havoc_written(self.m, &else_);
+                    }
+                    out.push(Stmt::If { cond, then, else_, results });
                 }
-                out.push(Stmt::If { cond, then, else_, results });
             }
             Stmt::Loop { iter_args, body, continuing, results } => {
-                let ind = env.detect_loop_induction(&self.m.types, self.f, &body, &continuing);
-                let ssa_ind =
-                    env.detect_ssa_loop_induction(&self.m.types, self.f, &iter_args, &body, &continuing);
+                let ind = if continuing.is_empty() {
+                    None
+                } else {
+                    env.detect_loop_induction(&self.m.types, self.f, &body, &continuing)
+                };
+                let ssa_ind = if iter_args.is_empty() {
+                    None
+                } else {
+                    env.detect_ssa_loop_induction(&self.m.types, self.f, &iter_args, &body, &continuing)
+                };
                 env.havoc_written(self.m, &body);
-                env.havoc_written(self.m, &continuing);
+                if !continuing.is_empty() {
+                    env.havoc_written(self.m, &continuing);
+                }
                 let mut loop_env = env.clone();
                 if let Some((local, range, _)) = ind {
                     loop_env.local_ints.insert(local, range);
@@ -156,8 +208,12 @@ impl Checks<'_> {
                     }
                 }
                 let body = self.block(body, &mut loop_env);
-                let mut cont_env = env.clone();
-                let continuing = self.block(continuing, &mut cont_env);
+                let continuing = if continuing.is_empty() {
+                    continuing
+                } else {
+                    let mut cont_env = env.clone();
+                    self.block(continuing, &mut cont_env)
+                };
                 out.push(Stmt::Loop { iter_args, body, continuing, results });
             }
             s => {
@@ -174,8 +230,7 @@ impl Checks<'_> {
                             env.in_const_bounds(&self.m.types, self.f, i, *n)
                                 || self
                                     .facts
-                                    .get(i)
-                                    .int_range
+                                    .and_then(|facts| facts.get(i).int_range)
                                     .is_some_and(|r| r.lo >= 0 && r.hi < i128::from(*n))
                         }
                         Len::Of(root) => env.in_storage_bounds(&self.m.types, self.f, i, root),

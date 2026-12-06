@@ -17,8 +17,9 @@
 //! a guard erased after it is the same clamp again); `step` compares, so it is 0 or 1 whatever
 //! comes in.
 
+use crate::egraph::{FxHashMap, FxHashSet};
 use crate::*;
-use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Closed integer interval `[lo, hi]` in arbitrary `i128` precision (covers all `i8..u64`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,13 +61,38 @@ impl IntRange {
 /// A function's float values' bounds, found once and asked of many values (expression-level,
 /// backward-memoized; used by shader writers for float-to-int conversion clamp elision).
 pub struct Ranges<'f> {
-    defs: HashMap<ValueId, &'f Expr>,
-    memo: HashMap<ValueId, Option<(f64, f64)>>,
+    defs: Vec<Option<&'f Expr>>,
+    memo: Vec<Option<Option<(f64, f64)>>>,
 }
 
 impl<'f> Ranges<'f> {
     pub fn new(f: &'f Function) -> Ranges<'f> {
-        Ranges { defs: visit::definitions(&f.body), memo: HashMap::new() }
+        let mut defs: Vec<Option<&'f Expr>> = vec![None; f.values.len()];
+        fn collect<'f>(b: &'f [Stmt], defs: &mut Vec<Option<&'f Expr>>) {
+            for s in b {
+                match s {
+                    Stmt::Let(v, e) => {
+                        let idx = v.index();
+                        if idx >= defs.len() {
+                            defs.resize(idx + 1, None);
+                        }
+                        defs[idx] = Some(e);
+                    }
+                    Stmt::If { then, else_, .. } => {
+                        collect(then, defs);
+                        collect(else_, defs);
+                    }
+                    Stmt::Loop { body, continuing, .. } => {
+                        collect(body, defs);
+                        collect(continuing, defs);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect(&f.body, &mut defs);
+        let n = defs.len();
+        Ranges { defs, memo: vec![None; n] }
     }
 
     /// The least and the most every component of `v` can be, if its definition bounds it.
@@ -80,19 +106,22 @@ impl<'f> Ranges<'f> {
     }
 
     fn at(&mut self, v: ValueId, depth: u32) -> Option<(f64, f64)> {
-        if let Some(r) = self.memo.get(&v) {
+        let idx = v.index();
+        if let Some(Some(r)) = self.memo.get(idx) {
             return *r;
         }
         if depth > 64 {
             return None;
         }
         let r = self.compute(v, depth);
-        self.memo.insert(v, r);
+        if idx < self.memo.len() {
+            self.memo[idx] = Some(r);
+        }
         r
     }
 
     fn compute(&mut self, v: ValueId, depth: u32) -> Option<(f64, f64)> {
-        let e = *self.defs.get(&v)?;
+        let e = *self.defs.get(v.index())?.as_ref()?;
         let mut go = |x: ValueId| self.at(x, depth + 1);
         let r = eval_float_expr(e, &mut go)?;
         (r.0.is_finite() && r.1.is_finite() && r.0 <= r.1).then_some(r)
@@ -260,6 +289,14 @@ fn eval_float_expr(
     (r.0.is_finite() && r.1.is_finite() && r.0 <= r.1).then_some(r)
 }
 
+/// Monotonic SSA comparison/boolean definitions shared copy-on-write across `FlowEnv` clones.
+#[derive(Clone, Debug, Default)]
+struct SsaDefs {
+    cmp_defs: FxHashMap<ValueId, (BinOp, ValueId, ValueId)>,
+    bool_defs: FxHashMap<ValueId, (BinOp, ValueId, ValueId)>,
+    not_defs: FxHashMap<ValueId, ValueId>,
+}
+
 /// Flow-sensitive static range environment for a single IR function, tracking:
 /// - integer ranges (`IntRange`) and float ranges `(f64, f64)` per SSA value,
 /// - relational `0 <= i < ArrayLength(root)` facts for storage buffer bounds-check erasure,
@@ -267,30 +304,53 @@ fn eval_float_expr(
 /// - branch narrowing (`if`, `&&`, `||`, `!`) and early-exit post-dominator narrowing.
 #[derive(Clone, Debug, Default)]
 pub struct FlowEnv {
-    pub ints: HashMap<ValueId, IntRange>,
-    pub floats: HashMap<ValueId, (f64, f64)>,
+    pub ints: FxHashMap<ValueId, IntRange>,
+    pub floats: FxHashMap<ValueId, (f64, f64)>,
     /// Values proven strictly non-negative (e.g. `abs`, `sqrt`, `length`, `saturate`) even when
     /// their upper bound is unknown.
-    pub nonneg_floats: HashSet<ValueId>,
+    pub nonneg_floats: FxHashSet<ValueId>,
     /// Values defined by `Expr::ArrayLength(Place { root, path: [] })`.
-    pub array_len_of: HashMap<ValueId, PlaceRoot>,
+    pub array_len_of: FxHashMap<ValueId, PlaceRoot>,
     /// Relational facts: `(v, root)` means `v` is proven `0 <= v < ArrayLength(root)` here.
-    pub lt_len: HashSet<(ValueId, PlaceRoot)>,
+    pub lt_len: FxHashSet<(ValueId, PlaceRoot)>,
     /// Upper-bound aliases: `v` is proven `<= ArrayLength(root)` (e.g. `min(count, len(buf))`).
-    pub le_len: HashSet<(ValueId, PlaceRoot)>,
+    pub le_len: FxHashSet<(ValueId, PlaceRoot)>,
     /// Local integer bounds valid at the current program point (cleared on unknown stores or loops).
-    pub local_ints: HashMap<LocalId, IntRange>,
-    /// Definitions of comparisons and boolean ops for branch narrowing.
-    cmp_defs: HashMap<ValueId, (BinOp, ValueId, ValueId)>,
-    bool_defs: HashMap<ValueId, (BinOp, ValueId, ValueId)>,
-    not_defs: HashMap<ValueId, ValueId>,
-    /// Locals whose value was loaded into SSA value `v` (to narrow locals across `if` / loops).
-    load_of: HashMap<ValueId, LocalId>,
+    pub local_ints: FxHashMap<LocalId, IntRange>,
+    /// Definitions of comparisons and boolean ops for branch narrowing (COW-shared across clones).
+    defs: Option<Arc<SsaDefs>>,
+    /// Locals whose value was loaded into SSA value `v`, paired with the local's write epoch at
+    /// load time for O(1) invalidation on store/havoc (eliminating linear `retain` scans).
+    load_of: FxHashMap<ValueId, (LocalId, u64)>,
+    local_epoch: FxHashMap<LocalId, u64>,
 }
 
 impl FlowEnv {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn defs_mut(&mut self) -> &mut SsaDefs {
+        Arc::make_mut(self.defs.get_or_insert_with(|| Arc::new(SsaDefs::default())))
+    }
+
+    #[inline]
+    fn cur_epoch(&self, l: LocalId) -> u64 {
+        self.local_epoch.get(&l).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn bump_local_epoch(&mut self, l: LocalId) {
+        if !self.load_of.is_empty() {
+            *self.local_epoch.entry(l).or_insert(0) += 1;
+        }
+    }
+
+    #[inline]
+    fn load_of_local(&self, v: ValueId) -> Option<LocalId> {
+        let &(l, ep) = self.load_of.get(&v)?;
+        (self.cur_epoch(l) == ep).then_some(l)
     }
 
     pub fn set_local_int(&mut self, l: LocalId, r: IntRange) {
@@ -410,7 +470,7 @@ impl FlowEnv {
         i: ValueId,
         root: &PlaceRoot,
     ) -> bool {
-        if !self.lt_len.contains(&(i, root.clone())) {
+        if self.lt_len.is_empty() || !self.lt_len.contains(&(i, root.clone())) {
             return false;
         }
         self.int_of(types, f, i).is_some_and(|r| r.lo >= 0)
@@ -426,20 +486,21 @@ impl FlowEnv {
             }
             Expr::Load(p) if p.path.is_empty() => {
                 if let PlaceRoot::Local(l) = p.root {
-                    self.load_of.insert(v, l);
+                    let ep = self.cur_epoch(l);
+                    self.load_of.insert(v, (l, ep));
                     if let Some(&r) = self.local_ints.get(&l) {
                         self.ints.insert(v, r);
                     }
                 }
             }
             Expr::Binary(op, a, b) if op.is_comparison() => {
-                self.cmp_defs.insert(v, (*op, *a, *b));
+                self.defs_mut().cmp_defs.insert(v, (*op, *a, *b));
             }
             Expr::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
-                self.bool_defs.insert(v, (*op, *a, *b));
+                self.defs_mut().bool_defs.insert(v, (*op, *a, *b));
             }
             Expr::Unary(UnOp::Not, x) => {
-                self.not_defs.insert(v, *x);
+                self.defs_mut().not_defs.insert(v, *x);
             }
             _ => {}
         }
@@ -449,31 +510,35 @@ impl FlowEnv {
             && xs.len() == 2
             && matches!(types.as_scalar(ty), Some(Scalar::U32 | Scalar::U64))
         {
-            let mut roots = Vec::new();
-            for &x in xs {
-                for &(val, ref root) in &self.le_len {
-                    if val == x {
+            if !self.le_len.is_empty() || !self.array_len_of.is_empty() {
+                let mut roots = Vec::new();
+                for &x in xs {
+                    for &(val, ref root) in &self.le_len {
+                        if val == x {
+                            roots.push(root.clone());
+                        }
+                    }
+                    if let Some(root) = self.array_len_of.get(&x) {
                         roots.push(root.clone());
                     }
                 }
-                if let Some(root) = self.array_len_of.get(&x) {
-                    roots.push(root.clone());
+                for root in roots {
+                    self.le_len.insert((v, root));
                 }
-            }
-            for root in roots {
-                self.le_len.insert((v, root));
             }
             // Likewise propagate `< ArrayLength(root)` through `min(a, b)` when both >= 0.
-            let mut lt_roots = Vec::new();
-            for &x in xs {
-                for &(val, ref root) in &self.lt_len {
-                    if val == x {
-                        lt_roots.push(root.clone());
+            if !self.lt_len.is_empty() {
+                let mut lt_roots = Vec::new();
+                for &x in xs {
+                    for &(val, ref root) in &self.lt_len {
+                        if val == x {
+                            lt_roots.push(root.clone());
+                        }
                     }
                 }
-            }
-            for root in lt_roots {
-                self.lt_len.insert((v, root));
+                for root in lt_roots {
+                    self.lt_len.insert((v, root));
+                }
             }
         }
 
@@ -668,8 +733,8 @@ impl FlowEnv {
     /// Updates local state for `Stmt::Store(p, v)`.
     pub fn record_store(&mut self, types: &Types, f: &Function, p: &Place, v: ValueId) {
         if let PlaceRoot::Local(l) = p.root {
-            // Any earlier SSA load from `l` no longer holds `l`'s current value.
-            self.load_of.retain(|_, loc| *loc != l);
+            // Any earlier SSA load from `l` no longer holds `l`'s current value (O(1) epoch bump).
+            self.bump_local_epoch(l);
             if p.path.is_empty() {
                 if let Some(r) = self.int_of(types, f, v) {
                     self.local_ints.insert(l, r);
@@ -684,10 +749,13 @@ impl FlowEnv {
 
     /// Invalidates locals that may be written by a block (or call with `mut` args).
     pub fn havoc_written(&mut self, m: &Module, b: &[Stmt]) {
+        if b.is_empty() || (self.local_ints.is_empty() && self.load_of.is_empty()) {
+            return;
+        }
         visit::walk(b, &mut |s| match s {
             Stmt::Store(Place { root: PlaceRoot::Local(l), .. }, _) => {
                 self.local_ints.remove(l);
-                self.load_of.retain(|_, loc| loc != l);
+                self.bump_local_epoch(*l);
             }
             Stmt::Let(_, Expr::Call(g, args)) | Stmt::Eval(Expr::Call(g, args)) => {
                 if let Some(callee) = m.functions.get(g.index()) {
@@ -696,7 +764,7 @@ impl FlowEnv {
                             (a, p.mutable)
                         {
                             self.local_ints.remove(l);
-                            self.load_of.retain(|_, loc| loc != l);
+                            self.bump_local_epoch(*l);
                         }
                     }
                 }
@@ -707,18 +775,21 @@ impl FlowEnv {
 
     /// Narrows `self` under the assumption that boolean `cond` evaluates to `truth`.
     pub fn narrow_cond(&mut self, types: &Types, f: &Function, cond: ValueId, truth: bool) {
-        if let Some(&inner) = self.not_defs.get(&cond) {
+        let Some(defs) = self.defs.as_deref() else {
+            return;
+        };
+        if let Some(&inner) = defs.not_defs.get(&cond) {
             self.narrow_cond(types, f, inner, !truth);
             return;
         }
-        if let Some(&(op, a, b)) = self.bool_defs.get(&cond) {
+        if let Some(&(op, a, b)) = defs.bool_defs.get(&cond) {
             if (op == BinOp::And && truth) || (op == BinOp::Or && !truth) {
                 self.narrow_cond(types, f, a, truth);
                 self.narrow_cond(types, f, b, truth);
             }
             return;
         }
-        let Some(&(op, a, b)) = self.cmp_defs.get(&cond) else {
+        let Some(&(op, a, b)) = defs.cmp_defs.get(&cond) else {
             return;
         };
         let eff = if truth { op } else { negate_cmp(op) };
@@ -735,6 +806,9 @@ impl FlowEnv {
     fn narrow_int_cmp(&mut self, types: &Types, f: &Function, op: BinOp, a: ValueId, b: ValueId) {
         // Relational buffer-length facts: `a < b` where `b <= ArrayLength(root)` => `a < ArrayLength(root)`!
         let mark_lt_len = |env: &mut Self, idx: ValueId, bound: ValueId| {
+            if env.le_len.is_empty() && env.array_len_of.is_empty() {
+                return;
+            }
             let mut roots: Vec<PlaceRoot> =
                 env.le_len.iter().filter_map(|(v, r)| (*v == bound).then(|| r.clone())).collect();
             if let Some(r) = env.array_len_of.get(&bound) {
@@ -795,13 +869,13 @@ impl FlowEnv {
         };
         if let Some(r) = na {
             self.ints.insert(a, r);
-            if let Some(&l) = self.load_of.get(&a) {
+            if let Some(l) = self.load_of_local(a) {
                 self.local_ints.insert(l, r);
             }
         }
         if let Some(r) = nb {
             self.ints.insert(b, r);
-            if let Some(&l) = self.load_of.get(&b) {
+            if let Some(l) = self.load_of_local(b) {
                 self.local_ints.insert(l, r);
             }
         }
@@ -903,15 +977,16 @@ impl FlowEnv {
         let Some(Stmt::Yield(yvals)) = yield_blk.last() else {
             return None;
         };
-        // Collect simple `Let(v, Add(a, b))` and constant `1` definitions in `yield_blk` + `self.ints`.
-        let mut consts = self.ints.clone();
-        let mut adds: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+        // Collect simple `Let(v, Add(a, b))` and constant `1` definitions in `yield_blk`
+        // without cloning `self.ints`.
+        let mut local_consts: FxHashMap<ValueId, i128> = FxHashMap::default();
+        let mut adds: FxHashMap<ValueId, (ValueId, ValueId)> = FxHashMap::default();
         for s in yield_blk {
             if let Stmt::Let(v, e) = s {
                 match e {
                     Expr::Const(c) => {
                         if let Some(n) = int_const_val(c) {
-                            consts.insert(*v, IntRange::point(n));
+                            local_consts.insert(*v, n);
                         }
                     }
                     Expr::Binary(BinOp::Add, a, b) => {
@@ -921,7 +996,11 @@ impl FlowEnv {
                 }
             }
         }
-        let is_one = |v: ValueId| consts.get(&v).is_some_and(|r| r.lo == 1 && r.hi == 1);
+        let is_one = |v: ValueId| {
+            local_consts
+                .get(&v)
+                .map_or_else(|| self.ints.get(&v).is_some_and(|r| r.lo == 1 && r.hi == 1), |&n| n == 1)
+        };
 
         for (idx, &(init, param)) in iter_args.iter().enumerate() {
             let Some(&next) = yvals.get(idx) else { continue };
@@ -1020,7 +1099,7 @@ impl FlowEnv {
                     // Check if any value loaded from `inc_local` gained a `< ArrayLength(root)` fact.
                     let mut lt_root = None;
                     for &(val, ref root) in &env.lt_len {
-                        if env.load_of.get(&val) == Some(&inc_local) {
+                        if env.load_of_local(val) == Some(inc_local) {
                             lt_root = Some(root.clone());
                             break;
                         }
@@ -1055,13 +1134,16 @@ pub fn always_exits(b: &[Stmt]) -> bool {
 
 fn find_simple_increment(
     continuing: &[Stmt],
-    outer_ints: &HashMap<ValueId, IntRange>,
+    outer_ints: &FxHashMap<ValueId, IntRange>,
 ) -> Option<(LocalId, i128)> {
-    let mut loads: HashMap<ValueId, LocalId> = HashMap::new();
-    let mut consts: HashMap<ValueId, i128> = HashMap::new();
-    let mut adds: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    if continuing.is_empty() {
+        return None;
+    }
+    let mut loads: FxHashMap<ValueId, LocalId> = FxHashMap::default();
+    let mut consts: FxHashMap<ValueId, i128> = FxHashMap::default();
+    let mut adds: FxHashMap<ValueId, (ValueId, ValueId)> = FxHashMap::default();
     let mut found: Option<(LocalId, i128)> = None;
-    let const_of = |v: ValueId, consts: &HashMap<ValueId, i128>| -> Option<i128> {
+    let const_of = |v: ValueId, consts: &FxHashMap<ValueId, i128>| -> Option<i128> {
         if let Some(&n) = consts.get(&v) {
             return Some(n);
         }
@@ -1139,6 +1221,37 @@ pub struct DefiniteNan {
     pub detail: String,
 }
 
+fn has_nan_candidate(body: &[Stmt]) -> bool {
+    let mut found = false;
+    visit::walk(body, &mut |s| {
+        if found {
+            return;
+        }
+        let e = match s {
+            Stmt::Let(_, e) | Stmt::Eval(e) => e,
+            _ => return,
+        };
+        found = match e {
+            Expr::Const(Const::F32(x)) => x.is_nan(),
+            Expr::Const(Const::F16(x)) => x.is_nan(),
+            Expr::Const(Const::F64(x)) => x.is_nan(),
+            Expr::Builtin(
+                Builtin::Sqrt
+                | Builtin::InverseSqrt
+                | Builtin::Log
+                | Builtin::Log2
+                | Builtin::Asin
+                | Builtin::Acos
+                | Builtin::Pow,
+                _,
+            ) => true,
+            Expr::Binary(BinOp::Div | BinOp::Rem, _, _) => true,
+            _ => false,
+        };
+    });
+    found
+}
+
 /// Walks every function of a flattened GPU module with flow-sensitive interval analysis and
 /// reports operations that definitely produce NaN or perform integer division/remainder by zero.
 ///
@@ -1147,11 +1260,14 @@ pub struct DefiniteNan {
 pub fn find_definite_nans(m: &Module) -> Vec<DefiniteNan> {
     let mut out = Vec::new();
     for f in &m.functions {
+        if !has_nan_candidate(&f.body) {
+            continue;
+        }
         let mut checker = NanChecker {
             m,
             f,
             env: FlowEnv::new(),
-            half: HashMap::new(),
+            half: FxHashMap::default(),
             here: None,
             out: &mut out,
         };
@@ -1171,7 +1287,7 @@ struct NanChecker<'a> {
     m: &'a Module,
     f: &'a Function,
     env: FlowEnv,
-    half: HashMap<ValueId, HalfRange>,
+    half: FxHashMap<ValueId, HalfRange>,
     here: Option<wrela_diag::Span>,
     out: &'a mut Vec<DefiniteNan>,
 }
@@ -1367,16 +1483,19 @@ impl<'a> NanChecker<'a> {
 
     /// Whether narrowing `cond` to `truth` is statically contradictory (making that path unreachable).
     fn cond_impossible(&self, cond: ValueId, truth: bool) -> bool {
-        if let Some(&inner) = self.env.not_defs.get(&cond) {
+        let Some(defs) = self.env.defs.as_deref() else {
+            return false;
+        };
+        if let Some(&inner) = defs.not_defs.get(&cond) {
             return self.cond_impossible(inner, !truth);
         }
-        if let Some(&(op, a, b)) = self.env.bool_defs.get(&cond) {
+        if let Some(&(op, a, b)) = defs.bool_defs.get(&cond) {
             if (op == BinOp::And && truth) || (op == BinOp::Or && !truth) {
                 return self.cond_impossible(a, truth) || self.cond_impossible(b, truth);
             }
             return false;
         }
-        let Some(&(op, a, b)) = self.env.cmp_defs.get(&cond) else {
+        let Some(&(op, a, b)) = defs.cmp_defs.get(&cond) else {
             return false;
         };
         let eff = if truth { op } else { negate_cmp(op) };
@@ -1408,33 +1527,36 @@ impl<'a> NanChecker<'a> {
                     self.env.record_store(&self.m.types, self.f, p, *v);
                 }
                 Stmt::If { cond, then, else_, .. } => {
-                    let saved_env = self.env.clone();
-                    let saved_half = self.half.clone();
-                    let saved_here = self.here;
-
                     let then_impossible = self.cond_impossible(*cond, true);
                     let else_impossible = self.cond_impossible(*cond, false);
+                    let saved_here = self.here;
 
-                    if !then_impossible {
+                    if !then_impossible && !then.is_empty() {
+                        let saved_env = self.env.clone();
+                        let saved_half = self.half.clone();
                         self.env.narrow_cond(&self.m.types, self.f, *cond, true);
                         self.block(then);
+                        self.env = saved_env;
+                        self.half = saved_half;
+                        self.here = saved_here;
                     }
                     let then_exits = then_impossible || always_exits(then);
 
-                    self.env = saved_env.clone();
-                    self.half = saved_half.clone();
-                    self.here = saved_here;
-                    if !else_impossible {
+                    if !else_impossible && !else_.is_empty() {
+                        let saved_env = self.env.clone();
+                        let saved_half = self.half.clone();
                         self.env.narrow_cond(&self.m.types, self.f, *cond, false);
                         self.block(else_);
+                        self.env = saved_env;
+                        self.half = saved_half;
+                        self.here = saved_here;
                     }
                     let else_exits = else_impossible || always_exits(else_);
 
-                    self.env = saved_env;
-                    self.half = saved_half;
-                    self.here = saved_here;
                     self.env.havoc_written(self.m, then);
-                    self.env.havoc_written(self.m, else_);
+                    if !else_.is_empty() {
+                        self.env.havoc_written(self.m, else_);
+                    }
                     if then_exits && else_exits {
                         break;
                     } else if then_exits {
@@ -1451,20 +1573,25 @@ impl<'a> NanChecker<'a> {
                 }
                 Stmt::Loop { body, continuing, .. } => {
                     self.env.havoc_written(self.m, body);
-                    self.env.havoc_written(self.m, continuing);
+                    if !continuing.is_empty() {
+                        self.env.havoc_written(self.m, continuing);
+                    }
                     let saved_env = self.env.clone();
                     let saved_half = self.half.clone();
                     self.block(body);
                     // `continue` inside `body` jumps straight to `continuing`, bypassing any
                     // post-dominator narrowings after `if c { continue }`, so analyze
                     // `continuing` from the havoced loop-head environment.
-                    self.env = saved_env.clone();
-                    self.half = saved_half.clone();
-                    self.block(continuing);
-                    self.env = saved_env;
-                    self.half = saved_half;
-                    self.env.havoc_written(self.m, body);
-                    self.env.havoc_written(self.m, continuing);
+                    if continuing.is_empty() {
+                        self.env = saved_env;
+                        self.half = saved_half;
+                    } else {
+                        self.env = saved_env.clone();
+                        self.half = saved_half.clone();
+                        self.block(continuing);
+                        self.env = saved_env;
+                        self.half = saved_half;
+                    }
                 }
                 Stmt::Yield(_) | Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Trap => break,
             }
