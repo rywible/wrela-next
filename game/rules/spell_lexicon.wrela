@@ -31,15 +31,14 @@ pub const AFFIX_IR: u32 = 4
 pub const AFFIX_AL: u32 = 8
 pub const AFFIX_OS: u32 = 16
 
+const POPCOUNT5: [u32; 32] = [
+    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+]
+
 /// Counts active affix bits (`0..5`). Legal lexemes hold at most 2 active affixes.
 pub fn affix_count(affixes: u32) -> u32 {
-    var m = affixes & 31
-    var n: u32 = 0
-    for _i in 0..5 {
-        n += m & 1
-        m = m >> 1
-    }
-    n
+    POPCOUNT5[affixes & 31]
 }
 
 /// Starter 24 semantic roots (`docs/spell-language.md` §8), hidden behind `SeasonCipher` on server:
@@ -71,29 +70,17 @@ pub const SEM_BELOW: u32 = 23
 pub const STARTER_ROOTS: u32 = 24
 pub const SEM_UNKNOWN: u32 = 0xFFFF
 
+const BASE_CAT_LUT: [u32; 24] = [
+    CAT_SPELL_S_FORM, CAT_SPELL_S_FORM, CAT_SPELL_S_FORM, CAT_SPELL_S_FORM,
+    CAT_MATTER, CAT_MATTER, CAT_MATTER, CAT_MATTER, CAT_MATTER,
+    CAT_FORM, CAT_FORM, CAT_FORM, CAT_FORM, CAT_FORM,
+    CAT_MOD_S_MATTER, CAT_MOD_S_FUEL, CAT_MOD_S_MATTER, CAT_MOD_S_CADENCE, CAT_MOD_S_FUEL,
+    CAT_SPELL_B_SPELL, CAT_CADENCE, CAT_SPELL_B_SPELL, CAT_FUEL, CAT_FUEL,
+]
+
 /// Primary syntactic category of each starter root before morphological inflection.
 pub fn semantic_base_cat(sem: u32) -> u32 {
-    if sem <= SEM_FORCE {
-        CAT_SPELL_S_FORM
-    } else if sem <= SEM_STONE {
-        CAT_MATTER
-    } else if sem <= SEM_STREAM {
-        CAT_FORM
-    } else if sem == SEM_THROUGH || sem == SEM_AGAINST {
-        CAT_MOD_S_MATTER
-    } else if sem == SEM_INTO || sem == SEM_FROM {
-        CAT_MOD_S_FUEL
-    } else if sem == SEM_BACK {
-        CAT_MOD_S_CADENCE
-    } else if sem == SEM_HOLD || sem == SEM_SPLIT {
-        CAT_SPELL_B_SPELL
-    } else if sem == SEM_WIDE {
-        CAT_CADENCE
-    } else if sem == SEM_THAT || sem == SEM_BELOW {
-        CAT_FUEL
-    } else {
-        CAT_FORM_S_FORM
-    }
+    if sem < STARTER_ROOTS { BASE_CAT_LUT[sem] } else { CAT_FORM_S_FORM }
 }
 
 /// Morphological category derivation for universal affixes (`-ir`, `-al`).
@@ -127,37 +114,34 @@ fn mix32(x: u32) -> u32 {
     (h >> 22) ^ h
 }
 
+const FEISTEL_K1: u32 = 2246822519
+const FEISTEL_K2: u32 = 198677742
+const FEISTEL_K3: u32 = 2445500261
+
 /// Bijective 16-bit Feistel permutation keyed by `SeasonCipher` mapping semantic root codes
 /// (`0..23`) to opaque client `Lexeme.root` values with zero semantic correlation across seasons.
 pub fn encode_root(cipher: SeasonCipher, sem: u32) -> u32 {
-    var l = (sem >> 8) & 0xFF
-    var r = sem & 0xFF
-    for round in 0..4 {
-        let rk = mix32(cipher.lo ^ cipher.hi.wrapping_mul(2654435761) ^ round.wrapping_mul(2246822519))
-        let f = mix32(r ^ rk) & 0xFF
-        let next_l = r
-        let next_r = l ^ f
-        l = next_l
-        r = next_r
-    }
-    ((l & 0xFF) << 8) | (r & 0xFF)
+    let base = cipher.lo ^ cipher.hi.wrapping_mul(2654435761)
+    let l0 = (sem >> 8) & 0xFF
+    let r0 = sem & 0xFF
+    let r1 = l0 ^ (mix32(r0 ^ mix32(base)) & 0xFF)
+    let r2 = r0 ^ (mix32(r1 ^ mix32(base ^ FEISTEL_K1)) & 0xFF)
+    let r3 = r1 ^ (mix32(r2 ^ mix32(base ^ FEISTEL_K2)) & 0xFF)
+    let r4 = r2 ^ (mix32(r3 ^ mix32(base ^ FEISTEL_K3)) & 0xFF)
+    ((r3 & 0xFF) << 8) | (r4 & 0xFF)
 }
 
 /// Exact inverse of `encode_root`: recovers server-side semantic root code from an opaque client
 /// `Lexeme.root`. Returns `SEM_UNKNOWN` if outside the active lexicon.
 pub fn decode_root(cipher: SeasonCipher, root: u32) -> u32 {
-    var l = (root >> 8) & 0xFF
-    var r = root & 0xFF
-    for step in 0..4 {
-        let round = 3 - step
-        let rk = mix32(cipher.lo ^ cipher.hi.wrapping_mul(2654435761) ^ round.wrapping_mul(2246822519))
-        let f = mix32(l ^ rk) & 0xFF
-        let prev_r = l
-        let prev_l = r ^ f
-        l = prev_l
-        r = prev_r
-    }
-    let sem = ((l & 0xFF) << 8) | (r & 0xFF)
+    let base = cipher.lo ^ cipher.hi.wrapping_mul(2654435761)
+    let l4 = (root >> 8) & 0xFF
+    let r4 = root & 0xFF
+    let l3 = r4 ^ (mix32(l4 ^ mix32(base ^ FEISTEL_K3)) & 0xFF)
+    let l2 = l4 ^ (mix32(l3 ^ mix32(base ^ FEISTEL_K2)) & 0xFF)
+    let l1 = l3 ^ (mix32(l2 ^ mix32(base ^ FEISTEL_K1)) & 0xFF)
+    let l0 = l2 ^ (mix32(l1 ^ mix32(base)) & 0xFF)
+    let sem = ((l0 & 0xFF) << 8) | (l1 & 0xFF)
     if sem < STARTER_ROOTS { sem } else { SEM_UNKNOWN }
 }
 
@@ -174,17 +158,18 @@ pub struct SeasonTuning: Copy + GpuData {
     pub body_flux_cap: f32,
 }
 
-fn cipher_unit(cipher: SeasonCipher, salt: u32) -> f32 {
-    let h = mix32(cipher.lo ^ cipher.hi.wrapping_mul(1664525) ^ salt.wrapping_mul(3266489917))
+fn cipher_unit_base(base: u32, salt: u32) -> f32 {
+    let h = mix32(base ^ salt.wrapping_mul(3266489917))
     f32(h & 0xFFFF) * (1.0 / 65535.0)
 }
 
 pub fn season_tuning(cipher: SeasonCipher) -> SeasonTuning {
+    let base = cipher.lo ^ cipher.hi.wrapping_mul(1664525)
     SeasonTuning {
-        silica_melt_k: 1890.0 + cipher_unit(cipher, 1) * 220.0,
-        sand_coherence: 0.36 + cipher_unit(cipher, 2) * 0.18,
-        ward_resonance_hz: 220.0 + cipher_unit(cipher, 3) * 70.0,
-        plasma_temp_k: 28500.0 + cipher_unit(cipher, 4) * 3500.0,
+        silica_melt_k: 1890.0 + cipher_unit_base(base, 1) * 220.0,
+        sand_coherence: 0.36 + cipher_unit_base(base, 2) * 0.18,
+        ward_resonance_hz: 220.0 + cipher_unit_base(base, 3) * 70.0,
+        plasma_temp_k: 28500.0 + cipher_unit_base(base, 4) * 3500.0,
         body_flux_cap: 10000.0,
     }
 }

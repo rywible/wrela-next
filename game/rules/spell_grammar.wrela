@@ -55,22 +55,14 @@ pub fn state_depth(st: u32) -> u32 {
 }
 
 pub fn state_slot(st: u32, idx: u32) -> u32 {
-    if idx == 0 {
-        (st >> 6) & 63
-    } else if idx == 1 {
-        (st >> 12) & 63
-    } else {
-        (st >> 18) & 63
-    }
+    (st >> (6 * (idx + 1))) & 63
 }
 
 pub fn state_trigger(st: u32) -> u32 {
     (st >> 24) & 1
 }
 
-/// Applies deterministic CCG combinator reduction (`>`, `<`, `>B`) to two adjacent categories
-/// `(left, right)`. Returns `CAT_NONE` if no combinator applies.
-pub fn ccg_combine(left: u32, right: u32) -> u32 {
+fn ccg_combine_rule(left: u32, right: u32) -> u32 {
     if left == CAT_SPELL_S_FORM && right == CAT_FORM {
         return CAT_SPELL
     }
@@ -116,42 +108,87 @@ pub fn ccg_combine(left: u32, right: u32) -> u32 {
     CAT_NONE
 }
 
+fn build_combine_lut() -> [u32; 196] {
+    var lut = [CAT_NONE; 196]
+    for l in 0..CAT_COUNT {
+        for r in 0..CAT_COUNT {
+            lut[l * CAT_COUNT + r] = ccg_combine_rule(l, r)
+        }
+    }
+    lut
+}
+
+const CCG_COMBINE_LUT: [u32; 196] = build_combine_lut()
+
+/// Depth-0 legal next-category bitmasks indexed by trigger (`TRIGGER_STRIKE = 0`, `TRIGGER_ANSWER = 1`).
+const FOLLOW_MASK_D0: [u32; 2] = [
+    (1 << CAT_SPELL) |
+        (1 << CAT_ENERGY) |
+        (1 << CAT_MATTER) |
+        (1 << CAT_SPELL_S_FORM) |
+        (1 << CAT_SPELL_S_MATTER) |
+        (1 << CAT_SPELL_S_FUEL),
+    (1 << CAT_MATTER) |
+        (1 << CAT_SPELL_B_SPELL) |
+        (1 << CAT_MOD_S_MATTER) |
+        (1 << CAT_MOD_S_FUEL) |
+        (1 << CAT_MOD_S_CADENCE),
+]
+
+fn build_follow_masks(allow_shift: bool) -> [u32; 14] {
+    var masks = [0; 14]
+    for top in 0..CAT_COUNT {
+        var m: u32 = 0
+        for next_cat in 0..CAT_COUNT {
+            var ok = CCG_COMBINE_LUT[top * CAT_COUNT + next_cat] != CAT_NONE
+            if allow_shift && !ok {
+                if top == CAT_SPELL && (next_cat == CAT_MOD_S_MATTER || next_cat == CAT_MOD_S_FUEL || next_cat == CAT_MOD_S_CADENCE) {
+                    ok = true
+                }
+                if (top == CAT_SPELL_S_FORM || top == CAT_ENERGY || top == CAT_MATTER) && next_cat == CAT_FORM_S_FORM {
+                    ok = true
+                }
+            }
+            if ok {
+                m = m | (1 << next_cat)
+            }
+        }
+        masks[top] = m
+    }
+    masks
+}
+
+/// Depth 1..2 (shift + reduce) and depth 3 (reduce-only) 14-bit legal next-category bitmasks.
+const FOLLOW_MASK_D12: [u32; 14] = build_follow_masks(true)
+const FOLLOW_MASK_D3: [u32; 14] = build_follow_masks(false)
+
+/// Applies deterministic CCG combinator reduction (`>`, `<`, `>B`) to two adjacent categories
+/// `(left, right)`. Returns `CAT_NONE` if no combinator applies.
+pub fn ccg_combine(left: u32, right: u32) -> u32 {
+    if left < CAT_COUNT && right < CAT_COUNT {
+        CCG_COMBINE_LUT[left * CAT_COUNT + right]
+    } else {
+        CAT_NONE
+    }
+}
+
+/// Returns the 14-bit bitmask of categories that can legally follow `st` in O(1).
+fn follow_mask(st: u32) -> u32 {
+    let d = state_depth(st)
+    if d == 0 {
+        return FOLLOW_MASK_D0[state_trigger(st)]
+    }
+    let top = state_slot(st, d - 1)
+    if top >= CAT_COUNT {
+        return 0
+    }
+    if d < 3 { FOLLOW_MASK_D12[top] } else { FOLLOW_MASK_D3[top] }
+}
+
 /// Checks whether pushing `next_cat` onto `state` is legal under the constrained CCG grammar
 /// (`O(1)` local client check, zero secret cipher required).
 pub fn can_follow(st: u32, next_cat: u32) -> bool {
-    if next_cat >= CAT_COUNT {
-        return false
-    }
-    let d = state_depth(st)
-    let trig = state_trigger(st)
-    if d == 0 {
-        if trig == TRIGGER_ANSWER {
-            return next_cat == CAT_MATTER ||
-                next_cat == CAT_SPELL_B_SPELL ||
-                next_cat == CAT_MOD_S_MATTER ||
-                next_cat == CAT_MOD_S_FUEL ||
-                next_cat == CAT_MOD_S_CADENCE
-        }
-        return next_cat == CAT_SPELL ||
-            next_cat == CAT_ENERGY ||
-            next_cat == CAT_MATTER ||
-            next_cat == CAT_SPELL_S_FORM ||
-            next_cat == CAT_SPELL_S_MATTER ||
-            next_cat == CAT_SPELL_S_FUEL
-    }
-    let top = state_slot(st, d - 1)
-    if ccg_combine(top, next_cat) != CAT_NONE {
-        return true
-    }
-    if d < 3 {
-        if top == CAT_SPELL && (next_cat == CAT_MOD_S_MATTER || next_cat == CAT_MOD_S_FUEL || next_cat == CAT_MOD_S_CADENCE) {
-            return true
-        }
-        if (top == CAT_SPELL_S_FORM || top == CAT_ENERGY || top == CAT_MATTER) && next_cat == CAT_FORM_S_FORM {
-            return true
-        }
-    }
-    false
+    next_cat < CAT_COUNT && ((follow_mask(st) >> next_cat) & 1) != 0
 }
 
 /// Advances the packed CCG parser state by one token category `next_cat`, greedily reducing
@@ -199,9 +236,11 @@ pub fn step_state(st: u32, next_cat: u32) -> u32 {
 /// Computes the 8-bit legality mask for an 8-slot client wheel (`bit i == 1` iff `slot_cats[i]`
 /// can legally follow `st`). Constant-time, zero-knowledge, preserves fixed slot muscle memory.
 pub fn wheel_legality_mask(st: u32, slot_cats: [u32; 8]) -> u32 {
+    let legal = follow_mask(st)
     var mask: u32 = 0
     for i in 0..8 {
-        if can_follow(st, slot_cats[i]) {
+        let c = slot_cats[i]
+        if c < CAT_COUNT && ((legal >> c) & 1) != 0 {
             mask = mask | (1 << i)
         }
     }
@@ -288,4 +327,9 @@ fn ccg_grammar_exhaustively_verified_zero_dead_ends_and_exact_wheel_mask() {
     let after_through = step_state(initial_state(TRIGGER_ANSWER), CAT_MOD_S_MATTER)
     let mask = wheel_legality_mask(after_through, wheel)
     assert(mask == ((1 << 0) | (1 << 4)), f"expected only Matter slots (0,4) legal after `through`, got mask={mask}")
+    for l in 0..CAT_COUNT {
+        for r in 0..CAT_COUNT {
+            assert(ccg_combine(l, r) == ccg_combine_rule(l, r), f"LUT mismatch at ({l},{r})")
+        }
+    }
 }

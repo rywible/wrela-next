@@ -190,46 +190,21 @@ pub fn default_plan() -> UtterPlan {
 }
 
 fn sem_to_matter(sem: u32) -> u32 {
-    if sem == SEM_SAND {
-        MAT_SAND
-    } else if sem == SEM_WATER {
-        MAT_WATER
-    } else if sem == SEM_GLASS {
-        MAT_GLASS
-    } else if sem == SEM_ICE {
-        MAT_ICE
-    } else if sem == SEM_STONE {
-        MAT_STONE
-    } else {
-        MAT_NONE
-    }
+    if sem >= SEM_SAND && sem <= SEM_STONE { sem - SEM_SAND + 1 } else { MAT_NONE }
 }
 
 fn sem_to_form(sem: u32) -> u32 {
-    if sem == SEM_BOLT {
-        FORM_BOLT
-    } else if sem == SEM_FAN {
-        FORM_FAN
-    } else if sem == SEM_WALL {
-        FORM_WALL
-    } else if sem == SEM_RING {
-        FORM_RING
-    } else if sem == SEM_STREAM {
-        FORM_STREAM
-    } else {
-        FORM_VEIL
-    }
+    if sem >= SEM_BOLT && sem <= SEM_STREAM { sem - SEM_BOLT } else { FORM_VEIL }
 }
 
 fn apply_semantic(
-    plan: UtterPlan,
+    o: mut UtterPlan,
     sem: u32,
     affixes: u32,
     trigger: u32,
     tuning: SeasonTuning,
     fuel: CourtFuel,
-) -> UtterPlan {
-    var o = plan
+) {
     let inv = (affixes & AFFIX_UN) != 0
     let sust = (affixes & AFFIX_EN) != 0
     let chan = (affixes & AFFIX_IR) != 0
@@ -335,7 +310,6 @@ fn apply_semantic(
         o.timing.echo_gain = 0.65
         o.flux_w *= 1.25
     }
-    o
 }
 
 /// Authoritatively parses, typechecks (constrained CCG), normalizes, and lowers a slice of up to
@@ -346,11 +320,11 @@ pub fn compile_tokens(
     fuel: CourtFuel,
     caster_coherence: f32 = 0.90,
 ) -> (UtterPlan, FizzleCue) {
-    let tuning = season_tuning(cipher)
     let n = tokens.len()
     if n == 0 || n > 8 {
         return (default_plan(), no_cue())
     }
+    let tuning = season_tuning(cipher)
     let trig = tokens[0].trigger
     var st = initial_state(trig)
     var plan = default_plan()
@@ -358,8 +332,9 @@ pub fn compile_tokens(
 
     for i in 0..n {
         let tok = tokens[i]
-        if affix_count(tok.lex.affixes) > 2 {
-            return (default_plan(), FizzleCue { kind: CUE_COHERENCE_BREAK, measured: f32(affix_count(tok.lex.affixes)), threshold: 2.0, medium_code: MAT_NONE })
+        let ac = affix_count(tok.lex.affixes)
+        if ac > 2 {
+            return (default_plan(), FizzleCue { kind: CUE_COHERENCE_BREAK, measured: f32(ac), threshold: 2.0, medium_code: MAT_NONE })
         }
         let sem = decode_root(cipher, tok.lex.root)
         if sem >= 24 {
@@ -371,7 +346,7 @@ pub fn compile_tokens(
             return (default_plan(), no_cue())
         }
         st = next_st
-        plan = apply_semantic(plan, sem, tok.lex.affixes, trig, tuning, fuel)
+        apply_semantic(mut plan, sem, tok.lex.affixes, trig, tuning, fuel)
     }
     let closed = close_with_defaults(st)
     if closed == CAT_NONE {
@@ -431,7 +406,8 @@ pub fn invoke_page(
     if st == 0xFFFFFFFF || close_with_defaults(st) != CAT_SPELL {
         return (default_plan(), no_cue())
     }
-    var plan = apply_semantic(page.template_plan, sem, arg_tok.lex.affixes, TRIGGER_STRIKE, tuning, fuel)
+    var plan = page.template_plan
+    apply_semantic(mut plan, sem, arg_tok.lex.affixes, TRIGGER_STRIKE, tuning, fuel)
     if plan.flux_w > tuning.body_flux_cap {
         return (
             UtterPlan { valid: false, ..plan },
@@ -456,7 +432,7 @@ pub fn project_prefix(cipher: SeasonCipher, tokens: [UtterToken], fuel: CourtFue
                 let bc = semantic_base_cat(sem)
                 fam = if bc == 6 { 0 } else if bc == 2 { 1 } else { 2 }
             }
-            plan = apply_semantic(plan, sem, tokens[i].lex.affixes, tokens[i].trigger, tuning, fuel)
+            apply_semantic(mut plan, sem, tokens[i].lex.affixes, tokens[i].trigger, tuning, fuel)
         }
     }
     let cast_s = clamp(plan.timing.anticipation_s + plan.timing.hold_s + plan.timing.release_s, 1.2, 2.2)
