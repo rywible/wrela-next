@@ -466,7 +466,7 @@ pub fn tile_prune_cs<M: Field<Substance>>(
     ox: u32,
     oy: u32,
     cw: u32,
-    sh: mut SharedAtomics<13>,
+    sh: mut SharedAtomics<8>,
     tile_live: mut Atomics<u32>,
     tile_end: mut Atomics<u32>,
     lid: LocalId,
@@ -571,21 +571,14 @@ pub fn tile_prune_cs<M: Field<Substance>>(
             sh.store(4, 0)
             sh.store(5, 0)
             sh.store(6, 0)
-            sh.store(7, 0xFFFFFFFF)
-            sh.store(8, 0xFFFFFFFF)
-            sh.store(9, 0xFFFFFFFF)
-            sh.store(10, 0)
-            sh.store(11, 0)
-            sh.store(12, 0)
         }
         sh.barrier()
         let x = wid.x * TILE + lid.x
         let y = wid.y * TILE + lid.y
         if x < width && y < height {
-            let at = load_place(place, x, y)
-            if at.w > 0.0 {
-                let p = v.at + v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5)) * at.w
-                let n = at.xyz
+            let at_t = load_place_t(place, x, y)
+            if at_t > 0.0 {
+                let p = v.at + v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5)) * at_t
                 let _ = sh.min(0, f32_to_ord(p.x))
                 let _ = sh.min(1, f32_to_ord(p.y))
                 let _ = sh.min(2, f32_to_ord(p.z))
@@ -593,12 +586,6 @@ pub fn tile_prune_cs<M: Field<Substance>>(
                 let _ = sh.max(4, f32_to_ord(p.y))
                 let _ = sh.max(5, f32_to_ord(p.z))
                 let _ = sh.or(6, 1)
-                let _ = sh.min(7, f32_to_ord(n.x))
-                let _ = sh.min(8, f32_to_ord(n.y))
-                let _ = sh.min(9, f32_to_ord(n.z))
-                let _ = sh.max(10, f32_to_ord(n.x))
-                let _ = sh.max(11, f32_to_ord(n.y))
-                let _ = sh.max(12, f32_to_ord(n.z))
             }
         }
         sh.barrier()
@@ -1056,60 +1043,119 @@ pub fn screen_tiles_cs(
 /// guarded secant acceleration (converging in 1-2 steps even on grazing 6-degree planes), or onto
 /// the closest-approach minimum along the ray on a grazing pixel-cone miss.
 pub fn polish_hit<M: Field<Substance>>(w: Asked<M>, o: vec3, d: vec3, t0: f32, fp: f32) -> (f32, f32) {
+    // Single-site state machine unifying all 7 `w.far` evaluations (initial, secant trial,
+    // midpoint guard, secant jump, half-step fallback, and +/- closest-approach brackets) so
+    // generic `Field::distance` inlines once instead of 7x.
     var t = t0
-    var dc = w.far(o + d * t)
-    for _ in 0..4 {
-        if abs(dc) <= 1.0e-4 * fp || abs(dc) > 0.6 * fp {
+    var dc: f32 = 0.0
+    var t_eval = t0
+    var phase: u32 = 0
+    var it: u32 = 0
+    var step: f32 = 0.0
+    var d_try: f32 = 0.0
+    var jump: f32 = 0.0
+    var dp: f32 = 0.0
+    var ca_it: u32 = 0
+    var done = false
+    for _ in 0..23 {
+        if done {
             break
         }
-        let step = dc
-        let t_try = t + step
-        if t_try <= 1.0e-6 {
-            break
-        }
-        let d_try = w.far(o + d * t_try)
-        let drop = dc - d_try
-        if dc > 0.0 && d_try > 0.0 && drop > 0.04 * step && drop < 0.9 * step {
-            let jump = min(dc * step / drop, 3.0 * fp)
-            let t_sec = t + jump
-            let d_mid = w.far(o + d * (t + 0.5 * jump))
-            let d_sec = w.far(o + d * t_sec)
-            if d_mid >= 0.0 && d_sec >= -0.02 * fp && abs(d_sec) < abs(d_try) && abs(d_sec) < abs(dc) {
-                t = t_sec
-                dc = d_sec
-                continue
-            }
-        }
-        if abs(d_try) < abs(dc) {
-            t = t_try
-            dc = d_try
-        } else {
-            let t_half = t + 0.5 * step
-            let d_half = w.far(o + d * t_half)
-            if abs(d_half) < abs(dc) {
-                t = t_half
-                dc = d_half
+        let d_val = w.far(o + d * t_eval)
+        var next_sec = false
+        var try_fallback = false
+        var start_ca = false
+        if phase == 0 {
+            dc = d_val
+            next_sec = true
+        } else if phase == 1 {
+            d_try = d_val
+            let drop = dc - d_try
+            if dc > 0.0 && d_try > 0.0 && drop > 0.04 * step && drop < 0.9 * step {
+                jump = min(dc * step / drop, 3.0 * fp)
+                phase = 2
+                t_eval = t + 0.5 * jump
             } else {
-                break
+                try_fallback = true
             }
-        }
-    }
-    if dc > 0.02 * fp && dc < 0.6 * fp {
-        var step = 0.5 * dc
-        for _ in 0..3 {
-            let dp = w.far(o + d * (t + step))
-            let dm = w.far(o + d * max(t - step, 1.0e-6))
+        } else if phase == 2 {
+            if d_val >= 0.0 {
+                phase = 3
+                t_eval = t + jump
+            } else {
+                try_fallback = true
+            }
+        } else if phase == 3 {
+            if d_val >= -0.02 * fp && abs(d_val) < abs(d_try) && abs(d_val) < abs(dc) {
+                t = t + jump
+                dc = d_val
+                it += 1
+                next_sec = true
+            } else {
+                try_fallback = true
+            }
+        } else if phase == 4 {
+            if abs(d_val) < abs(dc) {
+                t = t + 0.5 * step
+                dc = d_val
+                it += 1
+                next_sec = true
+            } else {
+                start_ca = true
+            }
+        } else if phase == 5 {
+            dp = d_val
+            phase = 6
+            t_eval = max(t - step, 1.0e-6)
+        } else {
             let ap = abs(dp)
-            let am = abs(dm)
+            let am = abs(d_val)
             let ac = abs(dc)
             if ap < ac && ap <= am {
                 t += step
                 dc = dp
             } else if am < ac {
                 t = max(t - step, 1.0e-6)
-                dc = dm
+                dc = d_val
             }
             step *= 0.5
+            ca_it += 1
+            if ca_it < 3 {
+                phase = 5
+                t_eval = t + step
+            } else {
+                done = true
+            }
+        }
+        if try_fallback {
+            if abs(d_try) < abs(dc) {
+                t = t + step
+                dc = d_try
+                it += 1
+                next_sec = true
+            } else {
+                phase = 4
+                t_eval = t + 0.5 * step
+            }
+        }
+        if next_sec {
+            if it < 4 && abs(dc) > 1.0e-4 * fp && abs(dc) <= 0.6 * fp && t + dc > 1.0e-6 {
+                step = dc
+                phase = 1
+                t_eval = t + step
+            } else {
+                start_ca = true
+            }
+        }
+        if start_ca {
+            if dc > 0.02 * fp && dc < 0.6 * fp {
+                step = 0.5 * dc
+                ca_it = 0
+                phase = 5
+                t_eval = t + step
+            } else {
+                done = true
+            }
         }
     }
     (t, dc)
@@ -1141,47 +1187,47 @@ pub fn moving_surface_cs<M: Field<Substance>>(
     lid: LocalId,
     wid: WorkgroupId,
 ) {
+    var px: u32 = 0
+    var py: u32 = 0
+    var tx: u32 = 0
+    var ty: u32 = 0
     if mode == 0 {
-        let px = wid.x * TILE + lid.x
-        let py = y_off + wid.y * TILE + lid.y
+        px = wid.x * TILE + lid.x
+        py = y_off + wid.y * TILE + lid.y
         if px >= width || py >= y_end {
             return
         }
-        let s = eye.load(px, py)
-        let ws = ray_state_what(s)
-        if ws == HIT && ray_state_is_met(s) {
+    } else {
+        let tile = tiles[wid.x]
+        tx = tile & 65535
+        ty = tile >> 16
+        px = tx * TILE + lid.x
+        py = ty * TILE + lid.y
+        if px >= width || py >= height {
             return
         }
-        if ws == MISSED {
-            place_out.store_at(px, py, vec2u(0, 0))
-            return
-        }
-        let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
-        let t0 = max(bitcast_f32(s.x), 1.0e-6)
-        let fp = footprint(v) * t0
-        let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
-        place_out.store_at(px, py, pack_place(w.facing_over(v.at + d * t, -d, 0.25 * fp), t))
-        return
-    }
-    let tile = tiles[wid.x]
-    let tx = tile & 65535
-    let ty = tile >> 16
-    let px = tx * TILE + lid.x
-    let py = ty * TILE + lid.y
-    if px >= width || py >= height {
-        return
     }
     let es = eye.load(px, py)
     let ws = ray_state_what(es)
-    if ws == MISSED || (ws == HIT && ray_state_is_met(es)) {
+    if ws == HIT && ray_state_is_met(es) {
+        return
+    }
+    if ws == MISSED {
+        if mode == 0 {
+            place_out.store_at(px, py, vec2u(0, 0))
+        }
         return
     }
     let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
     let t0 = max(bitcast_f32(es.x), 1.0e-6)
     let fp0 = footprint(v) * t0
     let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp0).0 } else { t0 }
-    let live = read_tile_live(tile_live, tx + ty * cw)
     let p = v.at + d * t
+    if mode == 0 {
+        place_out.store_at(px, py, pack_place(w.facing_over(p, -d, 0.25 * fp0), t))
+        return
+    }
+    let live = read_tile_live(tile_live, tx + ty * cw)
     let n = w.facing_over_live(p, -d, 0.25 * fp0, live)
     place_out.store_at(px, py, pack_place(n, t))
     which_out.store_at(px, py, 0)
@@ -1199,22 +1245,24 @@ pub fn moving_surface_cs<M: Field<Substance>>(
             s.roughness = sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0))
         }
     }
+    let emit_rad = s.given_off()
     var deep_bulk: f32 = 0.0
     if s.transmission > 0.01 {
-        let emit_rad = s.given_off()
         let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
-        let is_water = s.ior > 1.25 && s.ior < 1.38
-        let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * (if is_water { 1.15 } else { 3.0 })
-        let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
-        if !has_emit && min_sigma > 2.2 {
-            let ior = max(s.ior, 1.02)
-            let (r_in, _) = snell(d, n, 1.0 / ior)
-            let p_deep = p + r_in * (1.8 / min_sigma)
-            let dv_box = max(max(occ_lo - p_deep, p_deep - occ_hi), vec3(0.0))
-            let shore_pad = if is_water { 3.5 } else { 0.35 }
-            if occ_lo.x > occ_hi.x || dot(dv_box, dv_box) > shore_pad * shore_pad {
-                if w.far_live(p_deep, live) < -0.20 {
-                    deep_bulk = 1.0
+        if !has_emit {
+            let is_water = s.ior > 1.25 && s.ior < 1.38
+            let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * (if is_water { 1.15 } else { 3.0 })
+            let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
+            if min_sigma > 2.2 {
+                let ior = max(s.ior, 1.02)
+                let (r_in, _) = snell(d, n, 1.0 / ior)
+                let p_deep = p + r_in * (1.8 / min_sigma)
+                let dv_box = max(max(occ_lo - p_deep, p_deep - occ_hi), vec3(0.0))
+                let shore_pad = if is_water { 3.5 } else { 0.35 }
+                if occ_lo.x > occ_hi.x || dot(dv_box, dv_box) > shore_pad * shore_pad {
+                    if w.far_live(p_deep, live) < -0.20 {
+                        deep_bulk = 1.0
+                    }
                 }
             }
         }
@@ -1225,7 +1273,7 @@ pub fn moving_surface_cs<M: Field<Substance>>(
         vec4(s.bump, m_tilt.x, m_tilt.y, if deep_bulk > 0.5 { -1.0 } else { s.film_nm })
     }
     gbuf_ac_out.store_at(px, py, GBUF_A, pack_gbuf_a(s.albedo, s.roughness))
-    gbuf_bn_out.store_at(px, py, GBUF_B, vec4(s.given_off(), s.metallic))
+    gbuf_bn_out.store_at(px, py, GBUF_B, vec4(emit_rad, s.metallic))
     gbuf_ac_out.store_at(px, py, GBUF_C, pack_gbuf_c(s.ior, s.transmission, s.subsurface, s.coat))
     gbuf_bn_out.store_at(px, py, GBUF_N, gbuf_n)
 }
@@ -1374,9 +1422,8 @@ pub fn snell(inc: vec3, n: vec3, eta: f32) -> (vec3, bool) {
     if k < 0.0 {
         (inc - n * (2.0 * dot(inc, n)), false)
     } else {
-        let r = inc * eta + n * (eta * cos_i - sqrt(k))
-        let l2 = dot(r, r)
-        (if l2 > 1.0e-12 { r * (1.0 / sqrt(l2)) } else { inc }, true)
+        // `inc` and `n` are unit vectors, so `eta * inc + (eta * cos_i - sqrt(k)) * n` is unit length.
+        (inc * eta + n * (eta * cos_i - sqrt(k)), true)
     }
 }
 
