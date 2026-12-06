@@ -446,3 +446,54 @@ impl Fa<'_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies WGSL §15.2 static uniformity for `VM_TILE`'s outer segment dispatch:
+    /// reading segment collective opcodes from read-only `StorageRead` (`seg_headers`) keeps
+    /// control flow `WORKGROUP`-uniform at `Expr::Barrier`, while reading from `StorageReadWrite`
+    /// or branching on `LocalId` is statically rejected.
+    #[test]
+    fn vm_tile_segment_uniform_dispatch_verifies_statically_and_rejects_nonuniform_barrier() {
+        let make_seg_module = |seg_kind: ResourceKind| -> (Module, FuncId) {
+            let mut m = Module::default();
+            let u32t = m.types.u32();
+            let boolt = m.types.bool();
+            let r_seg = m.add_resource(Resource {
+                name: "seg_headers".into(),
+                binding: 0,
+                kind: seg_kind,
+                ty: u32t,
+            });
+            let mut f = Function::new("vm_tile_8x8_cs", Vec::new(), None);
+            let mut body = Vec::new();
+            let zero = f.let_(&mut body, u32t, Expr::Const(Const::U32(0)));
+            let one = f.let_(&mut body, u32t, Expr::Const(Const::U32(1)));
+            let collective = f.let_(
+                &mut body,
+                u32t,
+                Expr::Load(Place { root: PlaceRoot::Resource(r_seg), path: vec![Proj::Index(zero)] }),
+            );
+            let is_bar = f.let_(&mut body, boolt, Expr::Binary(BinOp::Eq, collective, one));
+            let mut then_b = Vec::new();
+            then_b.push(Stmt::Eval(Expr::Barrier));
+            body.push(Stmt::If { cond: is_bar, then: then_b, else_: Vec::new(), results: Vec::new() });
+            body.push(Stmt::Return(None));
+            f.body = body;
+            let fid = m.add_function(f);
+            (m, fid)
+        };
+
+        // Read-only `seg_headers` => statically WORKGROUP-uniform => 0 findings.
+        let (m_ok, f_ok) = make_seg_module(ResourceKind::StorageRead);
+        assert!(collectives_in_non_uniform_flow(&m_ok, f_ok, &[]).is_empty());
+
+        // Read-write `seg_headers` => INVOCATION-varying => statically rejected!
+        let (m_bad, f_bad) = make_seg_module(ResourceKind::StorageReadWrite);
+        let findings = collectives_in_non_uniform_flow(&m_bad, f_bad, &[]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].op, Collective::Barrier);
+    }
+}

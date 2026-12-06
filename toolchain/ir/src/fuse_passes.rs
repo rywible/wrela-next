@@ -478,6 +478,87 @@ pub fn fuse_compute_modules(
     fused_out
 }
 
+/// One administrative/cull/reduce task coalesced into `VM_ADMIN`'s 1D `task_wg_offsets`
+/// super-dispatch (`docs/plans/universal-tape-isa.md` Phase 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminSuperDispatchTask {
+    pub name: String,
+    pub wg_count: u32,
+    /// Resource IDs read by this task.
+    pub reads: Vec<u32>,
+    /// Resource IDs written by this task (must be disjoint from all other tasks' reads & writes).
+    pub writes: Vec<u32>,
+    /// Optional `indirect_args` buffer ID written by this task (WebGPU §19.2 forbids simultaneously
+    /// binding a buffer as `INDIRECT` and writable `STORAGE` inside the same dispatch).
+    pub writes_indirect_buf: Option<u32>,
+    /// Optional `indirect_args` buffer ID consumed as dispatch args by this super-dispatch.
+    pub reads_indirect_buf: Option<u32>,
+}
+
+/// Verifies Bernstein's disjointness conditions across all tasks coalesced into one `VM_ADMIN`
+/// 1D super-dispatch AND WebGPU §19.2 `indirect_args` separation, returning the packed exclusive
+/// `task_wg_offsets` table (`0` wasted workgroups).
+pub fn check_bernstein_disjoint(
+    tasks: &[AdminSuperDispatchTask],
+) -> std::result::Result<Vec<u32>, String> {
+    use std::collections::HashSet;
+    let mut indirect_writers: HashSet<u32> = HashSet::new();
+    let mut indirect_readers: HashSet<u32> = HashSet::new();
+    for t in tasks {
+        if let Some(id) = t.writes_indirect_buf {
+            indirect_writers.insert(id);
+        }
+        if let Some(id) = t.reads_indirect_buf {
+            indirect_readers.insert(id);
+        }
+    }
+    for id in indirect_writers.intersection(&indirect_readers) {
+        return Err(format!(
+            "WebGPU §19.2 violation: indirect_args buffer {id} bound both writable STORAGE and INDIRECT in same VM_ADMIN dispatch"
+        ));
+    }
+
+    for i in 0..tasks.len() {
+        let a = &tasks[i];
+        let a_r: HashSet<u32> = a.reads.iter().copied().collect();
+        let a_w: HashSet<u32> = a.writes.iter().copied().collect();
+        for b in &tasks[(i + 1)..] {
+            for &r in &b.reads {
+                if a_w.contains(&r) {
+                    return Err(format!(
+                        "Bernstein RAW hazard between `{}` (writes {r}) and `{}` (reads {r})",
+                        a.name, b.name
+                    ));
+                }
+            }
+            for &w in &b.writes {
+                if a_r.contains(&w) {
+                    return Err(format!(
+                        "Bernstein WAR hazard between `{}` (reads {w}) and `{}` (writes {w})",
+                        a.name, b.name
+                    ));
+                }
+                if a_w.contains(&w) {
+                    return Err(format!(
+                        "Bernstein WAW hazard between `{}` and `{}` (both write {w})",
+                        a.name, b.name
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut offsets = Vec::with_capacity(tasks.len());
+    let mut acc = 0u32;
+    for t in tasks {
+        acc = acc
+            .checked_add(t.wg_count)
+            .ok_or_else(|| "VM_ADMIN task_wg_offsets overflow".to_string())?;
+        offsets.push(acc);
+    }
+    Ok(offsets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,5 +637,47 @@ mod tests {
         assert!(halo.decision.beneficial);
         assert_eq!(halo.workgroup_bytes, 10 * 10 * 16); // (8+2)*(8+2)*16 = 1600 B <= 16 KiB
         verify(&halo.module).expect("halo fused IR must verify");
+    }
+
+    #[test]
+    fn bernstein_check_accepts_disjoint_admin_tasks_and_rejects_hazards_and_indirect_aliasing() {
+        let ok_tasks = vec![
+            AdminSuperDispatchTask {
+                name: "store_admin".into(),
+                wg_count: 1,
+                reads: vec![10],
+                writes: vec![11],
+                writes_indirect_buf: Some(99),
+                reads_indirect_buf: None,
+            },
+            AdminSuperDispatchTask {
+                name: "rc_admin".into(),
+                wg_count: 2,
+                reads: vec![10, 12], // shared read-only buffer 10 is Bernstein-legal
+                writes: vec![13],
+                writes_indirect_buf: Some(99),
+                reads_indirect_buf: None,
+            },
+            AdminSuperDispatchTask {
+                name: "caustic_admin".into(),
+                wg_count: 1,
+                reads: vec![14],
+                writes: vec![15],
+                writes_indirect_buf: None,
+                reads_indirect_buf: None,
+            },
+        ];
+        let offsets = check_bernstein_disjoint(&ok_tasks).expect("disjoint admin tasks must pass");
+        assert_eq!(offsets, vec![1, 3, 4]);
+
+        // RAW hazard rejected
+        let mut raw_bad = ok_tasks.clone();
+        raw_bad[1].reads.push(11);
+        assert!(check_bernstein_disjoint(&raw_bad).unwrap_err().contains("RAW hazard"));
+
+        // WebGPU §19.2 indirect buffer writable+indirect hazard rejected
+        let mut ind_bad = ok_tasks;
+        ind_bad[2].reads_indirect_buf = Some(99);
+        assert!(check_bernstein_disjoint(&ind_bad).unwrap_err().contains("§19.2"));
     }
 }

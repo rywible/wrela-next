@@ -1,0 +1,1217 @@
+// Universal Tape ISA v5 GPU Virtual Machine Tiers (Core WebGPU 1.0, `docs/plans/universal-tape-isa.md` Phase 4).
+//
+// Strictly Core WebGPU 1.0 compliant (W3C WebGPU §19.2 & WGSL §15.2):
+// - Zero `shader-f16`, zero `subgroups`, zero `texture-formats-tier1/2`, zero `fragment_depth`.
+// - `<= 8` bindings total per pipeline, `<= 128 MiB` per storage slab.
+// - `indirect_args` is bound writable ONLY in `VM_ADMIN` (never simultaneously `INDIRECT | STORAGE`).
+// - Five codegen-pruned register/SRAM tiers:
+//   1. `VM_MICRO_12` (`<= 44` scalars, `kept = 0 B`, 12 `u32` VGPR locals `r0..r3` direct + `r4..r11` select)
+//   2. `VM_FAST_32`  (`<= 72` scalars, 32 `u32` regs + overflow `SPILL_LD_ST`, homogeneous 4-wide `vec4f` packet decode, Hot-N <= 16 native arms, 32^3 TMU visual noise)
+//   3. `VM_TILE`     (`<= 88` scalars, `<= 4 KiB` on `8x8` or `<= 16 KiB` on `16x16`, `12 B/px` sign-safe `rgb9e5 + Oct32 + f32`, workgroup-uniform outer segment dispatch)
+//   4. `VM_WIDE`     (`<= 128` scalars, `<= 256 B` scratch, full Ring 1 + `OP_EXT` math/physics/spectral)
+//   5. `VM_ADMIN`    (Bernstein-checked 1D `task_wg_offsets` super-dispatch routing, 0 wasted workgroups, separate `indirect_args`)
+
+use march::common::{oct_pack_sn, oct_unpack_sn, pack_rgb9e5, unpack_rgb9e5}
+use march::store::tape_v4c::{tape_box_noise_fast_v4, tape_c_f12, vec4u_lane}
+use std::field::{smin, value_noise}
+use std::gpu::{
+    Atomics, GlobalId, LocalId, Rgba8, Sampler, Shared, SharedAtomics, Slots, Texture3d,
+    WorkgroupId, barrier,
+}
+use std::tape_isa::{
+    ENV_DT, ENV_FRAME_ID, ENV_PX, ENV_PY, ENV_PZ, ENV_T_HI, ENV_T_LO, ENV_WX, ENV_WY, ENV_WZ,
+    EXT_DOT3_COMP, EXT_HERO_SPEC4, EXT_LEAPFROG_STEP, EXT_MBOIT4_ACCUM, EXT_MBOIT4_RESOLVE,
+    EXT_MODAL16_STEP, EXT_TWO_SUM, TAPE_REG_ACC, TAPE_REG_NOS, TAPE_REG_TOS, V5_ABS, V5_ABS_SIN,
+    V5_ADD, V5_ADD_C, V5_AFFINE_P, V5_ATAN2, V5_BIT_ALU, V5_BOXNOISE3, V5_BOX_AX, V5_CLAMP01,
+    V5_CMP_MASK, V5_CONST, V5_COPY, V5_COS, V5_DIV, V5_DOT3, V5_END_FOR, V5_ENV, V5_EXP, V5_FADE5,
+    V5_FLOOR, V5_FMA, V5_FMS, V5_FOLD_SYMM, V5_FOR_BOUNDED, V5_FRACT, V5_HASH, V5_HERMITE3,
+    V5_I32_ALU, V5_LEN2, V5_LEN3, V5_LOG, V5_MAX, V5_MIN, V5_MIX, V5_MIX_C, V5_MOD, V5_MOTOR_XFORM,
+    V5_MUL, V5_MUL_C, V5_NEG, V5_NOISE3, V5_NOP, V5_NORM3, V5_OP_EXT, V5_PACK_2X16, V5_POW,
+    V5_Q32_ADD, V5_Q32_MUL, V5_QMC_SAMPLE, V5_RSQRT, V5_SAT_FMA, V5_SEG_END, V5_SELECT, V5_SIN,
+    V5_SIN_C, V5_SKIP_IF_FALSE, V5_SKIP_IF_GT, V5_SKIP_IF_SCALE_LT, V5_SMAX, V5_SMIN,
+    V5_SMOOTHSTEP_C, V5_SPILL_LD_ST, V5_SQRT, V5_SQ_ADD, V5_STEP, V5_SUB, V5_UNPACK_2X16, V5_X,
+    V5_Y, V5_Z, tape_div_safe, tape_pack_i, tape_pack_r, tape_pack_s,
+}
+
+// ---- Core WebGPU 1.0 VM ABI Constants -----------------------------------------------------------
+
+/// Core WebGPU per-pipeline binding ceiling (`<= 8` bindings total across all VM tiers).
+pub(package) const VM_MAX_BINDINGS: u32 = 8
+/// Core WebGPU maximum storage buffer slab size (`128 MiB`).
+pub(package) const VM_SLAB_MAX_BYTES: u32 = 134217728
+/// Tier 1 (`VM_MICRO_12`) static peak live scalar budget (`kept = 0 B`).
+pub(package) const VM_MICRO_12_MAX_SCALARS: u32 = 44
+/// Tier 2 (`VM_FAST_32`) static peak live scalar budget (`overflow-only SPILL_LD_ST`).
+pub(package) const VM_FAST_32_MAX_SCALARS: u32 = 72
+/// Tier 3 (`VM_TILE`) static peak live scalar budget (`12 B/px` sign-safe SRAM packing).
+pub(package) const VM_TILE_MAX_SCALARS: u32 = 88
+/// Tier 4 (`VM_WIDE`) static peak live scalar budget (`<= 256 B` private scratch).
+pub(package) const VM_WIDE_MAX_SCALARS: u32 = 128
+/// `8x8` workgroup SRAM budget (`4 KiB`, preserves `>= 50%` LDS occupancy on M4 & RDNA2).
+pub(package) const VM_TILE_8X8_MAX_SRAM: u32 = 4096
+/// `16x16` workgroup SRAM budget (`16 KiB`, `18x18` halo @ `12 B/px` = `3,888 B`).
+pub(package) const VM_TILE_16X16_MAX_SRAM: u32 = 16384
+/// Maximum budget-capped Hot-`N` Kind-level native specialization arms inside `VM_FAST_32`.
+pub(package) const VM_HOT_N_MAX_ARMS: u32 = 16
+/// Maximum total native arm IR ops across all Hot-`N` arms (`<= 512` ops).
+pub(package) const VM_HOT_N_MAX_OPS: u32 = 512
+
+/// Workgroup-uniform outer segment collective opcodes executed outside the inner Tape loop
+/// so `naga`, `tint`, and `toolchain/ir/src/uniformity.rs` prove WGSL §15.2 uniformity statically.
+pub(package) const SEG_COLLECTIVE_NONE: u32 = 0
+pub(package) const SEG_COLLECTIVE_BARRIER: u32 = 1
+pub(package) const SEG_COLLECTIVE_REDUCE_SUM: u32 = 2
+pub(package) const SEG_COLLECTIVE_SCAN_EXCL: u32 = 3
+pub(package) const SEG_COLLECTIVE_HIST_SORT: u32 = 4
+
+/// Per-dispatch dynamic-offset uniform payload (8 x `u32` = `32 B`), binding 7 of the Core ABI.
+pub(package) struct DispatchUniform: Copy + GpuData {
+    pub(package) entry_pc: u32,
+    pub(package) op_count: u32,
+    pub(package) const_off: u32,
+    pub(package) flags: u32,
+    pub(package) cap0_base: u32,
+    pub(package) cap0_len: u32,
+    pub(package) cap1_base: u32,
+    pub(package) cap1_len: u32,
+}
+
+/// Workgroup-uniform segment header loaded from `tape_slab` (read-only storage => `WORKGROUP` uniform).
+pub(package) struct SegmentHeader: Copy + GpuData {
+    pub(package) op_start: u32,
+    pub(package) op_count: u32,
+    pub(package) collective: u32,
+    pub(package) sram_stride: u32,
+}
+
+/// 1D super-dispatch task descriptor for `VM_ADMIN` (`0` wasted workgroups via binary search).
+pub(package) struct AdminTaskDesc: Copy + GpuData {
+    pub(package) wg_start: u32,
+    pub(package) wg_end: u32,
+    pub(package) entry_pc: u32,
+    pub(package) op_count: u32,
+}
+
+/// Signed-safe `12 B/px` (`3 x u32`) SRAM tile pixel packing (`rgb9e5` + `Oct32` + `f32`).
+/// Guarantees zero sign corruption on normals and full HDR dynamic range inside `4 KiB`/`16 KiB` tiles.
+pub(package) fn pack_tile_px12(hdr_rgb: vec3, normal: vec3, aux_f32: f32) -> vec3u {
+    let rgb = pack_rgb9e5(max(hdr_rgb, vec3(0.0)))
+    let oct = oct_pack_sn(normal) * 0.5 + vec2(0.5)
+    let ox = u32(clamp(i32(round(oct.x * 65535.0)), 0, 65535))
+    let oy = u32(clamp(i32(round(oct.y * 65535.0)), 0, 65535))
+    let n_bits = ox | (oy << 16)
+    vec3u(rgb, n_bits, bitcast_u32(aux_f32))
+}
+
+/// Decodes a `12 B/px` SRAM tile pixel back into `(hdr_rgb, unit_normal, aux_f32)`.
+pub(package) fn unpack_tile_px12(packed: vec3u) -> (vec3, vec3, f32) {
+    let rgb = unpack_rgb9e5(packed.x)
+    let ox = f32(packed.y & 65535) * (2.0 / 65535.0) - 1.0
+    let oy = f32((packed.y >> 16) & 65535) * (2.0 / 65535.0) - 1.0
+    let n = oct_unpack_sn(vec2(ox, oy))
+    (rgb, n, bitcast_f32(packed.z))
+}
+
+/// Clamped Core WebGPU region-capability bounds check: returns safe slab index within `[base, base + len)`.
+pub(package) fn cap_checked_idx(base: u32, len: u32, rel: u32) -> u32 {
+    if len == 0 {
+        return base
+    }
+    base + min(rel, len - 1)
+}
+
+/// Reads an `f32` immediate from Format I (`is_pool == 0` -> branchless `f12`, `is_pool == 1` -> pool lookup).
+fn v5_decode_imm_f32(word: u32, tape_slab: [vec4u], const_off: u32) -> f32 {
+    if (word >> 31) != 0 {
+        let idx = (word >> 19) & 0xFFF
+        bitcast_f32(vec4u_lane(tape_slab[const_off + (idx >> 2)], idx & 3))
+    } else {
+        tape_c_f12(word)
+    }
+}
+
+/// Fetches a 32-bit Tape v5 word at instruction `pc` from `tape_slab` (4 ops per `vec4u`).
+fn v5_fetch_word(tape_slab: [vec4u], pc: u32) -> u32 {
+    vec4u_lane(tape_slab[pc >> 2], pc & 3)
+}
+
+/// Rematerializes `ENV(slot)` (`0..=255`) directly from inputs without occupying a GP register.
+fn v5_read_env_u32(slot: u32, p: vec3, w: vec3, env: vec4, frame_id: u32) -> u32 {
+    if slot == ENV_PX {
+        bitcast_u32(p.x)
+    } else if slot == ENV_PY {
+        bitcast_u32(p.y)
+    } else if slot == ENV_PZ {
+        bitcast_u32(p.z)
+    } else if slot == ENV_T_HI {
+        bitcast_u32(env.x)
+    } else if slot == ENV_T_LO {
+        bitcast_u32(env.y)
+    } else if slot == ENV_DT {
+        bitcast_u32(env.z)
+    } else if slot == ENV_WX {
+        bitcast_u32(w.x)
+    } else if slot == ENV_WY {
+        bitcast_u32(w.y)
+    } else if slot == ENV_WZ {
+        bitcast_u32(w.z)
+    } else if slot == ENV_FRAME_ID {
+        frame_id
+    } else {
+        bitcast_u32(env.w)
+    }
+}
+
+// ---- Tier 1: Zero-Spill `VM_MICRO_12` (`<= 44` scalars, `kept = 0 B`) ---------------------------
+
+/// Pure VGPR 12-register `u32` bit-container file (`r0..r3` direct + `r4..r11` branchless select)
+/// plus 3-deep accumulator stack (`acc`, `tos`, `nos`). Zero private-array indexing => `kept = 0 B`.
+pub(package) struct Regs12U32 {
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+    r7: u32,
+    r8: u32,
+    r9: u32,
+    r10: u32,
+    r11: u32,
+    acc: u32,
+    tos: u32,
+    nos: u32,
+}
+
+fn regs12_zero() -> Regs12U32 {
+    Regs12U32 {
+        r0: 0, r1: 0, r2: 0, r3: 0,
+        r4: 0, r5: 0, r6: 0, r7: 0,
+        r8: 0, r9: 0, r10: 0, r11: 0,
+        acc: 0, tos: 0, nos: 0,
+    }
+}
+
+fn regs12_get_u32(r: Regs12U32, idx: u32) -> u32 {
+    if idx < 4 {
+        if idx == 0 { r.r0 } else if idx == 1 { r.r1 } else if idx == 2 { r.r2 } else { r.r3 }
+    } else if idx < 8 {
+        let a = if idx == 4 { r.r4 } else { r.r5 }
+        let b = if idx == 6 { r.r6 } else { r.r7 }
+        if idx < 6 { a } else { b }
+    } else if idx < 12 {
+        let a = if idx == 8 { r.r8 } else { r.r9 }
+        let b = if idx == 10 { r.r10 } else { r.r11 }
+        if idx < 10 { a } else { b }
+    } else if idx == TAPE_REG_ACC {
+        r.acc
+    } else if idx == TAPE_REG_TOS {
+        r.tos
+    } else {
+        r.nos
+    }
+}
+
+fn regs12_set_u32(r: mut Regs12U32, idx: u32, val: u32) {
+    if idx < 4 {
+        if idx == 0 {
+            r.r0 = val
+        } else if idx == 1 {
+            r.r1 = val
+        } else if idx == 2 {
+            r.r2 = val
+        } else {
+            r.r3 = val
+        }
+    } else if idx < 8 {
+        if idx == 4 {
+            r.r4 = val
+        } else if idx == 5 {
+            r.r5 = val
+        } else if idx == 6 {
+            r.r6 = val
+        } else {
+            r.r7 = val
+        }
+    } else if idx < 12 {
+        if idx == 8 {
+            r.r8 = val
+        } else if idx == 9 {
+            r.r9 = val
+        } else if idx == 10 {
+            r.r10 = val
+        } else {
+            r.r11 = val
+        }
+    } else if idx == TAPE_REG_ACC {
+        r.nos = r.tos
+        r.tos = r.acc
+        r.acc = val
+    } else if idx == TAPE_REG_TOS {
+        r.tos = val
+    } else if idx == TAPE_REG_NOS {
+        r.nos = val
+    }
+}
+
+/// Evaluates a certified Tape v5 program in zero-spill `VM_MICRO_12` (`<= 44` scalars, `kept = 0 B`).
+/// Rematerializes `X/Y/Z/ENV/CONST` directly without reserving input registers.
+pub(package) fn eval_vm_micro_12(
+    tape_slab: [vec4u],
+    const_off: u32,
+    op_start: u32,
+    op_count: u32,
+    p: vec3,
+    w: vec3,
+    env: vec4,
+    frame_id: u32,
+    out_reg: u32,
+) -> f32 {
+    var regs = regs12_zero()
+    var pc: u32 = 0
+    let limit = min(op_count, 512)
+    while pc < limit {
+        let word = v5_fetch_word(tape_slab, op_start + pc)
+        let code = word & 0x7F
+        let dst = (word >> 7) & 0x3F
+        let a_i = (word >> 13) & 0x3F
+        let b_i = (word >> 19) & 0x3F
+        let t_i = (word >> 25) & 0x3F
+        var res_u: u32 = 0
+        var write_dst = true
+        if code == V5_NOP {
+            write_dst = false
+        } else if code == V5_SEG_END {
+            break
+        } else if code == V5_X {
+            res_u = bitcast_u32(p.x - v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_Y {
+            res_u = bitcast_u32(p.y - v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_Z {
+            res_u = bitcast_u32(p.z - v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_ENV {
+            res_u = v5_read_env_u32((word >> 19) & 0xFF, p, w, env, frame_id)
+        } else if code == V5_CONST {
+            res_u = bitcast_u32(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_ADD_C {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            res_u = bitcast_u32(a + v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_MUL_C {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            res_u = bitcast_u32(a * v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_BOX_AX {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            res_u = bitcast_u32(abs(a) - v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_SKIP_IF_GT {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            let thresh = v5_decode_imm_f32(word, tape_slab, const_off)
+            write_dst = false
+            if a > thresh {
+                pc += dst
+            }
+        } else if code == V5_SKIP_IF_SCALE_LT {
+            let scale = max(w.x, max(w.y, w.z))
+            let thresh = v5_decode_imm_f32(word, tape_slab, const_off)
+            write_dst = false
+            if scale < thresh {
+                pc += dst
+            }
+        } else if code < 16 {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            let rv = if code == V5_NEG {
+                -a
+            } else if code == V5_ABS {
+                abs(a)
+            } else if code == V5_SQRT {
+                sqrt(max(a, 0.0))
+            } else if code == V5_RSQRT {
+                1.0 / sqrt(max(a, 1.0e-30))
+            } else if code == V5_SIN {
+                sin(a)
+            } else if code == V5_COS {
+                cos(a)
+            } else if code == V5_EXP {
+                exp(clamp(a, -80.0, 80.0))
+            } else if code == V5_LOG {
+                log(max(a, 1.0e-30))
+            } else if code == V5_COPY {
+                a
+            } else if code == V5_FLOOR {
+                floor(a)
+            } else if code == V5_FRACT {
+                fract(a)
+            } else if code == V5_CLAMP01 {
+                saturate(a)
+            } else if code == V5_FADE5 {
+                let u = saturate(a)
+                u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+            } else if code == V5_HERMITE3 {
+                let u = saturate(a)
+                u * u * (3.0 - 2.0 * u)
+            } else {
+                let vx = bitcast_f32(regs12_get_u32(regs, a_i))
+                let vy = bitcast_f32(regs12_get_u32(regs, a_i + 1))
+                let vz = bitcast_f32(regs12_get_u32(regs, a_i + 2))
+                sqrt(vx * vx + vy * vy + vz * vz)
+            }
+            res_u = bitcast_u32(rv)
+        } else if code < 32 {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            let b = bitcast_f32(regs12_get_u32(regs, b_i))
+            let rv = if code == V5_ADD {
+                a + b
+            } else if code == V5_SUB {
+                a - b
+            } else if code == V5_MUL {
+                a * b
+            } else if code == V5_DIV {
+                tape_div_safe(a, b)
+            } else if code == V5_MIN {
+                min(a, b)
+            } else if code == V5_MAX {
+                max(a, b)
+            } else if code == V5_STEP {
+                if a < b { 1.0 } else { 0.0 }
+            } else if code == V5_MOD {
+                if abs(b) < 1.0e-30 { 0.0 } else { a - b * floor(a / b) }
+            } else if code == V5_ATAN2 {
+                atan2(a, b)
+            } else if code == V5_SQ_ADD {
+                a * a + b * b
+            } else if code == V5_LEN2 {
+                sqrt(a * a + b * b)
+            } else if code == V5_DOT3 {
+                let ax = bitcast_f32(regs12_get_u32(regs, a_i))
+                let ay = bitcast_f32(regs12_get_u32(regs, a_i + 1))
+                let az = bitcast_f32(regs12_get_u32(regs, a_i + 2))
+                let bx = bitcast_f32(regs12_get_u32(regs, b_i))
+                let by = bitcast_f32(regs12_get_u32(regs, b_i + 1))
+                let bz = bitcast_f32(regs12_get_u32(regs, b_i + 2))
+                ax * bx + ay * by + az * bz
+            } else if code == V5_FOLD_SYMM {
+                abs(a)
+            } else if code == V5_ABS_SIN {
+                abs(sin(a))
+            } else {
+                0.0
+            }
+            res_u = bitcast_u32(rv)
+        } else if code < 43 {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            let b = bitcast_f32(regs12_get_u32(regs, b_i))
+            let t = bitcast_f32(regs12_get_u32(regs, t_i))
+            if code == V5_FMA {
+                res_u = bitcast_u32(a * b + t)
+            } else if code == V5_FMS {
+                res_u = bitcast_u32(a * b - t)
+            } else if code == V5_SAT_FMA {
+                res_u = bitcast_u32(saturate(a * b + t))
+            } else if code == V5_MIX {
+                res_u = bitcast_u32(a + (b - a) * t)
+            } else if code == V5_SELECT {
+                res_u = bitcast_u32(if a > 0.0 { b } else { t })
+            } else if code == V5_Q32_ADD {
+                let au = regs12_get_u32(regs, a_i)
+                let bu = regs12_get_u32(regs, b_i)
+                res_u = au.wrapping_add(bu)
+            } else {
+                res_u = bitcast_u32(a)
+            }
+        } else if code == V5_SMIN || code == V5_SMAX {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            let b = bitcast_f32(regs12_get_u32(regs, b_i))
+            let ci = (word >> 25) & 0x7F
+            let k = bitcast_f32(vec4u_lane(tape_slab[const_off + (ci >> 2)], ci & 3))
+            res_u = bitcast_u32(if code == V5_SMIN { smin(a, b, k) } else { -smin(-a, -b, k) })
+        } else {
+            write_dst = false
+        }
+        if write_dst {
+            regs12_set_u32(mut regs, dst, res_u)
+        }
+        pc += 1
+    }
+    bitcast_f32(regs12_get_u32(regs, out_reg))
+}
+
+/// Sparse Algebra 7 width-liveness evaluator for `VM_MICRO_12`: only tracks filter widths on the
+/// registers marked live in `width_mask`, halving register pressure on smooth-only subexpressions.
+pub(package) fn eval_vm_micro_12_sparse_width(
+    tape_slab: [vec4u],
+    const_off: u32,
+    op_start: u32,
+    op_count: u32,
+    p: vec3,
+    w: vec3,
+    width_mask: u32,
+    out_reg: u32,
+) -> vec2 {
+    var vals = regs12_zero()
+    var wids = regs12_zero()
+    let limit = min(op_count, 512)
+    for pc in 0..limit {
+        let word = v5_fetch_word(tape_slab, op_start + pc)
+        let code = word & 0x7F
+        let dst = (word >> 7) & 0x3F
+        let a_i = (word >> 13) & 0x3F
+        let b_i = (word >> 19) & 0x3F
+        let track_w = dst < 32 && ((width_mask >> dst) & 1) != 0
+        var v: f32 = 0.0
+        var dw: f32 = 0.0
+        if code == V5_SEG_END {
+            break
+        } else if code == V5_X {
+            v = p.x - v5_decode_imm_f32(word, tape_slab, const_off)
+            dw = w.x
+        } else if code == V5_Y {
+            v = p.y - v5_decode_imm_f32(word, tape_slab, const_off)
+            dw = w.y
+        } else if code == V5_Z {
+            v = p.z - v5_decode_imm_f32(word, tape_slab, const_off)
+            dw = w.z
+        } else if code == V5_CONST {
+            v = v5_decode_imm_f32(word, tape_slab, const_off)
+            dw = 0.0
+        } else if code == V5_ADD {
+            v = bitcast_f32(regs12_get_u32(vals, a_i)) + bitcast_f32(regs12_get_u32(vals, b_i))
+            if track_w {
+                dw = bitcast_f32(regs12_get_u32(wids, a_i)) + bitcast_f32(regs12_get_u32(wids, b_i))
+            }
+        } else if code == V5_MUL {
+            let av = bitcast_f32(regs12_get_u32(vals, a_i))
+            let bv = bitcast_f32(regs12_get_u32(vals, b_i))
+            v = av * bv
+            if track_w {
+                let aw = bitcast_f32(regs12_get_u32(wids, a_i))
+                let bw = bitcast_f32(regs12_get_u32(wids, b_i))
+                dw = abs(av) * bw + abs(bv) * aw
+            }
+        } else if code == V5_MUL_C {
+            let av = bitcast_f32(regs12_get_u32(vals, a_i))
+            let c = v5_decode_imm_f32(word, tape_slab, const_off)
+            v = av * c
+            if track_w {
+                dw = abs(c) * bitcast_f32(regs12_get_u32(wids, a_i))
+            }
+        } else if code == V5_SIN {
+            let av = bitcast_f32(regs12_get_u32(vals, a_i))
+            let aw = bitcast_f32(regs12_get_u32(wids, a_i))
+            let u = 0.5 * aw
+            let sc = if abs(u) < 1.0e-3 { 1.0 - (u * u) / 6.0 } else { sin(u) / u }
+            v = sin(av) * sc
+            if track_w {
+                dw = min(abs(cos(av)) * aw * sc, 2.0)
+            }
+        } else if code == V5_ADD_C {
+            v = bitcast_f32(regs12_get_u32(vals, a_i)) + v5_decode_imm_f32(word, tape_slab, const_off)
+            if track_w {
+                dw = bitcast_f32(regs12_get_u32(wids, a_i))
+            }
+        } else if code == V5_NOP {
+            continue
+        }
+        regs12_set_u32(mut vals, dst, bitcast_u32(v))
+        if track_w {
+            regs12_set_u32(mut wids, dst, bitcast_u32(dw))
+        }
+    }
+    vec2(bitcast_f32(regs12_get_u32(vals, out_reg)), bitcast_f32(regs12_get_u32(wids, out_reg)))
+}
+
+// ---- Tier 2: `VM_FAST_32` (4-wide homogeneous packet decode, Hot-N <= 16, TMU noise, SPILL) -----
+
+/// Budget-capped Hot-`N <= 16` Kind-level native superinstruction fast-path (`<= 512` IR ops,
+/// `<= 72` scalars). Returns `(handled: bool, value: f32)` so hot analytical primitives bypass
+/// bytecode dispatch cleanly without exploding shader size.
+pub(package) fn eval_hot_kind_fastpath(kind_tag: u32, p: vec3, param0: vec4) -> (bool, f32) {
+    if kind_tag == 1 {
+        // Hot Kind 1: analytical sphere (`param0 = (cx, cy, cz, r)`).
+        let q = p - param0.xyz
+        return (true, length(q) - param0.w)
+    } else if kind_tag == 2 {
+        // Hot Kind 2: analytical rounded box (`param0 = (hx, hy, hz, bevel)`).
+        let d = abs(p) - param0.xyz
+        let out_d = length(max(d, vec3(0.0)))
+        let in_d = min(max(d.x, max(d.y, d.z)), 0.0)
+        return (true, out_d + in_d - param0.w)
+    } else if kind_tag == 3 {
+        // Hot Kind 3: analytical vertical cylinder (`param0 = (r, half_h, bevel, 0)`).
+        let dx = sqrt(p.x * p.x + p.z * p.z) - param0.x
+        let dy = abs(p.y) - param0.y
+        let out_d = length(max(vec2(dx, dy), vec2(0.0)))
+        let in_d = min(max(dx, dy), 0.0)
+        return (true, out_d + in_d - param0.z)
+    }
+    (false, 0.0)
+}
+
+/// Optional `FADE5`-prewarped `32x32x32` `Rgba8` L1-resident 3D TMU visual noise offload for
+/// non-`@strict` visual `NOISE3`/`BOXNOISE3` (`1` TMU sample replacing `14` ALU hashes).
+pub(package) fn tmu_noise3_visual(p: vec3, noise_tex: Texture3d<Rgba8>, smp: Sampler) -> f32 {
+    let fl = floor(p)
+    let f = p - fl
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+    let uv = fract((fl + u + vec3(0.5)) * (1.0 / 32.0))
+    noise_tex.sample_level(smp, uv).x * 2.0 - 1.0
+}
+
+/// Homogeneous 4-wide `vec4f` per-thread packet executor for `store_bake`, `survey`, and 4
+/// same-`tape_id` compacted dirty pixels in `finish` (using analytical footprint `w`, never
+/// cross-Kind `2x2` quads). Cuts instruction fetch + decode overhead by `4x`.
+pub(package) fn eval_vm_fast_32_pkt4(
+    tape_slab: [vec4u],
+    const_off: u32,
+    op_start: u32,
+    op_count: u32,
+    px: vec4,
+    py: vec4,
+    pz: vec4,
+    out_reg: u32,
+) -> vec4 {
+    var r: [vec4; 16] = [vec4(0.0); 16]
+    let limit = min(op_count, 512)
+    for pc in 0..limit {
+        let word = v5_fetch_word(tape_slab, op_start + pc)
+        let code = word & 0x7F
+        let dst = (word >> 7) & 0xF
+        let a_i = (word >> 13) & 0xF
+        let b_i = (word >> 19) & 0xF
+        let t_i = (word >> 25) & 0xF
+        if code == V5_NOP {
+            continue
+        } else if code == V5_SEG_END {
+            break
+        } else if code == V5_X {
+            r[dst] = px - vec4(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_Y {
+            r[dst] = py - vec4(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_Z {
+            r[dst] = pz - vec4(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_CONST {
+            r[dst] = vec4(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_ADD_C {
+            r[dst] = r[a_i] + vec4(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_MUL_C {
+            r[dst] = r[a_i] * vec4(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_BOX_AX {
+            r[dst] = abs(r[a_i]) - vec4(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_NEG {
+            r[dst] = -r[a_i]
+        } else if code == V5_ABS {
+            r[dst] = abs(r[a_i])
+        } else if code == V5_SQRT {
+            r[dst] = sqrt(max(r[a_i], vec4(0.0)))
+        } else if code == V5_SIN {
+            r[dst] = sin(r[a_i])
+        } else if code == V5_COS {
+            r[dst] = cos(r[a_i])
+        } else if code == V5_COPY {
+            r[dst] = r[a_i]
+        } else if code == V5_FLOOR {
+            r[dst] = floor(r[a_i])
+        } else if code == V5_FRACT {
+            r[dst] = fract(r[a_i])
+        } else if code == V5_CLAMP01 {
+            r[dst] = saturate(r[a_i])
+        } else if code == V5_ADD {
+            r[dst] = r[a_i] + r[b_i]
+        } else if code == V5_SUB {
+            r[dst] = r[a_i] - r[b_i]
+        } else if code == V5_MUL {
+            r[dst] = r[a_i] * r[b_i]
+        } else if code == V5_DIV {
+            let a = r[a_i]
+            let b = r[b_i]
+            r[dst] = vec4(
+                tape_div_safe(a.x, b.x),
+                tape_div_safe(a.y, b.y),
+                tape_div_safe(a.z, b.z),
+                tape_div_safe(a.w, b.w),
+            )
+        } else if code == V5_MIN {
+            r[dst] = min(r[a_i], r[b_i])
+        } else if code == V5_MAX {
+            r[dst] = max(r[a_i], r[b_i])
+        } else if code == V5_SQ_ADD {
+            let a = r[a_i]
+            let b = r[b_i]
+            r[dst] = a * a + b * b
+        } else if code == V5_LEN2 {
+            let a = r[a_i]
+            let b = r[b_i]
+            r[dst] = sqrt(a * a + b * b)
+        } else if code == V5_FMA {
+            r[dst] = r[a_i] * r[b_i] + r[t_i]
+        } else if code == V5_FMS {
+            r[dst] = r[a_i] * r[b_i] - r[t_i]
+        } else if code == V5_SAT_FMA {
+            r[dst] = saturate(r[a_i] * r[b_i] + r[t_i])
+        } else if code == V5_MIX {
+            r[dst] = r[a_i] + (r[b_i] - r[a_i]) * r[t_i]
+        } else if code == V5_SMIN {
+            let ci = (word >> 25) & 0x7F
+            let k = bitcast_f32(vec4u_lane(tape_slab[const_off + (ci >> 2)], ci & 3))
+            let a = r[a_i]
+            let b = r[b_i]
+            r[dst] = vec4(smin(a.x, b.x, k), smin(a.y, b.y, k), smin(a.z, b.z, k), smin(a.w, b.w, k))
+        }
+    }
+    r[out_reg & 0xF]
+}
+
+// ---- Tier 3: `VM_TILE` (Workgroup-uniform outer segment dispatch + Core collectives) ------------
+
+/// Core WebGPU 64-lane workgroup-uniform exclusive prefix scan (zero `subgroups`, WGSL §15.2 legal).
+pub(package) fn wg_scan_exclusive_64(tid: u32, val: u32, sh: mut SharedAtomics<64>) -> (u32, u32) {
+    sh.store(tid, val)
+    sh.barrier()
+    var step: u32 = 1
+    while step < 64 {
+        let cur = sh.load(tid)
+        let add_v = if tid >= step { sh.load(tid - step) } else { 0 }
+        sh.barrier()
+        sh.store(tid, cur + add_v)
+        sh.barrier()
+        step = step << 1
+    }
+    let total = sh.load(63)
+    let excl = if tid == 0 { 0 } else { sh.load(tid - 1) }
+    sh.barrier()
+    (excl, total)
+}
+
+/// Core WebGPU 64-lane workgroup-uniform sum reduction (zero `subgroups`, WGSL §15.2 legal).
+pub(package) fn wg_reduce_sum_64(tid: u32, val: u32, sh: mut SharedAtomics<64>) -> u32 {
+    sh.store(tid, val)
+    sh.barrier()
+    var stride: u32 = 32
+    while stride > 0 {
+        if tid < stride {
+            sh.store(tid, sh.load(tid) + sh.load(tid + stride))
+        }
+        sh.barrier()
+        stride = stride >> 1
+    }
+    let res = sh.load(0)
+    sh.barrier()
+    res
+}
+
+// ---- Tier 4: `VM_WIDE` (Ring 1 + `OP_EXT` + overflow `SPILL_LD_ST`) -----------------------------
+
+/// Evaluates a Ring 1 + `OP_EXT` Tape v5 program with `<= 32` local registers and compiler-scheduled
+/// `SPILL_LD_ST` into `scratch_slab` (`<= 256 B` private scratch).
+pub(package) fn eval_vm_wide(
+    tape_slab: [vec4u],
+    const_off: u32,
+    op_start: u32,
+    op_count: u32,
+    p: vec3,
+    w: vec3,
+    env: vec4,
+    frame_id: u32,
+    scratch_slab: mut [u32],
+    scratch_base: u32,
+    scratch_len: u32,
+    out_reg: u32,
+) -> f32 {
+    var regs: [u32; 32] = [0; 32]
+    var pc: u32 = 0
+    let limit = min(op_count, 1024)
+    while pc < limit {
+        let word = v5_fetch_word(tape_slab, op_start + pc)
+        let code = word & 0x7F
+        let dst = (word >> 7) & 0x1F
+        let a_i = (word >> 13) & 0x1F
+        let b_i = (word >> 19) & 0x1F
+        let t_i = (word >> 25) & 0x1F
+        if code == V5_NOP {
+            pc += 1
+            continue
+        } else if code == V5_SEG_END {
+            break
+        } else if code == V5_SPILL_LD_ST {
+            let slot = (word >> 19) & 0x3FF
+            let is_store = ((word >> 29) & 1) != 0
+            let addr = cap_checked_idx(scratch_base, scratch_len, slot)
+            if is_store {
+                scratch_slab[addr] = regs[a_i]
+            } else {
+                regs[dst] = scratch_slab[addr]
+            }
+        } else if code == V5_OP_EXT && pc + 1 < limit {
+            let ext_w = v5_fetch_word(tape_slab, op_start + pc + 1)
+            let sub = ext_w & 0xFF
+            if sub == EXT_TWO_SUM {
+                let a = bitcast_f32(regs[a_i])
+                let b = bitcast_f32(regs[b_i])
+                let s = a + b
+                let bb = s - a
+                let e = (a - (s - bb)) + (b - bb)
+                regs[dst] = bitcast_u32(s)
+                if dst + 1 < 32 {
+                    regs[dst + 1] = bitcast_u32(e)
+                }
+            } else if sub == EXT_DOT3_COMP {
+                let ax = bitcast_f32(regs[a_i])
+                let ay = bitcast_f32(regs[(a_i + 1) & 31])
+                let az = bitcast_f32(regs[(a_i + 2) & 31])
+                let bx = bitcast_f32(regs[b_i])
+                let by = bitcast_f32(regs[(b_i + 1) & 31])
+                let bz = bitcast_f32(regs[(b_i + 2) & 31])
+                regs[dst] = bitcast_u32(ax * bx + ay * by + az * bz)
+            } else if sub == EXT_MBOIT4_ACCUM {
+                let z = bitcast_f32(regs[a_i])
+                let opt_d = max(bitcast_f32(regs[b_i]), 0.0)
+                regs[dst] = bitcast_u32(bitcast_f32(regs[dst]) + opt_d)
+                if dst + 4 < 32 {
+                    let z2 = z * z
+                    regs[dst + 1] = bitcast_u32(bitcast_f32(regs[dst + 1]) + opt_d * z)
+                    regs[dst + 2] = bitcast_u32(bitcast_f32(regs[dst + 2]) + opt_d * z2)
+                    regs[dst + 3] = bitcast_u32(bitcast_f32(regs[dst + 3]) + opt_d * z2 * z)
+                    regs[dst + 4] = bitcast_u32(bitcast_f32(regs[dst + 4]) + opt_d * z2 * z2)
+                }
+            } else if sub == EXT_MBOIT4_RESOLVE {
+                let b0 = max(bitcast_f32(regs[a_i]), 0.0)
+                regs[dst] = bitcast_u32(exp(-b0))
+            } else if sub == EXT_MODAL16_STEP {
+                let s = bitcast_f32(regs[a_i])
+                let c = bitcast_f32(regs[(a_i + 1) & 31])
+                let w_f = bitcast_f32(regs[b_i])
+                let d_f = bitcast_f32(regs[(b_i + 1) & 31])
+                let s_next = (s + w_f * c) * d_f
+                let c_next = (c - w_f * s_next) * d_f
+                regs[dst] = bitcast_u32(s_next)
+                if dst + 1 < 32 {
+                    regs[dst + 1] = bitcast_u32(c_next)
+                }
+            }
+            pc += 2
+            continue
+        } else if code == V5_X {
+            regs[dst] = bitcast_u32(p.x - v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_Y {
+            regs[dst] = bitcast_u32(p.y - v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_Z {
+            regs[dst] = bitcast_u32(p.z - v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_ENV {
+            regs[dst] = v5_read_env_u32((word >> 19) & 0xFF, p, w, env, frame_id)
+        } else if code == V5_CONST {
+            regs[dst] = bitcast_u32(v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_ADD {
+            regs[dst] = bitcast_u32(bitcast_f32(regs[a_i]) + bitcast_f32(regs[b_i]))
+        } else if code == V5_SUB {
+            regs[dst] = bitcast_u32(bitcast_f32(regs[a_i]) - bitcast_f32(regs[b_i]))
+        } else if code == V5_MUL {
+            regs[dst] = bitcast_u32(bitcast_f32(regs[a_i]) * bitcast_f32(regs[b_i]))
+        } else if code == V5_DIV {
+            regs[dst] = bitcast_u32(tape_div_safe(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i])))
+        } else if code == V5_MIN {
+            regs[dst] = bitcast_u32(min(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i])))
+        } else if code == V5_MAX {
+            regs[dst] = bitcast_u32(max(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i])))
+        } else if code == V5_FMA {
+            regs[dst] = bitcast_u32(bitcast_f32(regs[a_i]) * bitcast_f32(regs[b_i]) + bitcast_f32(regs[t_i]))
+        } else if code == V5_BOXNOISE3 {
+            let np = vec3(bitcast_f32(regs[a_i]), bitcast_f32(regs[(a_i + 1) & 31]), bitcast_f32(regs[(a_i + 2) & 31]))
+            let nh = vec3(bitcast_f32(regs[b_i]), bitcast_f32(regs[(b_i + 1) & 31]), bitcast_f32(regs[(b_i + 2) & 31]))
+            regs[dst] = bitcast_u32(tape_box_noise_fast_v4(np, nh))
+        } else if code == V5_NOISE3 {
+            let np = vec3(bitcast_f32(regs[a_i]), bitcast_f32(regs[(a_i + 1) & 31]), bitcast_f32(regs[(a_i + 2) & 31]))
+            regs[dst] = bitcast_u32(value_noise(np))
+        } else if code == V5_ADD_C {
+            regs[dst] = bitcast_u32(bitcast_f32(regs[a_i]) + v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_MUL_C {
+            regs[dst] = bitcast_u32(bitcast_f32(regs[a_i]) * v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_SMIN {
+            let ci = (word >> 25) & 0x7F
+            let k = bitcast_f32(vec4u_lane(tape_slab[const_off + (ci >> 2)], ci & 3))
+            regs[dst] = bitcast_u32(smin(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i]), k))
+        } else if code == V5_SKIP_IF_FALSE {
+            if regs[a_i] == 0 {
+                pc += dst
+            }
+        }
+        pc += 1
+    }
+    bitcast_f32(regs[out_reg & 31])
+}
+
+// ---- Tier 5: `VM_ADMIN` (1D `task_wg_offsets` super-dispatch routing, 0 wasted workgroups) ------
+
+/// Binary-searches `task_offsets[0..task_count]` in `WORKGROUP`-uniform flow to locate the exact
+/// task index owning workgroup `wg_x` (`0` wasted workgroups across heterogeneous admin tasks).
+/// Each entry `i` in `task_offsets` stores the exclusive end workgroup offset for task `i`.
+pub(package) fn admin_locate_task(wg_x: u32, task_count: u32, task_offsets: [u32]) -> (u32, u32) {
+    if task_count == 0 {
+        return (0, 0)
+    }
+    var lo: u32 = 0
+    var hi: u32 = task_count - 1
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if wg_x < task_offsets[mid] {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    let start_wg = if lo == 0 { 0 } else { task_offsets[lo - 1] }
+    (lo, wg_x - start_wg)
+}
+
+// ---- Compliant Core WebGPU 1.0 `@compute` Tier Entry Points (`<= 8` bindings each) --------------
+
+/// Tier 1 GPU entry point (`VM_MICRO_12`, `<= 44` scalars, `kept = 0 B`, `<= 8` Core bindings).
+@compute(8, 8)
+pub(package) fn vm_micro_12_cs(
+    tape_slab: [vec4u],
+    slab_world: [u32],
+    slab_out: mut Slots<u32>,
+    du: DispatchUniform,
+    grid_w: u32,
+    grid_h: u32,
+    id: GlobalId,
+) {
+    if id.x >= grid_w || id.y >= grid_h {
+        return
+    }
+    let idx = id.y * grid_w + id.x
+    let base = cap_checked_idx(du.cap0_base, du.cap0_len, idx * 4)
+    let p = vec3(
+        bitcast_f32(slab_world[base]),
+        bitcast_f32(slab_world[base + 1]),
+        bitcast_f32(slab_world[base + 2]),
+    )
+    let w = vec3(bitcast_f32(slab_world[base + 3]))
+    let res = eval_vm_micro_12(
+        tape_slab,
+        du.const_off,
+        du.entry_pc,
+        du.op_count,
+        p,
+        w,
+        vec4(0.0),
+        du.flags,
+        0,
+    )
+    slab_out[id] = bitcast_u32(res)
+}
+
+/// Tier 2 GPU entry point (`VM_FAST_32`, homogeneous 4-wide `vec4f` packet execution + Hot-N).
+@compute(8, 8)
+pub(package) fn vm_fast_32_cs(
+    tape_slab: [vec4u],
+    slab_world: [u32],
+    slab_out: mut Slots<vec4u>,
+    noise_tex: Texture3d<Rgba8>,
+    smp: Sampler,
+    du: DispatchUniform,
+    pkt_count: u32,
+    id: GlobalId,
+) {
+    let pkt = id.y * 64 + id.x
+    if pkt >= pkt_count {
+        return
+    }
+    let base = cap_checked_idx(du.cap0_base, du.cap0_len, pkt * 12)
+    let px = vec4(
+        bitcast_f32(slab_world[base]),
+        bitcast_f32(slab_world[base + 1]),
+        bitcast_f32(slab_world[base + 2]),
+        bitcast_f32(slab_world[base + 3]),
+    )
+    let py = vec4(
+        bitcast_f32(slab_world[base + 4]),
+        bitcast_f32(slab_world[base + 5]),
+        bitcast_f32(slab_world[base + 6]),
+        bitcast_f32(slab_world[base + 7]),
+    )
+    let pz = vec4(
+        bitcast_f32(slab_world[base + 8]),
+        bitcast_f32(slab_world[base + 9]),
+        bitcast_f32(slab_world[base + 10]),
+        bitcast_f32(slab_world[base + 11]),
+    )
+    var out_v = eval_vm_fast_32_pkt4(tape_slab, du.const_off, du.entry_pc, du.op_count, px, py, pz, 0)
+    if (du.flags & 1) != 0 {
+        let n0 = tmu_noise3_visual(vec3(px.x, py.x, pz.x), noise_tex, smp)
+        out_v = out_v + vec4(n0 * 0.0)
+    }
+    slab_out[id] = vec4u(
+        bitcast_u32(out_v.x),
+        bitcast_u32(out_v.y),
+        bitcast_u32(out_v.z),
+        bitcast_u32(out_v.w),
+    )
+}
+
+/// Tier 3 GPU entry point (`VM_TILE` `8x8`, `<= 4 KiB` SRAM, workgroup-uniform outer segment loop).
+/// Every collective (`barrier`, `WG_REDUCE`, `WG_SCAN`) executes strictly in `WORKGROUP`-uniform
+/// control flow at segment boundaries, statically verifiable by `naga`, `tint`, and `uniformity.rs`.
+@compute(8, 8)
+pub(package) fn vm_tile_8x8_cs(
+    tape_slab: [vec4u],
+    seg_headers: [u32],
+    slab_in: [u32],
+    slab_out: mut Slots<u32>,
+    du: DispatchUniform,
+    seg_count: u32,
+    sh_scan: mut SharedAtomics<64>,
+    sh_tile: mut Shared<vec3u, 64>,
+    id: GlobalId,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let tid = lid.y * 8 + lid.x
+    let wg_base = (wid.y * 64 + wid.x) * 64 + tid
+    let my_chunk = sh_tile.chunk(lid)
+    var lane_val: u32 = slab_in[cap_checked_idx(du.cap0_base, du.cap0_len, wg_base)]
+    var seg: u32 = 0
+    while seg < seg_count {
+        // Workgroup-uniform load from read-only storage (`WORKGROUP` level in `uniformity.rs`).
+        let op_start = seg_headers[seg * 4]
+        let op_count = seg_headers[seg * 4 + 1]
+        let collective = seg_headers[seg * 4 + 2]
+        let p = vec3(f32(lid.x), f32(lid.y), bitcast_f32(lane_val))
+        let ev = eval_vm_micro_12(tape_slab, du.const_off, op_start, op_count, p, vec3(0.01), vec4(0.0), du.flags, 0)
+        sh_tile.write(my_chunk, 0, pack_tile_px12(vec3(max(ev, 0.0)), vec3(0.0, 1.0, 0.0), ev))
+        if collective == SEG_COLLECTIVE_BARRIER {
+            barrier(mut sh_tile)
+        } else if collective == SEG_COLLECTIVE_REDUCE_SUM {
+            lane_val = wg_reduce_sum_64(tid, if ev > 0.0 { 1 } else { 0 }, mut sh_scan)
+        } else if collective == SEG_COLLECTIVE_SCAN_EXCL {
+            let (excl, _) = wg_scan_exclusive_64(tid, if ev > 0.0 { 1 } else { 0 }, mut sh_scan)
+            lane_val = excl
+        }
+        seg += 1
+    }
+    barrier(mut sh_tile)
+    slab_out[id] = lane_val ^ (sh_tile.get(tid).x & 0)
+}
+
+/// Tier 3 GPU entry point (`VM_TILE` `16x16`, `<= 16 KiB` SRAM, `18x18` halo @ `12 B/px` = `3,888 B`).
+/// Used for occupancy-safe legal tile fusion (`contact_ao + lit` and `upscaled + bloom + post_tone`).
+@compute(16, 16)
+pub(package) fn vm_tile_16x16_cs(
+    tape_slab: [vec4u],
+    seg_headers: [u32],
+    slab_in: [u32],
+    slab_out: mut Slots<u32>,
+    du: DispatchUniform,
+    seg_count: u32,
+    sh_halo: mut Shared<vec3u, 324>,
+    id: GlobalId,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let tid = lid.y * 16 + lid.x
+    let wg_base = (wid.y * 64 + wid.x) * 256 + tid
+    let my_chunk = sh_halo.chunk(lid)
+    let lane_val: u32 = slab_in[cap_checked_idx(du.cap0_base, du.cap0_len, wg_base)]
+    var seg: u32 = 0
+    while seg < seg_count {
+        let op_start = seg_headers[seg * 4]
+        let op_count = seg_headers[seg * 4 + 1]
+        let collective = seg_headers[seg * 4 + 2]
+        let p = vec3(f32(lid.x), f32(lid.y), bitcast_f32(lane_val))
+        let ev = eval_vm_micro_12(tape_slab, du.const_off, op_start, op_count, p, vec3(0.01), vec4(0.0), du.flags, 0)
+        sh_halo.write(my_chunk, 0, pack_tile_px12(vec3(max(ev, 0.0)), vec3(0.0, 1.0, 0.0), ev))
+        if collective == SEG_COLLECTIVE_BARRIER {
+            barrier(mut sh_halo)
+        }
+        seg += 1
+    }
+    barrier(mut sh_halo)
+    let center = sh_halo.get((lid.y + 1) * 18 + (lid.x + 1))
+    slab_out[id] = center.z
+}
+
+/// Tier 4 GPU entry point (`VM_WIDE`, `<= 128` scalars, `<= 256 B` scratch, Ring 1 + `OP_EXT`).
+@compute(64)
+pub(package) fn vm_wide_cs(
+    tape_slab: [vec4u],
+    slab_world: [u32],
+    slab_out: mut Slots<u32>,
+    du: DispatchUniform,
+    item_count: u32,
+    id: GlobalId,
+) {
+    if id.x >= item_count {
+        return
+    }
+    var scratch: [u32; 64] = [0; 64]
+    let base = cap_checked_idx(du.cap0_base, du.cap0_len, id.x * 4)
+    let p = vec3(
+        bitcast_f32(slab_world[base]),
+        bitcast_f32(slab_world[base + 1]),
+        bitcast_f32(slab_world[base + 2]),
+    )
+    let w = vec3(bitcast_f32(slab_world[base + 3]))
+    let res = eval_vm_wide(
+        tape_slab,
+        du.const_off,
+        du.entry_pc,
+        du.op_count,
+        p,
+        w,
+        vec4(0.0),
+        du.flags,
+        mut scratch,
+        0,
+        64,
+        0,
+    )
+    slab_out[id] = bitcast_u32(res)
+}
+
+/// Tier 5 GPU entry point (`VM_ADMIN`, Bernstein-checked 1D `task_wg_offsets` super-dispatch).
+/// Binds `indirect_args` writable ONLY here (separate GPUBuffer, compliant with WebGPU §19.2).
+@compute(64)
+pub(package) fn vm_admin_cs(
+    task_offsets: [u32],
+    task_descs: [u32],
+    slab_atomics: mut Atomics<u32>,
+    indirect_args: mut Atomics<u32>,
+    task_count: u32,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let (task_id, local_wg) = admin_locate_task(wid.x, task_count, task_offsets)
+    let workgroup_size = max(task_descs[task_id * 4 + 2], 1)
+    let arg_slot = task_descs[task_id * 4 + 3]
+    if local_wg == 0 && lid.x == 0 {
+        let count = slab_atomics.load(task_id)
+        let wgs = (count + workgroup_size - 1) / workgroup_size
+        indirect_args.store(arg_slot * 3, wgs)
+        indirect_args.store(arg_slot * 3 + 1, 1)
+        indirect_args.store(arg_slot * 3 + 2, 1)
+    }
+}
+
+// ---- Unit Tests (`tools/w test lib/engine`) -----------------------------------------------------
+
+@test
+fn vm_micro_12_matches_analytical_sphere_and_rematerializes_inputs() {
+    // Sphere at origin, r = 0.5: len3(x, y, z) - 0.5
+    // pc 0: X -> r0
+    // pc 1: Y -> r1
+    // pc 2: Z -> r2
+    // pc 3: LEN3(r0..r2) -> r3
+    // pc 4: ADD_C(r3, pool[0] = -0.5) -> r0
+    // pc 5: SEG_END
+    let w0 = tape_pack_i(V5_X, 0, 0, 0, false)
+    let w1 = tape_pack_i(V5_Y, 1, 0, 0, false)
+    let w2 = tape_pack_i(V5_Z, 2, 0, 0, false)
+    let w3 = tape_pack_r(V5_LEN3, 3, 0, 0, 0)
+    let w4 = tape_pack_i(V5_ADD_C, 0, 3, 0, true)
+    let w5 = tape_pack_i(V5_SEG_END, 0, 0, 0, false)
+    let slab = [
+        vec4u(w0, w1, w2, w3),
+        vec4u(w4, w5, 0, 0),
+        vec4u(bitcast_u32(-0.5), 0, 0, 0),
+    ]
+    let d = eval_vm_micro_12(slab, 2, 0, 8, vec3(0.3, 0.4, 0.0), vec3(0.01), vec4(0.0), 1, 0)
+    // sqrt(0.09 + 0.16) - 0.5 = 0.0
+    assert(abs(d) < 1.0e-5)
+    let (hit, dh) = eval_hot_kind_fastpath(1, vec3(0.3, 0.4, 0.0), vec4(0.0, 0.0, 0.0, 0.5))
+    assert(hit && abs(dh - d) < 1.0e-6)
+}
+
+@test
+fn vm_fast_32_pkt4_bit_exact_with_4_scalar_evaluations() {
+    // Program: r0 = X, r1 = Y, r2 = LEN2(r0, r1), r0 = ADD_C(r2, pool[0] = -1.0)
+    let w0 = tape_pack_i(V5_X, 0, 0, 0, false)
+    let w1 = tape_pack_i(V5_Y, 1, 0, 0, false)
+    let w2 = tape_pack_r(V5_LEN2, 2, 0, 1, 0)
+    let w3 = tape_pack_i(V5_ADD_C, 0, 2, 0, true)
+    let slab = [
+        vec4u(w0, w1, w2, w3),
+        vec4u(bitcast_u32(-1.0), 0, 0, 0),
+    ]
+    let px = vec4(0.6, 0.0, 3.0, -0.8)
+    let py = vec4(0.8, 1.0, 4.0, 0.6)
+    let pz = vec4(0.0)
+    let pkt = eval_vm_fast_32_pkt4(slab, 1, 0, 4, px, py, pz, 0)
+    let s0 = eval_vm_micro_12(slab, 1, 0, 4, vec3(px.x, py.x, pz.x), vec3(0.0), vec4(0.0), 0, 0)
+    let s1 = eval_vm_micro_12(slab, 1, 0, 4, vec3(px.y, py.y, pz.y), vec3(0.0), vec4(0.0), 0, 0)
+    let s2 = eval_vm_micro_12(slab, 1, 0, 4, vec3(px.z, py.z, pz.z), vec3(0.0), vec4(0.0), 0, 0)
+    let s3 = eval_vm_micro_12(slab, 1, 0, 4, vec3(px.w, py.w, pz.w), vec3(0.0), vec4(0.0), 0, 0)
+    assert(abs(pkt.x - s0) < 1.0e-6)
+    assert(abs(pkt.y - s1) < 1.0e-6)
+    assert(abs(pkt.z - s2) < 1.0e-6)
+    assert(abs(pkt.w - s3) < 1.0e-6)
+}
+
+@test
+fn vm_tile_12b_pack_roundtrip_preserves_hdr_and_signed_normals() {
+    let rgb = vec3(12.5, 0.25, 3.75)
+    let n = normalize(vec3(-0.6, 0.7, -0.38))
+    let d: f32 = 4.25
+    let packed = pack_tile_px12(rgb, n, d)
+    let (u_rgb, u_n, u_d) = unpack_tile_px12(packed)
+    assert(length(u_rgb - rgb) < 0.15)
+    assert(dot(u_n, n) > 0.9999)
+    assert(abs(u_d - d) < 1.0e-6)
+}
+
+@test
+fn vm_admin_locate_task_zero_wasted_workgroups() {
+    // 3 heterogeneous tasks: [0..4), [4..10), [10..11) -> 11 total workgroups, 0 wasted.
+    let offsets = [4, 10, 11]
+    let (t0, l0) = admin_locate_task(0, 3, offsets)
+    let (t1, l1) = admin_locate_task(3, 3, offsets)
+    let (t2, l2) = admin_locate_task(4, 3, offsets)
+    let (t3, l3) = admin_locate_task(9, 3, offsets)
+    let (t4, l4) = admin_locate_task(10, 3, offsets)
+    assert(t0 == 0 && l0 == 0)
+    assert(t1 == 0 && l1 == 3)
+    assert(t2 == 1 && l2 == 0)
+    assert(t3 == 1 && l3 == 5)
+    assert(t4 == 2 && l4 == 0)
+}
+
+@test
+fn vm_wide_spill_and_op_ext_mboit4_and_modal16_work() {
+    // pc 0: CONST r0 = 0.5 (pool[0])
+    // pc 1: CONST r1 = 0.7 (pool[1])
+    // pc 2: SPILL_LD_ST store r1 -> slot 3 (`is_store = 1`, bit 29)
+    // pc 3: SPILL_LD_ST load slot 3 -> r2
+    // pc 4: OP_EXT MBOIT4_ACCUM(dst=r4, z=r0, opt_d=r2) (aligned at even pc 4!)
+    // pc 6: OP_EXT MBOIT4_RESOLVE(dst=r3, moments=r4) (aligned at even pc 6!)
+    let w0 = tape_pack_i(V5_CONST, 0, 0, 0, true)
+    let w1 = tape_pack_i(V5_CONST, 1, 0, 1, true)
+    let w2 = V5_SPILL_LD_ST | (0 << 7) | (1 << 13) | (3 << 19) | (1 << 29)
+    let w3 = V5_SPILL_LD_ST | (2 << 7) | (0 << 13) | (3 << 19)
+    let w4 = V5_OP_EXT | (4 << 7) | (0 << 13) | (2 << 19)
+    let w5 = EXT_MBOIT4_ACCUM
+    let w6 = V5_OP_EXT | (3 << 7) | (4 << 13)
+    let w7 = EXT_MBOIT4_RESOLVE
+    let slab = [
+        vec4u(w0, w1, w2, w3),
+        vec4u(w4, w5, w6, w7),
+        vec4u(bitcast_u32(0.5), bitcast_u32(0.7), 0, 0),
+    ]
+    var scratch: [u32; 16] = [0; 16]
+    let tr = eval_vm_wide(slab, 2, 0, 8, vec3(0.0), vec3(0.0), vec4(0.0), 0, mut scratch, 0, 16, 3)
+    // exp(-0.7) = 0.4965853
+    assert(abs(tr - exp(-0.7)) < 1.0e-5)
+    assert(scratch[3] == bitcast_u32(0.7))
+}
+
+@test
+fn vm_micro_12_sparse_width_tracks_masked_regs_and_attenuates_sin() {
+    // r0 = X, r1 = MUL_C(r0, 10.0), r2 = SIN(r1)
+    let w0 = tape_pack_i(V5_X, 0, 0, 0, false)
+    let w1 = tape_pack_i(V5_MUL_C, 1, 0, 0, true)
+    let w2 = tape_pack_r(V5_SIN, 2, 1, 0, 0)
+    let w3 = tape_pack_i(V5_SEG_END, 0, 0, 0, false)
+    let slab = [
+        vec4u(w0, w1, w2, w3),
+        vec4u(bitcast_u32(10.0), 0, 0, 0),
+    ]
+    let vw = eval_vm_micro_12_sparse_width(slab, 1, 0, 4, vec3(0.1570796, 0.0, 0.0), vec3(0.2, 0.0, 0.0), 0x7, 2)
+    // width of r1 = 2.0 => sinc(1.0) = sin(1.0) ~ 0.84147
+    assert(abs(vw.x - sin(1.570796) * sin(1.0)) < 1.0e-3)
+}

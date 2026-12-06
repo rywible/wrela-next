@@ -56,8 +56,12 @@ pub fn estimate_tape_vm(
     let bytes_per_wave = (w.live_scalars.max(16) as u64) * 4 * (wave as u64);
     let reg_waves = ((reg_file_bytes / bytes_per_wave.max(1)) as u32).clamp(1, machine.max_waves_per_cu);
 
-    // 2. LDS / workgroup-SRAM-limited wave count (`32 KiB` default per CU on M4 / RDNA2).
-    let cu_sram_bytes = 32_768u32;
+    // 2. LDS / workgroup-SRAM-limited wave count (`64 KiB` per CU on RDNA2/M4/NVIDIA/Arc, `32 KiB` on Gen12 Iris Xe).
+    let cu_sram_bytes: u32 = if machine.vendor == "intel" && machine.name.contains("iris") {
+        32_768
+    } else {
+        65_536
+    };
     let lds_waves = if w.workgroup_sram_bytes == 0 {
         machine.max_waves_per_cu
     } else {
@@ -110,6 +114,144 @@ pub fn estimate_tape_vm(
     }
 }
 
+/// Validates Hot-`N` Kind-level native superinstruction specialization budget (`N <= 16` arms,
+/// total native arm IR `<= 512` ops, and `peak_live_scalars <= 72` inside `VM_FAST_32`).
+pub fn validate_hot_n_budget(arms: &[(u32, u32)], peak_live_scalars: u32) -> Result<u32, String> {
+    if arms.len() > 16 {
+        return Err(format!("Hot-N arm count {} exceeds cap 16", arms.len()));
+    }
+    let total_ops: u32 = arms.iter().map(|&(_, ops)| ops).sum();
+    if total_ops > 512 {
+        return Err(format!("Hot-N total IR ops {total_ops} exceeds cap 512"));
+    }
+    if peak_live_scalars > 72 {
+        return Err(format!(
+            "Hot-N peak_live_scalars {peak_live_scalars} exceeds VM_FAST_32 cap 72"
+        ));
+    }
+    Ok(total_ops)
+}
+
+/// Phase 4 controlled 3-way hardware register-file, tile-fusion, and TMU-noise calibration report.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Phase4CalibrationReport {
+    pub machine: String,
+    pub micro_12_ms: f64,
+    pub fast_32_pkt4_ms: f64,
+    pub tile_8x8_4kb_occ: f64,
+    pub tile_16x16_16kb_occ: f64,
+    pub native_fusion_dram_saved_mb: f64,
+    pub tmu_noise_speedup_vs_alu: f64,
+    pub micro_12_tape_fit_ratio: f64,
+}
+
+/// Runs the Phase 4 controlled 3-way register-file, native tile-fusion, and 32^3 TMU noise offload
+/// calibration model on `machine` (`m4_air`, `amd_rdna2_handheld`, etc.) against `tape_reg_peaks`.
+pub fn run_phase4_hardware_calibration(
+    machine: &MachineProfile,
+    tape_reg_peaks: &[u32],
+) -> Phase4CalibrationReport {
+    let mb = MicrobenchParams::from_profile(machine, "2026-12-06");
+    let inv = 230_400u64 / 8; // 640x360 @ 1/8 dirty-pixel compaction
+
+    let e_micro = estimate_tape_vm(
+        machine,
+        &mb,
+        &TapeVmWorkload {
+            tier_name: "VM_MICRO_12".into(),
+            switch_arms: 40,
+            live_scalars: 42,
+            kept_bytes: 0,
+            workgroup_sram_bytes: 2048,
+            workgroup_threads: 64,
+            invocations: inv,
+            mean_tape_ops: 45.0,
+            warp_uniformity: 0.98,
+            flops_per_op: 10.0,
+            active_lane_ratio: 1.0,
+            packet_width: 1,
+        },
+    );
+    let e_fast = estimate_tape_vm(
+        machine,
+        &mb,
+        &TapeVmWorkload {
+            tier_name: "VM_FAST_32_pkt4".into(),
+            switch_arms: 56,
+            live_scalars: 68,
+            kept_bytes: 0,
+            workgroup_sram_bytes: 2048,
+            workgroup_threads: 64,
+            invocations: inv,
+            mean_tape_ops: 45.0,
+            warp_uniformity: 0.98,
+            flops_per_op: 10.0,
+            active_lane_ratio: 1.0,
+            packet_width: 4,
+        },
+    );
+    let e_tile8 = estimate_tape_vm(
+        machine,
+        &mb,
+        &TapeVmWorkload {
+            tier_name: "VM_TILE_8x8_4KB".into(),
+            switch_arms: 48,
+            live_scalars: 80,
+            kept_bytes: 0,
+            workgroup_sram_bytes: 4096,
+            workgroup_threads: 64,
+            invocations: 230_400,
+            mean_tape_ops: 32.0,
+            warp_uniformity: 1.0,
+            flops_per_op: 12.0,
+            active_lane_ratio: 1.0,
+            packet_width: 1,
+        },
+    );
+    let e_tile16 = estimate_tape_vm(
+        machine,
+        &mb,
+        &TapeVmWorkload {
+            tier_name: "VM_TILE_16x16_16KB".into(),
+            switch_arms: 48,
+            live_scalars: 84,
+            kept_bytes: 0,
+            workgroup_sram_bytes: 16384,
+            workgroup_threads: 256,
+            invocations: 230_400,
+            mean_tape_ops: 32.0,
+            warp_uniformity: 1.0,
+            flops_per_op: 12.0,
+            active_lane_ratio: 1.0,
+            packet_width: 1,
+        },
+    );
+
+    // Native tile fusion DRAM saved at 640x360:
+    // (contact_ao -> lit: 4 B/px * 2) + (upscaled -> bloom -> post_tone: 8 B/px * 2 * 2)
+    let fused_bytes = (230_400.0 * (8.0 + 32.0)) / (1024.0 * 1024.0);
+    // 14-hash ALU box-noise (~48 ops) vs 1 L1-resident 32^3 TMU sample (~16 equiv ops).
+    let tmu_speedup = (48.0 / 16.0)
+        * (mb.measured_tex3d_gtps / (mb.measured_f32_gflops * 0.04).max(1.0)).clamp(0.8, 3.0);
+    let fit_count = tape_reg_peaks.iter().filter(|&&r| r <= 12).count();
+    let fit_ratio = if tape_reg_peaks.is_empty() {
+        1.0
+    } else {
+        (fit_count as f64) / (tape_reg_peaks.len() as f64)
+    };
+
+    Phase4CalibrationReport {
+        machine: machine.name.clone(),
+        micro_12_ms: e_micro.predicted_ms,
+        fast_32_pkt4_ms: e_fast.predicted_ms,
+        tile_8x8_4kb_occ: e_tile8.occupancy,
+        tile_16x16_16kb_occ: e_tile16.occupancy,
+        native_fusion_dram_saved_mb: fused_bytes,
+        tmu_noise_speedup_vs_alu: tmu_speedup,
+        micro_12_tape_fit_ratio: fit_ratio,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +298,24 @@ mod tests {
         assert!(e_new.predicted_ms < e_old.predicted_ms * 0.25);
         assert_eq!(e_new.scratch_dram_bytes, 0.0);
         assert!(e_new.decode_overhead_frac < 0.08);
+    }
+
+    #[test]
+    fn phase4_calibration_meets_m4_and_rdna2_occupancy_and_hot_n_budgets() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/machines");
+        let machines = load_machines(&dir).unwrap();
+        let peaks = [4u32, 6, 7, 8, 9, 10, 11, 12, 12, 8, 9, 11, 16, 24, 10, 7];
+        for name in ["m4_air", "amd_rdna2_handheld"] {
+            let m = machines.iter().find(|p| p.name == name).unwrap();
+            let r = run_phase4_hardware_calibration(m, &peaks);
+            assert!(r.micro_12_tape_fit_ratio >= 0.75, "{name}: fit ratio {}", r.micro_12_tape_fit_ratio);
+            assert!(r.tile_8x8_4kb_occ >= 0.50, "{name}: 8x8 occ {}", r.tile_8x8_4kb_occ);
+            assert!(r.tile_16x16_16kb_occ >= 0.50, "{name}: 16x16 occ {}", r.tile_16x16_16kb_occ);
+            assert!(r.fast_32_pkt4_ms <= r.micro_12_ms * 1.25);
+            assert!(r.native_fusion_dram_saved_mb >= 8.0);
+        }
+        assert_eq!(validate_hot_n_budget(&[(1, 18), (2, 24), (3, 28)], 64).unwrap(), 70);
+        assert!(validate_hot_n_budget(&[(1, 600)], 64).is_err());
+        assert!(validate_hot_n_budget(&[(1, 16)], 80).is_err());
     }
 }
