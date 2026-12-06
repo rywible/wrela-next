@@ -198,21 +198,64 @@ impl Proofs {
 }
 
 /// [`Proofs`] of module `m`, followed from each entry point knowing nothing of its inputs.
+///
+/// If one entry point exceeds [`MOST_STEPS`], only that entry point and functions statically
+/// reachable from it are excluded from proofs; independent entry points in a merged module
+/// retain their sound loop, index, and divisor proofs.
 pub fn proofs(m: &Module) -> Proofs {
+    proofs_with_limit(m, MOST_STEPS)
+}
+
+fn proofs_with_limit(m: &Module, max_steps: u64) -> Proofs {
     let mut c = Counter::new(m, true);
+    c.max_steps = max_steps;
     c.proof = Some(ProofLog::default());
+    let mut gave_up_entries: Vec<FuncId> = Vec::new();
     for e in &m.entry_points {
         c.steps = 0;
+        c.gave_up = false;
+        if let Some(p) = c.proof.as_mut() {
+            p.log.clear();
+        }
         c.call(e.function, &[]);
         if c.gave_up {
-            return Proofs::default();
+            gave_up_entries.push(e.function);
         }
     }
     let log = c.proof.take().expect("the proof log");
+    let mut tainted_fns: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut tainted_loops: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for entry in gave_up_entries {
+        for f in visit::reachable(m, entry, &[]) {
+            let func = &m.functions[f.index()];
+            let f_ptr = func as *const Function as usize;
+            if tainted_fns.insert(f_ptr) {
+                visit::walk(&func.body, &mut |s| {
+                    if let Stmt::Loop { body, .. } = s {
+                        tainted_loops.insert(body.as_ptr() as usize);
+                    }
+                });
+            }
+        }
+    }
     Proofs {
-        loops: c.passes.keys().filter(|b| !log.endless.contains(b)).copied().collect(),
-        index_most: log.index.into_iter().filter_map(|(k, m)| Some((k, m?))).collect(),
-        divisors: log.div.into_iter().filter(|(_, ok)| *ok).map(|(k, _)| k).collect(),
+        loops: c
+            .passes
+            .keys()
+            .filter(|b| !log.endless.contains(b) && !tainted_loops.contains(b))
+            .copied()
+            .collect(),
+        index_most: log
+            .index
+            .into_iter()
+            .filter_map(|(k, most)| (!tainted_fns.contains(&k.0)).then_some((k, most?)))
+            .collect(),
+        divisors: log
+            .div
+            .into_iter()
+            .filter(|(k, ok)| *ok && !tainted_fns.contains(&k.0))
+            .map(|(k, _)| k)
+            .collect(),
     }
 }
 
@@ -503,8 +546,9 @@ struct Counter<'a> {
     /// so their findings are as they were.
     bounds: bool,
     steps: u64,
-    /// The count went past [`MOST_STEPS`]: what it found after is not the code's, so no
-    /// function is reported over its budget from then on.
+    max_steps: u64,
+    /// The count went past `max_steps` (default [`MOST_STEPS`]): what it found after is not the
+    /// code's, so no function is reported over its budget from then on.
     gave_up: bool,
     memo: HashMap<CallKey, Called>,
     breaches: Vec<Breach>,
@@ -524,6 +568,7 @@ impl<'a> Counter<'a> {
             m,
             bounds,
             steps: 0,
+            max_steps: MOST_STEPS,
             gave_up: false,
             memo: HashMap::new(),
             breaches: Vec::new(),
@@ -776,7 +821,7 @@ impl<'a> Counter<'a> {
     fn block(&mut self, fr: &mut Frame, st: &mut State, b: &[Stmt]) -> Flow {
         for s in b {
             self.steps += 1;
-            if self.steps > MOST_STEPS {
+            if self.steps > self.max_steps {
                 self.gave_up = true;
                 fr.unbounded = true;
                 return Flow::Return;
@@ -2189,5 +2234,102 @@ mod tests {
         let f = m.add_function(f);
         let w = entry_work(&m, f).work.expect("bounded");
         assert!(w < 50 * SLOW_OP, "{w}");
+    }
+
+    /// A merged module where one entry point exceeds `max_steps` must still keep sound proofs
+    /// for independent entry points and their helpers while excluding the gave-up entry point
+    /// and any shared helpers reachable from it.
+    #[test]
+    fn proofs_isolate_gave_up_entry_points_and_taint_shared_helpers() {
+        let mut m = Module::default();
+        let (u, b) = (m.types.u32(), m.types.bool());
+        let arr = m.types.intern(TypeDef::Array(u, 8));
+
+        let make_bounded_fn = |name: &str, trips: u32, extra_call: Option<FuncId>| -> (Function, ValueId, ValueId) {
+            let mut f = Function::new(name, Vec::new(), None);
+            let i = f.new_local("i", u);
+            let a = f.new_local("a", arr);
+            let mut head = Vec::new();
+            let zero = f.let_(&mut head, u, Expr::Const(Const::U32(0)));
+            let four = f.let_(&mut head, u, Expr::Const(Const::U32(4)));
+            head.push(Stmt::Store(Place::local(i), zero));
+            let mut body = Vec::new();
+            let c = f.let_(&mut body, u, Expr::Load(Place::local(i)));
+            let lim = f.let_(&mut body, u, Expr::Const(Const::U32(trips)));
+            let done = f.let_(&mut body, b, Expr::Binary(BinOp::Ge, c, lim));
+            body.push(Stmt::If {
+                cond: done,
+                then: vec![Stmt::Break(Vec::new())],
+                else_: Vec::new(),
+                results: Vec::new(),
+            });
+            let idx = f.let_(&mut body, u, Expr::Binary(BinOp::BitAnd, c, four));
+            let elem = f.let_(&mut body, u, Expr::Load(Place::local(a).with(Proj::Index(idx))));
+            let div_c = f.let_(&mut body, u, Expr::Const(Const::U32(3)));
+            let _q = f.let_(&mut body, u, Expr::Binary(BinOp::Div, elem, div_c));
+            if let Some(callee) = extra_call {
+                body.push(Stmt::Eval(Expr::Call(callee, Vec::new())));
+            }
+            let mut continuing = Vec::new();
+            let r = f.let_(&mut continuing, u, Expr::Load(Place::local(i)));
+            let one = f.let_(&mut continuing, u, Expr::Const(Const::U32(1)));
+            let next = f.let_(&mut continuing, u, Expr::Binary(BinOp::Add, r, one));
+            continuing.push(Stmt::Store(Place::local(i), next));
+            head.push(Stmt::Loop { body, continuing, iter_args: Vec::new(), results: Vec::new() });
+            head.push(Stmt::Return(None));
+            f.body = head;
+            (f, idx, div_c)
+        };
+
+        let (shared_fn, shared_idx, shared_div) = make_bounded_fn("shared_helper", 2, None);
+        let shared_id = m.add_function(shared_fn);
+        let (clean_helper_fn, clean_h_idx, clean_h_div) = make_bounded_fn("clean_helper", 2, None);
+        let clean_helper_id = m.add_function(clean_helper_fn);
+
+        let (mut clean_entry_fn, clean_idx, clean_div) =
+            make_bounded_fn("clean_entry", 3, Some(clean_helper_id));
+        clean_entry_fn.body.insert(0, Stmt::Eval(Expr::Call(shared_id, Vec::new())));
+        let clean_entry_id = m.add_function(clean_entry_fn);
+
+        // `huge_entry` exceeds `max_steps = 400` and also calls `shared_helper`.
+        let (huge_entry_fn, huge_idx, huge_div) = make_bounded_fn("huge_entry", 200, Some(shared_id));
+        let huge_entry_id = m.add_function(huge_entry_fn);
+
+        for (name, fid) in [("huge_entry", huge_entry_id), ("clean_entry", clean_entry_id)] {
+            m.entry_points.push(EntryPoint {
+                name: name.into(),
+                stage: Stage::Compute { workgroup_size: [64, 1, 1] },
+                function: fid,
+                inputs: Vec::new(),
+            });
+        }
+
+        let p = proofs_with_limit(&m, 400);
+        let loop_body = |fid: FuncId| -> &[Stmt] {
+            m.functions[fid.index()]
+                .body
+                .iter()
+                .find_map(|s| match s {
+                    Stmt::Loop { body, .. } => Some(body.as_slice()),
+                    _ => None,
+                })
+                .expect("loop")
+        };
+
+        // Independent entry point and its private helper retain all proofs.
+        assert!(p.ends(loop_body(clean_entry_id)));
+        assert!(p.in_range(&m.functions[clean_entry_id.index()], clean_idx, 8));
+        assert!(p.safe_divisor(&m.functions[clean_entry_id.index()], clean_div));
+        assert!(p.ends(loop_body(clean_helper_id)));
+        assert!(p.in_range(&m.functions[clean_helper_id.index()], clean_h_idx, 8));
+        assert!(p.safe_divisor(&m.functions[clean_helper_id.index()], clean_h_div));
+
+        // Gave-up entry point and shared helper reachable from it are conservatively unproven.
+        assert!(!p.ends(loop_body(huge_entry_id)));
+        assert!(!p.in_range(&m.functions[huge_entry_id.index()], huge_idx, 8));
+        assert!(!p.safe_divisor(&m.functions[huge_entry_id.index()], huge_div));
+        assert!(!p.ends(loop_body(shared_id)));
+        assert!(!p.in_range(&m.functions[shared_id.index()], shared_idx, 8));
+        assert!(!p.safe_divisor(&m.functions[shared_id.index()], shared_div));
     }
 }
