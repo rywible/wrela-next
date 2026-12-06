@@ -12,7 +12,9 @@
 // Salvi, "An Excursion in Temporal Supersampling", GDC 2016).
 
 use march::common::{GBUF_C, load_place_t, unpack_gbuf_motion, unpack_rgb9e5}
+use march::post::soft_threshold
 use picture::eye::View
+use picture::screen::luma
 use std::derive::surface_velocity
 use std::gpu::{
     Address, Filter, GlobalId, GpuSpan, LocalId, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler,
@@ -266,9 +268,15 @@ fn upscaled_cs<M: UpscaleMode>(
     gbuf_motion: [u32],
     has_motion: u32,
     same_cam: u32,
+    do_bloom: u32,
+    bloom_w: u32,
+    bloom_h: u32,
+    bloom_thresh: f32,
+    bloom_knee: f32,
     tile_y: mut Shared<vec4, 100>,
     tile_t: mut Shared<f32, 100>,
     out: mut Texels<Rgba16Float>,
+    bloom_out: mut Texels<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
     id: GlobalId,
@@ -417,6 +425,9 @@ fn upscaled_cs<M: UpscaleMode>(
                 }
             }
         }
+        var b_avg = vec3(0.0)
+        var b_sum = vec3(0.0)
+        var b_w: f32 = 0.0
         for sub in 0..4 {
             let ox = sub & 1
             let oy = sub >> 1
@@ -443,7 +454,22 @@ fn upscaled_cs<M: UpscaleMode>(
                 }
                 let c = finish_pixel(sx, sy, s_y * (1.0 / max(s_w, 1.0e-6)), s_w, mu, sigma, lo, hi, max_trans, max_luma, near_t, near_w, is_store, mot, static_pixel, valid, low, history, smp, full, last_v, moves, moves_n)
                 out.store_at(sx, sy, c)
+                if do_bloom != 0 {
+                    let bc = min(max(c.xyz, vec3(0.0)), vec3(64.0))
+                    b_avg += bc
+                    let st = soft_threshold(bc, bloom_thresh, bloom_knee)
+                    let kw = 1.0 / (1.0 + luma(st))
+                    b_sum += st * kw
+                    b_w += kw
+                }
             }
+        }
+        if do_bloom != 0 && id.x < bloom_w && id.y < bloom_h {
+            let e = soft_threshold(b_avg * 0.25, bloom_thresh, bloom_knee)
+            let w0 = 1.0 / (1.0 + luma(e))
+            let w_tot = w0 * 0.5 + b_w * 0.125
+            let res = (e * (w0 * 0.5) + b_sum * 0.125) / max(w_tot, 1.0e-5)
+            bloom_out.store_at(id.x, id.y, vec4(max(res, vec3(0.0)), 1.0))
         }
         return
     }
@@ -581,7 +607,9 @@ impl Upscale {
 
     /// The full picture (`full`, the screen's size, unjittered) from this frame's smaller one
     /// (`low`, drawn through `low_v`, its surfaces `place`) and the history, into `picture`.
-    pub fn made(mut self, low: Texture<R32Uint>, gbuf_ac: TextureArray<Rgba8>, has_trans: bool, place: Texture<Rg32Uint>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, gbuf_motion: GpuSpan<u32>, has_motion: bool, full: View, low_v: View) {
+    /// When `do_bloom` is true on a 2x display quad dispatch, fuses the Karis bloom prefilter write
+    /// directly into `bloom_out` (`d0`), saving a full-resolution HDR readback pass.
+    pub fn made(mut self, low: Texture<R32Uint>, gbuf_ac: TextureArray<Rgba8>, has_trans: bool, place: Texture<Rg32Uint>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, gbuf_motion: GpuSpan<u32>, has_motion: bool, full: View, low_v: View, bloom_out: mut Texture<Rgba16Float>, do_bloom: bool, bloom_thresh: f32, bloom_knee: f32) -> bool {
         let w = u32(full.size.x)
         let h = u32(full.size.y)
         if self.width != w || self.height != h {
@@ -600,17 +628,21 @@ impl Upscale {
         let lw = u32(low_v.size.x)
         let lh = u32(low_v.size.y)
         let is_2x = w > lw && h > lh && w <= lw * 2 && h <= lh * 2
+        let bw = bloom_out.width()
+        let bh = bloom_out.height()
+        let fused_d0 = do_bloom && is_2x && bw == (w + 1) / 2 && bh == (h + 1) / 2 && (w & 1) == 0 && (h & 1) == 0
+        let db: u32 = if fused_d0 { 1 } else { 0 }
         if is_2x {
             let gx = ((w + 1) / 2 + 7) / 8
             let gy = ((h + 1) / 2 + 7) / 8
             if self.into_a {
                 dispatch(
-                    upscaled_cs.bind(mode: Upscale2x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, out: mut self.hist_a),
+                    upscaled_cs.bind(mode: Upscale2x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, do_bloom: db, bloom_w: bw, bloom_h: bh, bloom_thresh: bloom_thresh, bloom_knee: bloom_knee, out: mut self.hist_a, bloom_out: mut bloom_out),
                     groups: (gx, gy, 1),
                 )
             } else {
                 dispatch(
-                    upscaled_cs.bind(mode: Upscale2x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, out: mut self.hist_b),
+                    upscaled_cs.bind(mode: Upscale2x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, do_bloom: db, bloom_w: bw, bloom_h: bh, bloom_thresh: bloom_thresh, bloom_knee: bloom_knee, out: mut self.hist_b, bloom_out: mut bloom_out),
                     groups: (gx, gy, 1),
                 )
             }
@@ -619,12 +651,12 @@ impl Upscale {
             let gy = (h + 7) / 8
             if self.into_a {
                 dispatch(
-                    upscaled_cs.bind(mode: Upscale1x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, out: mut self.hist_a),
+                    upscaled_cs.bind(mode: Upscale1x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, do_bloom: 0, bloom_w: bw, bloom_h: bh, bloom_thresh: bloom_thresh, bloom_knee: bloom_knee, out: mut self.hist_a, bloom_out: mut bloom_out),
                     groups: (gx, gy, 1),
                 )
             } else {
                 dispatch(
-                    upscaled_cs.bind(mode: Upscale1x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, out: mut self.hist_b),
+                    upscaled_cs.bind(mode: Upscale1x {}, fw: w, fh: h, low: low, gbuf_ac: gbuf_ac, has_trans: ht, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, gbuf_motion: gbuf_motion, has_motion: hm, same_cam: sc, do_bloom: 0, bloom_w: bw, bloom_h: bh, bloom_thresh: bloom_thresh, bloom_knee: bloom_knee, out: mut self.hist_b, bloom_out: mut bloom_out),
                     groups: (gx, gy, 1),
                 )
             }
@@ -632,6 +664,7 @@ impl Upscale {
         self.into_a = !self.into_a
         self.valid = true
         self.last_v = full
+        fused_d0
     }
 }
 

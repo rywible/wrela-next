@@ -16,7 +16,7 @@ use std::gpu::{
 
 /// Soft quadratic luminance threshold (Jimenez 2014): smoothly ramps excess HDR radiance above
 /// `threshold` across `knee` without harsh clipping rings.
-fn soft_threshold(c: vec3, threshold: f32, knee: f32) -> vec3 {
+pub fn soft_threshold(c: vec3, threshold: f32, knee: f32) -> vec3 {
     let br = max(max(c.x, c.y), c.z)
     let k = max(knee, 1.0e-4)
     let rq = clamp(br - threshold + k, 0.0, 2.0 * k)
@@ -92,6 +92,7 @@ fn sh_bilerp(sh: Shared<vec4, 960>, base: u32, w: u32, h: u32, uv: vec2) -> vec3
 }
 
 /// Unified compute HDR post-processing & Dual-Kawase bloom kernel (`@compute(8, 8)`, 0 B shared mem):
+/// Unified HDR post-processing compute kernel (`@compute(8, 8)`):
 /// - `mode == 0`: bloom prefilter with Karis firefly suppression
 /// - `mode == 1`: 5-tap Dual-Kawase downsample
 /// - `mode == 2`: 4-tap bilinear tent upsample onto `base`
@@ -373,7 +374,7 @@ fn bloom_tail_cs(
 /// Post-processing state: compact 4-level outer bloom textures (`d0..d3`, `u0..u3`, with `d4`/`d5`/
 /// `u4` folded into `bloom_tail_cs` shared memory) and display output.
 pub struct Post {
-    d0: Texture<Rgba16Float>,
+    pub d0: Texture<Rgba16Float>,
     d1: Texture<Rgba16Float>,
     d2: Texture<Rgba16Float>,
     d3: Texture<Rgba16Float>,
@@ -414,11 +415,11 @@ pub fn post() -> Post {
 
 /// Maximum base dimensions of the Dual-Kawase optical bloom pyramid (`512x384` guarantees
 /// `d4 <= 32x24 = 768` and `d5 <= 16x12 = 192`, fitting cleanly in `Shared<vec4, 960>`).
-const BLOOM_MAX_W: u32 = 512
-const BLOOM_MAX_H: u32 = 384
+pub const BLOOM_MAX_W: u32 = 512
+pub const BLOOM_MAX_H: u32 = 384
 
 impl Post {
-    fn ensure_bloom(mut self, w: u32, h: u32) {
+    pub fn ensure_bloom(mut self, w: u32, h: u32) {
         let w0 = max(min(w / 2, BLOOM_MAX_W), 1)
         let h0 = max(min(h / 2, BLOOM_MAX_H), 1)
         if self.bloom_w == w0 && self.bloom_h == h0 {
@@ -442,7 +443,7 @@ impl Post {
         self.bloom_h = h0
     }
 
-    fn run_bloom_f16<L: Look>(mut self, look: L, hdr: Texture<Rgba16Float>, threshold: f32, knee: f32, radius: f32) {
+    fn run_bloom_f16<L: Look>(mut self, look: L, hdr: Texture<Rgba16Float>, threshold: f32, knee: f32, radius: f32, has_d0: bool) {
         let w = hdr.width()
         let h = hdr.height()
         self.ensure_bloom(w, h)
@@ -459,7 +460,9 @@ impl Post {
         let inv1 = vec2(1.0 / f32(w1), 1.0 / f32(h1))
         let inv2 = vec2(1.0 / f32(w2), 1.0 / f32(h2))
         let inv3 = vec2(1.0 / f32(w3), 1.0 / f32(h3))
-        dispatch(post_bloom_cs.bind(mode: 0, use_u32: false, look: look, src: hdr, src_u32: self.dummy_u32, base: hdr, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv0 * 0.5, threshold: threshold, knee: knee, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
+        if !has_d0 {
+            dispatch(post_bloom_cs.bind(mode: 0, use_u32: false, look: look, src: hdr, src_u32: self.dummy_u32, base: hdr, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv0 * 0.5, threshold: threshold, knee: knee, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
+        }
         dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d0, src_u32: self.dummy_u32, base: self.d0, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv0, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
         dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d1, src_u32: self.dummy_u32, base: self.d1, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv1, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
         dispatch(post_bloom_cs.bind(mode: 1, use_u32: false, look: look, src: self.d2, src_u32: self.dummy_u32, base: self.d2, smp: self.smp, dst_w: w3, dst_h: h3, inv_dst: inv3, step: inv2, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d3), groups: ((w3 + 7) / 8, (h3 + 7) / 8, 1))
@@ -527,7 +530,8 @@ impl Post {
     }
 
     /// Runs optional HDR bloom and tone mapping from linear HDR `hdr` into `self.out` (display size).
-    pub fn apply<L: Look>(mut self, look: L, hdr: Texture<Rgba16Float>) {
+    /// When `has_d0` is true, `self.d0` was already populated by `upscaled_cs`, skipping `mode == 0`.
+    pub fn apply<L: Look>(mut self, look: L, hdr: Texture<Rgba16Float>, has_d0: bool) {
         let w = hdr.width()
         let h = hdr.height()
         if self.out_w != w || self.out_h != h {
@@ -538,7 +542,7 @@ impl Post {
         let b = look.bloom()
         let active = L::BLOOMS && b.strength > 0.0
         if active {
-            self.run_bloom_f16(look, hdr, b.threshold, b.knee, b.radius)
+            self.run_bloom_f16(look, hdr, b.threshold, b.knee, b.radius, has_d0)
         }
         label("march_post")
         let inv = vec2(1.0 / f32(w), 1.0 / f32(h))
