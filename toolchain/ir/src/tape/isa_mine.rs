@@ -6,7 +6,7 @@
 //! `case` bodies so GPU shaders stay compact within the `<= 1.5 s` cold compile gate.
 
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// Live Tape ISA v3 PGO-synthesized superinstruction opcodes (`76..=84`) and BVH skip (`85`).
 /// Must match `lib/std/stage.wrela`, `toolchain/ir/src/derive/tape_v3.rs`, and
@@ -59,7 +59,34 @@ pub enum SuperOpKind {
     Smax,
 }
 
+const ALL_SUPEROPS: [SuperOpKind; 9] = [
+    SuperOpKind::AddC,
+    SuperOpKind::MulC,
+    SuperOpKind::Fms,
+    SuperOpKind::BoxAx,
+    SuperOpKind::SqAdd,
+    SuperOpKind::Len2,
+    SuperOpKind::Hermite3,
+    SuperOpKind::SatFma,
+    SuperOpKind::Smax,
+];
+
 impl SuperOpKind {
+    #[inline]
+    const fn idx(self) -> usize {
+        match self {
+            Self::AddC => 0,
+            Self::MulC => 1,
+            Self::Fms => 2,
+            Self::BoxAx => 3,
+            Self::SqAdd => 4,
+            Self::Len2 => 5,
+            Self::Hermite3 => 6,
+            Self::SatFma => 7,
+            Self::Smax => 8,
+        }
+    }
+
     pub fn opcode(self) -> u32 {
         match self {
             Self::AddC => OP_ADD_C,
@@ -207,109 +234,92 @@ const SQRT: u32 = 13;
 const CLAMP01: u32 = 23;
 const FMA: u32 = 67;
 
-/// Mines all pure field Tape DAGs across a build for frequent connected expression subgraphs,
-/// ranks them by `(frequency * wrela_sim_cost_saved)`, caps at `MAX_SYNTHESIZED_SUPEROPS` (`16`),
-/// and emits the matching content-hashed WGSL interpreter dispatch block.
-pub fn mine_superinstructions(programs: &[&[MineNode]]) -> SynthesizedIsa {
-    let mut counts: HashMap<SuperOpKind, u32> = HashMap::new();
-
-    for ops in programs {
-        let n = ops.len();
-        for (i, op) in ops.iter().enumerate() {
-            let _ = i;
-            let a = op.a as usize;
-            let b = op.b as usize;
-            match op.code {
-                ADD => {
-                    if a < n && b < n {
-                        let oa = ops[a];
-                        let ob = ops[b];
-                        if oa.code == MUL && ob.code == MUL && oa.a == oa.b && ob.a == ob.b {
-                            *counts.entry(SuperOpKind::SqAdd).or_insert(0) += 1;
-                        } else if (oa.code == CONST && oa.const_f32.is_some())
-                            || (ob.code == CONST && ob.const_f32.is_some())
-                        {
-                            *counts.entry(SuperOpKind::AddC).or_insert(0) += 1;
-                        }
+fn count_program_superops(ops: &[MineNode], counts: &mut [u32; 9]) {
+    let n = ops.len();
+    for op in ops {
+        let a = op.a as usize;
+        let b = op.b as usize;
+        match op.code {
+            ADD => {
+                if a < n && b < n {
+                    let oa = ops[a];
+                    let ob = ops[b];
+                    if oa.code == MUL && ob.code == MUL && oa.a == oa.b && ob.a == ob.b {
+                        counts[SuperOpKind::SqAdd.idx()] += 1;
+                    } else if (oa.code == CONST && oa.const_f32.is_some())
+                        || (ob.code == CONST && ob.const_f32.is_some())
+                    {
+                        counts[SuperOpKind::AddC.idx()] += 1;
                     }
                 }
-                SUB => {
-                    if a < n && b < n {
-                        let oa = ops[a];
-                        let ob = ops[b];
-                        if oa.code == ABS && ob.code == CONST && ob.const_f32.is_some() {
-                            *counts.entry(SuperOpKind::BoxAx).or_insert(0) += 1;
-                        } else if oa.code == MUL {
-                            *counts.entry(SuperOpKind::Fms).or_insert(0) += 1;
-                        } else if ob.code == CONST && ob.const_f32.is_some() {
-                            *counts.entry(SuperOpKind::AddC).or_insert(0) += 1;
-                        }
-                    }
-                }
-                MUL => {
-                    if a < n && b < n {
-                        let oa = ops[a];
-                        let ob = ops[b];
-                        if (oa.code == CONST && oa.const_f32.is_some())
-                            || (ob.code == CONST && ob.const_f32.is_some())
-                        {
-                            *counts.entry(SuperOpKind::MulC).or_insert(0) += 1;
-                        }
-                    }
-                }
-                DIV => {
-                    if b < n && ops[b].code == CONST && ops[b].const_f32.is_some_and(|v| v != 0.0) {
-                        *counts.entry(SuperOpKind::MulC).or_insert(0) += 1;
-                    }
-                }
-                SQRT => {
-                    if a < n && ops[a].code == ADD {
-                        let aa = ops[a].a as usize;
-                        let ab = ops[a].b as usize;
-                        if aa < n
-                            && ab < n
-                            && ops[aa].code == MUL
-                            && ops[ab].code == MUL
-                            && ops[aa].a == ops[aa].b
-                            && ops[ab].a == ops[ab].b
-                        {
-                            *counts.entry(SuperOpKind::Len2).or_insert(0) += 1;
-                        }
-                    }
-                }
-                CLAMP01 => {
-                    if a < n && ops[a].code == FMA {
-                        *counts.entry(SuperOpKind::SatFma).or_insert(0) += 1;
-                    }
-                }
-                NEG => {
-                    if a < n && ops[a].code == SMIN {
-                        let sa = ops[a].a as usize;
-                        let sb = ops[a].b as usize;
-                        if sa < n && sb < n && ops[sa].code == NEG && ops[sb].code == NEG {
-                            *counts.entry(SuperOpKind::Smax).or_insert(0) += 1;
-                        }
-                    }
-                }
-                OP_HERMITE3 => {
-                    *counts.entry(SuperOpKind::Hermite3).or_insert(0) += 1;
-                }
-                _ => {}
             }
+            SUB => {
+                if a < n && b < n {
+                    let oa = ops[a];
+                    let ob = ops[b];
+                    if oa.code == ABS && ob.code == CONST && ob.const_f32.is_some() {
+                        counts[SuperOpKind::BoxAx.idx()] += 1;
+                    } else if oa.code == MUL {
+                        counts[SuperOpKind::Fms.idx()] += 1;
+                    } else if ob.code == CONST && ob.const_f32.is_some() {
+                        counts[SuperOpKind::AddC.idx()] += 1;
+                    }
+                }
+            }
+            MUL => {
+                if a < n && b < n {
+                    let oa = ops[a];
+                    let ob = ops[b];
+                    if (oa.code == CONST && oa.const_f32.is_some())
+                        || (ob.code == CONST && ob.const_f32.is_some())
+                    {
+                        counts[SuperOpKind::MulC.idx()] += 1;
+                    }
+                }
+            }
+            DIV => {
+                if b < n && ops[b].code == CONST && ops[b].const_f32.is_some_and(|v| v != 0.0) {
+                    counts[SuperOpKind::MulC.idx()] += 1;
+                }
+            }
+            SQRT => {
+                if a < n && ops[a].code == ADD {
+                    let aa = ops[a].a as usize;
+                    let ab = ops[a].b as usize;
+                    if aa < n
+                        && ab < n
+                        && ops[aa].code == MUL
+                        && ops[ab].code == MUL
+                        && ops[aa].a == ops[aa].b
+                        && ops[ab].a == ops[ab].b
+                    {
+                        counts[SuperOpKind::Len2.idx()] += 1;
+                    }
+                }
+            }
+            CLAMP01 => {
+                if a < n && ops[a].code == FMA {
+                    counts[SuperOpKind::SatFma.idx()] += 1;
+                }
+            }
+            NEG => {
+                if a < n && ops[a].code == SMIN {
+                    let sa = ops[a].a as usize;
+                    let sb = ops[a].b as usize;
+                    if sa < n && sb < n && ops[sa].code == NEG && ops[sb].code == NEG {
+                        counts[SuperOpKind::Smax.idx()] += 1;
+                    }
+                }
+            }
+            OP_HERMITE3 => {
+                counts[SuperOpKind::Hermite3.idx()] += 1;
+            }
+            _ => {}
         }
     }
+}
 
-    let mut ranked: Vec<MinedSuperOp> = counts
-        .into_iter()
-        .filter(|(_, freq)| *freq > 0)
-        .map(|(kind, frequency)| MinedSuperOp {
-            kind,
-            opcode: kind.opcode(),
-            frequency,
-            score: u64::from(frequency) * u64::from(kind.sim_cost_saved()),
-            wgsl_case: kind.wgsl_case(),
-        })
-        .collect();
+fn finish_synthesized_isa(mut ranked: Vec<MinedSuperOp>) -> SynthesizedIsa {
     ranked.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.opcode.cmp(&b.opcode)));
     ranked.truncate(MAX_SYNTHESIZED_SUPEROPS);
 
@@ -323,6 +333,32 @@ pub fn mine_superinstructions(programs: &[&[MineNode]]) -> SynthesizedIsa {
     SynthesizedIsa { ops: ranked, wgsl_module, sha256 }
 }
 
+/// Mines all pure field Tape DAGs across a build for frequent connected expression subgraphs,
+/// ranks them by `(frequency * wrela_sim_cost_saved)`, caps at `MAX_SYNTHESIZED_SUPEROPS` (`16`),
+/// and emits the matching content-hashed WGSL interpreter dispatch block.
+pub fn mine_superinstructions(programs: &[&[MineNode]]) -> SynthesizedIsa {
+    let mut counts = [0u32; 9];
+    for ops in programs {
+        count_program_superops(ops, &mut counts);
+    }
+
+    let ranked: Vec<MinedSuperOp> = ALL_SUPEROPS
+        .iter()
+        .copied()
+        .filter_map(|kind| {
+            let frequency = counts[kind.idx()];
+            (frequency > 0).then(|| MinedSuperOp {
+                kind,
+                opcode: kind.opcode(),
+                frequency,
+                score: u64::from(frequency) * u64::from(kind.sim_cost_saved()),
+                wgsl_case: kind.wgsl_case(),
+            })
+        })
+        .collect();
+    finish_synthesized_isa(ranked)
+}
+
 /// Mines pure field Tape DAGs weighted by `wprof 2` live counters
 /// (`kind_pixels * dynamic_exec_count * hardware_cost_saved`), caps at `MAX_SYNTHESIZED_SUPEROPS`
 /// (`16`), and emits a deterministic content-hashed WGSL interpreter switch body.
@@ -330,44 +366,42 @@ pub fn mine_superinstructions_pgo(
     programs: &[(u32, &[MineNode])],
     prof: Option<&crate::pgo::Wprof>,
 ) -> SynthesizedIsa {
-    let mut freqs: HashMap<SuperOpKind, u32> = HashMap::new();
-    let mut weighted_scores: HashMap<SuperOpKind, u64> = HashMap::new();
+    let mut freqs = [0u32; 9];
+    let mut weighted_scores = [0u64; 9];
 
     for &(kind_id, ops) in programs {
-        let single = mine_superinstructions(&[ops]);
-        for m in single.ops {
-            *freqs.entry(m.kind).or_insert(0) += m.frequency;
-            let (op_a, op_b) = m.kind.primary_pair();
-            let w = prof.map_or(u64::from(m.kind.sim_cost_saved()), |p| {
-                p.hardware_superop_weight(kind_id, op_a, op_b, m.kind.sim_cost_saved())
+        let mut local = [0u32; 9];
+        count_program_superops(ops, &mut local);
+        for kind in ALL_SUPEROPS {
+            let freq = local[kind.idx()];
+            if freq == 0 {
+                continue;
+            }
+            freqs[kind.idx()] += freq;
+            let (op_a, op_b) = kind.primary_pair();
+            let w = prof.map_or(u64::from(kind.sim_cost_saved()), |p| {
+                p.hardware_superop_weight(kind_id, op_a, op_b, kind.sim_cost_saved())
             });
-            let add_score = u64::from(m.frequency).saturating_mul(w);
-            let entry = weighted_scores.entry(m.kind).or_insert(0);
-            *entry = entry.saturating_add(add_score);
+            let add_score = u64::from(freq).saturating_mul(w);
+            weighted_scores[kind.idx()] = weighted_scores[kind.idx()].saturating_add(add_score);
         }
     }
 
-    let mut ranked: Vec<MinedSuperOp> = freqs
-        .into_iter()
-        .filter(|(_, f)| *f > 0)
-        .map(|(kind, frequency)| MinedSuperOp {
-            kind,
-            opcode: kind.opcode(),
-            frequency,
-            score: weighted_scores.get(&kind).copied().unwrap_or(0),
-            wgsl_case: kind.wgsl_case(),
+    let ranked: Vec<MinedSuperOp> = ALL_SUPEROPS
+        .iter()
+        .copied()
+        .filter_map(|kind| {
+            let frequency = freqs[kind.idx()];
+            (frequency > 0).then(|| MinedSuperOp {
+                kind,
+                opcode: kind.opcode(),
+                frequency,
+                score: weighted_scores[kind.idx()],
+                wgsl_case: kind.wgsl_case(),
+            })
         })
         .collect();
-    ranked.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.opcode.cmp(&b.opcode)));
-    ranked.truncate(MAX_SYNTHESIZED_SUPEROPS);
-
-    let wgsl_module = emit_wgsl_superop_dispatch(&ranked);
-    let mut hasher = Sha256::new();
-    hasher.update(wgsl_module.as_bytes());
-    let digest = hasher.finalize();
-    let mut sha256 = [0u8; 32];
-    sha256.copy_from_slice(&digest);
-    SynthesizedIsa { ops: ranked, wgsl_module, sha256 }
+    finish_synthesized_isa(ranked)
 }
 
 /// Prunes unreferenced cold opcode `case <N>u: { ... }` lines from a synthesized WGSL dispatch
