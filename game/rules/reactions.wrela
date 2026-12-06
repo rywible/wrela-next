@@ -16,12 +16,12 @@ use std::net::{
 /// Folds a private 32-byte season vocabulary seed + slot into a deterministic bounded physical
 /// scalar `[lo, hi]` via SHA-256 so ZERO secret seed bytes ever survive into streamed Tapes.
 pub fn fold_season_resonance(seed: [u8; 32], slot: u32, lo: f32, hi: f32) -> f32 {
-    var msg: Vec<u8> = Vec::new()
+    var msg: [u8; 34] = [u8(0); 34]
     for i in 0..32 {
-        msg.push(seed[i])
+        msg[i] = seed[i]
     }
-    msg.push(u8(slot & 255))
-    msg.push(u8((slot >> 8) & 255))
+    msg[32] = u8(slot & 255)
+    msg[33] = u8((slot >> 8) & 255)
     let d = sha256(msg)
     let u = u32(d[0]) | (u32(d[1]) << 8) | (u32(d[2]) << 16) | (u32(d[3]) << 24)
     let t = f32(u & 0x00FFFFFF) * (1.0 / 16777216.0)
@@ -44,22 +44,23 @@ pub fn compile_season_fulgurite_packet(
     let r_folded = base_radius * fold_season_resonance(seed, slot: 17, lo: 0.85, hi: 1.20)
     let y_off = fold_season_resonance(seed, slot: 18, lo: -0.08, hi: 0.08)
     let k_blend = fold_season_resonance(seed, slot: 19, lo: 0.03, hi: 0.09)
-    // Emit 12-op Tape v3 smooth-union of a central molten sphere + vertical fulgurite spire:
-    var ops: Vec<vec2u> = Vec::new()
-    // Lobe 0 (core sphere) -> r[3]
-    ops.push(vec2u(pack_op(0, 0, 0, 0), bitcast_u32(center.x)))
-    ops.push(vec2u(pack_op(1, 1, 0, 0), bitcast_u32(center.y + y_off)))
-    ops.push(vec2u(pack_op(2, 2, 0, 0), bitcast_u32(center.z)))
-    ops.push(vec2u(pack_op(33, 3, 0, 0), 0))
-    ops.push(vec2u(pack_op(76, 3, 3, 0), bitcast_u32(-r_folded)))
-    // Lobe 1 (vertical lightning glass spire: LEN2(dx, dz) - 0.35 * r_folded) -> r[4]
-    ops.push(vec2u(pack_op(81, 4, 0, 2), 0))
-    ops.push(vec2u(pack_op(76, 4, 4, 0), bitcast_u32(-0.35 * r_folded)))
-    // Cap height via BOX_AX(dy, 0.8) -> r[5], MAX(r[4], r[5]) -> r[4]
-    ops.push(vec2u(pack_op(79, 5, 1, 0), bitcast_u32(0.8)))
-    ops.push(vec2u(pack_op(9, 4, 4, 5), 0))
-    // Smooth union SMIN(r[3], r[4], k_blend) -> r[3]
-    ops.push(vec2u(pack_op(10, 3, 3, 4), bitcast_u32(k_blend)))
+    // Emit 10-op Tape v3 smooth-union of a central molten sphere + vertical fulgurite spire on stack:
+    let ops: [vec2u; 10] = [
+        // Lobe 0 (core sphere) -> r[3]
+        vec2u(pack_op(0, 0, 0, 0), bitcast_u32(center.x)),
+        vec2u(pack_op(1, 1, 0, 0), bitcast_u32(center.y + y_off)),
+        vec2u(pack_op(2, 2, 0, 0), bitcast_u32(center.z)),
+        vec2u(pack_op(33, 3, 0, 0), 0),
+        vec2u(pack_op(76, 3, 3, 0), bitcast_u32(-r_folded)),
+        // Lobe 1 (vertical lightning glass spire: LEN2(dx, dz) - 0.35 * r_folded) -> r[4]
+        vec2u(pack_op(81, 4, 0, 2), 0),
+        vec2u(pack_op(76, 4, 4, 0), bitcast_u32(-0.35 * r_folded)),
+        // Cap height via BOX_AX(dy, 0.8) -> r[5], MAX(r[4], r[5]) -> r[4]
+        vec2u(pack_op(79, 5, 1, 0), bitcast_u32(0.8)),
+        vec2u(pack_op(9, 4, 4, 5), 0),
+        // Smooth union SMIN(r[3], r[4], k_blend) -> r[3]
+        vec2u(pack_op(10, 3, 3, 4), bitcast_u32(k_blend)),
+    ]
     zk_tape_encode(pair_id: pair_id, out_reg: 3, peak_regs: 6, lipschitz: 1.0, ops: ops).expect("fulgurite MTU packet")
 }
 
