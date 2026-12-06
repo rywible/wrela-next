@@ -26,6 +26,7 @@ pub mod capture;
 pub mod code;
 mod confined;
 pub mod cpu_time;
+pub mod deck_host;
 mod error;
 #[cfg(feature = "gpu")]
 mod gpu;

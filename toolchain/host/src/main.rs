@@ -733,6 +733,33 @@ fn main() -> ExitCode {
         println!("wrela-host {} ({revision})", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if let Some(first) = argv.first()
+        && first == "--wreel"
+    {
+        let use_gpu = !argv.iter().any(|a| a == "--no-gpu");
+        let res = match argv.get(1).map(String::as_str) {
+            Some("--self-test") | None => wrela_host::deck_host::run_wreel_self_test(use_gpu),
+            Some(path) => wrela_host::deck_host::run_wreel_path(
+                std::path::Path::new(path),
+                640,
+                360,
+                use_gpu,
+            ),
+        };
+        return match res {
+            Ok(s) => {
+                println!(
+                    "deck --wreel ok | phase_r0={} sim_hash={:016x}{:016x} flux={:.6} gpu={:?} modal16={}B",
+                    s.phase_r0, s.sim_hash[0], s.sim_hash[1], s.flux_sample0, s.gpu_sample0, s.modal16_wasm_bytes
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = match parse(argv.into_iter()) {
         Ok(args) => args,
         Err(message) => {

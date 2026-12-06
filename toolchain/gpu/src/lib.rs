@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 pub use wrela_abi::manifest::{Blend, Cull, DepthBias, DepthState, Stages};
 pub use wrela_abi::stream::{Compare, TextureFormat};
 
+pub mod deck_ring;
 pub mod webgpu;
 pub use webgpu as backend;
 
