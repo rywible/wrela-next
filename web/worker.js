@@ -20,6 +20,9 @@ const SLOT_FAILED = 5;
 
 const KERNEL_WORK_LIMIT = 1 << 20;
 
+const TEXT_DEC = new TextDecoder();
+const STR_SCRATCH = new Uint8Array(512);
+
 self.onmessage = async (ev) => {
   const { module, memory, threadId, startEpochMs, limits, kernelWorks } = ev.data;
   const noop = () => {};
@@ -32,7 +35,19 @@ self.onmessage = async (ev) => {
     }
     return limits && u < limits.length ? (limits[u] >>> 0) : 0;
   };
-  const originMs = typeof startEpochMs === "number" ? startEpochMs : performance.timeOrigin;
+  const originOffset = performance.timeOrigin - (typeof startEpochMs === "number" ? startEpochMs : performance.timeOrigin);
+
+  // Cache linear-memory views and refresh only when WebAssembly.Memory grows.
+  let cachedBuf = memory.buffer;
+  let dv = new DataView(cachedBuf);
+  let u8 = new Uint8Array(cachedBuf);
+  const refresh = () => {
+    if (cachedBuf !== memory.buffer) {
+      cachedBuf = memory.buffer;
+      dv = new DataView(cachedBuf);
+      u8 = new Uint8Array(cachedBuf);
+    }
+  };
 
   const instance = await WebAssembly.instantiate(module, {
     wrela: {
@@ -48,12 +63,24 @@ self.onmessage = async (ev) => {
       keep: noop,
       kept: zero,
       clock: (ptr) => {
-        const elapsedSec = Math.max(0, (performance.timeOrigin + performance.now() - originMs) * 0.001);
-        new DataView(memory.buffer).setFloat64(ptr >>> 0, elapsedSec, true);
+        refresh();
+        const elapsedSec = Math.max(0, (originOffset + performance.now()) * 0.001);
+        dv.setFloat64(ptr >>> 0, elapsedSec, true);
       },
       print: (ptr, len) => {
-        const bytes = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0);
-        console.log(`[wrela:w${threadId}] ${new TextDecoder().decode(new Uint8Array(bytes))}`);
+        refresh();
+        const p = ptr >>> 0;
+        const n = len >>> 0;
+        let line;
+        if (n <= STR_SCRATCH.length) {
+          STR_SCRATCH.set(u8.subarray(p, p + n), 0);
+          line = TEXT_DEC.decode(STR_SCRATCH.subarray(0, n));
+        } else {
+          const copy = new Uint8Array(n);
+          copy.set(u8.subarray(p, p + n), 0);
+          line = TEXT_DEC.decode(copy);
+        }
+        console.log(`[wrela:w${threadId}] ${line}`);
       },
       phase: noop,
     },

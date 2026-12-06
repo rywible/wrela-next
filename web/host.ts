@@ -98,6 +98,17 @@ const TEXT_DEC = new TextDecoder();
 const TEXT_ENC = new TextEncoder();
 const EMPTY_U8 = new Uint8Array(0);
 const STR_SCRATCH = new Uint8Array(512);
+const _f32Scratch = new Float32Array(1);
+const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
+
+function f32Bits(v: number): number {
+  _f32Scratch[0] = v;
+  return _u32Scratch[0];
+}
+
+function clamp32(v: number): number {
+  return Math.min(0xffff_ffff, Math.max(0, Math.floor(v))) >>> 0;
+}
 
 const BIND_BUF = 0;
 const BIND_SAMP = 1;
@@ -749,6 +760,7 @@ export class WrelaBrowserHost {
 
   // Device capabilities, HDR/P3 screen state, epoch.
   private featureMask = 0;
+  private staticLimits = new Uint32Array(18);
   private screenFormat: GPUTextureFormat = "rgba8unorm";
   private screenFmtIdx = 0;
   private screenBits = 0;
@@ -757,11 +769,20 @@ export class WrelaBrowserHost {
   private supportsTransient = false;
   private uniformAlign = 256;
 
+  // Cached canvas metrics (updated via ResizeObserver / resize to avoid per-frame layout reads).
+  private canvasLeft = 0;
+  private canvasTop = 0;
+  private canvasCssW = 1;
+  private canvasCssH = 1;
+  private canvasRectDirty = true;
+
   // Requests, storage, net, input, audio, workers.
   private requests = new Map<number, RequestSlot>();
   private storage = new WrelaStorage();
   private net: WrelaNet;
-  private inputQueue: Uint32Array[] = [];
+  private inputRing = new Uint32Array(256 * 6);
+  private inputHead = 0;
+  private inputCount = 0;
   private payloads = new Map<string, Uint8Array>();
   private nextPayloadSerial = 1;
   private prevPadButtons: number[][] = [];
@@ -770,6 +791,9 @@ export class WrelaBrowserHost {
   private compiledModule: WebAssembly.Module | null = null;
   private audioInstance: WebAssembly.Instance | null = null;
   private tickInstance: WebAssembly.Instance | null = null;
+  private frameFn: ((t: number, w: number, h: number) => void) | null = null;
+  private audioFn: ((tid: number, task: number, ctx: number) => void) | null = null;
+  private tickFn: ((tid: number, task: number, ctx: number, count: number) => void) | null = null;
   private tickTask = 0;
   private tickCtxPtr = 0;
   private tickHz = 0;
@@ -777,6 +801,11 @@ export class WrelaBrowserHost {
   private tickNextMs = 0;
   private audioCtx: AudioContext | null = null;
   private audioSab: SharedArrayBuffer | null = null;
+  private audioCtrl: Int32Array | null = null;
+  private audioRing: Float32Array | null = null;
+  private audioCap = 0;
+  private audioMask = 0;
+  private audioWriteIdx = 0;
   private audioWorkletReady = false;
   private audioTask = 0;
   private audioCtxPtr = 0;
@@ -798,6 +827,15 @@ export class WrelaBrowserHost {
   private calGpuFrameTimes: number[] = [];
   private calPassUs = new Map<string, number>();
   private calWorkDoneInFlight = false;
+  private frameTickMetrics = {
+    fps: 60,
+    frameMs: 0,
+    vramLiveMib: 0,
+    vramPeakMib: 0,
+    vramBudgetMib: 512,
+    wasmMib: 0,
+    epoch: 0,
+  };
 
   constructor(canvas: HTMLCanvasElement, buildBase = "/build/") {
     this.canvas = canvas;
@@ -976,6 +1014,24 @@ export class WrelaBrowserHost {
       this.device.limits.minUniformBufferOffsetAlignment || 256,
       this.device.limits.minStorageBufferOffsetAlignment || 256,
     );
+    const l = this.device.limits;
+    const hasSubgroups = (mask & (1 << 1)) !== 0;
+    const sl = this.staticLimits;
+    sl[0] = clamp32(l.maxTextureDimension2D);
+    sl[1] = clamp32(Math.min(l.maxBufferSize, l.maxStorageBufferBindingSize));
+    sl[2] = clamp32(l.maxStorageBuffersPerShaderStage);
+    sl[3] = clamp32(l.maxUniformBufferBindingSize);
+    sl[4] = clamp32(l.maxComputeWorkgroupStorageSize);
+    sl[5] = clamp32(l.maxComputeInvocationsPerWorkgroup);
+    sl[6] = clamp32(l.maxComputeWorkgroupSizeX);
+    sl[7] = clamp32(l.maxComputeWorkgroupSizeY);
+    sl[8] = clamp32(l.maxComputeWorkgroupSizeZ);
+    sl[9] = clamp32(l.maxComputeWorkgroupsPerDimension);
+    sl[10] = mask >>> 0;
+    sl[11] = hasSubgroups ? ((this.adapter.info as any)?.subgroupMinSize || 32) : 0;
+    sl[12] = hasSubgroups ? ((this.adapter.info as any)?.subgroupMaxSize || 32) : 0;
+    sl[13] = STEP_WORK;
+    sl[17] = LANE_WORK;
 
     // Deterministic Startup Device Calibration (`t = 0 ms` capability tier + 1-shot <= 50 ms
     // `onSubmittedWorkDone` workgroup/scale micro-probe cached per adapter signature; zero
@@ -1696,14 +1752,19 @@ export class WrelaBrowserHost {
     this.compiledModule = compiled;
     this.instance = await WebAssembly.instantiate(compiled, baseImports(true));
     this.exports = this.instance.exports as Record<string, any>;
+    this.frameFn = typeof this.exports.frame === "function" ? this.exports.frame : null;
 
     // Dedicated WASM instances for THREAD_AUDIO (2) and THREAD_TICK (1) sharing linear memory so
     // their shadow stacks & globals never collide with THREAD_MAIN (0).
     if (typeof this.exports.__audio === "function") {
       this.audioInstance = await WebAssembly.instantiate(compiled, baseImports(false));
+      const fn = (this.audioInstance.exports as Record<string, any>).__audio;
+      this.audioFn = typeof fn === "function" ? fn : null;
     }
     if (typeof this.exports.__tick === "function") {
       this.tickInstance = await WebAssembly.instantiate(compiled, baseImports(false));
+      const fn = (this.tickInstance.exports as Record<string, any>).__tick;
+      this.tickFn = typeof fn === "function" ? fn : null;
     }
 
     // Spawn Web Worker pool for `std::par` when shared memory + `__worker` export exist.
@@ -1741,36 +1802,14 @@ export class WrelaBrowserHost {
     if (idx >= KERNEL_WORK_LIMIT) {
       const pIdx = idx - KERNEL_WORK_LIMIT;
       const w = this.manifest?.pipelines?.[pIdx]?.work?.[0];
-      if (typeof w === "number" && Number.isFinite(w)) {
-        return Math.min(0xffff_ffff, Math.max(0, Math.floor(w))) >>> 0;
-      }
-      return 0xffff_ffff;
+      return typeof w === "number" && Number.isFinite(w) ? clamp32(w) : 0xffff_ffff;
     }
-    const l = this.device.limits;
-    const clamp32 = (v: number) => Math.min(0xffff_ffff, Math.max(0, Math.floor(v)));
-    const hasSubgroups = (this.featureMask & (1 << 1)) !== 0;
-    switch (idx) {
-      case 0: return clamp32(l.maxTextureDimension2D);
-      case 1: return clamp32(Math.min(l.maxBufferSize, l.maxStorageBufferBindingSize));
-      case 2: return clamp32(l.maxStorageBuffersPerShaderStage);
-      case 3: return clamp32(l.maxUniformBufferBindingSize);
-      case 4: return clamp32(l.maxComputeWorkgroupStorageSize);
-      case 5: return clamp32(l.maxComputeInvocationsPerWorkgroup);
-      case 6: return clamp32(l.maxComputeWorkgroupSizeX);
-      case 7: return clamp32(l.maxComputeWorkgroupSizeY);
-      case 8: return clamp32(l.maxComputeWorkgroupSizeZ);
-      case 9: return clamp32(l.maxComputeWorkgroupsPerDimension);
-      case 10: return this.featureMask >>> 0;
-      case 11: return hasSubgroups ? ((this.adapter.info as any)?.subgroupMinSize || 32) : 0;
-      case 12: return hasSubgroups ? ((this.adapter.info as any)?.subgroupMaxSize || 32) : 0;
-      case 13: return STEP_WORK;
-      case 14: return this.screenBits >>> 0;
-      case 15: return this.headroom >>> 0;
-      case 16: return this.deviceEpoch >>> 0;
-      case 17: return LANE_WORK;
-      case 18: return this.vramBudgetMib >>> 0;
-      default: return 0;
-    }
+    if (idx <= 13 || idx === 17) return this.staticLimits[idx];
+    if (idx === 14) return this.screenBits >>> 0;
+    if (idx === 15) return this.headroom >>> 0;
+    if (idx === 16) return this.deviceEpoch >>> 0;
+    if (idx === 18) return this.vramBudgetMib >>> 0;
+    return 0;
   }
 
   private handleRequestStatus(id: number): number {
@@ -1805,6 +1844,13 @@ export class WrelaBrowserHost {
         const ringFrames = 4096;
         const canSab = typeof SharedArrayBuffer !== "undefined" && self.crossOriginIsolated;
         this.audioSab = canSab ? new SharedArrayBuffer(16 + ringFrames * 2 * 4) : null;
+        if (this.audioSab) {
+          this.audioCtrl = new Int32Array(this.audioSab, 0, 4);
+          this.audioRing = new Float32Array(this.audioSab, 16);
+          this.audioCap = ringFrames;
+          this.audioMask = ringFrames - 1;
+          this.audioWriteIdx = 0;
+        }
         const node = new AudioWorkletNode(this.audioCtx, "wrela-audio", {
           outputChannelCount: [2],
           processorOptions: { sab: this.audioSab, ringFrames },
@@ -1831,9 +1877,8 @@ export class WrelaBrowserHost {
   }
 
   private pumpTicks(nowMs: number): void {
-    if (this.tickHz <= 0 || !this.tickInstance) return;
-    const tickFn = (this.tickInstance.exports as Record<string, any>).__tick;
-    if (typeof tickFn !== "function") return;
+    const tickFn = this.tickFn;
+    if (this.tickHz <= 0 || !tickFn) return;
     const stepMs = 1000 / this.tickHz;
     // Clamp catch-up if tab was backgrounded, moving TICK_ORIGIN forward cleanly.
     if (nowMs - this.tickNextMs > stepMs * 8) {
@@ -1844,14 +1889,8 @@ export class WrelaBrowserHost {
     let ran = 0;
     while (this.tickNextMs <= nowMs && ran < 4) {
       this.refreshViews();
-      const n = Math.min(this.inputQueue.length, MAX_TICK_RECORDS);
+      const n = this.drainInputRing(TICK_RECORDS + 4, MAX_TICK_RECORDS);
       this.dv.setUint32(TICK_RECORDS, n, true);
-      for (let i = 0; i < n; i++) {
-        const ev = this.inputQueue[i];
-        const base = (TICK_RECORDS + 4 + i * 24) >>> 2;
-        for (let w = 0; w < 6; w++) this.u32[base + w] = ev[w];
-      }
-      if (n > 0) this.inputQueue.splice(0, n);
       tickFn(1, this.tickTask, this.tickCtxPtr, this.tickCount >>> 0);
       this.tickCount++;
       this.tickNextMs += stepMs;
@@ -1860,24 +1899,36 @@ export class WrelaBrowserHost {
   }
 
   private pumpAudio(): void {
-    const audioFn = (this.audioInstance?.exports as Record<string, any> | undefined)?.__audio;
-    if (!this.audioWorkletReady || !this.audioSab || typeof audioFn !== "function") return;
-    const ctrl = new Int32Array(this.audioSab, 0, 4);
-    const ring = new Float32Array(this.audioSab, 16);
-    const cap = ring.length >> 1;
-    let writeIdx = Atomics.load(ctrl, 0);
+    const audioFn = this.audioFn;
+    const ctrl = this.audioCtrl;
+    const ring = this.audioRing;
+    if (!this.audioWorkletReady || !ctrl || !ring || !audioFn) return;
+    const cap = this.audioCap;
+    const mask = this.audioMask;
+    const limit = cap - AUDIO_QUANTUM * 2;
+    let writeIdx = this.audioWriteIdx;
     const readIdx = Atomics.load(ctrl, 1);
-    while (((writeIdx - readIdx) & (cap - 1)) < cap - AUDIO_QUANTUM * 2) {
+    while (((writeIdx - readIdx) & mask) < limit) {
       audioFn(2, this.audioTask, this.audioCtxPtr);
       this.refreshViews();
+      const f32 = this.f32;
       const left = AUDIO_OUT >> 2;
       const right = left + AUDIO_QUANTUM;
-      for (let i = 0; i < AUDIO_QUANTUM; i++) {
-        const pos = ((writeIdx + i) & (cap - 1)) * 2;
-        ring[pos] = this.f32[left + i];
-        ring[pos + 1] = this.f32[right + i];
+      if (writeIdx + AUDIO_QUANTUM <= cap) {
+        let pos = writeIdx << 1;
+        for (let i = 0; i < AUDIO_QUANTUM; i++, pos += 2) {
+          ring[pos] = f32[left + i];
+          ring[pos + 1] = f32[right + i];
+        }
+      } else {
+        for (let i = 0; i < AUDIO_QUANTUM; i++) {
+          const pos = ((writeIdx + i) & mask) << 1;
+          ring[pos] = f32[left + i];
+          ring[pos + 1] = f32[right + i];
+        }
       }
-      writeIdx = (writeIdx + AUDIO_QUANTUM) & (cap - 1);
+      writeIdx = (writeIdx + AUDIO_QUANTUM) & mask;
+      this.audioWriteIdx = writeIdx;
       Atomics.store(ctrl, 0, writeIdx);
     }
   }
@@ -1885,15 +1936,17 @@ export class WrelaBrowserHost {
   // ---- Input: Gamepad API (primary), Keyboard, Pointer / Pointer Lock ---------------------------
 
   pushInputEvent(kind: number, mods: number, a: number, b: number, c: number, d: number): void {
-    if (this.inputQueue.length >= 256) return;
-    const ev = new Uint32Array(6);
-    ev[0] = kind >>> 0;
-    ev[1] = mods >>> 0;
-    ev[2] = a >>> 0;
-    ev[3] = b >>> 0;
-    ev[4] = c >>> 0;
-    ev[5] = d >>> 0;
-    this.inputQueue.push(ev);
+    if (this.inputCount >= 256) return;
+    const slot = (this.inputHead + this.inputCount) & 255;
+    const base = slot * 6;
+    const ring = this.inputRing;
+    ring[base] = kind >>> 0;
+    ring[base + 1] = mods >>> 0;
+    ring[base + 2] = a >>> 0;
+    ring[base + 3] = b >>> 0;
+    ring[base + 4] = c >>> 0;
+    ring[base + 5] = d >>> 0;
+    this.inputCount++;
   }
 
   private pushNetMessage(conn: number, bytes: Uint8Array): void {
@@ -1904,16 +1957,32 @@ export class WrelaBrowserHost {
     this.pushInputEvent(13, 0, conn, lo, hi, bytes.length);
   }
 
+  private drainInputRing(ptr: number, cap: number): number {
+    const n = this.inputCount < cap ? this.inputCount : cap;
+    if (n === 0) return 0;
+    const ring = this.inputRing;
+    const u32 = this.u32;
+    let head = this.inputHead;
+    let dst = ptr >>> 2;
+    for (let i = 0; i < n; i++) {
+      const src = head * 6;
+      u32[dst] = ring[src];
+      u32[dst + 1] = ring[src + 1];
+      u32[dst + 2] = ring[src + 2];
+      u32[dst + 3] = ring[src + 3];
+      u32[dst + 4] = ring[src + 4];
+      u32[dst + 5] = ring[src + 5];
+      head = (head + 1) & 255;
+      dst += 6;
+    }
+    this.inputHead = head;
+    this.inputCount -= n;
+    return n;
+  }
+
   private handleDrainInput(ptr: number, cap: number): number {
     this.refreshViews();
-    const n = Math.min(this.inputQueue.length, cap);
-    for (let i = 0; i < n; i++) {
-      const ev = this.inputQueue[i];
-      const base = (ptr + i * 24) >>> 2;
-      for (let w = 0; w < 6; w++) this.u32[base + w] = ev[w];
-    }
-    this.inputQueue.splice(0, n);
-    return n;
+    return this.drainInputRing(ptr, cap);
   }
 
   private handlePayload(lo: number, hi: number, ptr: number, cap: number): number {
@@ -1927,39 +1996,36 @@ export class WrelaBrowserHost {
     return n;
   }
 
+  private syncCanvasMetrics(): void {
+    const rect = this.canvas.getBoundingClientRect();
+    this.canvasLeft = rect.left;
+    this.canvasTop = rect.top;
+    this.canvasCssW = Math.max(1, rect.width || this.canvas.clientWidth || 1);
+    this.canvasCssH = Math.max(1, rect.height || this.canvas.clientHeight || 1);
+    this.canvasRectDirty = false;
+  }
+
   private installInputListeners(): void {
-    const f32Bits = (v: number): number => {
-      const tmp = new DataView(new ArrayBuffer(4));
-      tmp.setFloat32(0, v, true);
-      return tmp.getUint32(0, true);
-    };
+    this.syncCanvasMetrics();
+    const markDirty = () => { this.canvasRectDirty = true; };
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => this.syncCanvasMetrics()).observe(this.canvas);
+    }
+    window.addEventListener("resize", markDirty, { passive: true });
+
     const mods = (e: KeyboardEvent | MouseEvent): number =>
       (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    const pushPointer = (kind: number, e: MouseEvent, c: number, d: number): void => {
+      if (this.canvasRectDirty) this.syncCanvasMetrics();
+      const x = (e.clientX - this.canvasLeft) * (this.canvas.width / this.canvasCssW);
+      const y = (e.clientY - this.canvasTop) * (this.canvas.height / this.canvasCssH);
+      this.pushInputEvent(kind, mods(e), f32Bits(x), f32Bits(y), c, d);
+    };
 
-    this.canvas.addEventListener("pointermove", (e) => {
-      const rect = this.canvas.getBoundingClientRect();
-      const x = (e.clientX - rect.left) * (this.canvas.width / Math.max(1, rect.width));
-      const y = (e.clientY - rect.top) * (this.canvas.height / Math.max(1, rect.height));
-      this.pushInputEvent(1, mods(e), f32Bits(x), f32Bits(y), 0, 0);
-    });
-    this.canvas.addEventListener("pointerdown", (e) => {
-      const rect = this.canvas.getBoundingClientRect();
-      const x = (e.clientX - rect.left) * (this.canvas.width / Math.max(1, rect.width));
-      const y = (e.clientY - rect.top) * (this.canvas.height / Math.max(1, rect.height));
-      this.pushInputEvent(2, mods(e), f32Bits(x), f32Bits(y), e.button, 0);
-    });
-    this.canvas.addEventListener("pointerup", (e) => {
-      const rect = this.canvas.getBoundingClientRect();
-      const x = (e.clientX - rect.left) * (this.canvas.width / Math.max(1, rect.width));
-      const y = (e.clientY - rect.top) * (this.canvas.height / Math.max(1, rect.height));
-      this.pushInputEvent(3, mods(e), f32Bits(x), f32Bits(y), e.button, 0);
-    });
-    this.canvas.addEventListener("wheel", (e) => {
-      const rect = this.canvas.getBoundingClientRect();
-      const x = (e.clientX - rect.left) * (this.canvas.width / Math.max(1, rect.width));
-      const y = (e.clientY - rect.top) * (this.canvas.height / Math.max(1, rect.height));
-      this.pushInputEvent(4, mods(e), f32Bits(x), f32Bits(y), f32Bits(e.deltaX), f32Bits(e.deltaY));
-    }, { passive: true });
+    this.canvas.addEventListener("pointermove", (e) => pushPointer(1, e, 0, 0));
+    this.canvas.addEventListener("pointerdown", (e) => pushPointer(2, e, e.button, 0));
+    this.canvas.addEventListener("pointerup", (e) => pushPointer(3, e, e.button, 0));
+    this.canvas.addEventListener("wheel", (e) => pushPointer(4, e, f32Bits(e.deltaX), f32Bits(e.deltaY)), { passive: true });
     window.addEventListener("keydown", (e) => {
       const code = KEY_MAP.get(e.code) || 0;
       this.pushInputEvent(5, mods(e), code, e.repeat ? 1 : 0, 0, 0);
@@ -1974,20 +2040,20 @@ export class WrelaBrowserHost {
   }
 
   private pollGamepads(): void {
-    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-    const f32Bits = (v: number): number => {
-      const tmp = new DataView(new ArrayBuffer(4));
-      tmp.setFloat32(0, v, true);
-      return tmp.getUint32(0, true);
-    };
-    for (let p = 0; p < Math.min(4, pads.length); p++) {
+    if (!navigator.getGamepads) return;
+    const pads = navigator.getGamepads();
+    if (!pads) return;
+    const pLen = pads.length < 4 ? pads.length : 4;
+    for (let p = 0; p < pLen; p++) {
       const pad = pads[p];
       if (!pad) continue;
       const prevB = (this.prevPadButtons[p] ||= []);
       const prevA = (this.prevPadAxes[p] ||= []);
-      for (let b = 0; b < Math.min(17, pad.buttons.length); b++) {
-        const val = pad.buttons[b].value;
-        const pressed = pad.buttons[b].pressed ? 1 : 0;
+      const bLen = pad.buttons.length < 17 ? pad.buttons.length : 17;
+      for (let b = 0; b < bLen; b++) {
+        const btn = pad.buttons[b];
+        const val = btn.value;
+        const pressed = btn.pressed ? 1 : 0;
         const packed = Math.round(val * 1000) * 2 + pressed;
         if (prevB[b] !== packed) {
           prevB[b] = packed;
@@ -1995,7 +2061,8 @@ export class WrelaBrowserHost {
           this.overlay?.onGamepadButton?.(p, b, pressed === 1, val);
         }
       }
-      for (let a = 0; a < Math.min(4, pad.axes.length); a++) {
+      const aLen = pad.axes.length < 4 ? pad.axes.length : 4;
+      for (let a = 0; a < aLen; a++) {
         const val = pad.axes[a];
         if (Math.abs((prevA[a] || 0) - val) > 0.002) {
           prevA[a] = val;
@@ -3280,17 +3347,18 @@ export class WrelaBrowserHost {
         this.pumpTicks(t0);
         this.pumpAudio();
 
+        if (this.canvasRectDirty) this.syncCanvasMetrics();
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
-        const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+        const w = Math.max(1, Math.floor(this.canvasCssW * dpr));
+        const h = Math.max(1, Math.floor(this.canvasCssH * dpr));
         if (this.canvas.width !== w || this.canvas.height !== h) {
           this.canvas.width = w;
           this.canvas.height = h;
         }
 
         const simTime = this.overlay?.getFrameTime?.((t0 - this.startPerf) * 0.001) ?? (t0 - this.startPerf) * 0.001;
-        if (typeof this.exports.frame === "function") {
-          this.exports.frame(simTime, w, h);
+        if (this.frameFn) {
+          this.frameFn(simTime, w, h);
         }
         this.flushActivePass();
         this.flush();
@@ -3347,15 +3415,17 @@ export class WrelaBrowserHost {
           }
         }
 
-        this.overlay?.onFrameTick?.({
-          fps: this.lastRafMs > 0 ? 1000 / this.lastRafMs : 60,
-          frameMs: this.lastFrameMs,
-          vramLiveMib: this.vramLive / 1048576,
-          vramPeakMib: this.vramPeak / 1048576,
-          vramBudgetMib: this.vramBudgetMib,
-          wasmMib: this.memory.buffer.byteLength / 1048576,
-          epoch: this.deviceEpoch,
-        });
+        if (this.overlay?.onFrameTick) {
+          const m = this.frameTickMetrics;
+          m.fps = this.lastRafMs > 0 ? 1000 / this.lastRafMs : 60;
+          m.frameMs = this.lastFrameMs;
+          m.vramLiveMib = this.vramLive / 1048576;
+          m.vramPeakMib = this.vramPeak / 1048576;
+          m.vramBudgetMib = this.vramBudgetMib;
+          m.wasmMib = this.memory.buffer.byteLength / 1048576;
+          m.epoch = this.deviceEpoch;
+          this.overlay.onFrameTick(m);
+        }
       } catch (err: any) {
         const msg = err?.message || String(err);
         this.validationErrors.push(`frame error: ${msg}`);
