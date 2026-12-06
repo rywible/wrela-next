@@ -5,7 +5,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::sha256;
+use crate::{Sha256, sha256};
 
 /// Magic header for streamed `.wtape` world bundles (`WTAP` + version 1).
 pub const WTAPE_MAGIC: [u8; 4] = *b"WTAP";
@@ -222,14 +222,19 @@ pub fn decompress_with_dict(
             if dist == 0 || dist > dict_tail.len() + out.len() {
                 return Err(WtapeError::CorruptStream);
             }
-            for _ in 0..len {
-                let b = if dist <= out.len() {
-                    out[out.len() - dist]
-                } else {
-                    let from_dict = dist - out.len();
-                    dict_tail[dict_tail.len() - from_dict]
-                };
-                out.push(b);
+            let mut rem = len;
+            if dist > out.len() {
+                let dict_back = dist - out.len();
+                let dict_start = dict_tail.len() - dict_back;
+                let from_dict = rem.min(dict_back);
+                out.extend_from_slice(&dict_tail[dict_start..dict_start + from_dict]);
+                rem -= from_dict;
+            }
+            while rem > 0 {
+                let start = out.len() - dist;
+                let chunk = rem.min(dist);
+                out.extend_from_within(start..start + chunk);
+                rem -= chunk;
             }
         }
     }
@@ -272,10 +277,10 @@ pub fn pack_wtape_bundle(
     let coarse_comp = compress_with_dict(&coarse_raw, dict);
     let fine_comp = compress_with_dict(fine_payload, dict);
 
-    let mut hash_input = Vec::with_capacity(coarse_comp.len() + fine_comp.len());
-    hash_input.extend_from_slice(&coarse_comp);
-    hash_input.extend_from_slice(&fine_comp);
-    let content_hash = sha256(&hash_input);
+    let mut hasher = Sha256::new();
+    hasher.update(&coarse_comp);
+    hasher.update(&fine_comp);
+    let content_hash = hasher.finalize();
 
     let mut out = Vec::with_capacity(64 + coarse_comp.len() + fine_comp.len());
     out.extend_from_slice(&WTAPE_MAGIC);

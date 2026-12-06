@@ -81,7 +81,8 @@ pub struct CompiledSpellResult {
 
 /// Serializes the canonical CCG tongue tree as JSON for `web/ui/wheel.js` and `web/ui/grimoire.js`.
 pub fn spell_tree_json() -> String {
-    let mut s = String::from("{\"root\":[");
+    let mut s = String::with_capacity(1024);
+    s.push_str("{\"root\":[");
     for (i, br) in CANONICAL_TONGUE_TREE.iter().enumerate() {
         if i > 0 {
             s.push(',');
@@ -186,10 +187,12 @@ pub fn compile_utterance(words: &[&str], incoming: &[&str]) -> CompiledSpellResu
     let (op_len, peak_regs, wire_bytes, lipschitz, hash_hex) =
         match jit_compile_zk_packet(&ast, u32::from(slot), Some(&seed)) {
             Ok(pkt) => {
-                let wire_len = pkt.encode().map(|w| w.len()).unwrap_or(0);
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let wire_len = pkt.encoded_len();
                 let mut hex = String::with_capacity(16);
-                for b in &pkt.hash[..8] {
-                    hex.push_str(&format!("{b:02x}"));
+                for &b in &pkt.hash[..8] {
+                    hex.push(HEX[(b >> 4) as usize] as char);
+                    hex.push(HEX[(b & 0x0F) as usize] as char);
                 }
                 (pkt.ops.len(), pkt.peak_regs, wire_len, pkt.lipschitz, hex)
             }
