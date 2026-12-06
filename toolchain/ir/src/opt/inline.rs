@@ -992,28 +992,36 @@ fn inline_fn_cache() -> &'static RwLock<HashMap<[u8; 32], Arc<CachedInlinedFn>>>
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn default_inline_cache_entries() -> usize {
+    static DEFAULT_MAX: OnceLock<usize> = OnceLock::new();
+    *DEFAULT_MAX.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("MemTotal:")
+                        && let Some(kb) =
+                            rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                    {
+                        if kb / 1024 <= 16_384 {
+                            return 2_048;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        6_144
+    })
+}
+
 fn max_inline_cache_entries() -> usize {
     if let Ok(v) = std::env::var("WRELA_INLINE_CACHE_MAX")
         && let Ok(n) = v.parse::<usize>()
     {
         return n;
     }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:")
-                    && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                {
-                    if kb / 1024 <= 16_384 {
-                        return 2_048;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    6_144
+    default_inline_cache_entries()
 }
 
 /// Skip caching very large post-inline functions (e.g. mega-dispatchers) so a handful of huge
@@ -1199,13 +1207,20 @@ fn inline_by_size(m: &mut Module) -> Result<()> {
     let mut merkle: Vec<[u8; 32]> = vec![[0u8; 32]; n];
 
     let cache = inline_fn_cache();
+    let max_entries = if use_cache { max_inline_cache_entries() } else { 0 };
+    let can_store_cache = use_cache && max_entries > 0;
+
+    enum WaveEntry {
+        Hit(Arc<CachedInlinedFn>),
+        Miss(CachedInlinedFn),
+    }
 
     // 4. Process waves bottom-up; functions within a wave are 100% independent.
     for wave in waves {
         if wave.is_empty() {
             continue;
         }
-        let process_one = |f: usize| -> Result<(usize, [u8; 32], CachedInlinedFn, bool)> {
+        let process_one = |f: usize| -> Result<(usize, [u8; 32], WaveEntry)> {
             let key = if use_cache {
                 let mut h = Sha256::new();
                 h.update(env_hash);
@@ -1234,7 +1249,7 @@ fn inline_by_size(m: &mut Module) -> Result<()> {
                 && let Ok(guard) = cache.read()
                 && let Some(hit) = guard.get(&key)
             {
-                return Ok((f, key, (**hit).clone(), false));
+                return Ok((f, key, WaveEntry::Hit(Arc::clone(hit))));
             }
 
             let mut func = inline_into_ro(
@@ -1261,16 +1276,20 @@ fn inline_by_size(m: &mut Module) -> Result<()> {
                     ex = single_exit_ro(&m.types, bool_ty, ret_ptr_tys[f], &func).map(|(nf, _)| nf);
                 }
             }
-            Ok((f, key, CachedInlinedFn { func, exit: ex, size: sz, keep: k, in_loops: il }, true))
+            Ok((
+                f,
+                key,
+                WaveEntry::Miss(CachedInlinedFn { func, exit: ex, size: sz, keep: k, in_loops: il }),
+            ))
         };
 
-        let wave_results: Vec<Result<(usize, [u8; 32], CachedInlinedFn, bool)>> =
+        let wave_results: Vec<Result<(usize, [u8; 32], WaveEntry)>> =
             if threads <= 1 || wave.len() < 8 {
                 wave.into_iter().map(process_one).collect()
             } else {
                 let w_threads = threads.min(wave.len());
                 let chunk = wave.len().div_ceil(w_threads);
-                let parts: Vec<Vec<Result<(usize, [u8; 32], CachedInlinedFn, bool)>>> =
+                let parts: Vec<Vec<Result<(usize, [u8; 32], WaveEntry)>>> =
                     std::thread::scope(|s| {
                         let mut hs = Vec::new();
                         for slice in wave.chunks(chunk) {
@@ -1286,29 +1305,41 @@ fn inline_by_size(m: &mut Module) -> Result<()> {
 
         let mut to_store: Vec<([u8; 32], CachedInlinedFn)> = Vec::new();
         for res in wave_results {
-            let (f, key, entry, is_miss) = res?;
-            m.functions[f] = entry.func.clone();
-            exits[f] = entry.exit.clone();
-            sizes[f] = entry.size;
-            keep[f] = entry.keep;
-            in_loops[f] = entry.in_loops;
+            let (f, key, item) = res?;
             merkle[f] = key;
-            if use_cache && is_miss && entry.size <= MAX_CACHED_INLINE_FN_SIZE {
-                let mut stored = entry;
-                stored.func.values.shrink_to_fit();
-                stored.func.locals.shrink_to_fit();
-                stored.func.body.shrink_to_fit();
-                if let Some(ref mut ex) = stored.exit {
-                    ex.values.shrink_to_fit();
-                    ex.locals.shrink_to_fit();
-                    ex.body.shrink_to_fit();
+            match item {
+                WaveEntry::Hit(hit) => {
+                    m.functions[f] = hit.func.clone();
+                    exits[f] = hit.exit.clone();
+                    sizes[f] = hit.size;
+                    keep[f] = hit.keep;
+                    in_loops[f] = hit.in_loops;
                 }
-                to_store.push((key, stored));
+                WaveEntry::Miss(mut entry) => {
+                    sizes[f] = entry.size;
+                    keep[f] = entry.keep;
+                    in_loops[f] = entry.in_loops;
+                    if can_store_cache && entry.size <= MAX_CACHED_INLINE_FN_SIZE {
+                        m.functions[f] = entry.func.clone();
+                        exits[f] = entry.exit.clone();
+                        entry.func.values.shrink_to_fit();
+                        entry.func.locals.shrink_to_fit();
+                        entry.func.body.shrink_to_fit();
+                        if let Some(ref mut ex) = entry.exit {
+                            ex.values.shrink_to_fit();
+                            ex.locals.shrink_to_fit();
+                            ex.body.shrink_to_fit();
+                        }
+                        to_store.push((key, entry));
+                    } else {
+                        m.functions[f] = entry.func;
+                        exits[f] = entry.exit;
+                    }
+                }
             }
         }
-        let max_entries = max_inline_cache_entries();
         if !to_store.is_empty()
-            && max_entries > 0
+            && can_store_cache
             && let Ok(mut guard) = cache.write()
         {
             if guard.len() + to_store.len() >= max_entries {
