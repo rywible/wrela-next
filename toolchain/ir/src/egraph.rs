@@ -14,6 +14,56 @@
 
 use crate::*;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic FxHasher (zero external deps, 100% safe Rust) for E-Graph hashconsing
+/// and block-local maps.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517cc1b727220a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FxHashSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
 /// Hard cap on total e-nodes per block subgraph so saturation stays well under 1 ms per function.
 pub const MAX_ENODES: usize = 4096;
@@ -190,8 +240,39 @@ impl ENode {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ClassConst {
+    None,
+    F32(f32),
+    I32(i32),
+    U32(u32),
+    Bool(bool),
+}
+
+impl ClassConst {
+    #[inline]
+    fn from_node(n: &ENode) -> Self {
+        match *n {
+            ENode::ConstF32(bits) => Self::F32(f32::from_bits(bits)),
+            ENode::ConstI32(v) => Self::I32(v),
+            ENode::ConstU32(v) => Self::U32(v),
+            ENode::ConstBool(v) => Self::Bool(v),
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        match self {
+            Self::None => other,
+            _ => self,
+        }
+    }
+}
+
 struct EClass {
     ty: TypeId,
+    konst: ClassConst,
     nodes: Vec<ENode>,
     parents: Vec<(ENode, EClassId)>,
 }
@@ -199,7 +280,7 @@ struct EClass {
 struct EGraph {
     uf: Vec<u32>,
     classes: Vec<Option<EClass>>,
-    hashcons: HashMap<ENode, EClassId>,
+    hashcons: FxHashMap<ENode, EClassId>,
     worklist: Vec<EClassId>,
     total_nodes: usize,
 }
@@ -209,12 +290,13 @@ impl EGraph {
         Self {
             uf: Vec::new(),
             classes: Vec::new(),
-            hashcons: HashMap::new(),
+            hashcons: FxHashMap::default(),
             worklist: Vec::new(),
             total_nodes: 0,
         }
     }
 
+    #[inline]
     fn find(&mut self, id: EClassId) -> EClassId {
         let mut r = id.0;
         while self.uf[r as usize] != r {
@@ -225,6 +307,7 @@ impl EGraph {
         EClassId(r)
     }
 
+    #[inline]
     fn find_ro(&self, id: EClassId) -> EClassId {
         let mut r = id.0;
         while self.uf[r as usize] != r {
@@ -233,9 +316,15 @@ impl EGraph {
         EClassId(r)
     }
 
+    #[inline]
     fn class_ty(&self, id: EClassId) -> TypeId {
         let r = self.find_ro(id);
         self.classes[r.0 as usize].as_ref().expect("live e-class").ty
+    }
+
+    #[inline]
+    fn has_in_class(&self, cid: EClassId, node: &ENode) -> bool {
+        self.hashcons.get(node).is_some_and(|&id| self.find_ro(id) == cid)
     }
 
     fn add(&mut self, mut node: ENode, ty: TypeId) -> EClassId {
@@ -245,16 +334,27 @@ impl EGraph {
         }
         let id = EClassId(self.uf.len() as u32);
         self.uf.push(id.0);
-        let mut children = Vec::new();
-        node.children(|c| children.push(c));
-        for c in children {
+        // Inline small child buffer to avoid heap allocation for <= 4 children (99% of nodes).
+        let mut small = [EClassId(0); 4];
+        let mut n_small = 0usize;
+        let mut extra: Vec<EClassId> = Vec::new();
+        node.children(|c| {
+            if n_small < 4 {
+                small[n_small] = c;
+                n_small += 1;
+            } else {
+                extra.push(c);
+            }
+        });
+        for &c in small[..n_small].iter().chain(&extra) {
             let rc = self.find(c);
             if let Some(cls) = &mut self.classes[rc.0 as usize] {
                 cls.parents.push((node.clone(), id));
             }
         }
+        let konst = ClassConst::from_node(&node);
         self.hashcons.insert(node.clone(), id);
-        self.classes.push(Some(EClass { ty, nodes: vec![node], parents: Vec::new() }));
+        self.classes.push(Some(EClass { ty, konst, nodes: vec![node], parents: Vec::new() }));
         self.total_nodes += 1;
         id
     }
@@ -274,6 +374,7 @@ impl EGraph {
         self.uf[drop.0 as usize] = keep.0;
         if let Some(dropped) = self.classes[drop.0 as usize].take() {
             if let Some(kept) = &mut self.classes[keep.0 as usize] {
+                kept.konst = kept.konst.merge(dropped.konst);
                 for n in dropped.nodes {
                     if !kept.nodes.contains(&n) {
                         kept.nodes.push(n);
@@ -287,10 +388,16 @@ impl EGraph {
     }
 
     fn rebuild(&mut self) {
+        let mut unique: Vec<EClassId> = Vec::new();
         while !self.worklist.is_empty() {
+            unique.clear();
             let raw: Vec<EClassId> = self.worklist.drain(..).collect();
-            let unique: HashSet<EClassId> = raw.into_iter().map(|id| self.find(id)).collect();
-            for id in unique {
+            for id in raw {
+                unique.push(self.find(id));
+            }
+            unique.sort_unstable();
+            unique.dedup();
+            for &id in &unique {
                 self.repair(id);
             }
         }
@@ -309,78 +416,92 @@ impl EGraph {
                 let ec = self.find(existing);
                 self.union(pc, ec);
             } else {
-                self.hashcons.insert(pnode.clone(), pc);
+                self.hashcons.insert(pnode, pc);
             }
         }
         // Rebuild deduplicated parents list on the canonical root.
         let root = self.find(id);
-        let mut new_parents: HashMap<ENode, EClassId> = HashMap::new();
         let old_parents = match &mut self.classes[root.0 as usize] {
             Some(c) => std::mem::take(&mut c.parents),
             None => return,
         };
-        for (mut pnode, pclass) in old_parents {
-            pnode.canonicalize(self);
-            let pc = self.find(pclass);
-            if let Some(&prev) = new_parents.get(&pnode) {
-                self.union(pc, prev);
+        let dedup_parents = if old_parents.is_empty() {
+            Vec::new()
+        } else {
+            let mut new_parents: FxHashMap<ENode, EClassId> = FxHashMap::default();
+            for (mut pnode, pclass) in old_parents {
+                pnode.canonicalize(self);
+                let pc = self.find(pclass);
+                if let Some(&prev) = new_parents.get(&pnode) {
+                    self.union(pc, prev);
+                }
+                new_parents.insert(pnode, self.find(pc));
             }
-            new_parents.insert(pnode, self.find(pc));
-        }
+            new_parents.into_iter().collect()
+        };
         let root = self.find(root);
         let old_nodes = match &mut self.classes[root.0 as usize] {
             Some(c) => std::mem::take(&mut c.nodes),
             None => return,
         };
-        let mut seen = HashSet::new();
-        let mut dedup = Vec::with_capacity(old_nodes.len());
-        for mut n in old_nodes {
-            n.canonicalize(self);
-            if seen.insert(n.clone()) {
-                dedup.push(n);
+        let dedup = if old_nodes.len() <= 1 {
+            let mut ns = old_nodes;
+            for n in &mut ns {
+                n.canonicalize(self);
             }
-        }
+            ns
+        } else {
+            let mut seen = FxHashSet::default();
+            let mut dedup = Vec::with_capacity(old_nodes.len());
+            for mut n in old_nodes {
+                n.canonicalize(self);
+                if seen.insert(n.clone()) {
+                    dedup.push(n);
+                }
+            }
+            dedup
+        };
         if let Some(c) = &mut self.classes[root.0 as usize] {
             c.nodes = dedup;
-            c.parents = new_parents.into_iter().collect();
+            c.parents = dedup_parents;
         }
     }
 
     /// Returns constant f32 value if e-class contains `ConstF32`.
+    #[inline]
     fn const_f32(&self, id: EClassId) -> Option<f32> {
         let r = self.find_ro(id);
-        let cls = self.classes[r.0 as usize].as_ref()?;
-        cls.nodes.iter().find_map(|n| match n {
-            ENode::ConstF32(bits) => Some(f32::from_bits(*bits)),
+        match self.classes[r.0 as usize].as_ref()?.konst {
+            ClassConst::F32(v) => Some(v),
             _ => None,
-        })
+        }
     }
 
+    #[inline]
     fn const_i32(&self, id: EClassId) -> Option<i32> {
         let r = self.find_ro(id);
-        let cls = self.classes[r.0 as usize].as_ref()?;
-        cls.nodes.iter().find_map(|n| match n {
-            ENode::ConstI32(v) => Some(*v),
+        match self.classes[r.0 as usize].as_ref()?.konst {
+            ClassConst::I32(v) => Some(v),
             _ => None,
-        })
+        }
     }
 
+    #[inline]
     fn const_u32(&self, id: EClassId) -> Option<u32> {
         let r = self.find_ro(id);
-        let cls = self.classes[r.0 as usize].as_ref()?;
-        cls.nodes.iter().find_map(|n| match n {
-            ENode::ConstU32(v) => Some(*v),
+        match self.classes[r.0 as usize].as_ref()?.konst {
+            ClassConst::U32(v) => Some(v),
             _ => None,
-        })
+        }
     }
 
+    #[inline]
     fn const_bool(&self, id: EClassId) -> Option<bool> {
         let r = self.find_ro(id);
-        let cls = self.classes[r.0 as usize].as_ref()?;
-        cls.nodes.iter().find_map(|n| match n {
-            ENode::ConstBool(v) => Some(*v),
+        match self.classes[r.0 as usize].as_ref()?.konst {
+            ClassConst::Bool(v) => Some(v),
             _ => None,
-        })
+        }
     }
 }
 
@@ -430,13 +551,16 @@ fn lanes_of(types: &Types, ty: TypeId) -> u64 {
 }
 
 /// Runs up to `max_iters` iterations of equality saturation on `eg` within `MAX_ENODES`.
-fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize) {
+fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, model: CostModel, max_iters: usize) {
     let f32_ty = types.f32();
+    let allow_enclosure = model == CostModel::Enclosure;
+    let allow_stability = model == CostModel::Stability;
+    let mut actions: Vec<Action> = Vec::new();
     for _iter in 0..max_iters {
         if eg.total_nodes >= MAX_ENODES {
             break;
         }
-        let mut actions: Vec<Action> = Vec::new();
+        actions.clear();
         let num_classes = eg.classes.len();
 
         for cid_idx in 0..num_classes {
@@ -445,9 +569,8 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
             };
             let cid = EClassId(cid_idx as u32);
             let ty = cls.ty;
-            let nodes = cls.nodes.clone();
 
-            for node in &nodes {
+            for node in &cls.nodes {
                 match node {
                     // ---- Exact rules (always sound, bit-identical) ----
                     ENode::Unary(UnOp::Neg, a) => {
@@ -520,11 +643,10 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                         }
                         // Exact commutativity
                         if ra != rb {
-                            actions.push(Action::AddUnion(
-                                cid,
-                                ENode::Builtin(*b, vec![rb, ra]),
-                                ty,
-                            ));
+                            let swapped = ENode::Builtin(*b, vec![rb, ra]);
+                            if !eg.has_in_class(cid, &swapped) {
+                                actions.push(Action::AddUnion(cid, swapped, ty));
+                            }
                         }
                         // Relaxed shift invariance: min(a + c, b + c) <-> min(a, b) + c
                         if mode == RuleMode::Relaxed && is_float_ty(types, ty) {
@@ -574,11 +696,10 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                         let ra = eg.find_ro(xs[0]);
                         let rb = eg.find_ro(xs[1]);
                         if ra != rb {
-                            actions.push(Action::AddUnion(
-                                cid,
-                                ENode::Builtin(Builtin::Dot, vec![rb, ra]),
-                                ty,
-                            ));
+                            let swapped = ENode::Builtin(Builtin::Dot, vec![rb, ra]);
+                            if !eg.has_in_class(cid, &swapped) {
+                                actions.push(Action::AddUnion(cid, swapped, ty));
+                            }
                         }
                     }
                     ENode::Binary(op, a, b) => {
@@ -597,11 +718,10 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                                 | BinOp::Ne
                         ) && ra != rb
                         {
-                            actions.push(Action::AddUnion(
-                                cid,
-                                ENode::Binary(*op, rb, ra),
-                                ty,
-                            ));
+                            let swapped = ENode::Binary(*op, rb, ra);
+                            if !eg.has_in_class(cid, &swapped) {
+                                actions.push(Action::AddUnion(cid, swapped, ty));
+                            }
                         }
 
                         // Exact integer & bitmask identities
@@ -785,7 +905,7 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                                                         }
                                                     }
                                                     // Quadratic completion: x*x + b*x -> (x + h)^2 - h^2
-                                                    if is_f32_scalar(types, ty) && rx1 == ry1 {
+                                                    if allow_enclosure && is_f32_scalar(types, ty) && rx1 == ry1 {
                                                         for nb in &cb.nodes {
                                                             if let ENode::Binary(BinOp::Mul, x2, y2) =
                                                                 nb
@@ -887,7 +1007,7 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                                                         }
                                                     }
                                                     // x*x - x -> (x - 0.5)^2 - 0.25
-                                                    if is_f32_scalar(types, ty) && rx1 == ry1 {
+                                                    if allow_enclosure && is_f32_scalar(types, ty) && rx1 == ry1 {
                                                         if rb == rx1 {
                                                             actions.push(Action::CompleteSquare(
                                                                 cid, rx1, -0.5, -0.25, f32_ty,
@@ -943,7 +1063,7 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                                                 }
                                                 // Phase 11 (Herbie): `sqrt(x + c) - sqrt(x) -> c / (sqrt(x + c) + sqrt(x))`
                                                 ENode::Builtin(Builtin::Sqrt, s1)
-                                                    if s1.len() == 1 && is_f32_scalar(types, ty) =>
+                                                    if allow_stability && s1.len() == 1 && is_f32_scalar(types, ty) =>
                                                 {
                                                     let a_arg = eg.find_ro(s1[0]);
                                                     for nb in &cb.nodes {
@@ -974,7 +1094,8 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                                                 _ => {}
                                             }
                                             // Phase 11 (Herbie): `a*a - b*b -> (a - b) * (a + b)`
-                                            if is_f32_scalar(types, ty)
+                                            if allow_stability
+                                                && is_f32_scalar(types, ty)
                                                 && let ENode::Binary(BinOp::Mul, x1, y1) = na
                                                 && eg.find_ro(*x1) == eg.find_ro(*y1)
                                             {
@@ -994,7 +1115,7 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                                             }
                                         }
                                         // Phase 11 (Herbie): `1.0 - cos(x) -> 2.0 * sin(0.5 * x)^2`
-                                        if fa == Some(1.0) && is_f32_scalar(types, ty) {
+                                        if allow_stability && fa == Some(1.0) && is_f32_scalar(types, ty) {
                                             for nb in &cb.nodes {
                                                 if let ENode::Builtin(Builtin::Cos, xs) = nb
                                                     && xs.len() == 1
@@ -1037,7 +1158,8 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
                                         }
                                     }
                                     // x * (1.0 - x) -> 0.25 - (x - 0.5)^2
-                                    if is_f32_scalar(types, ty)
+                                    if allow_enclosure
+                                        && is_f32_scalar(types, ty)
                                         && let Some(cb) = &eg.classes[rb.0 as usize]
                                     {
                                         for nb in &cb.nodes {
@@ -1152,7 +1274,7 @@ fn saturate(eg: &mut EGraph, types: &mut Types, mode: RuleMode, max_iters: usize
         }
         let nodes_before = eg.total_nodes;
         let mut merged_any = false;
-        for act in actions {
+        for act in actions.drain(..) {
             if eg.total_nodes >= MAX_ENODES {
                 break;
             }
@@ -1410,26 +1532,27 @@ fn stability_node_cost(eg: &EGraph, types: &Types, node: &ENode, ty: TypeId) -> 
     base
 }
 
-/// Extracts minimal-cost representative `ENode` per live e-class along with its cost and max leaf
-/// statement index (so dominance is never violated).
+/// Extracts minimal-cost representative node index (into `cls.nodes`) per live e-class along with
+/// its cost and max leaf statement index (so dominance is never violated).
 fn extract_best(
     eg: &EGraph,
     types: &Types,
     model: CostModel,
-    leaf_pos: &HashMap<ValueId, usize>,
+    leaf_pos: &FxHashMap<ValueId, usize>,
     active_roots: Option<&HashSet<ValueId>>,
-) -> HashMap<EClassId, (ENode, u64, usize)> {
-    let mut best: HashMap<EClassId, (ENode, u64, usize)> = HashMap::new();
-    let mut enc_best: HashMap<EClassId, (ENode, EnclosureCost, usize)> = HashMap::new();
+) -> Vec<Option<(usize, u64, usize)>> {
+    let n = eg.classes.len();
+    let mut best: Vec<Option<(usize, u64, usize)>> = vec![None; n];
+    let mut enc_best: Vec<Option<(usize, EnclosureCost, usize)>> =
+        if model == CostModel::Enclosure { vec![None; n] } else { Vec::new() };
 
     for _round in 0..32 {
         let mut changed = false;
-        for cid_idx in 0..eg.classes.len() {
+        for cid_idx in 0..n {
             let Some(cls) = &eg.classes[cid_idx] else {
                 continue;
             };
-            let cid = EClassId(cid_idx as u32);
-            for node in &cls.nodes {
+            for (node_idx, node) in cls.nodes.iter().enumerate() {
                 match model {
                     CostModel::Execution | CostModel::Stability => {
                         let mut total = if model == CostModel::Stability {
@@ -1443,10 +1566,10 @@ fn extract_best(
                         };
                         let mut ok = true;
                         node.children(|ch| {
-                            let rc = eg.find_ro(ch);
-                            if let Some((_, c, p)) = best.get(&rc) {
-                                total = total.saturating_add(*c);
-                                max_pos = max_pos.max(*p);
+                            let rc = eg.find_ro(ch).0 as usize;
+                            if let Some((_, c, p)) = best[rc] {
+                                total = total.saturating_add(c);
+                                max_pos = max_pos.max(p);
                             } else {
                                 ok = false;
                             }
@@ -1454,20 +1577,19 @@ fn extract_best(
                         if !ok {
                             continue;
                         }
-                        let better = match best.get(&cid) {
+                        let better = match best[cid_idx] {
                             None => true,
-                            Some((_, cur_c, _)) => total < *cur_c,
+                            Some((_, cur_c, _)) => total < cur_c,
                         };
                         if better {
-                            best.insert(cid, (node.clone(), total, max_pos));
+                            best[cid_idx] = Some((node_idx, total, max_pos));
                             changed = true;
                         }
                     }
                     CostModel::Enclosure => {
                         let mut cost = match node {
                             ENode::Var(v) => {
-                                let is_active =
-                                    active_roots.is_none_or(|s| s.contains(v));
+                                let is_active = active_roots.is_none_or(|s| s.contains(v));
                                 EnclosureCost {
                                     active_occ: u32::from(is_active),
                                     nonlinear: 0,
@@ -1510,19 +1632,19 @@ fn extract_best(
                         if let ENode::Binary(BinOp::Mul, a, b) = node
                             && eg.find_ro(*a) == eg.find_ro(*b)
                         {
-                            let ra = eg.find_ro(*a);
-                            if let Some((_, c, p)) = enc_best.get(&ra) {
-                                cost = cost.add(*c);
-                                max_pos = max_pos.max(*p);
+                            let ra = eg.find_ro(*a).0 as usize;
+                            if let Some((_, c, p)) = enc_best[ra] {
+                                cost = cost.add(c);
+                                max_pos = max_pos.max(p);
                             } else {
                                 ok = false;
                             }
                         } else {
                             node.children(|ch| {
-                                let rc = eg.find_ro(ch);
-                                if let Some((_, c, p)) = enc_best.get(&rc) {
-                                    cost = cost.add(*c);
-                                    max_pos = max_pos.max(*p);
+                                let rc = eg.find_ro(ch).0 as usize;
+                                if let Some((_, c, p)) = enc_best[rc] {
+                                    cost = cost.add(c);
+                                    max_pos = max_pos.max(p);
                                 } else {
                                     ok = false;
                                 }
@@ -1531,12 +1653,12 @@ fn extract_best(
                         if !ok {
                             continue;
                         }
-                        let better = match enc_best.get(&cid) {
+                        let better = match enc_best[cid_idx] {
                             None => true,
-                            Some((_, cur_c, _)) => cost < *cur_c,
+                            Some((_, cur_c, _)) => cost < cur_c,
                         };
                         if better {
-                            enc_best.insert(cid, (node.clone(), cost, max_pos));
+                            enc_best[cid_idx] = Some((node_idx, cost, max_pos));
                             changed = true;
                         }
                     }
@@ -1549,9 +1671,11 @@ fn extract_best(
     }
 
     if model == CostModel::Enclosure {
-        for (cid, (node, cost, pos)) in enc_best {
-            if cost < EnclosureCost::INF {
-                best.insert(cid, (node, cost.as_u64(), pos));
+        for (slot, enc) in best.iter_mut().zip(enc_best.into_iter()) {
+            if let Some((node_idx, cost, pos)) = enc
+                && cost < EnclosureCost::INF
+            {
+                *slot = Some((node_idx, cost.as_u64(), pos));
             }
         }
     }
@@ -1592,7 +1716,7 @@ fn optimize_function(
 ) -> EGraphStats {
     let mut stats = EGraphStats::default();
     let mut body = std::mem::take(&mut f.body);
-    let mut rename: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut rename: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     optimize_block(&mut m.types, f, &mut body, mode, model, active_roots, max_iters, &mut rename, &mut stats);
     if !rename.is_empty() {
         apply_renames(&mut body, &rename);
@@ -1609,7 +1733,7 @@ fn optimize_block(
     model: CostModel,
     active_roots: Option<&HashSet<ValueId>>,
     max_iters: usize,
-    rename: &mut HashMap<ValueId, ValueId>,
+    rename: &mut FxHashMap<ValueId, ValueId>,
     stats: &mut EGraphStats,
 ) {
     // First optimize nested blocks recursively.
@@ -1627,48 +1751,47 @@ fn optimize_block(
         }
     }
 
-    // Build E-Graph over all pure `Stmt::Let`s in this block.
-    let mut eg = EGraph::new();
-    let mut val_to_class: HashMap<ValueId, EClassId> = HashMap::new();
-    let mut leaf_pos: HashMap<ValueId, usize> = HashMap::new();
-    let mut pure_indices: HashMap<ValueId, usize> = HashMap::new();
-    let mut pure_count = 0usize;
-
-    // Identify which values in this block are used by non-pure statements, nested blocks, or
-    // after this block. We conservatively treat every pure `Stmt::Let` that is referenced by any
-    // non-pure statement or nested block OR has no local pure consumer as a root.
-    // Even simpler: compute total use counts in `f`? No, we only rewrite pure `Let`s whose
-    // extracted cost strictly improves, and we emit for all pure `Let`s that are referenced
-    // outside pure `Let`s in this block (plus we keep any `Let` referenced by outer/nested code
-    // by checking uses within `b` vs outside).
-    // Wait: a `Let` in `b` can be used in nested blocks of `b` OR in statements after `b` if `b`
-    // is a top-level block! So every pure `Let` in `b` whose `ValueId` is used by:
-    // - any non-pure statement in `b`, OR
-    // - any nested block inside `b`, OR
-    // - not used at all inside `b` (might be used by a following statement or sibling? No, in
-    //   Structured SSA, a `Let` in `b` can ONLY be used in `b` itself or nested blocks of `b`!
-    //   Nothing after an `If` or `Loop` can reference a `Let` inside `then`/`else_`/`body`!).
-    // WAIT: what about `continuing` of a `Loop`? `continuing` CAN reference top-level `Let`s of
-    // `body`! So treating any pure `Let` not solely consumed by another pure `Let` in `b` — OR
-    // simply extracting every pure `Let` whose class improved — is 100% safe!
-    let mut non_pure_uses: HashSet<ValueId> = HashSet::new();
+    // Fast pre-scan before allocating any E-Graph structures or walking nested blocks.
+    let mut pure_lets = 0usize;
+    let mut has_float_sub = false;
+    let mut has_stability_op = false;
     for s in b.iter() {
-        match s {
-            Stmt::Let(_, e) if is_egraph_expr(e) => {}
-            _ => {
-                visit::walk(std::slice::from_ref(s), &mut |inner| {
-                    inner.for_each_value(&mut |v| {
-                        non_pure_uses.insert(v);
-                    });
-                });
+        if let Stmt::Let(v, e) = s
+            && is_egraph_expr(e)
+        {
+            pure_lets += 1;
+            if model == CostModel::Stability {
+                match e {
+                    Expr::Binary(BinOp::Sub, _, _) if is_float_ty(types, f.value_ty(*v)) => {
+                        has_float_sub = true;
+                    }
+                    Expr::Binary(BinOp::Mul, _, _)
+                    | Expr::Builtin(Builtin::Sqrt | Builtin::Cos, _) => {
+                        has_stability_op = true;
+                    }
+                    _ => {}
+                }
             }
         }
     }
+    if pure_lets < 2 {
+        return;
+    }
+    if model == CostModel::Stability && !(has_float_sub && has_stability_op) {
+        return;
+    }
+
+    // Build E-Graph over all pure `Stmt::Let`s in this block.
+    let mut eg = EGraph::new();
+    let mut val_to_class: FxHashMap<ValueId, EClassId> = FxHashMap::default();
+    let mut leaf_pos: FxHashMap<ValueId, usize> = FxHashMap::default();
+    let mut pure_indices: FxHashMap<ValueId, usize> = FxHashMap::default();
+    let mut pure_count = 0usize;
 
     let get_or_var =
         |v: ValueId,
          eg: &mut EGraph,
-         val_to_class: &mut HashMap<ValueId, EClassId>,
+         val_to_class: &mut FxHashMap<ValueId, EClassId>,
          f: &Function| {
             if let Some(&cid) = val_to_class.get(&v) {
                 eg.find(cid)
@@ -1709,31 +1832,57 @@ fn optimize_block(
         return;
     }
 
+    // Identify which pure `Stmt::Let` values in this block are referenced by any non-pure
+    // statement or nested block. Only track values defined in `pure_indices`.
+    let mut non_pure_uses: FxHashSet<ValueId> = FxHashSet::default();
+    for s in b.iter() {
+        match s {
+            Stmt::Let(_, e) if is_egraph_expr(e) => {}
+            _ => {
+                visit::walk(std::slice::from_ref(s), &mut |inner| {
+                    inner.for_each_value(&mut |v| {
+                        if pure_indices.contains_key(&v) {
+                            non_pure_uses.insert(v);
+                        }
+                    });
+                });
+            }
+        }
+    }
+    if non_pure_uses.is_empty() {
+        return;
+    }
+
     // Measure baseline cost before saturation for all pure values in this block.
     let before_map = extract_best(&eg, types, model, &leaf_pos, active_roots);
-    let cost_before: u64 = pure_indices
-        .keys()
-        .filter(|v| non_pure_uses.contains(v))
-        .filter_map(|v| val_to_class.get(v).and_then(|c| before_map.get(&eg.find_ro(*c))))
-        .map(|(_, c, _)| *c)
+    let cost_before: u64 = non_pure_uses
+        .iter()
+        .filter_map(|v| val_to_class.get(v).and_then(|c| before_map[eg.find_ro(*c).0 as usize]))
+        .map(|(_, c, _)| c)
         .fold(0u64, u64::saturating_add);
 
-    saturate(&mut eg, types, mode, max_iters);
+    saturate(&mut eg, types, mode, model, max_iters);
 
     let after_map = extract_best(&eg, types, model, &leaf_pos, active_roots);
     let mut improved_vals: Vec<(ValueId, usize, EClassId)> = Vec::new();
     let mut cost_after = 0u64;
 
-    for (&v, &idx) in &pure_indices {
-        if !non_pure_uses.contains(&v) {
+    for &v in &non_pure_uses {
+        let Some(&idx) = pure_indices.get(&v) else {
             continue;
-        }
-        let cid = eg.find(val_to_class[&v]);
-        let before_c = before_map.get(&cid).or_else(|| before_map.get(&val_to_class[&v])).map(|x| x.1);
-        let after = after_map.get(&cid);
+        };
+        let orig_cid = val_to_class[&v];
+        let cid = eg.find(orig_cid);
+        let before_c = before_map
+            .get(cid.0 as usize)
+            .copied()
+            .flatten()
+            .or_else(|| before_map.get(orig_cid.0 as usize).copied().flatten())
+            .map(|x| x.1);
+        let after = after_map[cid.0 as usize];
         if let (Some(bc), Some((_, ac, max_pos))) = (before_c, after) {
-            cost_after = cost_after.saturating_add(*ac);
-            if *ac < bc && *max_pos <= idx {
+            cost_after = cost_after.saturating_add(ac);
+            if ac < bc && max_pos <= idx {
                 improved_vals.push((v, idx, cid));
             }
         }
@@ -1748,19 +1897,19 @@ fn optimize_block(
 
     // Group improved roots by their statement index so each rewritten expression is emitted right
     // at its original position (guaranteeing dominance over all uses).
-    let mut by_idx: HashMap<usize, Vec<(ValueId, EClassId)>> = HashMap::new();
+    let mut by_idx: FxHashMap<usize, Vec<(ValueId, EClassId)>> = FxHashMap::default();
     for (v, idx, cid) in improved_vals {
         by_idx.entry(idx).or_default().push((v, cid));
     }
 
-    let mut emitted_cache: HashMap<EClassId, ValueId> = HashMap::new();
+    let mut emitted_cache: Vec<Option<ValueId>> = vec![None; eg.classes.len()];
+    let mut visiting: Vec<bool> = vec![false; eg.classes.len()];
     let mut new_b = Vec::with_capacity(b.len());
     for (idx, s) in b.drain(..).enumerate() {
         if let Some(roots) = by_idx.remove(&idx) {
             // Keep original statement only if its ValueId isn't being replaced.
             let mut replaced_this = false;
             for (v, cid) in roots {
-                let mut visiting = HashSet::new();
                 if let Some(new_v) = emit_class(
                     &eg,
                     &after_map,
@@ -1813,87 +1962,97 @@ fn expr_to_enode(e: &Expr, mut get: impl FnMut(ValueId) -> EClassId) -> Option<E
 #[allow(clippy::too_many_arguments)]
 fn emit_class(
     eg: &EGraph,
-    best: &HashMap<EClassId, (ENode, u64, usize)>,
+    best: &[Option<(usize, u64, usize)>],
     f: &mut Function,
     cid: EClassId,
     max_allowed_pos: usize,
-    emitted: &mut HashMap<EClassId, ValueId>,
-    visiting: &mut HashSet<EClassId>,
+    emitted: &mut [Option<ValueId>],
+    visiting: &mut [bool],
     out: &mut Block,
 ) -> Option<ValueId> {
     let rc = eg.find_ro(cid);
-    if let Some(&v) = emitted.get(&rc) {
+    let idx = rc.0 as usize;
+    if let Some(v) = emitted[idx] {
         return Some(v);
     }
-    if !visiting.insert(rc) {
+    if visiting[idx] {
         return None;
     }
-    let (node, _, pos) = best.get(&rc)?;
-    if *pos > max_allowed_pos {
-        visiting.remove(&rc);
+    let (node_idx, _, pos) = best[idx]?;
+    if pos > max_allowed_pos {
         return None;
     }
-    let ty = eg.class_ty(rc);
+    visiting[idx] = true;
+    let cls = eg.classes[idx].as_ref()?;
+    let node = &cls.nodes[node_idx];
+    let ty = cls.ty;
     let val = match node {
-        ENode::Var(v) => *v,
-        ENode::ConstBool(b) => f.let_(out, ty, Expr::Const(Const::Bool(*b))),
-        ENode::ConstI32(x) => f.let_(out, ty, Expr::Const(Const::I32(*x))),
-        ENode::ConstU32(x) => f.let_(out, ty, Expr::Const(Const::U32(*x))),
-        ENode::ConstF32(bits) => f.let_(out, ty, Expr::Const(Const::F32(f32::from_bits(*bits)))),
-        ENode::ConstF64(bits) => f.let_(out, ty, Expr::Const(Const::F64(f64::from_bits(*bits)))),
-        ENode::ConstF16(bits) => f.let_(out, ty, Expr::Const(Const::F16(f32::from_bits(*bits)))),
-        ENode::Unary(op, a) => {
-            let va = emit_class(eg, best, f, *a, max_allowed_pos, emitted, visiting, out)?;
-            f.let_(out, ty, Expr::Unary(*op, va))
-        }
+        ENode::Var(v) => Some(*v),
+        ENode::ConstBool(b) => Some(f.let_(out, ty, Expr::Const(Const::Bool(*b)))),
+        ENode::ConstI32(x) => Some(f.let_(out, ty, Expr::Const(Const::I32(*x)))),
+        ENode::ConstU32(x) => Some(f.let_(out, ty, Expr::Const(Const::U32(*x)))),
+        ENode::ConstF32(bits) => Some(f.let_(out, ty, Expr::Const(Const::F32(f32::from_bits(*bits))))),
+        ENode::ConstF64(bits) => Some(f.let_(out, ty, Expr::Const(Const::F64(f64::from_bits(*bits))))),
+        ENode::ConstF16(bits) => Some(f.let_(out, ty, Expr::Const(Const::F16(f32::from_bits(*bits))))),
+        ENode::Unary(op, a) => emit_class(eg, best, f, *a, max_allowed_pos, emitted, visiting, out)
+            .map(|va| f.let_(out, ty, Expr::Unary(*op, va))),
         ENode::Binary(op, a, b) => {
-            let va = emit_class(eg, best, f, *a, max_allowed_pos, emitted, visiting, out)?;
-            let vb = emit_class(eg, best, f, *b, max_allowed_pos, emitted, visiting, out)?;
-            f.let_(out, ty, Expr::Binary(*op, va, vb))
+            emit_class(eg, best, f, *a, max_allowed_pos, emitted, visiting, out).and_then(|va| {
+                emit_class(eg, best, f, *b, max_allowed_pos, emitted, visiting, out)
+                    .map(|vb| f.let_(out, ty, Expr::Binary(*op, va, vb)))
+            })
         }
         ENode::Select(c, t, e) => {
-            let vc = emit_class(eg, best, f, *c, max_allowed_pos, emitted, visiting, out)?;
-            let vt = emit_class(eg, best, f, *t, max_allowed_pos, emitted, visiting, out)?;
-            let ve = emit_class(eg, best, f, *e, max_allowed_pos, emitted, visiting, out)?;
-            f.let_(out, ty, Expr::Select { cond: vc, if_true: vt, if_false: ve })
+            emit_class(eg, best, f, *c, max_allowed_pos, emitted, visiting, out).and_then(|vc| {
+                emit_class(eg, best, f, *t, max_allowed_pos, emitted, visiting, out).and_then(|vt| {
+                    emit_class(eg, best, f, *e, max_allowed_pos, emitted, visiting, out)
+                        .map(|ve| f.let_(out, ty, Expr::Select { cond: vc, if_true: vt, if_false: ve }))
+                })
+            })
         }
         ENode::Builtin(b, xs) => {
             let mut args = Vec::with_capacity(xs.len());
+            let mut ok = true;
             for &x in xs {
-                args.push(emit_class(eg, best, f, x, max_allowed_pos, emitted, visiting, out)?);
+                if let Some(vx) = emit_class(eg, best, f, x, max_allowed_pos, emitted, visiting, out) {
+                    args.push(vx);
+                } else {
+                    ok = false;
+                    break;
+                }
             }
-            f.let_(out, ty, Expr::Builtin(*b, args))
+            ok.then(|| f.let_(out, ty, Expr::Builtin(*b, args)))
         }
-        ENode::Splat(x, n) => {
-            let vx = emit_class(eg, best, f, *x, max_allowed_pos, emitted, visiting, out)?;
-            f.let_(out, ty, Expr::Splat(vx, *n))
-        }
-        ENode::Extract(x, k) => {
-            let vx = emit_class(eg, best, f, *x, max_allowed_pos, emitted, visiting, out)?;
-            f.let_(out, ty, Expr::Extract(vx, *k))
-        }
-        ENode::Swizzle(x, cs) => {
-            let vx = emit_class(eg, best, f, *x, max_allowed_pos, emitted, visiting, out)?;
-            f.let_(out, ty, Expr::Swizzle(vx, cs.clone()))
-        }
+        ENode::Splat(x, n) => emit_class(eg, best, f, *x, max_allowed_pos, emitted, visiting, out)
+            .map(|vx| f.let_(out, ty, Expr::Splat(vx, *n))),
+        ENode::Extract(x, k) => emit_class(eg, best, f, *x, max_allowed_pos, emitted, visiting, out)
+            .map(|vx| f.let_(out, ty, Expr::Extract(vx, *k))),
+        ENode::Swizzle(x, cs) => emit_class(eg, best, f, *x, max_allowed_pos, emitted, visiting, out)
+            .map(|vx| f.let_(out, ty, Expr::Swizzle(vx, cs.clone()))),
         ENode::Construct(t, xs) => {
             let mut args = Vec::with_capacity(xs.len());
+            let mut ok = true;
             for &x in xs {
-                args.push(emit_class(eg, best, f, x, max_allowed_pos, emitted, visiting, out)?);
+                if let Some(vx) = emit_class(eg, best, f, x, max_allowed_pos, emitted, visiting, out) {
+                    args.push(vx);
+                } else {
+                    ok = false;
+                    break;
+                }
             }
-            f.let_(out, ty, Expr::Construct(*t, args))
+            ok.then(|| f.let_(out, ty, Expr::Construct(*t, args)))
         }
-        ENode::Convert(x, s) => {
-            let vx = emit_class(eg, best, f, *x, max_allowed_pos, emitted, visiting, out)?;
-            f.let_(out, ty, Expr::Convert(vx, *s))
-        }
+        ENode::Convert(x, s) => emit_class(eg, best, f, *x, max_allowed_pos, emitted, visiting, out)
+            .map(|vx| f.let_(out, ty, Expr::Convert(vx, *s))),
     };
-    visiting.remove(&rc);
-    emitted.insert(rc, val);
-    Some(val)
+    visiting[idx] = false;
+    if let Some(v) = val {
+        emitted[idx] = Some(v);
+    }
+    val
 }
 
-fn apply_renames(b: &mut Block, rename: &HashMap<ValueId, ValueId>) {
+fn apply_renames(b: &mut Block, rename: &FxHashMap<ValueId, ValueId>) {
     let resolve = |mut v: ValueId| -> ValueId {
         for _ in 0..64 {
             match rename.get(&v) {
