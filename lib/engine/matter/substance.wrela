@@ -250,6 +250,13 @@ pub fn fresnel_schlick(f0: vec3, u: f32) -> vec3 {
     f0 + (vec3(1.0) - f0) * t5
 }
 
+/// Scalar Schlick Fresnel approximation `F(f0, u)` for single-channel dielectrics (clearcoat / film).
+fn fresnel_schlick_s(f0: f32, u: f32) -> f32 {
+    let t = clamp(1.0 - u, 0.0, 1.0)
+    let t2 = t * t
+    f0 + (1.0 - f0) * (t2 * t2 * t)
+}
+
 /// Roughness-attenuated Schlick Fresnel for environment / IBL specular.
 pub fn fresnel_schlick_rough(f0: vec3, ndv: f32, roughness: f32) -> vec3 {
     let t = clamp(1.0 - ndv, 0.0, 1.0)
@@ -270,37 +277,40 @@ pub fn ior_to_f0(ior: f32) -> f32 {
 /// at view/half cosine `cos_i`. Strictly bounded in `[0, 1]`, decoheres smoothly for thick films,
 /// and reduces identically to `fresnel_schlick(f0, cos_i)` when `film_nm <= 0`.
 pub fn fresnel_airy(f0: vec3, ior: f32, metallic: f32, film_nm: f32, cos_i: f32) -> vec3 {
-    let base = fresnel_schlick(f0, cos_i)
     if !(film_nm > 1.0e-3) {
-        return base
+        return fresnel_schlick(f0, cos_i)
     }
     let ci = clamp(cos_i, 0.0, 1.0)
     let n1 = 1.38
-    let sin2_t1 = (1.0 - ci * ci) / (n1 * n1)
+    let sin2_t1 = (1.0 - ci * ci) * (1.0 / (1.38 * 1.38))
     let cos_t1 = sqrt(max(1.0 - sin2_t1, 0.0))
-    let r01 = fresnel_schlick(vec3(ior_to_f0(n1)), ci).x
+    let r01 = fresnel_schlick_s(ior_to_f0(n1), ci)
     let n2 = max(ior, 1.01)
-    let r12_d_base = ((n2 - n1) / (n2 + n1)) * ((n2 - n1) / (n2 + n1))
+    let r12_ratio = (n2 - n1) / (n2 + n1)
+    let r12_d_base = r12_ratio * r12_ratio
     let met = clamp(metallic, 0.0, 1.0)
     let f12 = mix(vec3(r12_d_base), clamp(f0, vec3(0.02), vec3(0.999)), vec3(met))
     let r12 = clamp(fresnel_schlick(f12, cos_t1), vec3(0.0), vec3(1.0))
-    let opd = 2.0 * n1 * max(film_nm, 0.0) * cos_t1
+    let opd = (2.0 * n1) * max(film_nm, 0.0) * cos_t1
     // Spectral coherence envelope (Gaussian CIE passband decoherence past ~1800 nm OPD).
-    let coh = exp(-0.5 * (opd * 0.00085) * (opd * 0.00085))
+    let opd_s = opd * 0.00085
+    let coh = exp(-0.5 * opd_s * opd_s)
     let sgn = if met > 0.5 || n2 >= n1 { 1.0 } else { -1.0 }
-    let two_sqrt = vec3(2.0 * sgn) * sqrt(max(vec3(r01) * r12, vec3(0.0))) * coh
-    let tau = 6.2831853
+    let two_sqrt = vec3(2.0 * sgn * coh) * sqrt(max(vec3(r01) * r12, vec3(0.0)))
     let c_rgb = vec3(
-        cos(tau * opd / 612.0),
-        cos(tau * opd / 549.0),
-        cos(tau * opd / 464.0),
+        cos(opd * (6.2831853 / 612.0)),
+        cos(opd * (6.2831853 / 549.0)),
+        cos(opd * (6.2831853 / 464.0)),
     )
     let cross_t = two_sqrt * c_rgb
     let num = max(vec3(r01) + r12 + cross_t, vec3(0.0))
     let den = max(vec3(1.0) + vec3(r01) * r12 + cross_t, vec3(1.0e-4))
     let airy = clamp(num / den, vec3(0.0), vec3(1.0))
     let w_film = clamp(film_nm * 0.05, 0.0, 1.0)
-    mix(base, airy, vec3(w_film))
+    if w_film >= 1.0 {
+        return airy
+    }
+    mix(fresnel_schlick(f0, cos_i), airy, vec3(w_film))
 }
 
 /// High-Biot radial thermal boundary-layer temperature (K) at signed interior depth `depth_m` (m)
@@ -475,9 +485,9 @@ impl Substance {
         // glass under a full coat reflected 1.06 of what fell on it at grazing.
         if self.coat > 1.0e-4 {
             let k = clamp(self.coat, 0.0, 1.0)
-            let fc = fresnel_schlick(vec3(0.04), vdh).x * k
-            let fc_in = fresnel_schlick(vec3(0.04), ndl).x * k
-            let fc_out = fresnel_schlick(vec3(0.04), ndv).x * k
+            let fc = fresnel_schlick_s(0.04, vdh) * k
+            let fc_in = fresnel_schlick_s(0.04, ndl) * k
+            let fc_out = fresnel_schlick_s(0.04, ndv) * k
             let coat_a2 = 0.0016
             let coat_spec = fc * ggx_d(ndh, coat_a2) * ggx_v(max(ndl, 1.0e-4), ndv, coat_a2)
             brdf = brdf * ((1.0 - fc_in) * (1.0 - fc_out)) + vec3(coat_spec)
@@ -520,33 +530,34 @@ impl Substance {
         let lv0 = floor(log_s)
         let frac = log_s - lv0
         let cell0 = 0.0012 * exp2(lv0)
-        let cell1 = cell0 * 2.0
+        let inv_cell0 = 1.0 / cell0
+        let cone = 0.042 + 0.025 * clamp(lv0 * 0.25, 0.0, 1.0)
+        let cone2 = cone * cone
+        let inv_cone2 = 1.0 / max(cone2, 1.0e-5)
+        let ndf = 0.25 / max(PI * cone2, 1.0e-4)
         var glint: f32 = 0.0
         for oi in 0..2 {
-            let cell = if oi == 0 { cell0 } else { cell1 }
-            let w_oct = if oi == 0 { 1.0 - frac } else { frac }
-            let q = floor(p / cell)
+            let inv_cell = if oi == 0 { inv_cell0 } else { inv_cell0 * 0.5 }
+            let q = floor(p * inv_cell)
             let ix = i32(q.x)
             let iy = i32(q.y)
             let iz = i32(q.z)
-            let r0 = micro_hash(ix, iy, iz)
-            let r1 = micro_hash(ix.wrapping_add(131), iy.wrapping_add(37), iz.wrapping_add(73))
             let r2 = micro_hash(ix.wrapping_add(59), iy.wrapping_add(197), iz.wrapping_add(17))
-            let ang = r0 * 6.2831853
-            let rad = sqrt(r1) * 0.55 * self.roughness
-            let mu = cos(ang) * rad
-            let mv = sin(ang) * rad
-            let du = hu - mu
-            let dv = hv - mv
-            let d2 = du * du + dv * dv
-            // Sharp facet cone widened slightly at coarser octaves to preserve average energy.
-            let cone = 0.042 + 0.025 * clamp(lv0 * 0.25, 0.0, 1.0)
-            let peak = exp(-d2 / max(cone * cone, 1.0e-5))
-            // Keep only crisp upper-tail crystal facets (~35% cell occupancy) with normalized
-            // microfacet NDF density `1 / (pi * cone^2)` scaled by facet area share.
-            let occ = clamp((r2 - 0.65) * 4.0, 0.0, 1.0)
-            let ndf = 0.25 / max(PI * cone * cone, 1.0e-4)
-            glint += peak * occ * ndf * w_oct
+            if r2 > 0.65 {
+                let w_oct = if oi == 0 { 1.0 - frac } else { frac }
+                let r0 = micro_hash(ix, iy, iz)
+                let r1 = micro_hash(ix.wrapping_add(131), iy.wrapping_add(37), iz.wrapping_add(73))
+                let ang = r0 * 6.2831853
+                let rad = sqrt(r1) * 0.55 * self.roughness
+                let mu = cos(ang) * rad
+                let mv = sin(ang) * rad
+                let du = hu - mu
+                let dv = hv - mv
+                let d2 = du * du + dv * dv
+                let peak = exp(-d2 * inv_cone2)
+                let occ = clamp((r2 - 0.65) * 4.0, 0.0, 1.0)
+                glint += peak * occ * ndf * w_oct
+            }
         }
         let f = fresnel_schlick(self.f0(), max(dot(to, h), 0.0))
         f * (glint * dist_fade * clamp(self.micro, 0.0, 1.0) / max(4.0 * ndl * ndv, 0.25))
@@ -571,8 +582,8 @@ impl Substance {
         var diff = self.albedo * (kd * ONE_OVER_PI)
         if self.coat > 1.0e-4 {
             let k = clamp(self.coat, 0.0, 1.0)
-            let fc_in = fresnel_schlick(vec3(0.04), ndl).x * k
-            let fc_out = fresnel_schlick(vec3(0.04), ndv).x * k
+            let fc_in = fresnel_schlick_s(0.04, ndl) * k
+            let fc_out = fresnel_schlick_s(0.04, ndv) * k
             diff *= (1.0 - fc_in) * (1.0 - fc_out)
         }
         diff
@@ -613,9 +624,9 @@ impl Substance {
 
         if self.coat > 1.0e-4 {
             let k = clamp(self.coat, 0.0, 1.0)
-            let fc = fresnel_schlick(vec3(0.04), vdh).x * k
-            let fc_in = fresnel_schlick(vec3(0.04), ndl).x * k
-            let fc_out = fresnel_schlick(vec3(0.04), ndv).x * k
+            let fc = fresnel_schlick_s(0.04, vdh) * k
+            let fc_in = fresnel_schlick_s(0.04, ndl) * k
+            let fc_out = fresnel_schlick_s(0.04, ndv) * k
             let ca2 = 0.0016
             let ca2_p = clamp(ca2 + ea2, ca2, 1.0)
             let coat_spec = fc * ggx_d(ndh, ca2_p) * ggx_v(max(ndl, 1.0e-4), ndv, ca2)
@@ -662,16 +673,25 @@ impl Substance {
         }
         let r = clamp(self.roughness, 0.04, 1.0)
         let f0 = self.f0()
-        let f = if self.film_nm > 1.0e-3 {
-            fresnel_airy(f0, self.ior, self.metallic, self.film_nm, ndv) * sw
+        let has_film = self.film_nm > 1.0e-3
+        let f_airy = if has_film {
+            fresnel_airy(f0, self.ior, self.metallic, self.film_nm, ndv)
         } else {
-            fresnel_schlick_rough(f0, ndv, r) * sw
+            f0
         }
+        let f = (if has_film { f_airy } else { fresnel_schlick_rough(f0, ndv, r) }) * sw
         let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
-        let spec_env = self.ambient_spec_weight(ndv)
+        var spec_env = vec3(0.0)
+        if sw > 1.0e-5 {
+            let e = env_brdf_approx(r, ndv)
+            spec_env = (f_airy * e.x + vec3(e.y)) * sw
+            if self.metallic > 0.01 || self.ior > 1.8 {
+                spec_env += ggx_ms_env(f0, r * r, ndv) * sw
+            }
+        }
         var out = self.albedo * kd * (irradiance * ONE_OVER_PI) + glossy * spec_env
         if self.coat > 1.0e-4 {
-            let fc = fresnel_schlick(vec3(0.04), ndv).x * clamp(self.coat, 0.0, 1.0)
+            let fc = fresnel_schlick_s(0.04, ndv) * clamp(self.coat, 0.0, 1.0)
             out = out * ((1.0 - fc) * (1.0 - fc)) + sharp * fc
         }
         out

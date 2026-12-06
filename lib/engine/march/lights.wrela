@@ -95,11 +95,14 @@ pub fn restir_target_pdf(l: Light, p: vec3, n: vec3) -> f32 {
         return 0.0
     }
     let d_vec = l.at - p
+    let nd = dot(d_vec, n)
+    if nd <= 0.0 {
+        return 0.0
+    }
     let d2 = dot(d_vec, d_vec)
     let eff_d2 = max(d2, l.radius * l.radius + 0.04)
     let dist = sqrt(max(d2, 1.0e-12))
-    let cos_l = max(dot(d_vec / dist, n), 0.0)
-    pw * cos_l / eff_d2
+    pw * (nd / dist) / eff_d2
 }
 
 /// Streams candidate `(y, w, p_hat)` into reservoir `r` using uniform draw `u in [0, 1)`.
@@ -170,13 +173,14 @@ pub fn restir_shaded(
         return vec3(0.0)
     }
     let d_vec = res.at_rad.xyz - p
-    let d2 = dot(d_vec, d_vec)
-    let dist = sqrt(max(d2, 1.0e-12))
-    let l_dir = d_vec / dist
-    let cos_l = max(dot(l_dir, n), 0.0)
-    if cos_l <= 0.0 {
+    let nd = dot(d_vec, n)
+    if nd <= 0.0 {
         return vec3(0.0)
     }
+    let d2 = dot(d_vec, d_vec)
+    let inv_dist = 1.0 / sqrt(max(d2, 1.0e-12))
+    let l_dir = d_vec * inv_dist
+    let cos_l = nd * inv_dist
     let rad = res.at_rad.w
     let eff_d2 = max(d2, rad * rad + 0.04)
     let irrad = res.pwr_w.xyz * (cos_l * w_out / eff_d2)
@@ -684,29 +688,9 @@ fn quad_ff_emit(
         let cr = cross(vn, v_prev)
         let cl = length(cr)
         if cl > 1.0e-7 {
-            sum += acos(clamp(dot(vn, v_prev), -1.0, 1.0)) * dot(cr / cl, n)
+            sum += acos(clamp(dot(vn, v_prev), -1.0, 1.0)) * (dot(cr, n) / cl)
         }
         v_prev = vn
-    }
-}
-
-fn quad_ff_edge(
-    n: vec3,
-    p0: vec3,
-    h0: f32,
-    p1: vec3,
-    h1: f32,
-    has_first: mut bool,
-    v_first: mut vec3,
-    v_prev: mut vec3,
-    sum: mut f32,
-) {
-    if h0 >= 0.0 {
-        quad_ff_emit(n, p0, mut has_first, mut v_first, mut v_prev, mut sum)
-    }
-    if (h0 >= 0.0) != (h1 >= 0.0) {
-        let t = h0 / (h0 - h1)
-        quad_ff_emit(n, mix(p0, p1, t), mut has_first, mut v_first, mut v_prev, mut sum)
     }
 }
 
@@ -721,26 +705,33 @@ fn quad_form_factor(n: vec3, a0: vec3, a1: vec3, a2: vec3, a3: vec3) -> f32 {
     if h0 <= 0.0 && h1 <= 0.0 && h2 <= 0.0 && h3 <= 0.0 {
         return 0.0
     }
+    let all_above = h0 >= 0.0 && h1 >= 0.0 && h2 >= 0.0 && h3 >= 0.0
     var has_first = false
     var v_first = vec3(0.0)
     var v_prev = vec3(0.0)
     var sum = 0.0
-    if h0 >= 0.0 && h1 >= 0.0 && h2 >= 0.0 && h3 >= 0.0 {
-        quad_ff_emit(n, a0, mut has_first, mut v_first, mut v_prev, mut sum)
-        quad_ff_emit(n, a1, mut has_first, mut v_first, mut v_prev, mut sum)
-        quad_ff_emit(n, a2, mut has_first, mut v_first, mut v_prev, mut sum)
-        quad_ff_emit(n, a3, mut has_first, mut v_first, mut v_prev, mut sum)
-    } else {
-        quad_ff_edge(n, a0, h0, a1, h1, mut has_first, mut v_first, mut v_prev, mut sum)
-        quad_ff_edge(n, a1, h1, a2, h2, mut has_first, mut v_first, mut v_prev, mut sum)
-        quad_ff_edge(n, a2, h2, a3, h3, mut has_first, mut v_first, mut v_prev, mut sum)
-        quad_ff_edge(n, a3, h3, a0, h0, mut has_first, mut v_first, mut v_prev, mut sum)
+    for edge in 0..4 {
+        let p0 = if edge == 0 { a0 } else if edge == 1 { a1 } else if edge == 2 { a2 } else { a3 }
+        let hp0 = if edge == 0 { h0 } else if edge == 1 { h1 } else if edge == 2 { h2 } else { h3 }
+        let p1 = if edge == 0 { a1 } else if edge == 1 { a2 } else if edge == 2 { a3 } else { a0 }
+        let hp1 = if edge == 0 { h1 } else if edge == 1 { h2 } else if edge == 2 { h3 } else { h0 }
+        let cross_h = !all_above && ((hp0 >= 0.0) != (hp1 >= 0.0))
+        for sub in 0..2 {
+            if sub == 0 {
+                if all_above || hp0 >= 0.0 {
+                    quad_ff_emit(n, p0, mut has_first, mut v_first, mut v_prev, mut sum)
+                }
+            } else if cross_h {
+                let t = hp0 / (hp0 - hp1)
+                quad_ff_emit(n, mix(p0, p1, t), mut has_first, mut v_first, mut v_prev, mut sum)
+            }
+        }
     }
     if has_first {
         let cr = cross(v_first, v_prev)
         let cl = length(cr)
         if cl > 1.0e-7 {
-            sum += acos(clamp(dot(v_first, v_prev), -1.0, 1.0)) * dot(cr / cl, n)
+            sum += acos(clamp(dot(v_first, v_prev), -1.0, 1.0)) * (dot(cr, n) / cl)
         }
     }
     max(0.5 * sum, 0.0)
@@ -766,13 +757,14 @@ pub fn patch_irradiance(pt: LightPatch, p: vec3, n: vec3) -> (vec3, vec3) {
         }
         let d2 = dot(to, to)
         if d2 > 25.0 * pt.e2.w {
-            let d = sqrt(max(d2, 1.0e-12))
-            let w = to / d
-            let cos_r = dot(n, w)
-            if cos_r <= 0.0 {
-                return (vec3(0.0), w)
+            let nd = dot(n, to)
+            if nd <= 0.0 {
+                return (vec3(0.0), n)
             }
-            let cos_e = cos_e_dot / d
+            let inv_d = 1.0 / sqrt(max(d2, 1.0e-12))
+            let w = to * inv_d
+            let cos_r = nd * inv_d
+            let cos_e = cos_e_dot * inv_d
             let ff = (3.14159265 * pt.e2.w) * cos_r * cos_e / (d2 + pt.e2.w)
             return (pt.flux.xyz * ff, w)
         }
@@ -796,13 +788,14 @@ pub fn patch_irradiance(pt: LightPatch, p: vec3, n: vec3) -> (vec3, vec3) {
         return (irrad, w_rep)
     }
     // Curved patch: energy-conserving wrapped-cosine disc form factor.
-    let d2 = dot(to, to)
-    let d = sqrt(max(d2, 1.0e-12))
-    let w = to / d
-    let cos_r = dot(n, w)
-    if cos_r <= 0.0 {
-        return (vec3(0.0), w)
+    let nd = dot(n, to)
+    if nd <= 0.0 {
+        return (vec3(0.0), n)
     }
+    let d2 = dot(to, to)
+    let inv_d = 1.0 / sqrt(max(d2, 1.0e-12))
+    let w = to * inv_d
+    let cos_r = nd * inv_d
     let emit_c = max(dot(u, -w) + spread, 0.0)
     if emit_c <= 0.0 {
         return (vec3(0.0), w)
@@ -831,13 +824,14 @@ fn patch_irradiance_at(patches: [LightPatch], idx: u32, p: vec3, n: vec3) -> (ve
             return (vec3(0.0), n)
         }
         if d2 > 25.0 * r2 {
-            let d = sqrt(max(d2, 1.0e-12))
-            let w = to / d
-            let cos_r = dot(n, w)
-            if cos_r <= 0.0 {
-                return (vec3(0.0), w)
+            let nd = dot(n, to)
+            if nd <= 0.0 {
+                return (vec3(0.0), n)
             }
-            let cos_e = cos_e_dot / d
+            let inv_d = 1.0 / sqrt(max(d2, 1.0e-12))
+            let w = to * inv_d
+            let cos_r = nd * inv_d
+            let cos_e = cos_e_dot * inv_d
             let ff = (3.14159265 * r2) * cos_r * cos_e / (d2 + r2)
             return (flux_v.xyz * ff, w)
         }
@@ -860,13 +854,14 @@ fn patch_irradiance_at(patches: [LightPatch], idx: u32, p: vec3, n: vec3) -> (ve
         let w_rep = rep / max(length(rep), 1.0e-9)
         return (irrad, w_rep)
     }
-    let d2 = dot(to, to)
-    let d = sqrt(max(d2, 1.0e-12))
-    let w = to / d
-    let cos_r = dot(n, w)
-    if cos_r <= 0.0 {
-        return (vec3(0.0), w)
+    let nd = dot(n, to)
+    if nd <= 0.0 {
+        return (vec3(0.0), n)
     }
+    let d2 = dot(to, to)
+    let inv_d = 1.0 / sqrt(max(d2, 1.0e-12))
+    let w = to * inv_d
+    let cos_r = nd * inv_d
     let emit_c = max(dot(u, -w) + spread, 0.0)
     if emit_c <= 0.0 {
         return (vec3(0.0), w)
@@ -1610,15 +1605,16 @@ pub fn lights_scattered(
     e
 }
 
-/// Same as `lights_scattered`, reading lights cooperatively cached in workgroup SRAM (`sh_lights`)
-/// with a compile-time loop bound `MAX_L` (`<= LIGHTS_MOST`) so `lit_cs` dispatches in a single
-/// pass on frames with `<= 4` local lights.
+/// Same as `lights_scattered`, reading lights cooperatively cached in workgroup SRAM (`sh_tile`,
+/// `[128..144)` = `(at, radius)` and `[160..176)` = `(power, spare)`) with a compile-time loop
+/// bound `MAX_L` (`<= LIGHTS_MOST`) so `lit_cs` dispatches in a single pass on frames with `<= 4`
+/// local lights.
 pub fn lights_scattered_sh<const MAX_L: u32>(
     s: Substance,
     p: vec3,
     n: vec3,
     to: vec3,
-    sh_lights: Shared<Light, 16>,
+    sh_tile: Shared<vec4, 192>,
     patches: [LightPatch],
     count: u32,
     tile_mask: u32,
@@ -1640,7 +1636,10 @@ pub fn lights_scattered_sh<const MAX_L: u32>(
         }
         let j = m.trailing_zeros()
         m = m & (m - 1)
-        e += light_scatter_one(s, p, n, to, refl, has_spec, sharp_spec, smooth_trans, j, sh_lights.get(j), patches, depth)
+        let l_at = sh_tile.get(128 + j)
+        let l_pw = sh_tile.get(160 + j)
+        let l = Light { at: l_at.xyz, radius: l_at.w, power: l_pw.xyz, spare: l_pw.w }
+        e += light_scatter_one(s, p, n, to, refl, has_spec, sharp_spec, smooth_trans, j, l, patches, depth)
     }
     e
 }

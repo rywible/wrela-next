@@ -185,14 +185,13 @@ fn lit_ao_rc_sh(
     lid: LocalId,
     at: vec4,
     ns: vec3,
-    sh_ao: Shared<vec4, 32>,
-    sh_rc: Shared<vec4, 32>,
+    sh_tile: Shared<vec4, 192>,
 ) -> (f32, vec3, vec4) {
     let n = at.xyz
     let lx = lid.x >> 1
     let ly = lid.y >> 1
     let c_idx = ly * 5 + lx
-    let a_near = sh_ao.get(c_idx)
+    let a_near = sh_tile.get(64 + c_idx)
     let a_near_t = unpack_ao_depth(a_near.y)
     let tol = 0.16 * max(at.w, 0.15)
     let near_ok = a_near_t > 0.0 && abs(a_near_t - at.w) < tol
@@ -208,16 +207,16 @@ fn lit_ao_rc_sh(
     let odd_x = (x & 1) != 0
     let odd_y = (y & 1) != 0
     if !odd_x && !odd_y && near_ok {
-        return (a_near.x, sky_n, sh_rc.get(c_idx))
+        return (a_near.x, sky_n, sh_tile.get(96 + c_idx))
     }
     // Branchless smooth-surface SRAM bilinear fast path (zero `exp2`, zero `oct_unpack_sn`,
     // zero DRAM, minimal live registers).
     if near_ok && near_nd > 0.60 {
         let dx1: u32 = if odd_x { 1 } else { 0 }
         let dy1: u32 = if odd_y { 5 } else { 0 }
-        let a10 = sh_ao.get(c_idx + dx1)
-        let a01 = sh_ao.get(c_idx + dy1)
-        let a11 = sh_ao.get(c_idx + dx1 + dy1)
+        let a10 = sh_tile.get(64 + c_idx + dx1)
+        let a01 = sh_tile.get(64 + c_idx + dy1)
+        let a11 = sh_tile.get(64 + c_idx + dx1 + dy1)
         let t10 = unpack_ao_depth(a10.y)
         let t01 = unpack_ao_depth(a01.y)
         let t11 = unpack_ao_depth(a11.y)
@@ -225,7 +224,7 @@ fn lit_ao_rc_sh(
             return (
                 0.25 * (a_near.x + a10.x + a01.x + a11.x),
                 sky_n,
-                0.25 * (sh_rc.get(c_idx) + sh_rc.get(c_idx + dx1) + sh_rc.get(c_idx + dy1) + sh_rc.get(c_idx + dx1 + dy1)),
+                0.25 * (sh_tile.get(96 + c_idx) + sh_tile.get(96 + c_idx + dx1) + sh_tile.get(96 + c_idx + dy1) + sh_tile.get(96 + c_idx + dx1 + dy1)),
             )
         }
     }
@@ -244,11 +243,11 @@ fn lit_ao_rc_sh(
         for dx in 0..2 {
             let wx = if dx == 0 { 1.0 - fx } else { fx }
             let idx = row + dx
-            let at2 = sh_ao.get(idx)
+            let at2 = sh_tile.get(64 + idx)
             let at2_t = unpack_ao_depth(at2.y)
             if at2_t > 0.0 {
                 let dz = abs(at2_t - at.w) * inv_t
-                let rc2 = sh_rc.get(idx)
+                let rc2 = sh_tile.get(96 + idx)
                 let nw2 = max(dot(oct_unpack_sn(at2.zw * 2.0 - vec2(1.0)), n), 0.0)
                 let score = dz + (1.0 - nw2) * 0.5
                 if score < best_d {
@@ -406,7 +405,7 @@ fn lit_shade_final<M: Field<Substance>>(
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    which: Texture<R32Uint>,
+    is_grain: bool,
     given: bool,
     sun_vis: Texture<Rgba8>,
     two: bool,
@@ -427,12 +426,13 @@ fn lit_shade_final<M: Field<Substance>>(
     var e = (if s.transmission > 0.01 { vec3(0.0) } else { s.given_off() }) + local_e
     let sun_w = max(dot(ns, star.way), 0.0) * sun_vis_f
     if sun_w > 1.0e-5 {
-        e += (s.scatters(ns, star.way, to) + s.crystal_glint(p, ns, star.way, to, fp)) * (star.light * sun_w)
+        let brdf = if given { s.scatters(ns, star.way, to) } else { s.scatters(ns, star.way, to) + s.crystal_glint(p, ns, star.way, to, fp) }
+        e += brdf * (star.light * sun_w)
     }
     if s.subsurface > 0.03 {
         var path_len: f32 = if sun_vis_f > 0.5 { 0.016 } else { 0.055 }
         var wos_exited = false
-        if !given || (two && which.load(x, y) == 0xFFFFFFFF) {
+        if !given || is_grain {
             let p_wos = p - n * max(fp * 1.5, 0.006)
             let d_in = w.within(p_wos) / max(w.steep(), 1.0)
             if d_in >= -0.002 {
@@ -451,7 +451,8 @@ fn lit_shade_final<M: Field<Substance>>(
     }
     let refl = ns * (2.0 * dot(ns, to)) - to
     let sky_irr = sky_irradiance(sky_maps, smp, sky_n)
-    let sky_gl = if s.spec_weight() > 1.0e-5 {
+    let sw = s.spec_weight()
+    let sky_gl = if sw > 1.0e-5 {
         if s.roughness >= 0.78 && s.metallic < 0.01 {
             sky_irr * (1.0 / PI)
         } else {
@@ -461,7 +462,7 @@ fn lit_shade_final<M: Field<Substance>>(
         vec3(0.0)
     }
     let sky_sh = if s.coat > 1.0e-4 {
-        if s.roughness <= 0.08 && s.spec_weight() > 1.0e-5 {
+        if s.roughness <= 0.08 && sw > 1.0e-5 {
             sky_gl
         } else {
             sky_specular(sky_maps, smp, refl, 0.04)
@@ -479,7 +480,9 @@ fn lit_shade_final<M: Field<Substance>>(
         let elev_k = 0.55 + 0.45 * exp(-max(p.y, 0.0) * 0.045)
         let aerial_t = 1.0 - exp(-max(at.w - 16.0, 0.0) * (0.0036 * elev_k))
         let h_dir = normalize(vec3(d.x, max(d.y, 0.035), d.z))
-        let mie_fwd = pow(max(dot(d, star.way), 0.0), 6.0)
+        let mie_c = max(dot(d, star.way), 0.0)
+        let mie_c2 = mie_c * mie_c
+        let mie_fwd = mie_c2 * mie_c2 * mie_c2
         let aerial_sky = sky_specular(sky_maps, smp, h_dir, 0.14) + star.light * (0.045 * mie_fwd)
         e = mix(e, aerial_sky, clamp(aerial_t, 0.0, 0.68))
     }
@@ -550,10 +553,7 @@ pub fn lit_cs<M: Field<Substance>, LC: LitLightsCap>(
     ty_off: u32,
     has_bump: bool,
     has_med: bool,
-    sh_p: mut Shared<vec4, 64>,
-    sh_ao: mut Shared<vec4, 32>,
-    sh_rc: mut Shared<vec4, 32>,
-    sh_lights: mut Shared<Light, 16>,
+    sh_tile: mut Shared<vec4, 192>,
     hdr_out: mut Texels<R32Uint>,
     lid: LocalId,
     wid: WorkgroupId,
@@ -570,38 +570,44 @@ pub fn lit_cs<M: Field<Substance>, LC: LitLightsCap>(
     let d = v.ray(px_xy)
     let at = load_place(place, cx_b, cy_b)
     let p_raw = if at.w > 0.0 { v.at + d * at.w } else { vec3(0.0) }
+    let ch_tile = sh_tile.chunk(lid)
+    let is_grain = at.w > 0.0 && two && which.load(cx_b, cy_b) == 0xFFFFFFFF
 
     var bm = vec4(0.0)
     var h_bump: f32 = 0.0
     if has_bump {
         if at.w > 0.0 {
-            bm = if two && which.load(cx_b, cy_b) == 0xFFFFFFFF { vec4(0.0) } else { gbuf_bn.load(cx_b, cy_b, GBUF_N) }
+            bm = if is_grain { vec4(0.0) } else { gbuf_bn.load(cx_b, cy_b, GBUF_N) }
             h_bump = if bm.w < -1.5 { 0.0 } else { bm.x }
         }
-        let ch_p = sh_p.chunk(lid)
-        sh_p.write(ch_p, 0, vec4(p_raw, h_bump))
+        sh_tile.write(ch_tile, 0, vec4(p_raw, h_bump))
     }
-    if rc_on != 0 && tid < 25 {
-        let hw = raw_ao.width()
-        let hh = raw_ao.height()
-        // Exact division-free `tid / 5` for `0 <= tid < 25` (`(tid * 52) >> 8`).
-        let sy = (tid * 52) >> 8
-        let sx = tid - sy * 5
-        let gx = min(wid.x * 4 + sx, hw - 1)
-        let gy = min(gy_tile * 4 + sy, hh - 1)
-        let ch_ao = sh_ao.chunk(lid)
-        let ch_rc = sh_rc.chunk(lid)
-        sh_ao.write(ch_ao, 0, raw_ao.load(gx, gy))
-        sh_rc.write(ch_rc, 0, raw_rc.load(gx, gy))
+    // Load 5x5 `raw_ao` in Warp 0 (`tid 0..24` -> `[64..89)`) and `raw_rc` in Warp 1
+    // (`tid 32..56` -> `[96..121)`) in parallel into the single shared tile buffer.
+    if rc_on != 0 {
+        let local_rc = tid & 31
+        if local_rc < 25 {
+            let hw = raw_ao.width()
+            let hh = raw_ao.height()
+            // Exact division-free `local_rc / 5` for `0 <= local_rc < 25` (`(local_rc * 52) >> 8`).
+            let sy = (local_rc * 52) >> 8
+            let sx = local_rc - sy * 5
+            let gx = min(wid.x * 4 + sx, hw - 1)
+            let gy = min(gy_tile * 4 + sy, hh - 1)
+            let tap = if tid < 32 { raw_ao.load(gx, gy) } else { raw_rc.load(gx, gy) }
+            sh_tile.write(ch_tile, 1, tap)
+        }
     }
-    if lights_n > 0 && tid < min(lights_n, LIGHTS_MOST) {
-        let ch_l = sh_lights.chunk(lid)
-        sh_lights.write(ch_l, 0, lights[tid])
+    if lights_n > 0 {
+        let n_l = min(lights_n, LIGHTS_MOST)
+        let lj = tid & 31
+        if lj < n_l {
+            let lt = lights[lj]
+            let packed_l = if tid < 32 { vec4(lt.at, lt.radius) } else { vec4(lt.power, lt.spare) }
+            sh_tile.write(ch_tile, 2, packed_l)
+        }
     }
-    barrier(mut sh_p)
-    barrier(mut sh_ao)
-    barrier(mut sh_rc)
-    barrier(mut sh_lights)
+    barrier(mut sh_tile)
 
     if !in_bounds {
         return
@@ -617,7 +623,7 @@ pub fn lit_cs<M: Field<Substance>, LC: LitLightsCap>(
     }
     let fp = footprint(v) * at.w
     if !has_bump {
-        bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf_bn.load(x, y, GBUF_N) }
+        bm = if is_grain { vec4(0.0) } else { gbuf_bn.load(x, y, GBUF_N) }
     }
     var s0 = gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
     let has_therm = bm.w < -1.5
@@ -627,8 +633,8 @@ pub fn lit_cs<M: Field<Substance>, LC: LitLightsCap>(
     if has_bump {
         let qx0 = tid & 62
         let qy0 = tid & 55
-        let px_d = sh_p.get(qx0 | 1) - sh_p.get(qx0)
-        let py_d = sh_p.get(qy0 | 8) - sh_p.get(qy0)
+        let px_d = sh_tile.get(qx0 | 1) - sh_tile.get(qx0)
+        let py_d = sh_tile.get(qy0 | 8) - sh_tile.get(qy0)
         let dpx = px_d.xyz
         let dpy = py_d.xyz
         let dhx = px_d.w
@@ -665,19 +671,19 @@ pub fn lit_cs<M: Field<Substance>, LC: LitLightsCap>(
     let local_e = if lights_n > 0 {
         let lmask = if lights_n > 2 { tile_lights[wid.x + gy_tile * cw] } else { 0xFFFFFFFF }
         if lcap.max_lights() <= 4 {
-            lights_scattered_sh::<4>(s, p_raw, ns, -d, sh_lights, light_patches, lights_n, lmask, light_depth)
+            lights_scattered_sh::<4>(s, p_raw, ns, -d, sh_tile, light_patches, lights_n, lmask, light_depth)
         } else {
-            lights_scattered_sh::<16>(s, p_raw, ns, -d, sh_lights, light_patches, lights_n, lmask, light_depth)
+            lights_scattered_sh::<16>(s, p_raw, ns, -d, sh_tile, light_patches, lights_n, lmask, light_depth)
         }
     } else {
         vec3(0.0)
     }
     let (ao, sky_n, rc_packed) = if rc_on != 0 {
-        lit_ao_rc_sh(x, y, lid, at, ns, sh_ao, sh_rc)
+        lit_ao_rc_sh(x, y, lid, at, ns, sh_tile)
     } else {
         (1.0, ns, vec4(0.0, 0.0, 0.0, 1.0))
     }
-    let out_u = lit_shade_final(x, y, d, at, p_raw, fp, s, ns, caustic_irr, local_e, ao, sky_n, rc_packed, deep_bulk, w, med_tex, med_depth, sun, star, sky_maps, smp, which, true, sun_vis, two, many_n, restir_res, fb_w, rc_on, has_caustics, has_med)
+    let out_u = lit_shade_final(x, y, d, at, p_raw, fp, s, ns, caustic_irr, local_e, ao, sky_n, rc_packed, deep_bulk, w, med_tex, med_depth, sun, star, sky_maps, smp, is_grain, true, sun_vis, two, many_n, restir_res, fb_w, rc_on, has_caustics, has_med)
     hdr_out.store_at(x, y, out_u)
 }
 
@@ -796,7 +802,7 @@ pub fn lit_field<M: Field<Substance>>(
     } else {
         (1.0, ns, vec4(0.0, 0.0, 0.0, 1.0))
     }
-    lit_shade_final(x, y, d, at, p_raw, fp, s_prep, ns, caustic_irr, local_e, ao, sky_n, rc_packed, false, w, med_tex, med_depth, sun, star, sky_maps, smp, which, false, sun_vis, two, many_n, restir_res, fb_w, rc_on, has_caustics, has_med)
+    lit_shade_final(x, y, d, at, p_raw, fp, s_prep, ns, caustic_irr, local_e, ao, sky_n, rc_packed, false, w, med_tex, med_depth, sun, star, sky_maps, smp, false, false, sun_vis, two, many_n, restir_res, fb_w, rc_on, has_caustics, has_med)
 }
 
 /// Fast 3-tap forward-difference outward normal for refraction exit/background hits (single loop
