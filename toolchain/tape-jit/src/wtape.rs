@@ -1,15 +1,20 @@
-//! Content-addressed `.wtape` streamed world bundle format with deterministic Zstd-dictionary
-//! (`tape.zdict`, RFC 8878-aligned dictionary ID + prefix-seeded LZ77 codec, `#![no_std]` decoder
-//! `<= 14 KiB` WASM) and front-loaded coarse Bernstein surrogates for Frame-1 boot.
+//! Content-addressed `.wtape` v1/v2 streamed world bundle format with prefix-seeded LZ77
+//! dictionary codec (`#![no_std]` decoder), front-loaded coarse Bernstein surrogates for Frame-1
+//! boot, certified Ring 2 Macro Definition Table (MDT), and Ed25519 signature verification
+//! (`docs/plans/universal-tape-isa.md` Phase 1).
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{Sha256, sha256};
 
-/// Magic header for streamed `.wtape` world bundles (`WTAP` + version 1).
+/// Magic header for streamed `.wtape` world bundles (`WTAP` + version 1 / version 2).
 pub const WTAPE_MAGIC: [u8; 4] = *b"WTAP";
 pub const WTAPE_VERSION: u16 = 1;
+/// `.wtape` v2 adds a certified Ring 2 Macro Definition Table (MDT) and 64-byte Ed25519 signature.
+pub const WTAPE_VERSION_V2: u16 = 2;
+/// Magic header for `WTZ3` session-MDT-bound player spell packets.
+pub const WTZ3_MAGIC: [u8; 4] = *b"WTZ3";
 /// Default deterministic dictionary size (`16 KiB` — fits inside L1 cache and `engine.wasm`).
 pub const DEFAULT_DICT_BYTES: usize = 16 * 1024;
 /// Hard ceiling for `boot.wtape` compressed cold-boot payload (`150 KiB`).
@@ -51,12 +56,23 @@ pub enum WtapeError {
     CorruptStream,
     HashMismatch,
     DictMismatch,
+    InvalidSignature,
+    InvalidMdt,
+    MdtHashMismatch,
+    ExpandedOpsExceeded,
 }
 
-/// Trains a deterministic `16 KiB` `tape.zdict` dictionary over a corpus of compact 32-bit
-/// Tape v4-C bytecode and survey headers by ranking repeating 32-byte motifs (quad packets,
-/// register routes, inline `f12` idioms, survey prefixes) and packing the highest-frequency
-/// motifs into the dictionary tail (where LZ77 back-references reach them at smallest distance).
+/// Computes the 128-bit SHA-256 prefix binding a session's Ring 2 `MacroTable` (MDT).
+pub fn mdt_hash_128(mdt: &wrela_isa::mdt::MacroTable) -> [u8; 16] {
+    let digest = sha256(&mdt.encode_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// Trains a deterministic `16 KiB` `tape.zdict` LZ77 prefix dictionary over a corpus of compact
+/// Tape bytecode and survey headers (host/build-only; stripped from `wasm32` to keep `engine.wasm <= 55 KiB`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn train_tape_dict(corpus: &[&[u8]], max_bytes: usize) -> (u32, Vec<u8>) {
     let cap = max_bytes.clamp(1024, 32 * 1024);
     let mut dict = Vec::with_capacity(cap);
@@ -376,6 +392,104 @@ pub fn decode_wtape_coarse(
     Ok(out)
 }
 
+/// Signed `.wtape` v2 bundle carrying a certified Ring 2 MDT, 128-bit MDT hash, and Ed25519 signature.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WtapeV2Bundle {
+    pub mdt: wrela_isa::mdt::MacroTable,
+    pub mdt_hash: [u8; 16],
+    pub payload: Vec<u8>,
+}
+
+/// Encodes and Ed25519-signs a `.wtape` v2 certified world bundle (host/server-only).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_wtape_v2_signed(
+    mdt: &wrela_isa::mdt::MacroTable,
+    payload: &[u8],
+    dict: &[u8],
+    signing_seed: &[u8; 32],
+) -> Result<Vec<u8>, WtapeError> {
+    mdt.certify().map_err(|_| WtapeError::InvalidMdt)?;
+    let mdt_bytes = mdt.encode_bytes();
+    let mdt_h = mdt_hash_128(mdt);
+    let comp = compress_with_dict(payload, dict);
+
+    let mut body = Vec::with_capacity(32 + mdt_bytes.len() + comp.len());
+    body.extend_from_slice(&WTAPE_MAGIC);
+    body.extend_from_slice(&WTAPE_VERSION_V2.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&mdt_h);
+    body.extend_from_slice(&(mdt_bytes.len() as u32).to_le_bytes());
+    body.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+    body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    body.extend_from_slice(&mdt_bytes);
+    body.extend_from_slice(&comp);
+
+    let sig = crate::ed25519::sign_ed25519(signing_seed, &body);
+    let mut out = Vec::with_capacity(body.len() + 64);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&sig);
+    Ok(out)
+}
+
+/// Verifies an Ed25519-signed `.wtape` v2 bundle in `#![no_std]` WASM, certifying its Ring 2 MDT
+/// and decompressing its payload via the LZ77 dictionary codec.
+pub fn decode_wtape_v2_verified(
+    bytes: &[u8],
+    dict: &[u8],
+    trusted_pubkey: &[u8; 32],
+) -> Result<WtapeV2Bundle, WtapeError> {
+    if bytes.len() < 36 + 64 {
+        return Err(WtapeError::Truncated);
+    }
+    let body_len = bytes.len() - 64;
+    let body = &bytes[..body_len];
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(&bytes[body_len..]);
+    if !crate::ed25519::verify_ed25519(trusted_pubkey, body, &sig) {
+        return Err(WtapeError::InvalidSignature);
+    }
+    if body[0..4] != WTAPE_MAGIC {
+        return Err(WtapeError::BadMagic);
+    }
+    let version = u16::from_le_bytes([body[4], body[5]]);
+    if version != WTAPE_VERSION_V2 {
+        return Err(WtapeError::UnsupportedVersion);
+    }
+    let mut mdt_hash = [0u8; 16];
+    mdt_hash.copy_from_slice(&body[8..24]);
+    let mdt_len = u32::from_le_bytes([body[24], body[25], body[26], body[27]]) as usize;
+    let comp_len = u32::from_le_bytes([body[28], body[29], body[30], body[31]]) as usize;
+    let raw_len = u32::from_le_bytes([body[32], body[33], body[34], body[35]]) as usize;
+    if 36usize.saturating_add(mdt_len).saturating_add(comp_len) != body_len {
+        return Err(WtapeError::Truncated);
+    }
+    let mdt = wrela_isa::mdt::MacroTable::decode_bytes(&body[36..36 + mdt_len])
+        .ok_or(WtapeError::InvalidMdt)?;
+    if mdt_hash_128(&mdt) != mdt_hash {
+        return Err(WtapeError::MdtHashMismatch);
+    }
+    let payload = decompress_with_dict(&body[36 + mdt_len..], dict, raw_len)?;
+    Ok(WtapeV2Bundle { mdt, mdt_hash, payload })
+}
+
+/// Verifies a `WTZ3` live spell packet bound to the session `boot.wtape` 128-bit MDT hash,
+/// expands any Ring 2 slots, and enforces `expanded_op_len <= MAX_JIT_OPS`.
+pub fn verify_and_expand_wtz3(
+    packet_mdt_hash: &[u8; 16],
+    words: &[u32],
+    session_mdt: &wrela_isa::mdt::MacroTable,
+) -> Result<Vec<u32>, WtapeError> {
+    if *packet_mdt_hash != mdt_hash_128(session_mdt) {
+        return Err(WtapeError::MdtHashMismatch);
+    }
+    wrela_isa::mdt::expand_ring2_macros(words, session_mdt, crate::MAX_JIT_OPS).map_err(|e| {
+        match e {
+            wrela_isa::mdt::MdtError::ExpandedLenExceeded { .. } => WtapeError::ExpandedOpsExceeded,
+            _ => WtapeError::InvalidMdt,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -426,5 +540,39 @@ mod tests {
         assert_eq!(&dec, sample);
         assert!(us <= 150.0, "decode took {us:.2} us");
         assert_ne!(dict_id, 0);
+    }
+
+    #[test]
+    fn wtape_v2_ed25519_signed_mdt_and_wtz3_binding() {
+        use wrela_isa::encode::pack_r;
+        use wrela_isa::mdt::{MACRO_ARG_A, MACRO_ARG_B, MACRO_ARG_DST, MacroDef, MacroTable};
+        use wrela_isa::spec::v5;
+
+        let mut mdt = MacroTable::new();
+        mdt.defs.push(MacroDef {
+            slot: 0,
+            body: vec![pack_r(v5::ADD, MACRO_ARG_DST as u32, MACRO_ARG_A as u32, MACRO_ARG_B as u32, 0)],
+            scratch_mask: 0,
+        });
+        let seed = [0x42u8; 32];
+        let pk = crate::ed25519::public_key_from_seed(&seed);
+        let payload = b"certified world tape v5 payload";
+        let signed = encode_wtape_v2_signed(&mdt, payload, &[], &seed).expect("sign wtape v2");
+        let verified = decode_wtape_v2_verified(&signed, &[], &pk).expect("verify wtape v2");
+        assert_eq!(verified.payload, payload);
+        assert_eq!(verified.mdt, mdt);
+
+        // Tampering any byte must fail Ed25519 verification.
+        let mut tampered = signed.clone();
+        tampered[12] ^= 0xFF;
+        assert_eq!(decode_wtape_v2_verified(&tampered, &[], &pk), Err(WtapeError::InvalidSignature));
+
+        // WTZ3 Ring 2 spell bound to session MDT hash expands cleanly; mismatched hash rejected.
+        let spell = [pack_r(v5::RING2_BASE, 2, 0, 1, 0)];
+        let expanded = verify_and_expand_wtz3(&verified.mdt_hash, &spell, &verified.mdt).expect("expand wtz3");
+        assert_eq!(expanded, vec![pack_r(v5::ADD, 2, 0, 1, 0)]);
+        let mut wrong_hash = verified.mdt_hash;
+        wrong_hash[0] ^= 1;
+        assert_eq!(verify_and_expand_wtz3(&wrong_hash, &spell, &verified.mdt), Err(WtapeError::MdtHashMismatch));
     }
 }

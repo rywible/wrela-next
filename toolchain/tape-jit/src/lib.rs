@@ -16,6 +16,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod ed25519;
 pub mod simd;
 #[cfg(all(target_arch = "wasm32", not(test)))]
 pub mod wasm_abi;

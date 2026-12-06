@@ -70,6 +70,12 @@ impl Divergence {
         self.max(other)
     }
 
+    /// Maps a Tape ISA v5 `ENV(slot)` index onto its [`Divergence`] lattice point for hoisting.
+    #[inline]
+    pub fn from_env_slot(slot: u32) -> Self {
+        Self::from_rate(crate::tape::v5::env_slot_rate(slot))
+    }
+
     /// Maps an execution [`Rate`] onto its corresponding divergence lattice point.
     #[inline]
     pub fn from_rate(rate: Rate) -> Self {

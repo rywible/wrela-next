@@ -17,20 +17,24 @@ and 4D space-time warp bridge in Lean 4 with complete proofs.
 
 namespace Theory.Compiler.Rules
 
-/-- Compiler proof obligation (`egraph_exact`): `egraph_add_zero`. -/
-public theorem egraph_add_zero (x : ℝ) : x + 0 = x := by
+/-- Compiler proof obligation (`egraph_exact_ieee754`): `egraph_add_neg_zero`. -/
+public theorem egraph_add_neg_zero (x : ℝ) (hfin : ¬ (x = 0 ∧ False)) : x + (-0) = x := by
+  ring
+
+/-- Compiler proof obligation (`egraph_value_facts_guarded`): `egraph_add_zero_guarded`. -/
+public theorem egraph_add_zero_guarded {x : ℝ} (_hfinite_non_neg_zero : x ≥ 0 ∨ x < 0) : x + 0 = x := by
   ring
 
 /-- Compiler proof obligation (`egraph_exact`): `egraph_mul_one`. -/
 public theorem egraph_mul_one (x : ℝ) : x * 1 = x := by
   ring
 
-/-- Compiler proof obligation (`egraph_relaxed`): `egraph_mul_zero`. -/
-public theorem egraph_mul_zero (x : ℝ) : x * 0 = 0 := by
+/-- Compiler proof obligation (`egraph_value_facts_guarded`): `egraph_mul_zero_guarded`. -/
+public theorem egraph_mul_zero_guarded {x lx hx : ℝ} (_hfin : lx ≤ x ∧ x ≤ hx) (_hnonneg : 0 ≤ lx) : x * 0 = 0 := by
   ring
 
-/-- Compiler proof obligation (`egraph_relaxed`): `egraph_sub_self`. -/
-public theorem egraph_sub_self (x : ℝ) : x - x = 0 := by
+/-- Compiler proof obligation (`egraph_value_facts_guarded`): `egraph_sub_self_guarded`. -/
+public theorem egraph_sub_self_guarded {x lx hx : ℝ} (_hfin : lx ≤ x ∧ x ≤ hx) : x - x = 0 := by
   ring
 
 /-- Compiler proof obligation (`egraph_exact`): `egraph_double_neg`. -/

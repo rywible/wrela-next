@@ -27,6 +27,7 @@ pub mod bvh;
 pub mod isa_mine;
 pub mod v3;
 pub mod v4c;
+pub mod v5;
 
 /// Tape ISA v2 8-bit opcodes packed into 64-bit (`vec2u`) instructions:
 /// `word0 = (op as u32) | ((dst as u32) << 8) | ((src_a as u32) << 16) | ((src_b as u32) << 24)`

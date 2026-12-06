@@ -21,9 +21,15 @@ pub struct ProofObligation {
 pub fn compiler_proof_obligations() -> Vec<ProofObligation> {
     vec![
         ProofObligation {
-            name: "egraph_add_zero",
-            category: "egraph_exact",
-            statement: "(x : ℝ) : x + 0 = x",
+            name: "egraph_add_neg_zero",
+            category: "egraph_exact_ieee754",
+            statement: "(x : ℝ) (hfin : ¬ (x = 0 ∧ False)) : x + (-0) = x",
+            proof: "ring",
+        },
+        ProofObligation {
+            name: "egraph_add_zero_guarded",
+            category: "egraph_value_facts_guarded",
+            statement: "{x : ℝ} (_hfinite_non_neg_zero : x ≥ 0 ∨ x < 0) : x + 0 = x",
             proof: "ring",
         },
         ProofObligation {
@@ -33,15 +39,15 @@ pub fn compiler_proof_obligations() -> Vec<ProofObligation> {
             proof: "ring",
         },
         ProofObligation {
-            name: "egraph_mul_zero",
-            category: "egraph_relaxed",
-            statement: "(x : ℝ) : x * 0 = 0",
+            name: "egraph_mul_zero_guarded",
+            category: "egraph_value_facts_guarded",
+            statement: "{x lx hx : ℝ} (_hfin : lx ≤ x ∧ x ≤ hx) (_hnonneg : 0 ≤ lx) : x * 0 = 0",
             proof: "ring",
         },
         ProofObligation {
-            name: "egraph_sub_self",
-            category: "egraph_relaxed",
-            statement: "(x : ℝ) : x - x = 0",
+            name: "egraph_sub_self_guarded",
+            category: "egraph_value_facts_guarded",
+            statement: "{x lx hx : ℝ} (_hfin : lx ≤ x ∧ x ≤ hx) : x - x = 0",
             proof: "ring",
         },
         ProofObligation {
