@@ -44,6 +44,7 @@ except ImportError:  # pragma: no cover
 MEASURES = ("over2", "over8", "mean", "max", "psnr")
 NAMES = {"over2": "over 2/255", "over8": "over 8/255", "mean": "mean", "max": "greatest",
          "psnr": "PSNR"}
+_SQUARES = tuple(i * i for i in range(256))
 
 
 def load(path):
@@ -63,13 +64,14 @@ def edges(a, step):
     """The edge pixels of `a` as a mask (255 where an edge): each pixel whose greatest channel
     difference from its right or lower neighbour is more than `step`, and that neighbour."""
     w, h = a.size
+    lut = [255 if v > step else 0 for v in range(256)]
     mask = Image.new("L", (w, h), 0)
     for dx, dy in ((1, 0), (0, 1)):
         if w <= dx or h <= dy:
             continue
         near = a.crop((0, 0, w - dx, h - dy))
         far = a.crop((dx, dy, w, h))
-        sharp = greatest(ImageChops.difference(near, far)).point(lambda v: 255 if v > step else 0)
+        sharp = greatest(ImageChops.difference(near, far)).point(lut)
         for at in ((0, 0), (dx, dy)):
             placed = Image.new("L", (w, h), 0)
             placed.paste(sharp, at)
@@ -77,32 +79,36 @@ def edges(a, step):
     return mask
 
 
-def measure(diff, mask=None):
+def measure(diff, mask=None, gdiff=None):
     """The measures of an RGB difference, over the pixels `mask` holds (all without one)."""
-    hist = greatest(diff).histogram(mask)
+    hist = (gdiff if gdiff is not None else greatest(diff)).histogram(mask)
     n = sum(hist)
     if n == 0:
         return {"pixels": 0}
     channels = diff.histogram(mask)
-    squares = sum((i % 256) ** 2 * c for i, c in enumerate(channels))
+    squares = sum(_SQUARES[i & 255] * c for i, c in enumerate(channels))
     mse = squares / (3 * n)
+    over2_n = sum(hist[3:])
+    over8_n = sum(hist[9:])
     return {
         "pixels": n,
-        "over2": sum(hist[3:]) / n * 100.0,
-        "over2_n": sum(hist[3:]),
-        "over8": sum(hist[9:]) / n * 100.0,
-        "over8_n": sum(hist[9:]),
+        "over2": over2_n / n * 100.0,
+        "over2_n": over2_n,
+        "over8": over8_n / n * 100.0,
+        "over8_n": over8_n,
         "mean": sum(i * c for i, c in enumerate(hist)) / n,
         "max": max(i for i, c in enumerate(hist) if c),
         "psnr": math.inf if mse == 0 else 10.0 * math.log10(255.0 ** 2 / mse),
     }
 
 
-def compare(a, b, step):
+def compare(a, b, step, mask=None):
     """All pixels' and edge pixels' measures between two RGB pictures of one size."""
     diff = ImageChops.difference(a, b)
-    mask = edges(a, step)
-    return {"all": measure(diff), "edge": measure(diff, mask)}
+    gdiff = greatest(diff)
+    if mask is None:
+        mask = edges(a, step)
+    return {"all": measure(diff, gdiff=gdiff), "edge": measure(diff, mask, gdiff=gdiff)}
 
 
 def worse(name, x, y):
@@ -195,13 +201,14 @@ def main(argv):
                   f"{other.size[0]}x{other.size[1]}", file=sys.stderr)
             return 2
     pixels = a.size[0] * a.size[1]
-    d = compare(a, b, step)
+    edge_mask = edges(a, step)
+    d = compare(a, b, step, mask=edge_mask)
     print(f"same: {paths[0]} against {paths[1]}, {a.size[0]}x{a.size[1]} ({pixels} pixels)")
     table(d, pixels, step)
     failed = []
     result = {"a": paths[0], "b": paths[1], "size": list(a.size), "edge_step": step, "b_vs_a": d}
     if noise:
-        n = compare(a, c, step)
+        n = compare(a, c, step, mask=edge_mask)
         print(f"noise: {paths[0]} against {noise} (a second run of A)")
         table(n, pixels, step)
         worse_on = above_noise(d, n)
