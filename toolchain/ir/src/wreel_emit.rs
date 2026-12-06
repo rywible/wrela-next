@@ -7,8 +7,8 @@
 
 use crate::flux::{FluxCompiledFn, compile_ir_fn_to_flux};
 use crate::phase::{PhaseCompiledFn, compile_ir_fn_to_phase};
-use crate::{Const, ConstValue, Function, Module};
-use std::collections::HashMap;
+use crate::{Const, ConstValue, DataId, Expr, Function, Module, PlaceRoot, Stmt};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::Hasher;
 use std::sync::{Mutex, OnceLock};
@@ -150,12 +150,59 @@ pub fn encode_phase_record(p: &PhaseCompiledFn) -> Vec<u8> {
     .encode()
 }
 
+fn collect_stmt_data_refs(stmts: &[Stmt], out: &mut HashSet<DataId>) {
+    for s in stmts {
+        match s {
+            Stmt::Let(_, e) => collect_expr_data_refs(e, out),
+            Stmt::Store(p, _) => {
+                if let PlaceRoot::Data(did) = p.root {
+                    out.insert(did);
+                }
+            }
+            Stmt::If { then, else_, .. } => {
+                collect_stmt_data_refs(then, out);
+                collect_stmt_data_refs(else_, out);
+            }
+            Stmt::Loop { body, continuing, .. } => {
+                collect_stmt_data_refs(body, out);
+                collect_stmt_data_refs(continuing, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_expr_data_refs(e: &Expr, out: &mut HashSet<DataId>) {
+    match e {
+        Expr::Load(p) | Expr::Addr(p) => {
+            if let PlaceRoot::Data(did) = p.root {
+                out.insert(did);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_const_addrs(v: &ConstValue, out: &mut Vec<DataId>) {
+    match v {
+        ConstValue::Addr(did) => out.push(*did),
+        ConstValue::Parts(ps) => {
+            for p in ps {
+                collect_const_addrs(p, out);
+            }
+        }
+        ConstValue::Variant(_, Some(p)) => collect_const_addrs(p, out),
+        _ => {}
+    }
+}
+
 /// Compiles a `wrela_ir::Module` into an unsigned [`WreelBundle`] (ready for Ed25519 signing)
 /// using per-function incremental caching and 128-bit content deduplication.
 pub fn emit_wreel_bundle(m: &Module) -> (WreelBundle, WreelBuildReport) {
     let mut bundle = WreelBundle::new();
     let mut report = WreelBuildReport::default();
     let mut dedup: HashMap<[u8; 16], u16> = HashMap::new();
+    let mut used_data: HashSet<DataId> = HashSet::new();
 
     for f in &m.functions {
         let fp = fn_fingerprint(m, f);
@@ -197,6 +244,7 @@ pub fn emit_wreel_bundle(m: &Module) -> (WreelBundle, WreelBuildReport) {
 
         match item {
             CachedCompiled::Flux(fl) => {
+                collect_stmt_data_refs(&f.body, &mut used_data);
                 report.flux_fns += 1;
                 let bytes = encode_flux_record(&fl);
                 let digest = content_digest128(ContentKind::FluxSubtape, &bytes);
@@ -225,6 +273,7 @@ pub fn emit_wreel_bundle(m: &Module) -> (WreelBundle, WreelBuildReport) {
                 });
             }
             CachedCompiled::Phase(ph) => {
+                collect_stmt_data_refs(&f.body, &mut used_data);
                 report.phase_fns += 1;
                 bundle.phase_cap_mask |= ph.header.cap_mask.0;
                 let bytes = encode_phase_record(&ph);
@@ -261,12 +310,34 @@ pub fn emit_wreel_bundle(m: &Module) -> (WreelBundle, WreelBuildReport) {
     if report.phase_fns > 0 {
         bundle.phase_cap_mask |= PhaseCapBits::CAP_SIM.0;
     }
-    // Serialize constant data item payloads into DATA section and content-address them.
-    for d in &m.data {
+    // Transitive closure of constant data items referenced by compiled FLUX/PHASE functions
+    // (dead-data elimination prevents shipping unreferenced legacy host/shader tables in `.wreel`).
+    let mut work: Vec<DataId> = used_data.iter().copied().collect();
+    while let Some(did) = work.pop() {
+        if let Some(d) = m.data.get(did.0 as usize) {
+            let mut next = Vec::new();
+            collect_const_addrs(&d.value, &mut next);
+            for n in next {
+                if used_data.insert(n) {
+                    work.push(n);
+                }
+            }
+        }
+    }
+    let mut scratch_data = Vec::new();
+    for (idx, d) in m.data.iter().enumerate() {
+        if !used_data.contains(&DataId(idx as u32)) {
+            continue;
+        }
+        scratch_data.clear();
+        serialize_const_value(&d.value, &mut scratch_data);
+        let digest = content_digest128(ContentKind::DataBlob, &scratch_data);
+        if dedup.contains_key(&digest) {
+            continue;
+        }
         let off = bundle.data_section.len() as u32;
-        serialize_const_value(&d.value, &mut bundle.data_section);
-        let len = (bundle.data_section.len() as u32) - off;
-        let digest = content_digest128(ContentKind::DataBlob, &bundle.data_section[off as usize..]);
+        let len = scratch_data.len() as u32;
+        bundle.data_section.extend_from_slice(&scratch_data);
         let id = bundle.content_table.len() as u16;
         bundle.content_table.push(ContentEntry {
             digest128: digest,
@@ -276,6 +347,7 @@ pub fn emit_wreel_bundle(m: &Module) -> (WreelBundle, WreelBuildReport) {
             byte_offset: off,
             byte_len: len,
         });
+        dedup.insert(digest, id);
     }
 
     report.dedup_entries = bundle.content_table.len();

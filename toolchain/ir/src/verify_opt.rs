@@ -1559,8 +1559,8 @@ mod tests {
                     let v = if k <= 1.0e-8 {
                         mn
                     } else {
-                        let h = (k - (fa - fb).abs()).max(0.0) * (1.0 / k);
-                        mn - (0.25 * k) * (h * h)
+                        let h = (k - (fa - fb).abs()).max(0.0) / k;
+                        mn - (h * h) * (0.25 * k)
                     };
                     regs[dst] = flush(v).to_bits();
                 }

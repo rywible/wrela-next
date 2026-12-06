@@ -45,29 +45,52 @@ const DEV_SIGNING_SEED: [u8; 32] = [
 pub fn emit_wreel_files(lowered: &Lowered) -> (Vec<(String, Vec<u8>)>, WreelBuildReport) {
     let (mut bundle, mut report) = emit_wreel_bundle(&lowered.cpu);
 
-    // Also harvest compiled `FLUX` & `PHASE` functions from lowered GPU pipelines,
-    // adjusting per-ContentKind section offsets cleanly and remapping export indices.
+    // Also harvest compiled `FLUX`, `PHASE`, and `DATA` items from lowered GPU pipelines,
+    // deduplicating globally by 128-bit `CONTENT_TABLE` digest so shared LUTs/helpers appear once.
+    let mut global_dedup: std::collections::HashMap<(u8, [u8; 16]), u16> = bundle
+        .content_table
+        .iter()
+        .map(|ce| ((ce.kind as u8, ce.digest128), ce.index))
+        .collect();
     for pipe in &lowered.pipelines {
         let (pb, pr) = emit_wreel_bundle(&pipe.module);
-        if !pb.flux_section.is_empty() || !pb.phase_section.is_empty() || !pb.data_section.is_empty() {
-            let flux_base = bundle.flux_section.len() as u32;
-            let phase_base = bundle.phase_section.len() as u32;
-            let data_base = bundle.data_section.len() as u32;
-            bundle.flux_section.extend_from_slice(&pb.flux_section);
-            bundle.phase_section.extend_from_slice(&pb.phase_section);
-            bundle.data_section.extend_from_slice(&pb.data_section);
+        if !pb.content_table.is_empty() {
             bundle.flux_cap_mask |= pb.flux_cap_mask;
             bundle.phase_cap_mask |= pb.phase_cap_mask;
             let mut idx_map = std::collections::HashMap::with_capacity(pb.content_table.len());
             for mut ce in pb.content_table {
                 let old_idx = ce.index;
-                match ce.kind {
-                    wrela_isa::wreel::ContentKind::FluxSubtape => ce.byte_offset += flux_base,
-                    wrela_isa::wreel::ContentKind::PhaseFunc => ce.byte_offset += phase_base,
-                    wrela_isa::wreel::ContentKind::DataBlob => ce.byte_offset += data_base,
+                let key = (ce.kind as u8, ce.digest128);
+                if let Some(&existing) = global_dedup.get(&key) {
+                    idx_map.insert(old_idx, existing);
+                    continue;
                 }
+                let start = ce.byte_offset as usize;
+                let end = start.saturating_add(ce.byte_len as usize);
+                let new_off = match ce.kind {
+                    wrela_isa::wreel::ContentKind::FluxSubtape => {
+                        let Some(slice) = pb.flux_section.get(start..end) else { continue };
+                        let off = bundle.flux_section.len() as u32;
+                        bundle.flux_section.extend_from_slice(slice);
+                        off
+                    }
+                    wrela_isa::wreel::ContentKind::PhaseFunc => {
+                        let Some(slice) = pb.phase_section.get(start..end) else { continue };
+                        let off = bundle.phase_section.len() as u32;
+                        bundle.phase_section.extend_from_slice(slice);
+                        off
+                    }
+                    wrela_isa::wreel::ContentKind::DataBlob => {
+                        let Some(slice) = pb.data_section.get(start..end) else { continue };
+                        let off = bundle.data_section.len() as u32;
+                        bundle.data_section.extend_from_slice(slice);
+                        off
+                    }
+                };
+                ce.byte_offset = new_off;
                 let new_idx = bundle.content_table.len() as u16;
                 ce.index = new_idx;
+                global_dedup.insert(key, new_idx);
                 idx_map.insert(old_idx, new_idx);
                 bundle.content_table.push(ce);
             }

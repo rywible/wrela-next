@@ -751,8 +751,8 @@ fn smin_strict(a: f32, b: f32, k: f32) -> f32 {
     if k <= 1.0e-8 {
         mn
     } else {
-        let h = (k - (a - b).abs()).max(0.0) * (1.0 / k);
-        mn - (0.25 * k) * (h * h)
+        let h = (k - (a - b).abs()).max(0.0) / k;
+        mn - (h * h) * (0.25 * k)
     }
 }
 

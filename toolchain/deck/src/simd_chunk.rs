@@ -471,14 +471,13 @@ pub fn eval_chunk_predicated<const N: usize>(
             }
             v5::SMIN => {
                 let k = consts.get(((w >> 25) & 0x7F) as usize).copied().unwrap_or(0.0).abs();
-                let inv_k = if k > 1.0e-8 { 1.0 / k } else { 0.0 };
                 for i in 0..N {
                     let va = regs[a][i];
                     let vb = regs[b][i];
                     let mn = if va < vb { va } else { vb };
                     if k > 1.0e-8 {
-                        let h = (k - (va - vb).abs()).max(0.0) * inv_k;
-                        val[i] = mn - (0.25 * k) * (h * h);
+                        let h = (k - (va - vb).abs()).max(0.0) / k;
+                        val[i] = mn - (h * h) * (0.25 * k);
                     } else {
                         val[i] = mn;
                     }

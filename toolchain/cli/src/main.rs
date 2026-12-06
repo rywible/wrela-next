@@ -66,14 +66,6 @@
 //!                                         rename, move, add-param, change-mode,
 //!                                         extract-const, inline, extract-fn: checked
 //!                                         before written, refused on a stale plan
-//! wrela tool <package-dir> [--read NAME=DIR]... [--write NAME=DIR]... [--secret NAME]...
-//!     [--timeout S] [--workers N] [--blob-budget B] [-- args...]
-//!                                         build the package's tool and run it with those
-//!                                         grants (§15.5); exit with the tool's status
-//! wrela tool <name> [grants...] [-- args...]
-//!                                         the tool the workspace declares as `name`
-//!                                         (`[tools.<name>]`), with its grants, which the
-//!                                         command line may only narrow
 //! wrela suite [<check-name>] [--workspace <dir>]
 //!                                         every check of the workspace: its members' format,
 //!                                         its allowlist and its members' tests; or one
@@ -147,7 +139,6 @@ pub(crate) fn usage() -> ExitCode {
         "wrela suite [fmt | allow | wrela::<package-path>::[<test-name>]] [--workspace <dir>]",
         "wrela verify-opt [--fuzz N] [--export-lean <path>] [--json]",
         "wrela isa-check [--write] [<repo-root>]",
-        "wrela tool (<package-dir> | <name>) [--read NAME=DIR]... [--write NAME=DIR]... [--secret NAME]... [--net HOST]... [--allow-run NAME[=PATH]]... [--browser] [--timeout S] [--workers N] [--blob-budget B] [-- args...]",
         "wrela --version",
     ];
     eprintln!("usage:\n  {}\nqueries: {}", lines.join("\n  "), wrela_driver::query::KINDS);

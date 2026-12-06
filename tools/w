@@ -1096,7 +1096,9 @@ def run_isa_and_lean_checks(lean_dirty, deck_wgsl_dirty):
     if deck_wgsl_dirty or lean_dirty:
         naga_bin = shutil.which("naga")
         wgsl_dir = os.path.join(ROOT, "toolchain", "deck", "wgsl")
-        if naga_bin and os.path.isdir(wgsl_dir):
+        if os.path.isdir(wgsl_dir):
+            if not naga_bin:
+                return False, (time.monotonic() - t0) * 1000.0, "naga not found in PATH for DECK WGSL validation"
             for fn in sorted(os.listdir(wgsl_dir)):
                 if fn.endswith(".wgsl"):
                     fp = os.path.join(wgsl_dir, fn)
@@ -1105,16 +1107,24 @@ def run_isa_and_lean_checks(lean_dirty, deck_wgsl_dirty):
                         return False, (time.monotonic() - t0) * 1000.0, f"naga {fn}:\n{rn.stderr}{rn.stdout}"
 
     if lean_dirty:
-        tape_isa_dir = os.path.join(ROOT, "theory", "Theory", "TapeISA")
-        if os.path.isdir(tape_isa_dir):
-            for fn in sorted(os.listdir(tape_isa_dir)):
-                if fn.endswith(".lean"):
-                    txt = open(os.path.join(tape_isa_dir, fn), encoding="utf-8").read()
-                    if re.search(r"\bsorry\b", txt):
-                        return False, (time.monotonic() - t0) * 1000.0, f"theory/Theory/TapeISA/{fn}: contains sorry"
+        theory_dir = os.path.join(ROOT, "theory", "Theory")
+        if os.path.isdir(theory_dir):
+            for dp, _, fns in os.walk(theory_dir):
+                for fn in sorted(fns):
+                    if fn.endswith(".lean"):
+                        fp = os.path.join(dp, fn)
+                        txt = open(fp, encoding="utf-8").read()
+                        # Strip Lean block comments `/- ... -/` and line comments `-- ...` before checking for `sorry`.
+                        code = re.sub(r"/-.*?-/", "", txt, flags=re.S)
+                        code = re.sub(r"--[^\n]*", "", code)
+                        if re.search(r"\bsorry\b", code):
+                            rel = os.path.relpath(fp, ROOT)
+                            return False, (time.monotonic() - t0) * 1000.0, f"{rel}: contains sorry"
         lake_bin = shutil.which("lake")
         tape_isa_toml = os.path.join(ROOT, "theory", "tape_isa.toml")
-        if lake_bin and os.path.isfile(tape_isa_toml):
+        if os.path.isfile(tape_isa_toml):
+            if not lake_bin:
+                return False, (time.monotonic() - t0) * 1000.0, "lake not found in PATH for Lean 4 proof check"
             rl = subprocess.run(
                 [lake_bin, "-f", "tape_isa.toml", "build"],
                 cwd=os.path.join(ROOT, "theory"),
@@ -3326,7 +3336,7 @@ def _ensure_deck_wasm():
             "CARGO_PROFILE_RELEASE_LTO": "fat",
             "CARGO_PROFILE_RELEASE_PANIC": "abort",
             "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1",
-            "CARGO_PROFILE_RELEASE_STRIP": "symbols",
+            "CARGO_PROFILE_RELEASE_STRIP": "none",
             "RUSTFLAGS": "-C target-feature=+simd128",
         })
         r = subprocess.run(
@@ -3353,6 +3363,11 @@ def _ensure_deck_wasm():
         if r.returncode != 0:
             sys.stderr.write(r.stdout + r.stderr)
             raise RuntimeError("failed to build deck.wasm (wrela-deck)")
+        # Verify banned symbols on the UNSTRIPPED wasm BEFORE wasm-opt strips names/debug sections!
+        raw_bytes = open(raw_wasm, "rb").read()
+        for banned in (b"core::fmt", b"flt2dec", b"workbench"):
+            if banned in raw_bytes:
+                raise RuntimeError(f"unstripped wrela_deck.wasm contains banned symbol: {banned.decode()}")
         opt_cmd = [
             "wasm-opt",
             "-Oz",
@@ -3371,7 +3386,8 @@ def _ensure_deck_wasm():
         ]
         r2 = subprocess.run(opt_cmd, cwd=ROOT, capture_output=True, text=True)
         if r2.returncode != 0:
-            shutil.copy2(raw_wasm, out_wasm)
+            sys.stderr.write(r2.stdout + r2.stderr)
+            raise RuntimeError("wasm-opt failed while optimizing deck.wasm")
 
 
 def _run_web_check(args):

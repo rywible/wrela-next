@@ -70,13 +70,13 @@ fn flux_div(a: f32, b: f32) -> f32 {
 fn flux_smin(a: f32, b: f32, k_raw: f32) -> f32 {
     let k = max(k_raw, 1.0e-6);
     let h = max(k - abs(a - b), 0.0) / k;
-    return min(a, b) - h * h * k * 0.25;
+    return min(a, b) - (h * h) * (0.25 * k);
 }
 
 fn flux_smax(a: f32, b: f32, k_raw: f32) -> f32 {
     let k = max(k_raw, 1.0e-6);
     let h = max(k - abs(a - b), 0.0) / k;
-    return max(a, b) + h * h * k * 0.25;
+    return max(a, b) + (h * h) * (0.25 * k);
 }
 
 fn flux_imm(word: u32, const_off: u32) -> f32 {

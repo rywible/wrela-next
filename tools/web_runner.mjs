@@ -130,8 +130,10 @@ function measureColdBootPayload(buildDir) {
   if (fs.existsSync(DECK_WASM)) {
     const buf = fs.readFileSync(DECK_WASM);
     deckWasmRawBytes = buf.length;
+    const unstrippedPath = path.join(path.dirname(DECK_WASM), "wrela_deck.wasm");
+    const symBuf = fs.existsSync(unstrippedPath) ? fs.readFileSync(unstrippedPath) : buf;
     for (const bad of ["core::fmt", "flt2dec", "workbench"]) {
-      if (buf.includes(Buffer.from(bad))) forbiddenSymbol = bad;
+      if (symBuf.includes(Buffer.from(bad))) forbiddenSymbol = bad;
     }
     addBuf("deck.wasm", buf);
   }
