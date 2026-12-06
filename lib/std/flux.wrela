@@ -1,0 +1,245 @@
+// Pure Wrela 4D Spacetime Math & First-Class Field Algebra (`std::flux`).
+//
+// Defines the mathematical value types compiled through `FluxIR` into the fixed 32-bit `FLUX` ISA:
+// - `Flux<In, Out>`: first-class certified 4D spacetime field handle (`.eval`, `.grad`, `.jet`,
+//   `.enclose`, `.enclose4d`, `.curv`, `.filter`, `.dual`, `.compose`, `.specialize`)
+// - `Motor`: 3D projective geometric algebra rigid transform (`8 x f32` rotor + dual translation)
+// - `Spectral4`: 4-band hero-wavelength radiance/reflectance sample
+// - `ChebAff`: Chebyshev/affine range enclosure `[center, dx, dy, dz, err]`
+// - `Fixed32` / `Q32_32`: bit-exact `@exact` fixed-point scalars
+// - `ModalBank`: 16-mode damped modal resonator bank for `< 1.5 KiB` `MODAL16` AudioWorklet WASM
+
+use std::derive::{Affine3, Box3, Interval}
+
+/// Bit-exact 16.16 signed fixed-point scalar for `@exact` `Sim<T>` physics and rules.
+pub struct Fixed32: Copy + Eq {
+    pub raw: i32,
+}
+
+impl Fixed32 {
+    @exact
+    pub field fn from_raw(raw: i32) -> Fixed32 {
+        Fixed32 { raw: raw }
+    }
+
+    @exact
+    pub field fn from_int(v: i32) -> Fixed32 {
+        Fixed32 { raw: v << 16 }
+    }
+
+    @exact
+    pub field fn add(self, rhs: Fixed32) -> Fixed32 {
+        Fixed32 { raw: self.raw.wrapping_add(rhs.raw) }
+    }
+
+    @exact
+    pub field fn sub(self, rhs: Fixed32) -> Fixed32 {
+        Fixed32 { raw: self.raw.wrapping_sub(rhs.raw) }
+    }
+
+    @exact
+    pub field fn mul(self, rhs: Fixed32) -> Fixed32 {
+        let wide = i64(self.raw) * i64(rhs.raw)
+        Fixed32 { raw: i32(wide >> 16) }
+    }
+
+    @exact
+    pub field fn to_f32(self) -> f32 {
+        f32(self.raw) * (1.0 / 65536.0)
+    }
+}
+
+/// Bit-exact 32.32 signed fixed-point scalar for long-horizon world coordinates and clocks.
+pub struct Q32_32: Copy + Eq {
+    pub raw: i64,
+}
+
+impl Q32_32 {
+    @exact
+    pub field fn from_raw(raw: i64) -> Q32_32 {
+        Q32_32 { raw: raw }
+    }
+
+    @exact
+    pub field fn from_int(v: i64) -> Q32_32 {
+        Q32_32 { raw: v << 32 }
+    }
+
+    @exact
+    pub field fn add(self, rhs: Q32_32) -> Q32_32 {
+        Q32_32 { raw: self.raw.wrapping_add(rhs.raw) }
+    }
+
+    @exact
+    pub field fn sub(self, rhs: Q32_32) -> Q32_32 {
+        Q32_32 { raw: self.raw.wrapping_sub(rhs.raw) }
+    }
+
+    @exact
+    pub field fn to_f64(self) -> f64 {
+        f64(self.raw) * (1.0 / 4294967296.0)
+    }
+}
+
+/// 3D Projective Geometric Algebra (PGA) rigid-body motor `(r: rotor, d: dual translation)`.
+/// Enables 4D rigid rest-space evaluation (`MOTOR_XFORM`) without re-baking moving surfaces.
+pub struct Motor: Copy {
+    pub rw: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub rz: f32,
+    pub tx: f32,
+    pub ty: f32,
+    pub tz: f32,
+    pub tw: f32,
+}
+
+impl Motor {
+    pub field fn identity() -> Motor {
+        Motor { rw: 1.0, rx: 0.0, ry: 0.0, rz: 0.0, tx: 0.0, ty: 0.0, tz: 0.0, tw: 0.0 }
+    }
+
+    pub field fn translation(v: vec3) -> Motor {
+        Motor { rw: 1.0, rx: 0.0, ry: 0.0, rz: 0.0, tx: v.x, ty: v.y, tz: v.z, tw: 0.0 }
+    }
+
+    /// Transforms world point `p` into this motor's rest space.
+    pub field fn inverse_point(self, p: vec3) -> vec3 {
+        let q = vec3(p.x - self.tx, p.y - self.ty, p.z - self.tz)
+        let u = vec3(-self.rx, -self.ry, -self.rz)
+        let t = cross(u, q) * 2.0
+        q + t * self.rw + cross(u, t)
+    }
+
+    /// Transforms rest-space point `p` into world space.
+    pub field fn transform_point(self, p: vec3) -> vec3 {
+        let u = vec3(self.rx, self.ry, self.rz)
+        let t = cross(u, p) * 2.0
+        p + t * self.rw + cross(u, t) + vec3(self.tx, self.ty, self.tz)
+    }
+}
+
+/// 4-band hero-wavelength spectral radiance/reflectance sample (`HERO_SPEC4`).
+pub struct Spectral4: Copy {
+    pub c0: f32,
+    pub c1: f32,
+    pub c2: f32,
+    pub c3: f32,
+}
+
+impl Spectral4 {
+    pub field fn uniform(v: f32) -> Spectral4 {
+        Spectral4 { c0: v, c1: v, c2: v, c3: v }
+    }
+
+    pub field fn add(self, rhs: Spectral4) -> Spectral4 {
+        Spectral4 {
+            c0: self.c0 + rhs.c0,
+            c1: self.c1 + rhs.c1,
+            c2: self.c2 + rhs.c2,
+            c3: self.c3 + rhs.c3,
+        }
+    }
+
+    pub field fn mul(self, rhs: Spectral4) -> Spectral4 {
+        Spectral4 {
+            c0: self.c0 * rhs.c0,
+            c1: self.c1 * rhs.c1,
+            c2: self.c2 * rhs.c2,
+            c3: self.c3 * rhs.c3,
+        }
+    }
+}
+
+/// Compact 3D/4D Chebyshev-Affine enclosure `[center, dx, dy, dz, dt, err]`.
+pub struct ChebAff: Copy {
+    pub center: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub dz: f32,
+    pub dt: f32,
+    pub err: f32,
+}
+
+impl ChebAff {
+    pub field fn constant(v: f32) -> ChebAff {
+        ChebAff { center: v, dx: 0.0, dy: 0.0, dz: 0.0, dt: 0.0, err: 0.0 }
+    }
+
+    pub field fn radius(self) -> f32 {
+        abs(self.dx) + abs(self.dy) + abs(self.dz) + abs(self.dt) + abs(self.err)
+    }
+
+    pub field fn min_bound(self) -> f32 {
+        self.center - self.radius()
+    }
+
+    pub field fn max_bound(self) -> f32 {
+        self.center + self.radius()
+    }
+
+    pub field fn to_interval(self) -> Interval {
+        let r = self.radius()
+        Interval { lo: self.center - r, hi: self.center + r }
+    }
+
+    pub field fn from_affine3(a: Affine3) -> ChebAff {
+        ChebAff { center: a.c, dx: a.l.x, dy: a.l.y, dz: a.l.z, dt: 0.0, err: a.e }
+    }
+}
+
+/// 16-mode damped modal resonator bank lowered to `< 1.5 KiB` `MODAL16` AudioWorklet WASM.
+pub struct ModalBank: Copy {
+    pub freq_hz: [f32; 16],
+    pub decay: [f32; 16],
+    pub gain: [f32; 16],
+}
+
+impl ModalBank {
+    pub field fn silent() -> ModalBank {
+        ModalBank {
+            freq_hz: [0.0; 16],
+            decay: [0.999; 16],
+            gain: [0.0; 16],
+        }
+    }
+}
+
+/// First-class handle to a certified `FLUX` 4D spacetime field (`Flux<In, Out>`).
+/// Carries its content digest and static bounds so `PHASE` code can algebraically compose,
+/// specialize, enclose, and schedule fields onto `DECK` with zero dynamic code strings.
+pub struct FluxHandle: Copy + Eq {
+    pub tape_id: u32,
+    pub digest_lo: u64,
+    pub digest_hi: u64,
+    pub op_len: u32,
+    pub peak_regs: u32,
+    pub lipschitz_x1000: u32,
+}
+
+impl FluxHandle {
+    pub field fn empty() -> FluxHandle {
+        FluxHandle {
+            tape_id: 0,
+            digest_lo: 0,
+            digest_hi: 0,
+            op_len: 0,
+            peak_regs: 0,
+            lipschitz_x1000: 1000,
+        }
+    }
+
+    /// Evaluates a 3D signed-distance enclosure lower bound over `box3` using Lipschitz step.
+    pub field fn enclose_box_lo(self, center_dist: f32, box3: Box3) -> f32 {
+        let half = (box3.hi - box3.lo) * 0.5
+        let rad = sqrt(half.x * half.x + half.y * half.y + half.z * half.z)
+        let lip = f32(self.lipschitz_x1000) * 0.001
+        center_dist - rad * lip
+    }
+
+    /// 4D spatiotemporal enclosure lower bound given temporal velocity bound `vel_bound` and `dt`.
+    pub field fn enclose4d_lo(self, center_dist: f32, spatial_rad: f32, vel_bound: f32, dt: f32) -> f32 {
+        let lip = f32(self.lipschitz_x1000) * 0.001
+        center_dist - (spatial_rad * lip + abs(vel_bound) * abs(dt))
+    }
+}

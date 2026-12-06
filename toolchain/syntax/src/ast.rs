@@ -137,8 +137,34 @@ pub struct RetType {
     pub ty: TypeExpr,
 }
 
+/// Semantic function flavor (`docs/plans/tape-native-architecture.md` §5.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FnKind {
+    /// Standard `fn` (lowered to `PHASE`).
+    #[default]
+    Normal,
+    /// `field fn`: 100% pure, stateless, 4D-ready, 7-algebra liftable (`FLUX`).
+    Field,
+    /// `kernel flux fn`: `lib/engine/` GPU pass kernel (`FLUX`, `POINT_SIMD_ONLY`).
+    KernelFlux,
+    /// `fiber fn`: deterministic cooperative coroutine lowered pre-SROA into `Sim<FiberFrame>` (`PHASE`).
+    Fiber,
+}
+
+impl FnKind {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            FnKind::Normal => "",
+            FnKind::Field => "field ",
+            FnKind::KernelFlux => "kernel flux ",
+            FnKind::Fiber => "fiber ",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
+    pub kind: FnKind,
     pub name: Ident,
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,

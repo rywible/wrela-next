@@ -33,6 +33,7 @@ pub mod suite;
 mod test_cache;
 pub mod tool_tests;
 pub mod workspace;
+pub mod wreel_build;
 
 /// std's modules: each one's path and source.
 pub use wrela_sema::STD_SOURCES;
@@ -368,6 +369,16 @@ pub fn check_with(root: &Path, overlay: &Overlay) -> Output {
 /// Builds the package at `root`: its diagnostics, and its files when there are no errors.
 pub fn build(root: &Path) -> Output {
     on_compiler_thread(|| compile(root, Mode::RELEASE, wrela_lower::Roots::of, &[]))
+}
+
+/// Builds the package at `root` directly into an Ed25519-signed `.wreel` bundle (`FluxIR` + `PhaseIR`).
+/// Supports both program packages (`main.wrela`) and library packages (`lib/kit`, `game/rules`).
+pub fn build_wreel(root: &Path) -> Output {
+    let has_main = root.join("main.wrela").is_file();
+    let mode = Mode { wreel: true, every_fn: !has_main, ..Mode::RELEASE };
+    let roots: fn(&wrela_sema::Checked) -> wrela_lower::Roots =
+        if has_main { wrela_lower::Roots::of } else { wreel_build::roots_every_program_fn };
+    on_compiler_thread(|| compile(root, mode, roots, &[]))
 }
 
 /// [`build`], with a second module beside `game.wasm` whose presentation code uses relaxed SIMD
@@ -1077,6 +1088,8 @@ struct Mode {
     /// Every function in the package is lowered as a root ([`build_every_fn`]), so private
     /// functions/constants are compiled directly rather than treated as unused (`E0806`).
     every_fn: bool,
+    /// Emit an Ed25519-signed `.wreel` bundle (`FluxIR` + `PhaseIR`) instead of legacy `game.wasm`.
+    wreel: bool,
     /// The machine the shaders are for ([`BuildFor::target`]).
     target: wrela_abi::Target,
 }
@@ -1093,6 +1106,7 @@ impl Mode {
         exact: false,
         tally: false,
         every_fn: false,
+        wreel: false,
         target: wrela_abi::Target::HERE,
     };
     const RELEASE: Mode = Mode { emit: true, ..Mode::CHECK };
@@ -1286,6 +1300,12 @@ fn compile_loaded_in(
                 data_report = wrela_wasm::data_report(&lowered.cpu).ok();
             }
             if !ok || !mode.emit {
+                continue;
+            }
+            if mode.wreel {
+                let (wreel_files, _report) = wreel_build::emit_wreel_files(&lowered);
+                times.add("wreel", lap());
+                files.extend(wreel_files);
                 continue;
             }
             if role != wrela_sema::defs::Role::Client {

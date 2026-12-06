@@ -893,6 +893,7 @@ impl<'a> Parser<'a> {
         let mut vis = self.vis();
         let kind = match self.kind() {
             T::Fn => ItemKind::Fn(self.parse_fn(true)?),
+            T::Ident if self.peek_fn_kind().is_some() => ItemKind::Fn(self.parse_fn(true)?),
             T::Struct => ItemKind::Struct(self.parse_struct(false)?),
             T::Borrow if self.nth(1) == T::Struct => {
                 self.bump();
@@ -938,10 +939,54 @@ impl<'a> Parser<'a> {
         Ok(Item { attrs, vis, kind, span: start.to(self.prev_span()) })
     }
 
+    /// Checks whether the upcoming tokens start a function (`fn`, `field fn`, `fiber fn`,
+    /// or `kernel flux fn`). Contextual prefixes remain legal identifiers everywhere else.
+    fn peek_fn_kind(&self) -> Option<FnKind> {
+        if self.at(T::Fn) {
+            return Some(FnKind::Normal);
+        }
+        if !self.at(T::Ident) {
+            return None;
+        }
+        let w0 = self.text_of(self.span());
+        if w0 == "field" && self.nth(1) == T::Fn {
+            return Some(FnKind::Field);
+        }
+        if w0 == "fiber" && self.nth(1) == T::Fn {
+            return Some(FnKind::Fiber);
+        }
+        if w0 == "kernel"
+            && self.nth(1) == T::Ident
+            && self.text_of(self.token_at(1).span) == "flux"
+            && self.nth(2) == T::Fn
+        {
+            return Some(FnKind::KernelFlux);
+        }
+        None
+    }
+
     /// fn_item ::= fn_sig block; with `body_required` false, the block is optional (trait
     /// members).
     fn parse_fn(&mut self, body_required: bool) -> PResult<FnDecl> {
-        let start = self.expect(T::Fn, "`fn`")?.span;
+        let start = self.span();
+        let kind = match self.peek_fn_kind() {
+            Some(FnKind::Field) => {
+                self.bump();
+                FnKind::Field
+            }
+            Some(FnKind::Fiber) => {
+                self.bump();
+                FnKind::Fiber
+            }
+            Some(FnKind::KernelFlux) => {
+                self.bump();
+                self.bump();
+                FnKind::KernelFlux
+            }
+            _ => FnKind::Normal,
+        };
+        let fn_span = self.expect(T::Fn, "`fn`")?.span;
+        let start = if kind == FnKind::Normal { fn_span } else { start };
         let name = self.ident("a function name")?;
         let generics = self.opt_generic_params()?;
         self.expect(T::LParen, "`(`")?;
@@ -983,7 +1028,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(FnDecl { name, generics, params, params_close, ret, body, sig_span })
+        Ok(FnDecl { kind, name, generics, params, params_close, ret, body, sig_span })
     }
 
     /// generic_params?
@@ -1319,7 +1364,7 @@ impl<'a> Parser<'a> {
             let name = self.ident("an associated type name")?;
             let bounds = self.opt_bounds()?;
             TraitMemberKind::Type { name, bounds }
-        } else if self.at(T::Fn) {
+        } else if self.peek_fn_kind().is_some() {
             TraitMemberKind::Fn(self.parse_fn(false)?)
         } else if self.at(T::Const) {
             TraitMemberKind::Const(self.parse_assoc_const(false)?)
@@ -1383,7 +1428,7 @@ impl<'a> Parser<'a> {
             let span = start.to(self.prev_span());
             return Ok(ImplMember { attrs, vis, kind: ImplMemberKind::Const(c), span });
         }
-        if !self.at(T::Fn) {
+        if self.peek_fn_kind().is_none() {
             return Err(self.expected("`fn`, `type` or `const`"));
         }
         let f = self.parse_fn(true)?;
@@ -1439,6 +1484,7 @@ impl<'a> Parser<'a> {
             span: v.span,
         });
         let func = FnDecl {
+            kind: FnKind::Normal,
             name: name.clone(),
             generics: Vec::new(),
             params: Vec::new(),

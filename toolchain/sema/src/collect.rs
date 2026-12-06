@@ -343,6 +343,7 @@ impl<'d, 'u> Collector<'d, 'u> {
                     | "set_gpu_count"
             );
         self.p.fns.push(FnDef {
+            fn_kind: f.kind,
             name: f.name.name.clone(),
             module: m,
             owner,
@@ -707,6 +708,7 @@ impl<'d, 'u> Collector<'d, 'u> {
         name_span: Span,
     ) -> FnId {
         self.p.fns.push(FnDef {
+            fn_kind: ast::FnKind::Normal,
             name: name.to_string(),
             module: m,
             owner: FnOwner::Const(id),
@@ -894,14 +896,13 @@ impl<'d, 'u> Collector<'d, 'u> {
                     }
                     out.role = Some((role, a.span));
                 }
-                "deterministic" | "audio" | "strict" => {
+                "deterministic" | "audio" | "strict" | "exact" => {
                     self.no_args(a, codes::E0204);
-                    if name == "deterministic" {
-                        out.deterministic = Some(a.span);
-                    } else if name == "strict" {
-                        out.strict = Some(a.span);
-                    } else {
-                        out.audio = Some(a.span);
+                    match name {
+                        "deterministic" => out.deterministic = Some(a.span),
+                        "strict" => out.strict = Some(a.span),
+                        "exact" => { out.exact = Some(a.span); out.strict = Some(a.span); out.deterministic = Some(a.span); }
+                        _ => out.audio = Some(a.span),
                     }
                 }
                 "budget" => {
@@ -997,21 +998,9 @@ impl<'d, 'u> Collector<'d, 'u> {
                 }
                 _ => {
                     let known = [
-                        "budget",
-                        "standin",
-                        "compute",
-                        "vertex",
-                        "fragment",
-                        "gpu",
-                        "deterministic",
-                        "strict",
-                        "audio",
-                        "test",
-                        "testing",
-                        "job",
-                        "client",
-                        "server",
-                        "tool",
+                        "budget", "standin", "compute", "vertex", "fragment", "gpu",
+                        "deterministic", "strict", "exact", "audio", "test", "testing",
+                        "job", "client", "server", "tool",
                     ];
                     let mut d = Diagnostic::new(
                         codes::E0204,
@@ -3203,6 +3192,7 @@ impl<'d, 'u> Collector<'d, 'u> {
             let ret = self.p.types.subst(def.ret, &subst);
             let (name, generics, ret_mode) = (def.name.clone(), def.generics.clone(), def.ret_mode);
             self.p.fns.push(FnDef {
+                fn_kind: ast::FnKind::Normal,
                 name,
                 module: imp.module,
                 owner: FnOwner::Impl(id),

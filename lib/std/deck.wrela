@@ -1,0 +1,132 @@
+// Pure Wrela Transactional Control & `DECK` Shell ABI (`std::deck`).
+//
+// Exposes the `PHASE` ISA capabilities as pure types:
+// - `Region<T>` / `Sim<T>` / `SimRef<T>`: sandboxed three-region memory (`SCRATCH`/`SIM`/`PERSIST`)
+// - `MemToken` / `TileToken`: linear tokens for `lib/engine/` `kernel flux fn` passes
+// - `FrameGraph` / `PassDesc`: declarative GPU frame graph targeting the <= 8 fixed `DECK` WGSL modules
+// - `SpatialIndex` / `SpatialHit`: native Morton/BVH 3D spatial index
+// - `yield_ticks` / `yield_event`: deterministic `fiber fn` suspension points lowered pre-SROA
+
+use std::flux::FluxHandle
+
+/// Linear token proving exclusive access to a GPU slab slice inside `kernel flux fn`.
+pub struct MemToken {
+    pub slab_id: u32,
+}
+
+/// Linear token proving access to a workgroup tile (`deck_tile` / `deck_wide`) inside `kernel flux fn`.
+pub struct TileToken {
+    pub tile_id: u32,
+}
+
+/// Fixed-offset reference into transactional `SIM` memory (`0..sim_bytes`).
+/// Valid across `fiber fn` `yield_ticks`/`yield_event` suspensions and `SIM_REWIND`.
+pub struct SimRef<T>: Copy + Eq {
+    pub byte_offset: u32,
+}
+
+impl<T> SimRef<T> {
+    @exact
+    pub fn from_offset(byte_offset: u32) -> SimRef<T> {
+        SimRef { byte_offset: byte_offset }
+    }
+}
+
+/// Wrapper marking rollback-tracked `SIM` state (dirty-bitmap CoW + `φ_norm` XOR-128 `SIM_HASH`).
+pub struct Sim<T> {
+    pub value: T,
+}
+
+impl<T> Sim<T> {
+    pub fn new(value: take T) -> Sim<T> {
+        Sim { value: value }
+    }
+}
+
+/// Memory region tag matching `PHASE` Format M `2`-bit region selector.
+pub enum RegionKind: Copy + Eq {
+    Scratch,
+    Sim,
+    Persist,
+    Data,
+}
+
+/// Typed region descriptor (`SCRATCH`, `SIM`, `PERSIST`, `DATA`).
+pub struct Region<T>: Copy {
+    pub kind: RegionKind,
+    pub base_offset: u32,
+    pub len: u32,
+}
+
+/// Fixed `DECK` WGSL tier identifier matching `wrela_isa::gpu_ring::tier`.
+pub enum DeckTier: Copy + Eq {
+    Micro12,
+    Fast32,
+    Tile,
+    Wide,
+    Admin,
+    Trace,
+    Visbuf,
+    Present,
+}
+
+/// Declarative pass entry inside a `PHASE` `FrameGraph`.
+pub struct PassDesc: Copy {
+    pub tier: DeckTier,
+    pub flux: FluxHandle,
+    pub wg_x: u32,
+    pub wg_y: u32,
+    pub wg_z: u32,
+    pub out_slot: u32,
+}
+
+/// Declarative GPU frame graph compiled into `PHASE` `GRAPH_BEGIN` / `GRAPH_PASS_*` / `GRAPH_COMMIT`.
+pub struct FrameGraph {
+    pub pass_count: u32,
+    pub frame_index: u32,
+}
+
+impl FrameGraph {
+    pub fn begin(frame_index: u32) -> FrameGraph {
+        FrameGraph { pass_count: 0, frame_index: frame_index }
+    }
+
+    pub fn add_pass(mut self, pass: PassDesc) {
+        let _ = pass
+        self.pass_count = self.pass_count + 1
+    }
+
+    pub fn commit(take self) -> u32 {
+        self.pass_count
+    }
+}
+
+/// Spatial query hit returned by `SpatialIndex` (`CAP_SPATIAL`).
+pub struct SpatialHit: Copy + Eq {
+    pub entity_id: u32,
+    pub cap_mask: u32,
+}
+
+/// Handle to `DECK`'s native Morton/BVH spatial index (`SPATIAL_UPDATE`/`QUERY`/`QUERY_MASK`).
+pub struct SpatialIndex: Copy {
+    pub revision: u32,
+}
+
+impl SpatialIndex {
+    pub fn new() -> SpatialIndex {
+        SpatialIndex { revision: 0 }
+    }
+}
+
+/// Deterministic `fiber fn` suspension marker for `ticks` simulation ticks.
+/// Lowered pre-SROA in `PhaseIR` into a `Sim<FiberFrame>` state transition + `BR_TABLE`.
+@exact
+pub fn yield_ticks(ticks: u32) -> u32 {
+    ticks
+}
+
+/// Deterministic `fiber fn` suspension marker awaiting event bitmask `mask`.
+@exact
+pub fn yield_event(mask: u32) -> u32 {
+    mask
+}

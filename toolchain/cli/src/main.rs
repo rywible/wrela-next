@@ -361,6 +361,8 @@ pub(crate) struct PackageArgs {
     pub target: Option<wrela_abi::Target>,
     /// `--budget <file.json>`, which only `build` takes: static per-pipeline cost limits.
     pub budget: Option<PathBuf>,
+    /// `--wreel`, which `build` takes: emit an Ed25519-signed `.wreel` bundle (`FluxIR` + `PhaseIR`).
+    pub wreel: bool,
 }
 
 /// Reads the arguments of `check`, or of `build` (`takes_out`), and checks that the package is
@@ -378,6 +380,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
     let mut tally = false;
     let mut target = None;
     let mut budget = None;
+    let mut wreel = false;
     let mut lift = Vec::new();
     let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
@@ -393,6 +396,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
             "--trusted-shaders" if takes_out => trusted_shaders = true,
             "--exact" if takes_out => exact = true,
             "--tally" if takes_out => tally = true,
+            "--wreel" if takes_out => wreel = true,
             "--target" if takes_out => match it.next().and_then(|t| wrela_abi::Target::parse(t)) {
                 Some(t) => target = Some(t),
                 None => {
@@ -440,7 +444,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
     // A program has `main.wrela`; a library (a dependency, like `engine`) has a `wrela.toml`
     // or modules of its own, and can be checked and tested but not built: it exports nothing.
     let is_library = dir.join("wrela.toml").is_file() || has_module(&dir);
-    if !dir.join("main.wrela").is_file() && (takes_out || !is_library) {
+    if !dir.join("main.wrela").is_file() && ((takes_out && !wreel) || !is_library) {
         eprintln!(
             "error: `{}` has no main.wrela, so it isn't {}",
             dir.display(),
@@ -482,6 +486,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
         tally,
         target,
         budget,
+        wreel,
     })
 }
 

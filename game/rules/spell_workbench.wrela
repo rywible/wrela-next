@@ -1,0 +1,112 @@
+// Pure Wrela Spell Workbench (`docs/plans/tape-native-architecture.md` Rule 12 & Stage 2).
+//
+// Migrates deterministic 8x8 CCG tongue wheel validation, parry reaction resolution,
+// and pure `field fn` spell geometry out of `toolchain/tape-jit/src/workbench.rs` into
+// `game/rules/` so `toolchain/deck/` stays 100% game-agnostic.
+
+use std::flux::Fixed32
+
+/// Root word IDs on the 8-way constrained tongue wheel.
+pub const WORD_THROUGH: u32 = 0
+pub const WORD_BURN: u32 = 1
+pub const WORD_BIND: u32 = 2
+pub const WORD_SPLIT: u32 = 3
+pub const WORD_RAISE: u32 = 4
+pub const WORD_TURN: u32 = 5
+pub const WORD_COOL: u32 = 6
+pub const WORD_STILL: u32 = 7
+
+/// Second-ring matter/modifier IDs.
+pub const MOD_SAND: u32 = 0
+pub const MOD_GLASS: u32 = 1
+pub const MOD_STONE: u32 = 2
+pub const MOD_AIR: u32 = 3
+pub const MOD_WATER: u32 = 4
+pub const MOD_IRON: u32 = 5
+pub const MOD_ASH: u32 = 6
+pub const MOD_AGAIN: u32 = 7
+
+/// Deterministic physical reaction outcome codes.
+pub const REACT_NONE: u32 = 0
+pub const REACT_FULGURITE_PARRY: u32 = 1
+pub const REACT_THERMAL_SHOCK: u32 = 2
+pub const REACT_BOUND_WARD: u32 = 3
+pub const REACT_DISCHARGE: u32 = 4
+
+/// Result of resolving a two-word utterance against an incoming threat.
+pub struct WorkbenchOutcome: Copy + Eq {
+    pub valid: bool,
+    pub parry_landed: bool,
+    pub reaction: u32,
+    pub energy_q16: Fixed32,
+}
+
+/// Validates whether `(root, second)` is a legal 2-ring CCG utterance.
+@exact
+pub fn utterance_is_valid(root: u32, second: u32) -> bool {
+    root < 8 && second < 8
+}
+
+/// Resolves deterministic parry & reaction outcomes for `(root, second)` against `(in_root, in_mod)`.
+@exact
+pub fn resolve_workbench_utterance(
+    root: u32,
+    second: u32,
+    in_root: u32,
+    in_mod: u32,
+) -> WorkbenchOutcome {
+    let valid = utterance_is_valid(root, second)
+    let incoming_bolt = in_root == WORD_BURN && in_mod == MOD_AIR
+    let parry = valid && incoming_bolt && root == WORD_THROUGH && second == MOD_SAND
+    let reaction = if parry {
+        REACT_FULGURITE_PARRY
+    } else if valid && root == WORD_COOL && second == MOD_GLASS {
+        REACT_THERMAL_SHOCK
+    } else if valid && root == WORD_BIND {
+        REACT_BOUND_WARD
+    } else if valid {
+        REACT_DISCHARGE
+    } else {
+        REACT_NONE
+    }
+    let energy = if parry {
+        Fixed32::from_int(12)
+    } else if valid {
+        Fixed32::from_int(6)
+    } else {
+        Fixed32::from_int(0)
+    }
+    WorkbenchOutcome {
+        valid: valid,
+        parry_landed: parry,
+        reaction: reaction,
+        energy_q16: energy,
+    }
+}
+
+/// Pure 4D spacetime spell envelope field (`field fn` lowered through `FluxIR -> FLUX`).
+@exact
+pub field fn workbench_spell_envelope(p: vec3, radius: f32) -> f32 {
+    sqrt(p.x * p.x + p.y * p.y + p.z * p.z) - radius
+}
+
+@test
+fn test_workbench_fulgurite_parry_and_thermal_shock() {
+    let parry = resolve_workbench_utterance(WORD_THROUGH, MOD_SAND, WORD_BURN, MOD_AIR)
+    assert(parry.valid)
+    assert(parry.parry_landed)
+    assert(parry.reaction == REACT_FULGURITE_PARRY)
+    assert(parry.energy_q16 == Fixed32::from_int(12))
+
+    let shatter = resolve_workbench_utterance(WORD_COOL, MOD_GLASS, WORD_BURN, MOD_AIR)
+    assert(shatter.valid)
+    assert(!shatter.parry_landed)
+    assert(shatter.reaction == REACT_THERMAL_SHOCK)
+
+    let bad = resolve_workbench_utterance(99, MOD_SAND, WORD_BURN, MOD_AIR)
+    assert(!bad.valid)
+    assert(bad.reaction == REACT_NONE)
+
+    let d = workbench_spell_envelope(vec3(3.0, 4.0, 0.0), 2.0)
+    assert(abs(d - 3.0) < 1.0e-5)
+}

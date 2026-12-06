@@ -1628,6 +1628,7 @@ fn handle_build(
         tally,
         target,
         budget: budget_path.clone(),
+        wreel: req.get("wreel").and_then(|v| v.as_bool()).unwrap_or(false),
     };
     let output = match crate::build::compile_package(&parsed) {
         Ok(o) => o,

@@ -861,8 +861,10 @@ impl<'a> Builder<'a> {
     }
 
     fn fn_decl(&mut self, f: &FnDecl) -> Doc {
-        let mut out =
-            vec![self.tok(&format!("fn {}", f.name.name)), self.generic_params(&f.generics)];
+        let mut out = vec![
+            self.tok(&format!("{}fn {}", f.kind.prefix(), f.name.name)),
+            self.generic_params(&f.generics),
+        ];
         let end = f.params_close.end;
         out.push(self.list(&f.params, |_, p| p.span().start, |b, p| b.param(p), end, PARENS));
         if let Some(r) = &f.ret {

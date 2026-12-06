@@ -17,7 +17,9 @@ pub(crate) fn compile_package(
     args: &crate::PackageArgs,
 ) -> Result<wrela_driver::Output, String> {
     let dir = &args.dir;
-    let mut output = if !args.lift.is_empty() {
+    let mut output = if args.wreel {
+        wrela_driver::build_wreel(dir)
+    } else if !args.lift.is_empty() {
         let kind = wrela_driver::BuildKind { debug: args.debug, testing: args.testing };
         wrela_driver::build_lifted(dir, &args.lift, kind, &args.set)?
     } else if args.trusted_shaders || args.exact || args.tally || args.target.is_some() {

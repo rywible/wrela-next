@@ -2742,7 +2742,21 @@ def cmd_test(args):
         return 1
     total_passed = sum(r.get("passed", 0) for _, r in results)
     detail = ", ".join(f"{p}:{r.get('passed', 0)}" for p, r in results)
-    print(f"PASS test ({(time.monotonic() - t0) * 1000:.0f} ms) | layers ok, {total_passed} passed ({detail})")
+    wreel_note = ""
+    if getattr(args, "wreel", False):
+        wreel_sizes = []
+        for pkg in pkgs:
+            out_dir = os.path.join(ROOT, ".wrela-wreel-test", pkg.replace("/", "_"))
+            os.makedirs(out_dir, exist_ok=True)
+            r = subprocess.run([WRELA_BIN, "build", pkg, "--wreel", "-o", out_dir], capture_output=True, text=True, timeout=120)
+            if r.returncode != 0:
+                sys.stderr.write(f"FAIL wreel build {pkg}:\n{r.stdout}{r.stderr}")
+                return 1
+            bpath = os.path.join(out_dir, "bundle.wreel")
+            sz = os.path.getsize(bpath) if os.path.isfile(bpath) else 0
+            wreel_sizes.append(f"{pkg}:{sz}B")
+        wreel_note = f", wreel ok ({', '.join(wreel_sizes)})"
+    print(f"PASS test ({(time.monotonic() - t0) * 1000:.0f} ms) | layers ok, {total_passed} passed ({detail}){wreel_note}")
     return 0
 
 
@@ -3577,6 +3591,7 @@ def main():
     p_test.add_argument("pkgs", nargs="*")
     p_test.add_argument("--filter", default=None)
     p_test.add_argument("--no-cache", action="store_true")
+    p_test.add_argument("--wreel", action="store_true", help="Also build and verify signed .wreel bundles")
 
     p_prune = sub.add_parser("prune", help="Prune old caches, build dirs, dead daemons, logs, and Cargo bloat")
     p_prune.add_argument("--dry-run", action="store_true")

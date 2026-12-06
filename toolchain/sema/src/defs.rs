@@ -1095,6 +1095,9 @@ pub struct FnAttrs {
     /// operation a driver defines (the `driver` effect), and a kernel whose entry is strict is
     /// written strict.
     pub strict: Option<Span>,
+    /// `@exact`: Pure Wrela bit-exact arithmetic across `FLUX` and `PHASE` (unifies `@strict`
+    /// and `@deterministic`).
+    pub exact: Option<Span>,
     /// `@audio`: an audio-worklet entry point (§8).
     pub audio: Option<Span>,
     /// `@test`: a test `wrela test` runs, as the build runs constants (§13).
@@ -1214,6 +1217,7 @@ pub const UNSAFE_CORE: &[&str] =
 
 #[derive(Clone, Debug)]
 pub struct FnDef {
+    pub fn_kind: ast::FnKind,
     pub name: String,
     pub module: ModuleId,
     pub owner: FnOwner,

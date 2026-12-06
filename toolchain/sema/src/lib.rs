@@ -8,11 +8,13 @@ pub mod collect;
 pub mod defs;
 pub mod effects;
 pub mod fieldwise;
+pub mod flux;
 pub(crate) mod fn_cache;
 pub mod gpu;
 mod graph;
 mod lints;
 pub mod mir;
+pub mod phase;
 pub mod program;
 pub mod resolve;
 pub mod set;
@@ -154,6 +156,8 @@ const STD_EMBEDDED: &[(&str, &str)] = &[
     ("std::field::materials", include_str!("../../../lib/std/field/materials.wrela")),
     ("std::stage", include_str!("../../../lib/std/stage.wrela")),
     ("std::tape_isa", include_str!("../../../lib/std/tape_isa.wrela")),
+    ("std::flux", include_str!("../../../lib/std/flux.wrela")),
+    ("std::deck", include_str!("../../../lib/std/deck.wrela")),
     ("std::math", include_str!("../../../lib/std/math.wrela")),
     ("std::quat", include_str!("../../../lib/std/quat.wrela")),
     ("std::transform", include_str!("../../../lib/std/transform.wrela")),
@@ -498,6 +502,8 @@ fn check(
     diags.extend(check::opaque_cycles(p, &hidden));
     let (effect_diags, direct) = effects::check(p, &mir);
     diags.extend(effect_diags);
+    diags.extend(flux::check(p, &direct));
+    diags.extend(phase::check(p, &mir));
     for i in 0..p.adts.len() {
         diags.extend(check::check_field_defaults(p, &const_tys, ty::AdtId(i as u32)));
     }

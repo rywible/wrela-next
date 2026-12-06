@@ -28,13 +28,14 @@ pub fn run(args: &[String]) -> ExitCode {
     let exact = rest.iter().any(|a| *a == "--exact");
     let standard_library = rest.iter().any(|a| *a == "--std");
     let no_cache = rest.iter().any(|a| *a == "--no-cache");
+    let wreel_mode = rest.iter().any(|a| *a == "--wreel");
     if (exact && (filter.is_empty() || bless)) || (standard_library && bless) {
         eprintln!("error: --exact needs a test name and cannot bless; --std cannot bless");
         return ExitCode::from(1);
     }
     let rest: Vec<String> = rest
         .into_iter()
-        .filter(|a| !matches!(a.as_str(), "--bless" | "--exact" | "--std" | "--no-cache"))
+        .filter(|a| !matches!(a.as_str(), "--bless" | "--exact" | "--std" | "--no-cache" | "--wreel"))
         .cloned()
         .collect();
     let args = match crate::package_args(&rest, false) {
@@ -70,6 +71,21 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         eprint!("{}", wrela_diag::render::render_all(&out.sources, &out.diagnostics));
         print!("{}", text(&out));
+    }
+    if wreel_mode && out.passed() && !standard_library {
+        let wout = wrela_driver::build_wreel(&args.dir);
+        if wrela_diag::has_errors(&wout.diagnostics) {
+            eprint!("{}", wrela_diag::render::render_all(&wout.sources, &wout.diagnostics));
+            return ExitCode::from(1);
+        }
+        let bundle_len = wout
+            .files
+            .iter()
+            .find(|(n, _)| n == "bundle.wreel")
+            .map_or(0, |(_, b)| b.len());
+        if !args.json {
+            println!("wreel verified ({bundle_len} B signed .wreel)");
+        }
     }
     if out.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }

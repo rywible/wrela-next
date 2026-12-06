@@ -923,6 +923,7 @@ pub(crate) fn sig_env_hash(
             }
         }
         h.update([
+            fdef.fn_kind as u8,
             u8::from(fdef.public),
             u8::from(fdef.package_only),
             fdef.ret_mode as u8,
@@ -930,6 +931,7 @@ pub(crate) fn sig_env_hash(
             u8::from(fdef.attrs.intrinsic),
             u8::from(fdef.attrs.unsafe_call),
             u8::from(fdef.attrs.strict.is_some()),
+            u8::from(fdef.attrs.exact.is_some()),
             u8::from(fdef.attrs.gpu.is_some()),
             u8::from(fdef.attrs.deterministic.is_some()),
             u8::from(fdef.attrs.audio.is_some()),
@@ -1285,6 +1287,7 @@ mod tests {
 
         // Editing @standin target or @thread_entry must bust.
         p.fns.push(FnDef {
+            fn_kind: wrela_syntax::ast::FnKind::Normal,
             name: "f".into(),
             module: ModuleId(0),
             owner: FnOwner::Free,
