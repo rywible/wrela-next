@@ -58,8 +58,6 @@ pub(super) struct Plan<'a> {
 enum Lanes {
     /// The counter: lane `k` is `i + k`.
     Index,
-    /// The same in every lane: an `f32` (or `bool`) in this WASM local.
-    Same(u32),
     /// A `v128`, each lane its iteration's `f32`, or its comparison's mask.
     Each(u32),
 }
@@ -342,14 +340,85 @@ impl Planner<'_, '_> {
     }
 }
 
+/// Loop-invariant `v128` splats and constants hoisted before the four-wide loop.
+#[derive(Default)]
+struct Hoisted {
+    ins: Vec<I<'static>>,
+    consts: HashMap<u32, u32>,
+    vals: HashMap<ir::ValueId, u32>,
+    locals: HashMap<ir::LocalId, u32>,
+    iota: Option<u32>,
+}
+
+impl Hoisted {
+    fn const_f32(&mut self, fe: &mut Fe, x: f32) -> u32 {
+        let bits = x.to_bits();
+        if let Some(&l) = self.consts.get(&bits) {
+            return l;
+        }
+        let l = fe.new_local(ValType::V128);
+        self.ins.extend([I::F32Const(x.into()), I::F32x4Splat, I::LocalSet(l)]);
+        self.consts.insert(bits, l);
+        l
+    }
+
+    fn pre_val(&mut self, fe: &mut Fe, x: ir::ValueId) -> u32 {
+        if let Some(&l) = self.vals.get(&x) {
+            return l;
+        }
+        let l = fe.new_local(ValType::V128);
+        match fe.m.types.as_scalar(fe.vty(x)) {
+            Some(ir::Scalar::Bool) => {
+                // A mask: all ones where true.
+                self.ins.extend([
+                    I::I32Const(0),
+                    I::LocalGet(fe.v(x)),
+                    I::I32Sub,
+                    I::I32x4Splat,
+                    I::LocalSet(l),
+                ]);
+            }
+            _ => {
+                self.ins.extend([I::LocalGet(fe.v(x)), I::F32x4Splat, I::LocalSet(l)]);
+            }
+        }
+        self.vals.insert(x, l);
+        l
+    }
+
+    fn ro_local(&mut self, fe: &mut Fe, lid: ir::LocalId, wasm_local: u32) -> u32 {
+        if let Some(&l) = self.locals.get(&lid) {
+            return l;
+        }
+        let l = fe.new_local(ValType::V128);
+        self.ins.extend([I::LocalGet(wasm_local), I::F32x4Splat, I::LocalSet(l)]);
+        self.locals.insert(lid, l);
+        l
+    }
+
+    fn iota(&mut self, fe: &mut Fe) -> u32 {
+        if let Some(l) = self.iota {
+            return l;
+        }
+        let l = fe.new_local(ValType::V128);
+        let lanes = 1i128 << 32 | 2i128 << 64 | 3i128 << 96;
+        self.ins.extend([I::V128Const(lanes), I::LocalSet(l)]);
+        self.iota = Some(l);
+        l
+    }
+}
+
 /// Emits the four-wide loop, which leaves the counter where the loop itself goes on.
 pub(super) fn emit(fe: &mut Fe, plan: &Plan) -> R<()> {
     let w = plan.counter;
-    // Each root's first element's address and length, once: the loop doesn't change them.
-    let mut bases = Vec::new();
+    // Compute one unified upper bound `limit = min_u(bound, len_0, len_1, ...)` and each root's
+    // base pointer once before the loop so the inner loop needs only one comparison and one branch.
+    let limit = fe.new_local(ValType::I32);
+    fe.ins.extend([I::LocalGet(fe.v(plan.bound)), I::LocalSet(limit)]);
+    let mut bases = Vec::with_capacity(plan.roots.len());
+    let mut run_len_tmp: Option<u32> = None;
     for (root, len) in &plan.roots {
         let base = fe.new_local(ValType::I32);
-        let n = fe.new_local(ValType::I32);
         match root {
             Root::Place(p) => {
                 fe.addr(p)?;
@@ -358,58 +427,86 @@ pub(super) fn emit(fe: &mut Fe, plan: &Plan) -> R<()> {
         }
         match len {
             // A run is its elements' address, then their count.
-            None => fe.ins.extend([
-                I::LocalTee(base),
-                I::I32Load(mem(4, 2)),
-                I::LocalSet(n),
-                I::LocalGet(base),
-                I::I32Load(mem(0, 2)),
-                I::LocalSet(base),
-            ]),
+            None => {
+                let n = *run_len_tmp.get_or_insert_with(|| fe.new_local(ValType::I32));
+                fe.ins.extend([
+                    I::LocalTee(base),
+                    I::I32Load(mem(4, 2)),
+                    I::LocalTee(n),
+                    I::LocalGet(limit),
+                    I::LocalGet(n),
+                    I::LocalGet(limit),
+                    I::I32LtU,
+                    I::Select,
+                    I::LocalSet(limit),
+                    I::LocalGet(base),
+                    I::I32Load(mem(0, 2)),
+                    I::LocalSet(base),
+                ]);
+            }
             Some(len) => {
-                fe.ins.extend([I::LocalSet(base), I::I32Const(*len as i32), I::LocalSet(n)])
+                let c = *len as i32;
+                fe.ins.extend([
+                    I::LocalSet(base),
+                    I::I32Const(c),
+                    I::LocalGet(limit),
+                    I::I32Const(c),
+                    I::LocalGet(limit),
+                    I::I32LtU,
+                    I::Select,
+                    I::LocalSet(limit),
+                ]);
             }
         }
-        bases.push((root.clone(), base, n));
+        bases.push((root.clone(), base));
     }
     let temps: HashMap<ir::LocalId, u32> =
         plan.temps.iter().map(|&l| (l, fe.new_local(ValType::V128))).collect();
-    fe.ins.push(I::Block(wasm_encoder::BlockType::Empty));
-    fe.ins.push(I::Loop(wasm_encoder::BlockType::Empty));
-    // On while i < bound and bound - i >= 4, and so for each root's length.
-    let lens: Vec<I<'static>> = std::iter::once(I::LocalGet(fe.v(plan.bound)))
-        .chain(bases.iter().map(|&(_, _, n)| I::LocalGet(n)))
-        .collect();
-    for len in lens {
-        fe.ins.extend([
-            len.clone(),
-            I::LocalGet(w),
-            I::I32LeU,
-            I::BrIf(1),
-            len,
-            I::LocalGet(w),
-            I::I32Sub,
-            I::I32Const(4),
-            I::I32LtU,
-            I::BrIf(1),
-        ]);
-    }
+    // Guard `limit >= 4` once outside the loop so `safe_limit = limit - 4` cannot underflow and
+    // `w <= safe_limit` is exact for all `u32` values (including `u32::MAX`).
+    fe.ins.extend([
+        I::LocalGet(limit),
+        I::I32Const(4),
+        I::I32GeU,
+        I::If(wasm_encoder::BlockType::Empty),
+        I::LocalGet(limit),
+        I::I32Const(4),
+        I::I32Sub,
+        I::LocalSet(limit),
+    ]);
+    let hoist_pos = fe.ins.len();
+    fe.ins.extend([
+        I::Block(wasm_encoder::BlockType::Empty),
+        I::Loop(wasm_encoder::BlockType::Empty),
+        I::LocalGet(w),
+        I::LocalGet(limit),
+        I::I32GtU,
+        I::BrIf(1),
+    ]);
+    let byte_off = if !bases.is_empty() {
+        let bo = fe.new_local(ValType::I32);
+        fe.ins.extend([I::LocalGet(w), I::I32Const(2), I::I32Shl, I::LocalSet(bo)]);
+        Some(bo)
+    } else {
+        None
+    };
+    let mut hoisted = Hoisted::default();
     let mut vals: HashMap<ir::ValueId, Lanes> = HashMap::new();
     vals.insert(plan.index, Lanes::Index);
     for s in &plan.body {
         match s {
             ir::Stmt::Let(v, e) => {
-                let l = expr(fe, plan, &bases, &temps, &vals, e)?;
+                let l = expr(fe, plan, &bases, byte_off, &temps, &vals, &mut hoisted, e)?;
                 vals.insert(*v, l);
             }
             ir::Stmt::Store(p, x) => match p.root_local().and_then(|l| temps.get(&l)) {
                 Some(&t) if p.path.is_empty() => {
-                    push(fe, &vals, *x)?;
+                    push(fe, &vals, &mut hoisted, *x)?;
                     fe.ins.push(I::LocalSet(t));
                 }
                 _ => {
-                    element_addr(fe, plan, &bases, &Root::of(p))?;
-                    push(fe, &vals, *x)?;
+                    element_addr(fe, &bases, byte_off, &Root::of(p))?;
+                    push(fe, &vals, &mut hoisted, *x)?;
                     fe.ins.push(I::V128Store(mem(0, 2)));
                 }
             },
@@ -424,77 +521,87 @@ pub(super) fn emit(fe: &mut Fe, plan: &Plan) -> R<()> {
         I::Br(0),
         I::End,
         I::End,
+        I::End,
     ]);
-    Ok(())
-}
-
-/// Pushes the address of element `i` of `root`, for the four from it.
-fn element_addr(fe: &mut Fe, plan: &Plan, bases: &[(Root, u32, u32)], root: &Root) -> R<()> {
-    let &(_, base, _) =
-        bases.iter().find(|(r, ..)| r == root).ok_or("internal: a root that wasn't planned")?;
-    fe.ins.extend([
-        I::LocalGet(base),
-        I::LocalGet(plan.counter),
-        I::I32Const(4),
-        I::I32Mul,
-        I::I32Add,
-    ]);
-    Ok(())
-}
-
-/// Pushes value `x` as a `v128`: its lanes, or itself in every lane.
-fn push(fe: &mut Fe, vals: &HashMap<ir::ValueId, Lanes>, x: ir::ValueId) -> R<()> {
-    match vals.get(&x) {
-        Some(Lanes::Each(l)) => fe.ins.push(I::LocalGet(*l)),
-        Some(Lanes::Same(l)) => fe.ins.extend([I::LocalGet(*l), I::F32x4Splat]),
-        Some(Lanes::Index) => return Err("internal: the counter as an f32".into()),
-        // A value from before the loop.
-        None => match fe.m.types.as_scalar(fe.vty(x)) {
-            Some(ir::Scalar::Bool) => {
-                // A mask: all ones where true.
-                fe.ins.extend([I::I32Const(0), I::LocalGet(fe.v(x)), I::I32Sub, I::I32x4Splat]);
-            }
-            _ => fe.ins.extend([I::LocalGet(fe.v(x)), I::F32x4Splat]),
-        },
+    if !hoisted.ins.is_empty() {
+        fe.ins.splice(hoist_pos..hoist_pos, hoisted.ins);
     }
     Ok(())
 }
 
+/// Pushes the address of element `i` of `root`, for the four from it.
+fn element_addr(
+    fe: &mut Fe,
+    bases: &[(Root, u32)],
+    byte_off: Option<u32>,
+    root: &Root,
+) -> R<()> {
+    let &(_, base) =
+        bases.iter().find(|(r, _)| r == root).ok_or("internal: a root that wasn't planned")?;
+    let bo = byte_off.ok_or("internal: missing byte offset for planned root")?;
+    fe.ins.extend([I::LocalGet(base), I::LocalGet(bo), I::I32Add]);
+    Ok(())
+}
+
+/// Pushes value `x` as a `v128`: its lanes, or a hoisted invariant splat.
+fn push(
+    fe: &mut Fe,
+    vals: &HashMap<ir::ValueId, Lanes>,
+    hoisted: &mut Hoisted,
+    x: ir::ValueId,
+) -> R<()> {
+    match vals.get(&x) {
+        Some(Lanes::Each(l)) => fe.ins.push(I::LocalGet(*l)),
+        Some(Lanes::Index) => return Err("internal: the counter as an f32".into()),
+        // A value from before the loop: splat once before the loop and reuse its `v128` local.
+        None => {
+            let l = hoisted.pre_val(fe, x);
+            fe.ins.push(I::LocalGet(l));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expr(
     fe: &mut Fe,
     plan: &Plan,
-    bases: &[(Root, u32, u32)],
+    bases: &[(Root, u32)],
+    byte_off: Option<u32>,
     temps: &HashMap<ir::LocalId, u32>,
     vals: &HashMap<ir::ValueId, Lanes>,
+    hoisted: &mut Hoisted,
     e: &ir::Expr,
 ) -> R<Lanes> {
     use ir::BinOp as B;
     match e {
         ir::Expr::Const(ir::Const::F32(x)) => {
-            let l = fe.new_local(ValType::F32);
-            fe.ins.extend([I::F32Const((*x).into()), I::LocalSet(l)]);
-            return Ok(Lanes::Same(l));
+            let l = hoisted.const_f32(fe, *x);
+            return Ok(Lanes::Each(l));
         }
         ir::Expr::Load(p) => match p.root_local() {
             Some(l) if p.path.is_empty() && temps.contains_key(&l) => {
                 fe.ins.push(I::LocalGet(temps[&l]));
             }
             Some(l) if p.path.is_empty() => match fe.ir_locals[l.index()] {
-                LocalRepr::Scalar(w) => return Ok(Lanes::Same(w)),
+                LocalRepr::Scalar(w) => {
+                    let v = hoisted.ro_local(fe, l, w);
+                    return Ok(Lanes::Each(v));
+                }
                 LocalRepr::Slot(_) => return Err("internal: a planned load from memory".into()),
             },
             _ => {
-                element_addr(fe, plan, bases, &Root::of(p))?;
+                element_addr(fe, bases, byte_off, &Root::of(p))?;
                 fe.ins.push(I::V128Load(mem(0, 2)));
             }
         },
         ir::Expr::ExtractDyn(x, _) => {
-            element_addr(fe, plan, bases, &Root::Value(*x))?;
+            element_addr(fe, bases, byte_off, &Root::Value(*x))?;
             fe.ins.push(I::V128Load(mem(0, 2)));
         }
         ir::Expr::Binary(op, a, b) => {
-            push(fe, vals, *a)?;
-            push(fe, vals, *b)?;
+            push(fe, vals, hoisted, *a)?;
+            push(fe, vals, hoisted, *b)?;
             fe.ins.push(match op {
                 B::Add => I::F32x4Add,
                 B::Sub => I::F32x4Sub,
@@ -510,13 +617,13 @@ fn expr(
             });
         }
         ir::Expr::Unary(_, a) => {
-            push(fe, vals, *a)?;
+            push(fe, vals, hoisted, *a)?;
             fe.ins.push(I::F32x4Neg);
         }
         ir::Expr::Builtin(b, args) => {
             let mut err = None;
             ops::lanes_builtin(fe, *b, &mut |fe, i| {
-                if let Err(e) = push(fe, vals, args[i]) {
+                if let Err(e) = push(fe, vals, hoisted, args[i]) {
                     err = Some(e);
                 }
             })?;
@@ -526,19 +633,19 @@ fn expr(
         }
         ir::Expr::Convert(..) => {
             // Lanes i, i + 1, i + 2, i + 3, as f32s: each converted as the scalar is.
-            let lanes = 1i128 << 32 | 2i128 << 64 | 3i128 << 96;
+            let iota = hoisted.iota(fe);
             fe.ins.extend([
                 I::LocalGet(plan.counter),
                 I::I32x4Splat,
-                I::V128Const(lanes),
+                I::LocalGet(iota),
                 I::I32x4Add,
                 I::F32x4ConvertI32x4U,
             ]);
         }
         ir::Expr::Select { cond, if_true, if_false } => {
-            push(fe, vals, *if_true)?;
-            push(fe, vals, *if_false)?;
-            push(fe, vals, *cond)?;
+            push(fe, vals, hoisted, *if_true)?;
+            push(fe, vals, hoisted, *if_false)?;
+            push(fe, vals, hoisted, *cond)?;
             fe.ins.push(I::V128Bitselect);
         }
         _ => return Err(format!("internal: a planned {e:?} in a four-wide loop")),
