@@ -20,6 +20,8 @@
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use wasmtime::{Engine, Module};
 
 /// The environment variable that names the cache's directory; `off` turns the cache off.
@@ -27,6 +29,34 @@ pub const CODE_CACHE_ENV: &str = "WRELA_CODE_CACHE";
 
 /// How long code that nothing reads or writes stays in the cache.
 const KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+/// Minimum age before a cache hit updates the `.cwasm` file's mtime (avoids metadata writes on hot hits).
+const MTIME_TOUCH_INTERVAL_SECS: u64 = 60 * 60;
+/// Minimum interval between stale-file directory sweeps inside one process.
+const PRUNE_INTERVAL_SECS: u64 = 5 * 60;
+/// Maximum in-process deserialized `Module`s kept in `MEM_CACHE` (bounded so RSS stays low).
+const MEM_CACHE_CAP: usize = 4;
+
+static MEM_CACHE: LazyLock<Mutex<Vec<([u8; 32], Module)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static LAST_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// Releases all in-process cached `Module`s (called when `wrela-host --serve` trims memory).
+#[cfg(feature = "gpu")]
+pub(crate) fn clear_mem_cache() {
+    crate::locked(&MEM_CACHE).clear();
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn engine_hash(engine: &Engine) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    engine.precompile_compatibility_hash().hash(&mut h);
+    h.finish()
+}
 
 /// The SHA-256 of `bytes`.
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -71,10 +101,7 @@ pub fn cache_dir() -> Result<Option<PathBuf>, String> {
 /// What wasmtime's compiled code depends on for `engine`: its version, its settings and the
 /// machine it compiles for, as a hex number.
 pub fn fingerprint(engine: &Engine) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
-    engine.precompile_compatibility_hash().hash(&mut h);
-    format!("{:016x}", h.finish())
+    format!("{:016x}", engine_hash(engine))
 }
 
 /// `wasm` compiled for `engine`, serialized.
@@ -98,10 +125,31 @@ pub fn load(engine: &Engine, bytes: &[u8]) -> Result<Module, String> {
 /// can't be used, compiling the WASM directly is safe and still lets the build run.
 pub fn module(engine: &Engine, wasm: &[u8]) -> crate::error::Result<Module> {
     use crate::error::Error;
-    if let Ok(Some(cache)) = cache_dir().and_then(|dir| dir.map(Cache::open).transpose()) {
-        return cache.module(engine, wasm).map_err(Error::Program);
+    let sha = sha256(wasm);
+    {
+        let mut mem = crate::locked(&MEM_CACHE);
+        if let Some(pos) =
+            mem.iter().position(|(s, m)| *s == sha && Engine::same(m.engine(), engine))
+        {
+            let entry = mem.remove(pos);
+            let hit = entry.1.clone();
+            mem.push(entry);
+            return Ok(hit);
+        }
     }
-    Module::new(engine, wasm).map_err(|e| Error::Program(format!("{e:#}")))
+    let m = if let Ok(Some(cache)) = cache_dir().and_then(|dir| dir.map(Cache::open).transpose()) {
+        cache.module_with_sha(engine, wasm, sha).map_err(Error::Program)?
+    } else {
+        Module::new(engine, wasm).map_err(|e| Error::Program(format!("{e:#}")))?
+    };
+    let mut mem = crate::locked(&MEM_CACHE);
+    if !mem.iter().any(|(s, prev)| *s == sha && Engine::same(prev.engine(), engine)) {
+        if mem.len() >= MEM_CACHE_CAP {
+            mem.remove(0);
+        }
+        mem.push((sha, m.clone()));
+    }
+    Ok(m)
 }
 
 /// The cache of compiled code: its directory, opened once, and its path (which names it).
@@ -138,14 +186,21 @@ impl Cache {
     }
 
     fn name(engine: &Engine, sha: &[u8; 32]) -> String {
-        let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
-        format!("{hex}-{}.cwasm", fingerprint(engine))
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = [0u8; 64];
+        for (i, &b) in sha.iter().enumerate() {
+            hex[2 * i] = HEX[(b >> 4) as usize];
+            hex[2 * i + 1] = HEX[(b & 0x0f) as usize];
+        }
+        let hex_str = std::str::from_utf8(&hex).expect("ASCII hex");
+        format!("{hex_str}-{:016x}.cwasm", engine_hash(engine))
     }
 
     /// The code kept for the WASM whose SHA-256 is `sha`, compiled for `engine`, if there is
     /// any: it's kept a week more. Only a regular file of the user's own, with no other name (no
     /// hard link elsewhere could have changed it), reached without a link, is read back; any other
     /// entry by that name is removed, and the code is compiled again.
+    #[allow(clippy::unnecessary_cast)]
     pub fn get(&self, engine: &Engine, sha: &[u8; 32]) -> Option<Vec<u8>> {
         use rustix::fs::{Mode, OFlags};
         let name = Cache::name(engine, sha);
@@ -159,19 +214,30 @@ impl Cache {
                 return None;
             }
         };
-        let trusted = rustix::fs::fstat(&fd).is_ok_and(|st| {
-            rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile
-                && st.st_nlink == 1
-                && st.st_uid == rustix::process::geteuid().as_raw()
-        });
+        let st = match rustix::fs::fstat(&fd) {
+            Ok(st) => st,
+            Err(_) => {
+                self.remove(&name);
+                return None;
+            }
+        };
+        let trusted = rustix::fs::FileType::from_raw_mode(st.st_mode)
+            == rustix::fs::FileType::RegularFile
+            && st.st_nlink == 1
+            && st.st_uid == rustix::process::geteuid().as_raw();
         if !trusted {
             self.remove(&name);
             return None;
         }
         let mut file = std::fs::File::from(fd);
-        let mut bytes = Vec::new();
+        let cap = usize::try_from(st.st_size).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap);
         std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
-        let _ = file.set_modified(std::time::SystemTime::now());
+        let now = unix_now_secs();
+        let mtime = u64::try_from(st.st_mtime).unwrap_or(0);
+        if now.saturating_sub(mtime) >= MTIME_TOUCH_INTERVAL_SECS {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
         Some(bytes)
     }
 
@@ -200,7 +266,15 @@ impl Cache {
                         .map_err(Into::into)
                 });
         if written.is_ok() {
-            self.remove_stale();
+            let now = unix_now_secs();
+            let last = LAST_PRUNE_SECS.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= PRUNE_INTERVAL_SECS
+                && LAST_PRUNE_SECS
+                    .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.remove_stale();
+            }
         } else {
             self.remove(&tmp);
         }
@@ -224,7 +298,15 @@ impl Cache {
     /// The module of `wasm` for `engine`: its code read back from the cache, else compiled and
     /// kept. A fresh compile is returned directly, without deserializing its saved copy.
     pub fn module(&self, engine: &Engine, wasm: &[u8]) -> Result<Module, String> {
-        let sha = sha256(wasm);
+        self.module_with_sha(engine, wasm, sha256(wasm))
+    }
+
+    fn module_with_sha(
+        &self,
+        engine: &Engine,
+        wasm: &[u8],
+        sha: [u8; 32],
+    ) -> Result<Module, String> {
         if let Some(bytes) = self.get(engine, &sha)
             && let Ok(m) = load(engine, &bytes)
         {
@@ -265,6 +347,18 @@ mod tests {
         assert!(cache.get(&plain, &sha256(b"other")).is_none(), "nor for other WASM");
         let names: Vec<_> = std::fs::read_dir(&dir).expect("read").flatten().collect();
         assert_eq!(names.len(), 1, "no temporary file is left");
+        // Verify in-process `module()` cache respects `Engine` identity even when two distinct
+        // `Engine` instances share the exact same default config.
+        let m1 = module(&plain, &wasm).expect("first module()");
+        let m2 = module(&plain, &wasm).expect("cached module()");
+        assert!(Engine::same(m1.engine(), &plain) && Engine::same(m2.engine(), &plain));
+        let second_plain = Engine::default();
+        let m3 = module(&second_plain, &wasm).expect("distinct engine with same config");
+        assert!(Engine::same(m3.engine(), &second_plain));
+        let mut store2 = wasmtime::Store::new(&second_plain, ());
+        let inst = wasmtime::Instance::new(&mut store2, &m3, &[]).expect("instantiate on engine 2");
+        let f = inst.get_typed_func::<(), i32>(&mut store2, "f").expect("export f");
+        assert_eq!(f.call(&mut store2, ()).expect("call f"), 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

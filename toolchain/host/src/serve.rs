@@ -170,6 +170,7 @@ impl WarmState {
                 || (avail < 1_536 && idle >= Duration::from_secs(30))
             {
                 self.slots.clear();
+                crate::code::clear_mem_cache();
                 evicted += 1;
             }
         }
@@ -185,6 +186,7 @@ impl WarmState {
         if drop_all {
             self.slots.clear();
             self.shared_pool = None;
+            crate::code::clear_mem_cache();
         } else if self.slots.len() > 1 {
             let keep = self.slots.pop();
             self.slots.clear();
