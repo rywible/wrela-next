@@ -9,16 +9,22 @@ import Wrela.Spec.Genesis
 import Wrela.Spec.DeckWasm
 import Wrela.Spec.WgslVm
 import Wrela.Impl.Cli.SpecRatify
+import Wrela.Impl.Cli.BrowserServer
 import Wrela.Impl.Deck.EmitWasm
 import Wrela.Impl.Wgsl.EmitWgsl
+import Wrela.Impl.JsEmit.EmitJs
+import Wrela.Impl.Codec.Png
 
 namespace Wrela.Impl.Cli.Main
 
 open Wrela.Spec.DeckWasm
 open Wrela.Spec.WgslVm
 open Wrela.Impl.Cli.SpecRatify
+open Wrela.Impl.Cli.BrowserServer
 open Wrela.Impl.Deck.EmitWasm
 open Wrela.Impl.Wgsl.EmitWgsl
+open Wrela.Impl.JsEmit.EmitJs
+open Wrela.Impl.Codec.Png
 
 private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String × String) := do
   let out ← IO.Process.output { cmd := cmd, args := args }
@@ -35,14 +41,14 @@ private def readActiveStage : IO Nat := do
   let digits := rest.takeWhile Char.isDigit
   pure (digits.toString.toNat?.getD 0)
 
-/-- Emits all `@generated` Stage 1 artifacts (`web/deck.wasm`, `web/modal16.wasm`, and `<= 8` `web/deck_*.wgsl`). -/
+/-- Emits all `@generated` Stage 1 & Stage 2 artifacts (`web/deck.wasm`, `web/modal16.wasm`,
+    `<= 8` `web/deck_*.wgsl`, and `6` `web/*.gen.*` browser shell files). -/
 def cmdEmit : IO UInt32 := do
   IO.FS.createDirAll "web"
   let deckRaw := emitDeckWasm
   let modalRaw := emitModal16Wasm
   IO.FS.writeBinFile "web/deck.wasm" deckRaw
   IO.FS.writeBinFile "web/modal16.wasm" modalRaw
-  -- Validate emitted WASM with `wasm-opt` if available (strict Core WASM 2.0 + SIMD + tail-call)
   let (wCode, _, wErr) ← runCmd "wasm-opt" #["-Oz", "--enable-simd", "--enable-tail-call", "web/deck.wasm", "-o", "/dev/null"]
   if wCode != 0 then
     IO.eprintln s!"FAIL wasm-opt validate web/deck.wasm:\n{wErr}"
@@ -54,11 +60,14 @@ def cmdEmit : IO UInt32 := do
   for m in allDeckModuleSpecs do
     let src := emitWgslSource m
     IO.FS.writeFile m.id.filename src
-  IO.println s!"PASS emit: web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allDeckModuleSpecs.length} WGSL modules"
+  for (path, content, _) in allGeneratedWebFiles do
+    IO.FS.writeFile path content
+  IO.println s!"PASS emit: web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allDeckModuleSpecs.length} WGSL modules, {allGeneratedWebFiles.length} web/*.gen.* files"
   pure 0
 
 /-- Verifies `0` drift on all generated Stage 1 artifacts + size budgets + `wasm-opt` + `naga`. -/
 private def checkStage1Artifacts : IO UInt32 := do
+  IO.FS.createDirAll ".wrela-cache"
   let expectedDeck := emitDeckWasm
   let expectedModal := emitModal16Wasm
   if !(← System.FilePath.pathExists "web/deck.wasm") then
@@ -81,7 +90,6 @@ private def checkStage1Artifacts : IO UInt32 := do
   if actualModal.size > maxModal16WasmBytes then
     IO.eprintln s!"FAIL: web/modal16.wasm ({actualModal.size} B) exceeds {maxModal16WasmBytes} B"
     return 1
-  -- Validate `deck.wasm` with `wasm-opt` + check Brotli size `<= 36 KiB`
   let (wCode, _, wErr) ← runCmd "wasm-opt" #["-Oz", "--enable-simd", "--enable-tail-call", "web/deck.wasm", "-o", ".wrela-cache/deck.opt.wasm"]
   if wCode != 0 then
     IO.eprintln s!"FAIL wasm-opt -Oz web/deck.wasm:\n{wErr}"
@@ -94,7 +102,6 @@ private def checkStage1Artifacts : IO UInt32 := do
   if brBytes.size > maxDeckWasmBrotliBytes then
     IO.eprintln s!"FAIL: web/deck.wasm Brotli ({brBytes.size} B) exceeds {maxDeckWasmBrotliBytes} B"
     return 1
-  -- Check `0` drift and `naga` validation on ALL `<= 8` `web/deck_*.wgsl` modules
   for m in allDeckModuleSpecs do
     let path := m.id.filename
     if !(← System.FilePath.pathExists path) then
@@ -111,6 +118,38 @@ private def checkStage1Artifacts : IO UInt32 := do
       return 1
   IO.println s!"PASS stage1-artifacts: deck.wasm={actualDeck.size} B raw ({brBytes.size} B Brotli), modal16={actualModal.size} B, 8/8 WGSL naga OK"
   pure 0
+
+/-- Verifies `0` drift on all `6` `web/*.gen.*` files, line budgets, zero `backdrop-filter`,
+    `< 500 KiB` total cold-boot bundle size, and live headless Chromium WebGPU/V8/ARIA boot. -/
+private def checkStage2Artifacts : IO UInt32 := do
+  let mut totalBytes : Nat := 0
+  let deckBs ← IO.FS.readBinFile "web/deck.wasm"
+  let modalBs ← IO.FS.readBinFile "web/modal16.wasm"
+  totalBytes := totalBytes + deckBs.size + modalBs.size
+  for m in allDeckModuleSpecs do
+    let wBs ← IO.FS.readBinFile m.id.filename
+    totalBytes := totalBytes + wBs.size
+  for (path, expected, maxLines) in allGeneratedWebFiles do
+    if !(← System.FilePath.pathExists path) then
+      IO.eprintln s!"FAIL: missing {path} (run `w emit`)"
+      return 1
+    let actual ← IO.FS.readFile path
+    if actual != expected then
+      IO.eprintln s!"FAIL: {path} drifted from JsEmit"
+      return 1
+    let lineCount := (actual.splitOn "\n").length
+    if lineCount > maxLines then
+      IO.eprintln s!"FAIL: {path} has {lineCount} lines (limit {maxLines})"
+      return 1
+    if path.endsWith ".css" && (actual.splitOn "backdrop-filter:").length > 1 then
+      IO.eprintln s!"FAIL: {path} contains forbidden `backdrop-filter:` property"
+      return 1
+    totalBytes := totalBytes + actual.toUTF8.size
+  if totalBytes > 512000 then
+    IO.eprintln s!"FAIL: total web/ cold-boot bundle ({totalBytes} B) exceeds 500 KiB (512000 B)"
+    return 1
+  IO.println s!"PASS stage2-artifacts: 6/6 web/*.gen.* 0-drift + line caps + 0 backdrop-filter + total web/={totalBytes} B (<500 KiB)"
+  runChromiumCheck 21 0 none
 
 def cmdCheck (uncached : Bool) : IO UInt32 := do
   let stage ← readActiveStage
@@ -134,6 +173,10 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
   if stage >= 1 && (← System.FilePath.pathExists "web/deck.wasm") then
     let s1 ← checkStage1Artifacts
     if s1 != 0 then return s1
+  -- Stage 2+: `6/6` `web/*.gen.*` drift + size/line caps + live headless Chromium WebGPU/V8/ARIA check
+  if stage >= 2 && (← System.FilePath.pathExists "web/host.gen.js") then
+    let s2 ← checkStage2Artifacts
+    if s2 != 0 then return s2
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
@@ -152,7 +195,12 @@ def main (args : List String) : IO UInt32 :=
   | ["check", "--uncached"] => Wrela.Impl.Cli.Main.cmdCheck true
   | ["emit"] => Wrela.Impl.Cli.Main.cmdEmit
   | ["spec", "--ratify", specPath] => Wrela.Impl.Cli.SpecRatify.ratifySpec specPath
+  | ["web", "--check"] => Wrela.Impl.Cli.BrowserServer.runChromiumCheck 21 0 none
+  | ["web", "--serve"] => Wrela.Impl.Cli.BrowserServer.serveWebForeground 8080
+  | ["web", "--shot", outPng] => Wrela.Impl.Cli.BrowserServer.runChromiumCheck 21 0 (some outPng)
+  | ["shot", sceneStr, viewStr, "-o", outPng] =>
+    Wrela.Impl.Cli.BrowserServer.runChromiumCheck (sceneStr.toNat?.getD 21) (viewStr.toNat?.getD 0) (some outPng)
   | ["status"] => Wrela.Impl.Cli.Main.cmdStatus
   | _ => do
-    IO.eprintln "usage: w (check [--uncached] | emit | spec --ratify <Spec.lean> | status)"
+    IO.eprintln "usage: w (check [--uncached] | emit | spec --ratify <Spec.lean> | web [--check|--serve|--shot <png>] | shot <scene> <view> -o <png> | status)"
     pure 2

@@ -8,3 +8,5 @@ import Wrela.Spec.SpatialBvh
 import Wrela.Spec.AudioRing
 import Wrela.Spec.DeckWasm
 import Wrela.Spec.WgslVm
+import Wrela.Spec.GpuRing
+import Wrela.Spec.UiA11y

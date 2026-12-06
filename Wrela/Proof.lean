@@ -8,3 +8,5 @@ import Wrela.Proof.SpatialBvh
 import Wrela.Proof.AudioRing
 import Wrela.Proof.DeckWasm
 import Wrela.Proof.WgslVm
+import Wrela.Proof.GpuRing
+import Wrela.Proof.UiA11y
