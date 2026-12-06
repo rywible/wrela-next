@@ -11,22 +11,31 @@
 //! split, or by-reference places passed to `Call`/`Addr`/`Run`/`Atomic`) stay as `LocalId`s.
 
 use crate::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Promotes eligible locals of `f` into Structured SSA values (`If::results`, `Loop::iter_args`,
 /// `Loop::results`). Returns `true` if any local was promoted.
 pub fn promote_to_ssa(m: &Module, f: &mut Function) -> bool {
-    let promotable = find_promotable_locals(m, f);
-    if promotable.is_empty() {
+    if f.locals.is_empty() {
         return false;
     }
+    let (promotable, any_promotable) = find_promotable_locals(m, f);
+    if !any_promotable {
+        return false;
+    }
+    let n_locals = f.locals.len();
+    let n_values = f.values.len();
     let body = std::mem::take(&mut f.body);
-    let mut cx = SsaCx { f, promotable: promotable.clone(), rename: HashMap::new() };
-    let mut env = HashMap::new();
-    let empty_live = HashSet::new();
-    let mut out = cx.rewrite_block(&body, &mut env, None, &empty_live);
+    let mut cx = SsaCx {
+        f,
+        promotable,
+        rename: vec![None; n_values],
+        has_renames: false,
+    };
+    let mut env = vec![None; n_locals];
+    let empty_live = vec![false; n_locals];
+    let mut out = cx.rewrite_block(body, &mut env, None, &empty_live);
     // Apply any residual value renames across nested blocks just in case.
-    if !cx.rename.is_empty() {
+    if cx.has_renames {
         apply_renames(&mut out, &cx.rename);
     }
     f.body = out;
@@ -35,12 +44,12 @@ pub fn promote_to_ssa(m: &Module, f: &mut Function) -> bool {
 
 /// Identifies locals that are only accessed as whole locals (never indexed, never projected by
 /// field/component on load or store, never addressed via `Addr`/`Run`/`Atomic`/by-ref `Call`).
-fn find_promotable_locals(m: &Module, f: &Function) -> HashSet<LocalId> {
-    let mut disqualified: HashSet<LocalId> = HashSet::new();
-    let mut used: HashSet<LocalId> = HashSet::new();
+fn find_promotable_locals(m: &Module, f: &Function) -> (Vec<bool>, bool) {
+    let n = f.locals.len();
+    let mut disqualified = vec![false; n];
+    let mut used = vec![false; n];
 
     for (i, decl) in f.locals.iter().enumerate() {
-        let lid = LocalId(i as u32);
         // Only promote scalars, vectors, matrices, and small structs/tuples (<= 64 B); keep
         // large arrays and enums in locals unless already scalarized.
         let eligible_ty = match m.types.get(decl.ty) {
@@ -51,16 +60,17 @@ fn find_promotable_locals(m: &Module, f: &Function) -> HashSet<LocalId> {
             _ => false,
         };
         if !eligible_ty {
-            disqualified.insert(lid);
+            disqualified[i] = true;
         }
     }
 
     visit::walk(&f.body, &mut |s| match s {
         Stmt::Store(p, _) => {
             if let Some(l) = p.root_local() {
-                used.insert(l);
+                let idx = l.index();
+                used[idx] = true;
                 if !p.path.is_empty() {
-                    disqualified.insert(l);
+                    disqualified[idx] = true;
                 }
             }
         }
@@ -77,33 +87,36 @@ fn find_promotable_locals(m: &Module, f: &Function) -> HashSet<LocalId> {
                 if let Stmt::Store(p, _) = inner
                     && let Some(l) = p.root_local()
                 {
-                    disqualified.insert(l);
+                    disqualified[l.index()] = true;
                 }
             });
         }
         _ => {}
     });
 
-    used.into_iter().filter(|l| !disqualified.contains(l)).collect()
+    let mut any = false;
+    for i in 0..n {
+        let ok = used[i] && !disqualified[i];
+        used[i] = ok;
+        any |= ok;
+    }
+    (used, any)
 }
 
-fn check_expr_locals(
-    e: &Expr,
-    used: &mut HashSet<LocalId>,
-    disqualified: &mut HashSet<LocalId>,
-) {
+fn check_expr_locals(e: &Expr, used: &mut [bool], disqualified: &mut [bool]) {
     match e {
         Expr::Load(p) => {
             if let Some(l) = p.root_local() {
-                used.insert(l);
+                let idx = l.index();
+                used[idx] = true;
                 if !p.path.is_empty() {
-                    disqualified.insert(l);
+                    disqualified[idx] = true;
                 }
             }
         }
         Expr::Addr(p) | Expr::Run(p) | Expr::ArrayLength(p) | Expr::Atomic(_, p, _) => {
             if let Some(l) = p.root_local() {
-                disqualified.insert(l);
+                disqualified[l.index()] = true;
             }
         }
         Expr::Call(_, args) => {
@@ -111,7 +124,7 @@ fn check_expr_locals(
                 if let Arg::Place(p) = a
                     && let Some(l) = p.root_local()
                 {
-                    disqualified.insert(l);
+                    disqualified[l.index()] = true;
                 }
             }
         }
@@ -132,85 +145,127 @@ struct LoopTarget {
 
 struct SsaCx<'a> {
     f: &'a mut Function,
-    promotable: HashSet<LocalId>,
-    rename: HashMap<ValueId, ValueId>,
+    promotable: Vec<bool>,
+    rename: Vec<Option<ValueId>>,
+    has_renames: bool,
 }
 
 impl SsaCx<'_> {
-    fn resolve(&self, mut v: ValueId) -> ValueId {
-        let mut hops = 0;
-        while let Some(&next) = self.rename.get(&v) {
-            if next == v || hops > 64 {
-                break;
-            }
-            v = next;
-            hops += 1;
+    #[inline]
+    fn is_promotable(&self, l: LocalId) -> bool {
+        self.promotable.get(l.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn resolve(&self, v: ValueId) -> ValueId {
+        if !self.has_renames {
+            return v;
         }
-        v
+        resolve_slice(&self.rename, v)
     }
 
     fn current_val(
         &mut self,
         l: LocalId,
-        env: &mut HashMap<LocalId, ValueId>,
+        env: &mut [Option<ValueId>],
         out: &mut Block,
     ) -> ValueId {
-        if let Some(&v) = env.get(&l) {
+        if let Some(v) = env[l.index()] {
             self.resolve(v)
         } else {
             let ty = self.f.locals[l.index()].ty;
             let z = self.f.let_(out, ty, Expr::Zero(ty));
-            env.insert(l, z);
+            env[l.index()] = Some(z);
             z
         }
     }
 
+    fn mark_promotable_reads(&self, stmts: &[Stmt], out: &mut [bool]) {
+        visit::walk(stmts, &mut |s| {
+            if let Some(Expr::Load(p)) = s.expr()
+                && let Some(l) = p.whole_local()
+                && self.is_promotable(l)
+            {
+                out[l.index()] = true;
+            }
+        });
+    }
+
     fn rewrite_block(
         &mut self,
-        b: &[Stmt],
-        env: &mut HashMap<LocalId, ValueId>,
+        b: Block,
+        env: &mut [Option<ValueId>],
         loop_target: Option<&LoopTarget>,
-        outer_live: &HashSet<LocalId>,
+        outer_live: &[bool],
     ) -> Block {
+        // Precompute `live_after` for every `If`/`Loop` in a single reverse pass over `b`
+        // (O(|b|) total instead of O(K^2) rescanning suffixes after every control-flow statement).
+        let has_cf = b.iter().any(|s| matches!(s, Stmt::If { .. } | Stmt::Loop { .. }));
+        let mut live_after_cf: Vec<Vec<bool>> = Vec::new();
+        if has_cf {
+            let mut cur = outer_live.to_vec();
+            if let Some(lt) = loop_target {
+                for &l in &lt.iter_locals {
+                    cur[l.index()] = true;
+                }
+                for &l in &lt.result_locals {
+                    cur[l.index()] = true;
+                }
+            }
+            for s in b.iter().rev() {
+                if matches!(s, Stmt::If { .. } | Stmt::Loop { .. }) {
+                    live_after_cf.push(cur.clone());
+                }
+                self.mark_promotable_reads(std::slice::from_ref(s), &mut cur);
+            }
+        }
+
         let mut out = Vec::with_capacity(b.len());
-        for (idx, s) in b.iter().enumerate() {
+        for s in b {
             match s {
-                Stmt::Store(p, v) => {
-                    let v = self.resolve(*v);
+                Stmt::Store(mut p, v) => {
+                    let v = self.resolve(v);
                     if let Some(l) = p.whole_local()
-                        && self.promotable.contains(&l)
+                        && self.is_promotable(l)
                     {
-                        env.insert(l, v);
+                        env[l.index()] = Some(v);
                     } else {
-                        let mut p = p.clone();
-                        p.for_each_value_mut(&mut |x| *x = self.resolve(*x));
+                        if self.has_renames {
+                            p.for_each_value_mut(&mut |x| *x = resolve_slice(&self.rename, *x));
+                        }
                         out.push(Stmt::Store(p, v));
                     }
                 }
                 Stmt::Let(v, Expr::Load(p))
-                    if p.whole_local().is_some_and(|l| self.promotable.contains(&l)) =>
+                    if p.whole_local().is_some_and(|l| self.is_promotable(l)) =>
                 {
                     let l = p.whole_local().expect("whole local");
                     let cur = self.current_val(l, env, &mut out);
-                    self.rename.insert(*v, cur);
+                    let idx = v.index();
+                    if idx >= self.rename.len() {
+                        self.rename.resize(idx + 1, None);
+                    }
+                    self.rename[idx] = Some(cur);
+                    self.has_renames = true;
                 }
-                Stmt::Let(v, e) => {
-                    let mut e = e.clone();
-                    e.for_each_value_mut(&mut |x| *x = self.resolve(*x));
-                    out.push(Stmt::Let(*v, e));
+                Stmt::Let(v, mut e) => {
+                    if self.has_renames {
+                        e.for_each_value_mut(&mut |x| *x = resolve_slice(&self.rename, *x));
+                    }
+                    out.push(Stmt::Let(v, e));
                 }
-                Stmt::Eval(e) => {
-                    let mut e = e.clone();
-                    e.for_each_value_mut(&mut |x| *x = self.resolve(*x));
+                Stmt::Eval(mut e) => {
+                    if self.has_renames {
+                        e.for_each_value_mut(&mut |x| *x = resolve_slice(&self.rename, *x));
+                    }
                     out.push(Stmt::Eval(e));
                 }
                 Stmt::If { cond, then, else_, results } => {
-                    let cond = self.resolve(*cond);
-                    let written = self.promotable_written_in(then, else_);
-                    let live_after =
-                        self.locals_needed_after(&b[idx + 1..], loop_target, outer_live);
+                    let cond = self.resolve(cond);
+                    let written = self.promotable_written_in(&then, &else_);
+                    let live_after = live_after_cf.pop().expect("live_after for If");
                     let merged: Vec<LocalId> =
-                        written.into_iter().filter(|l| live_after.contains(l)).collect();
+                        written.into_iter().filter(|l| live_after[l.index()]).collect();
 
                     // Ensure every merged local has a well-defined pre-branch value if one side
                     // doesn't overwrite it.
@@ -218,16 +273,16 @@ impl SsaCx<'_> {
                         let _ = self.current_val(l, env, &mut out);
                     }
 
-                    let mut then_env = env.clone();
+                    let mut then_env = env.to_vec();
                     let mut then_out =
                         self.rewrite_block(then, &mut then_env, loop_target, &live_after);
-                    let mut else_env = env.clone();
+                    let mut else_env = env.to_vec();
                     let mut else_out =
                         self.rewrite_block(else_, &mut else_env, loop_target, &live_after);
 
                     let then_exits = block_unconditionally_exits(&then_out);
                     let else_exits = block_unconditionally_exits(&else_out);
-                    let mut new_results = results.clone();
+                    let mut new_results = results;
                     let mut added_results: Vec<(LocalId, ValueId)> = Vec::new();
                     if !(then_exits && else_exits) {
                         for &l in &merged {
@@ -256,7 +311,7 @@ impl SsaCx<'_> {
                     }
 
                     for (l, rv) in added_results {
-                        env.insert(l, rv);
+                        env[l.index()] = Some(rv);
                     }
 
                     out.push(Stmt::If {
@@ -269,47 +324,47 @@ impl SsaCx<'_> {
                 Stmt::Loop { iter_args, body, continuing, results } => {
                     // Fold `continuing` into the end of `body` when `body` contains no explicit
                     // `Continue` targeting this loop, simplifying SSA loop back-edges.
-                    let can_fold_cont = !continuing.is_empty() && !has_direct_continue(body);
+                    let can_fold_cont = !continuing.is_empty() && !has_direct_continue(&body);
                     let (eff_body, eff_cont): (Block, Block) = if can_fold_cont {
-                        let mut merged_b = body.clone();
-                        merged_b.extend(continuing.iter().cloned());
+                        let mut merged_b = body;
+                        merged_b.extend(continuing);
                         (merged_b, Vec::new())
                     } else {
-                        (body.clone(), continuing.clone())
+                        (body, continuing)
                     };
                     let has_continuing = !eff_cont.is_empty();
 
                     let written = self.promotable_written_in(&eff_body, &eff_cont);
                     let exposed_in = self.upward_exposed_reads(&eff_body, &eff_cont);
-                    let live_after =
-                        self.locals_needed_after(&b[idx + 1..], loop_target, outer_live);
+                    let live_after = live_after_cf.pop().expect("live_after for Loop");
 
                     let mut iter_locals = Vec::new();
                     let mut result_locals = Vec::new();
 
                     for l in written {
-                        if exposed_in.contains(&l) || live_after.contains(&l) {
+                        let li = l.index();
+                        if exposed_in[li] || live_after[li] {
                             iter_locals.push(l);
                         }
-                        if live_after.contains(&l) {
+                        if live_after[li] {
                             result_locals.push(l);
                         }
                     }
 
                     let mut new_iter_args: Vec<(ValueId, ValueId)> = iter_args
-                        .iter()
-                        .map(|&(init, param)| (self.resolve(init), param))
+                        .into_iter()
+                        .map(|(init, param)| (self.resolve(init), param))
                         .collect();
-                    let mut loop_env = env.clone();
+                    let mut loop_env = env.to_vec();
                     for &l in &iter_locals {
                         let init = self.current_val(l, env, &mut out);
                         let ty = self.f.locals[l.index()].ty;
                         let param = self.f.new_value(ty);
                         new_iter_args.push((init, param));
-                        loop_env.insert(l, param);
+                        loop_env[l.index()] = Some(param);
                     }
 
-                    let mut new_results = results.clone();
+                    let mut new_results = results;
                     let mut added_results = Vec::new();
                     for &l in &result_locals {
                         let ty = self.f.locals[l.index()].ty;
@@ -324,15 +379,21 @@ impl SsaCx<'_> {
                         has_continuing,
                     };
 
-                    let mut body_outer_live: HashSet<LocalId> =
-                        iter_locals.iter().chain(&result_locals).copied().collect();
-                    if has_continuing {
-                        body_outer_live.extend(self.promotable_read_in(&eff_cont, &[]));
+                    let n_locals = self.promotable.len();
+                    let mut body_outer_live = vec![false; n_locals];
+                    for &l in iter_locals.iter().chain(&result_locals) {
+                        body_outer_live[l.index()] = true;
                     }
-                    let cont_outer_live: HashSet<LocalId> = iter_locals.iter().copied().collect();
+                    if has_continuing {
+                        self.mark_promotable_reads(&eff_cont, &mut body_outer_live);
+                    }
+                    let mut cont_outer_live = vec![false; n_locals];
+                    for &l in &iter_locals {
+                        cont_outer_live[l.index()] = true;
+                    }
 
                     let mut body_out = self.rewrite_block(
-                        &eff_body,
+                        eff_body,
                         &mut loop_env,
                         Some(&target),
                         &body_outer_live,
@@ -347,9 +408,9 @@ impl SsaCx<'_> {
                         );
                     }
 
-                    let mut cont_out = if has_continuing {
+                    let cont_out = if has_continuing {
                         let mut c_out =
-                            self.rewrite_block(&eff_cont, &mut loop_env, None, &cont_outer_live);
+                            self.rewrite_block(eff_cont, &mut loop_env, None, &cont_outer_live);
                         if !iter_locals.is_empty() {
                             append_loop_yields(
                                 self.f,
@@ -364,13 +425,8 @@ impl SsaCx<'_> {
                         Vec::new()
                     };
 
-                    // Restore `cont_out` empty if folded.
-                    if !has_continuing {
-                        cont_out.clear();
-                    }
-
                     for (l, rv) in added_results {
-                        env.insert(l, rv);
+                        env[l.index()] = Some(rv);
                     }
 
                     out.push(Stmt::Loop {
@@ -380,133 +436,130 @@ impl SsaCx<'_> {
                         results: new_results,
                     });
                 }
-                Stmt::Break(vs) => {
-                    let mut new_vs: Vec<ValueId> = vs.iter().map(|&v| self.resolve(v)).collect();
+                Stmt::Break(mut vs) => {
+                    if self.has_renames {
+                        for v in &mut vs {
+                            *v = resolve_slice(&self.rename, *v);
+                        }
+                    }
                     if let Some(lt) = loop_target {
                         for &l in &lt.result_locals {
                             let val = self.current_val(l, env, &mut out);
-                            new_vs.push(val);
+                            vs.push(val);
                         }
                     }
-                    out.push(Stmt::Break(new_vs));
+                    out.push(Stmt::Break(vs));
                 }
-                Stmt::Continue(vs) => {
-                    let mut new_vs: Vec<ValueId> = vs.iter().map(|&v| self.resolve(v)).collect();
+                Stmt::Continue(mut vs) => {
+                    if self.has_renames {
+                        for v in &mut vs {
+                            *v = resolve_slice(&self.rename, *v);
+                        }
+                    }
                     if let Some(lt) = loop_target
                         && !lt.has_continuing
                     {
                         for &l in &lt.iter_locals {
                             let val = self.current_val(l, env, &mut out);
-                            new_vs.push(val);
+                            vs.push(val);
                         }
                     }
-                    out.push(Stmt::Continue(new_vs));
+                    out.push(Stmt::Continue(vs));
                 }
-                Stmt::Yield(vs) => {
-                    let new_vs: Vec<ValueId> = vs.iter().map(|&v| self.resolve(v)).collect();
-                    out.push(Stmt::Yield(new_vs));
+                Stmt::Yield(mut vs) => {
+                    if self.has_renames {
+                        for v in &mut vs {
+                            *v = resolve_slice(&self.rename, *v);
+                        }
+                    }
+                    out.push(Stmt::Yield(vs));
                 }
                 Stmt::Return(v) => {
                     out.push(Stmt::Return(v.map(|x| self.resolve(x))));
                 }
                 Stmt::Trap => out.push(Stmt::Trap),
-                Stmt::At(sp) => out.push(Stmt::At(*sp)),
+                Stmt::At(sp) => out.push(Stmt::At(sp)),
             }
         }
         out
     }
 
-    fn promotable_written_in(&self, a: &[Stmt], b: &[Stmt]) -> BTreeSet<LocalId> {
-        let mut out = BTreeSet::new();
+    fn promotable_written_in(&self, a: &[Stmt], b: &[Stmt]) -> Vec<LocalId> {
+        let mut seen = vec![false; self.promotable.len()];
         for blk in [a, b] {
             visit::walk(blk, &mut |s| {
                 if let Stmt::Store(p, _) = s
                     && let Some(l) = p.whole_local()
-                    && self.promotable.contains(&l)
+                    && self.is_promotable(l)
                 {
-                    out.insert(l);
+                    seen[l.index()] = true;
                 }
             });
         }
-        out
-    }
-
-    fn promotable_read_in(&self, a: &[Stmt], b: &[Stmt]) -> BTreeSet<LocalId> {
-        let mut out = BTreeSet::new();
-        for blk in [a, b] {
-            visit::walk(blk, &mut |s| {
-                if let Some(Expr::Load(p)) = s.expr()
-                    && let Some(l) = p.whole_local()
-                    && self.promotable.contains(&l)
-                {
-                    out.insert(l);
-                }
-            });
-        }
-        out
+        seen.iter()
+            .enumerate()
+            .filter_map(|(i, &w)| w.then_some(LocalId(i as u32)))
+            .collect()
     }
 
     /// Conservatively computes promotable locals that may be read before being definitely written
     /// in one iteration of `body` + `cont` (so loop-private scratch locals don't become `iter_args`).
-    fn upward_exposed_reads(&self, body: &[Stmt], cont: &[Stmt]) -> HashSet<LocalId> {
-        let mut exposed = HashSet::new();
-        let mut def_written = HashSet::new();
+    fn upward_exposed_reads(&self, body: &[Stmt], cont: &[Stmt]) -> Vec<bool> {
+        let n = self.promotable.len();
+        let mut exposed = vec![false; n];
+        let mut def_written = vec![false; n];
         self.scan_exposed(body, &mut def_written, &mut exposed);
         if !cont.is_empty() {
             if has_direct_continue(body) {
-                def_written.clear();
+                def_written.fill(false);
             }
             self.scan_exposed(cont, &mut def_written, &mut exposed);
         }
         exposed
     }
 
-    fn scan_exposed(
-        &self,
-        b: &[Stmt],
-        def_written: &mut HashSet<LocalId>,
-        exposed: &mut HashSet<LocalId>,
-    ) {
+    fn scan_exposed(&self, b: &[Stmt], def_written: &mut [bool], exposed: &mut [bool]) {
         for s in b {
             match s {
                 Stmt::Let(_, Expr::Load(p)) => {
                     if let Some(l) = p.whole_local()
-                        && self.promotable.contains(&l)
-                        && !def_written.contains(&l)
+                        && self.is_promotable(l)
+                        && !def_written[l.index()]
                     {
-                        exposed.insert(l);
+                        exposed[l.index()] = true;
                     }
                 }
                 Stmt::Store(p, _) => {
                     if let Some(l) = p.whole_local()
-                        && self.promotable.contains(&l)
+                        && self.is_promotable(l)
                     {
-                        def_written.insert(l);
+                        def_written[l.index()] = true;
                     }
                 }
                 Stmt::If { then, else_, .. } => {
-                    let mut dt = def_written.clone();
-                    let mut de = def_written.clone();
+                    let mut dt = def_written.to_vec();
+                    let mut de = def_written.to_vec();
                     self.scan_exposed(then, &mut dt, exposed);
                     self.scan_exposed(else_, &mut de, exposed);
                     let t_exits = block_unconditionally_exits(then);
                     let e_exits = block_unconditionally_exits(else_);
                     if t_exits && !e_exits {
-                        *def_written = de;
+                        def_written.copy_from_slice(&de);
                     } else if e_exits && !t_exits {
-                        *def_written = dt;
+                        def_written.copy_from_slice(&dt);
                     } else {
-                        for l in dt {
-                            if de.contains(&l) {
-                                def_written.insert(l);
-                            }
+                        for ((dw, &t), &e) in def_written.iter_mut().zip(&dt).zip(&de) {
+                            *dw |= t && e;
                         }
                     }
                 }
                 Stmt::Loop { body, continuing, .. } => {
-                    for l in self.promotable_read_in(body, continuing) {
-                        if !def_written.contains(&l) {
-                            exposed.insert(l);
+                    let mut reads = vec![false; self.promotable.len()];
+                    self.mark_promotable_reads(body, &mut reads);
+                    self.mark_promotable_reads(continuing, &mut reads);
+                    for i in 0..reads.len() {
+                        if reads[i] && !def_written[i] {
+                            exposed[i] = true;
                         }
                     }
                 }
@@ -517,37 +570,12 @@ impl SsaCx<'_> {
             }
         }
     }
-
-    fn locals_needed_after(
-        &self,
-        rest: &[Stmt],
-        loop_target: Option<&LoopTarget>,
-        outer_live: &HashSet<LocalId>,
-    ) -> HashSet<LocalId> {
-        let mut needed = outer_live.clone();
-        visit::walk(rest, &mut |s| {
-            if let Some(Expr::Load(p)) = s.expr()
-                && let Some(l) = p.whole_local()
-                && self.promotable.contains(&l)
-            {
-                needed.insert(l);
-            }
-        });
-        if let Some(lt) = loop_target {
-            for &l in &lt.iter_locals {
-                needed.insert(l);
-            }
-            for &l in &lt.result_locals {
-                needed.insert(l);
-            }
-        }
-        needed
-    }
 }
 
-fn resolve_map(rename: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+#[inline]
+fn resolve_slice(rename: &[Option<ValueId>], mut v: ValueId) -> ValueId {
     let mut hops = 0;
-    while let Some(&next) = rename.get(&v) {
+    while let Some(next) = rename.get(v.index()).copied().flatten() {
         if next == v || hops > 64 {
             break;
         }
@@ -561,16 +589,16 @@ fn append_if_yields(
     f: &mut Function,
     side: &mut Block,
     added: &[(LocalId, ValueId)],
-    env: &mut HashMap<LocalId, ValueId>,
-    rename: &HashMap<ValueId, ValueId>,
+    env: &mut [Option<ValueId>],
+    rename: &[Option<ValueId>],
 ) {
     if block_unconditionally_exits(side) {
         return;
     }
     let mut extra = Vec::with_capacity(added.len());
     for &(l, _) in added {
-        let val = if let Some(&v) = env.get(&l) {
-            resolve_map(rename, v)
+        let val = if let Some(v) = env[l.index()] {
+            resolve_slice(rename, v)
         } else {
             let ty = f.locals[l.index()].ty;
             f.let_(side, ty, Expr::Zero(ty))
@@ -588,16 +616,16 @@ fn append_loop_yields(
     f: &mut Function,
     body: &mut Block,
     iter_locals: &[LocalId],
-    env: &mut HashMap<LocalId, ValueId>,
-    rename: &HashMap<ValueId, ValueId>,
+    env: &mut [Option<ValueId>],
+    rename: &[Option<ValueId>],
 ) {
     if block_unconditionally_exits(body) {
         return;
     }
     let mut extra = Vec::with_capacity(iter_locals.len());
     for &l in iter_locals {
-        let val = if let Some(&v) = env.get(&l) {
-            resolve_map(rename, v)
+        let val = if let Some(v) = env[l.index()] {
+            resolve_slice(rename, v)
         } else {
             let ty = f.locals[l.index()].ty;
             f.let_(body, ty, Expr::Zero(ty))
@@ -645,9 +673,9 @@ fn has_direct_continue(b: &[Stmt]) -> bool {
     false
 }
 
-fn apply_renames(b: &mut Block, rename: &HashMap<ValueId, ValueId>) {
+fn apply_renames(b: &mut Block, rename: &[Option<ValueId>]) {
     visit::walk_mut(b, &mut |s| {
-        s.for_each_value_mut(&mut |v| *v = resolve_map(rename, *v));
+        s.for_each_value_mut(&mut |v| *v = resolve_slice(rename, *v));
     });
 }
 
@@ -782,5 +810,42 @@ mod tests {
         };
         assert_eq!(inner_res.len(), 1, "inner if must export outer-live local x");
         assert_eq!(outer_then.last(), Some(&Stmt::Yield(vec![inner_res[0]])));
+    }
+
+    #[test]
+    fn sequential_if_chain_promotes_all_locals_and_verifies() {
+        let mut m = Module::default();
+        let (f32t, boolt) = (m.types.f32(), m.types.bool());
+        let mut f = Function::new("if_chain", vec![Param::value("x", f32t)], Some(f32t));
+        let acc = f.new_local("acc", f32t);
+        let mut body = Vec::new();
+        let px = f.let_(&mut body, f32t, Expr::Param(0));
+        body.push(Stmt::Store(Place::local(acc), px));
+        for k in 0..40u32 {
+            let ck = f.let_(&mut body, f32t, Expr::Const(Const::F32(k as f32 + 0.5)));
+            let cur = f.let_(&mut body, f32t, Expr::Load(Place::local(acc)));
+            let cond = f.let_(&mut body, boolt, Expr::Binary(BinOp::Gt, cur, ck));
+            let mut tb = Vec::new();
+            let t = f.let_(&mut tb, f32t, Expr::Binary(BinOp::Add, cur, ck));
+            tb.push(Stmt::Store(Place::local(acc), t));
+            let mut eb = Vec::new();
+            let e = f.let_(&mut eb, f32t, Expr::Binary(BinOp::Sub, cur, ck));
+            eb.push(Stmt::Store(Place::local(acc), e));
+            body.push(Stmt::if_void(cond, tb, eb));
+        }
+        let out = f.let_(&mut body, f32t, Expr::Load(Place::local(acc)));
+        body.push(Stmt::Return(Some(out)));
+        f.body = body;
+        m.add_function(f);
+        verify(&m).expect("pre-SSA chain verifies");
+
+        let mut f = std::mem::take(&mut m.functions[0]);
+        assert!(promote_to_ssa(&m, &mut f));
+        m.functions[0] = f;
+        verify(&m).expect("post-SSA chain verifies");
+
+        let mut mentions = vec![0u32; m.functions[0].locals.len()];
+        crate::visit::count_local_mentions(&m.functions[0].body, &mut mentions);
+        assert_eq!(mentions[acc.index()], 0, "acc must be completely promoted");
     }
 }
