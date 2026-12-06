@@ -31,8 +31,11 @@ pub struct StateTokens {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhaseStmt {
     ConstI32 { dst: u8, imm: i32 },
+    ConstI64 { dst: u8, val: u64 },
     ConstF32 { dst: u8, val: f32 },
+    ConstF64 { dst: u8, val: f64 },
     Mov { dst: u8, src: u8 },
+    Convert { dst: u8, src: u8, sub_op: u8 },
     AluI32 { dst: u8, op: u8, a: u8, b: u8 },
     AluF32 { dst: u8, op: u8, a: u8, b: u8 },
     CmpI32 { dst: u8, sub_op: u8, a: u8, b: u8 },
@@ -54,6 +57,7 @@ pub enum PhaseStmt {
     },
     Break { depth: u8 },
     BreakIf { cond: u8, depth: u8 },
+    Continue { depth: u8 },
     Return { val: Option<u8> },
     SimMark { dst: u8 },
     SimRewind { mark: u8 },
@@ -98,8 +102,8 @@ impl PhaseGraph {
                 PhaseStmt::FiberYield { next_state, ticks_reg } => {
                     has_yield = true;
                     // Store `next_state` into `SIM[0]` and `ticks_reg` into `SIM[4]` then return.
-                    let tmp = self.alloc_reg(PhaseType::I32);
-                    let zero = self.alloc_reg(PhaseType::I32);
+                    let Some(tmp) = self.alloc_reg(PhaseType::I32) else { return };
+                    let Some(zero) = self.alloc_reg(PhaseType::I32) else { return };
                     states.last_mut().unwrap().push(PhaseStmt::ConstI32 { dst: zero, imm: 0 });
                     states
                         .last_mut()
@@ -129,10 +133,10 @@ impl PhaseGraph {
             return;
         }
         self.cap_mask.0 |= PhaseCapBits::CAP_SIM.0;
-        let zero = self.alloc_reg(PhaseType::I32);
-        let st_reg = self.alloc_reg(PhaseType::I32);
-        let cmp_reg = self.alloc_reg(PhaseType::I32);
-        let imm_reg = self.alloc_reg(PhaseType::I32);
+        let Some(zero) = self.alloc_reg(PhaseType::I32) else { return };
+        let Some(st_reg) = self.alloc_reg(PhaseType::I32) else { return };
+        let Some(cmp_reg) = self.alloc_reg(PhaseType::I32) else { return };
+        let Some(imm_reg) = self.alloc_reg(PhaseType::I32) else { return };
         let mut dispatch = vec![
             PhaseStmt::ConstI32 { dst: zero, imm: 0 },
             PhaseStmt::Load { dst: st_reg, base: zero, region: PhaseRegion::Sim, byte_off: 0 },
@@ -189,13 +193,13 @@ impl PhaseGraph {
         self.coalesce_stats = SimCoalesceStats { total_sim_stores: total, unique_cachelines: lines.len() };
     }
 
-    fn alloc_reg(&mut self, ty: PhaseType) -> u8 {
+    fn alloc_reg(&mut self, ty: PhaseType) -> Option<u8> {
         if self.reg_types.len() < 64 {
             let r = self.reg_types.len() as u8;
             self.reg_types.push(ty);
-            r
+            Some(r)
         } else {
-            63
+            None
         }
     }
 }
@@ -227,24 +231,24 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
         coalesce_stats: SimCoalesceStats { total_sim_stores: 0, unique_cachelines: 0 },
     };
 
-    // Reserve r0 as return register (I32 or F32).
+    // Reserve r0 as return register.
     let ret_ty = f
         .ret
         .map(|tid| ir_type_to_phase(m, tid))
         .unwrap_or(PhaseType::I32);
-    g.alloc_reg(ret_ty); // r0
+    g.alloc_reg(ret_ty)?; // r0
 
     let mut val_reg: HashMap<ValueId, u8> = HashMap::new();
     let mut param_reg: Vec<u8> = Vec::new();
     for p in &f.params {
-        let r = g.alloc_reg(ir_type_to_phase(m, p.ty));
+        let r = g.alloc_reg(ir_type_to_phase(m, p.ty))?;
         param_reg.push(r);
     }
     g.argc = param_reg.len().min(8) as u8;
 
     let mut local_reg: HashMap<u32, u8> = HashMap::new();
     for (idx, l) in f.locals.iter().enumerate() {
-        let r = g.alloc_reg(ir_type_to_phase(m, l.ty));
+        let r = g.alloc_reg(ir_type_to_phase(m, l.ty))?;
         local_reg.insert(idx as u32, r);
     }
 
@@ -257,47 +261,87 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
         param_reg: &[u8],
         local_reg: &HashMap<u32, u8>,
         yield_regs: &[u8],
+        loop_break_depth: Option<u8>,
+        loop_cont_depth: Option<u8>,
         out: &mut Vec<PhaseStmt>,
     ) -> bool {
         for s in stmts {
             match s {
                 Stmt::Let(vid, expr) => {
-                    let ty = f
-                        .values
-                        .get(vid.index())
-                        .map(|&tid| ir_type_to_phase(m, tid))
-                        .unwrap_or(PhaseType::I32);
-                    let dst = g.alloc_reg(ty);
+                    let vid_tid = f.values.get(vid.index()).copied();
+                    let ty = vid_tid.map(|tid| ir_type_to_phase(m, tid)).unwrap_or(PhaseType::I32);
+                    let Some(dst) = g.alloc_reg(ty) else { return false };
                     match expr {
                         Expr::Const(Const::I32(v)) => out.push(PhaseStmt::ConstI32 { dst, imm: *v }),
                         Expr::Const(Const::U32(v)) => out.push(PhaseStmt::ConstI32 { dst, imm: *v as i32 }),
-                        Expr::Const(Const::I64(v)) => out.push(PhaseStmt::ConstI32 { dst, imm: *v as i32 }),
-                        Expr::Const(Const::U64(v)) => out.push(PhaseStmt::ConstI32 { dst, imm: *v as i32 }),
+                        Expr::Const(Const::I64(v)) => out.push(PhaseStmt::ConstI64 { dst, val: *v as u64 }),
+                        Expr::Const(Const::U64(v)) => out.push(PhaseStmt::ConstI64 { dst, val: *v }),
                         Expr::Const(Const::Small(_, v)) => out.push(PhaseStmt::ConstI32 { dst, imm: *v as i32 }),
                         Expr::Const(Const::Bool(b)) => out.push(PhaseStmt::ConstI32 { dst, imm: i32::from(*b) }),
                         Expr::Const(Const::F32(v)) => out.push(PhaseStmt::ConstF32 { dst, val: *v }),
-                        Expr::Const(Const::F64(v)) => out.push(PhaseStmt::ConstF32 { dst, val: *v as f32 }),
+                        Expr::Const(Const::F64(v)) => out.push(PhaseStmt::ConstF64 { dst, val: *v }),
                         Expr::Const(Const::F16(v)) => out.push(PhaseStmt::ConstF32 { dst, val: *v }),
-                        Expr::Zero(_) => {
-                            if ty == PhaseType::F32 {
-                                out.push(PhaseStmt::ConstF32 { dst, val: 0.0 });
-                            } else {
-                                out.push(PhaseStmt::ConstI32 { dst, imm: 0 });
-                            }
-                        }
-                        Expr::Convert(src, _) | Expr::Bitcast(src, _) | Expr::Extract(src, _) | Expr::Splat(src, _) => {
-                            if let Some(&sr) = val_reg.get(src) {
+                        Expr::Zero(_) => match ty {
+                            PhaseType::F32 => out.push(PhaseStmt::ConstF32 { dst, val: 0.0 }),
+                            PhaseType::F64 => out.push(PhaseStmt::ConstF64 { dst, val: 0.0 }),
+                            PhaseType::I64 => out.push(PhaseStmt::ConstI64 { dst, val: 0 }),
+                            _ => out.push(PhaseStmt::ConstI32 { dst, imm: 0 }),
+                        },
+                        Expr::Convert(src, dst_scalar) => {
+                            let Some(&sr) = val_reg.get(src) else { return false };
+                            let src_tid = f.values.get(src.index()).copied();
+                            let src_sc = src_tid.and_then(|t| m.types.as_scalar(t));
+                            let dst_sc = Some(*dst_scalar);
+                            let src_pt = g.reg_types.get(sr as usize).copied().unwrap_or(PhaseType::I32);
+                            if src_pt == ty {
                                 out.push(PhaseStmt::Mov { dst, src: sr });
                             } else {
-                                out.push(PhaseStmt::ConstI32 { dst, imm: 0 });
+                                let sub_op = match (src_sc, dst_sc) {
+                                    (Some(Scalar::U32), Some(Scalar::F32)) => sub::CVT_I32_TO_F32_U,
+                                    (_, Some(Scalar::F32)) if src_pt == PhaseType::I32 => sub::CVT_I32_TO_F32_S,
+                                    (Some(Scalar::F32), Some(Scalar::U32)) => sub::CVT_F32_TO_I32_U,
+                                    (Some(Scalar::F32), _) if ty == PhaseType::I32 => sub::CVT_F32_TO_I32_S,
+                                    (Some(Scalar::U32), Some(Scalar::I64 | Scalar::U64)) => sub::CVT_I32_TO_I64_U,
+                                    (_, Some(Scalar::I64 | Scalar::U64)) if src_pt == PhaseType::I32 => sub::CVT_I32_TO_I64_S,
+                                    (Some(Scalar::I64 | Scalar::U64), _) if ty == PhaseType::I32 => sub::CVT_I64_TO_I32,
+                                    (Some(Scalar::F32), Some(Scalar::F64)) => sub::CVT_F32_TO_F64,
+                                    (Some(Scalar::F64), Some(Scalar::F32)) => sub::CVT_F64_TO_F32,
+                                    _ => return false,
+                                };
+                                out.push(PhaseStmt::Convert { dst, src: sr, sub_op });
                             }
                         }
-                        Expr::Construct(_, elems) => {
-                            if let Some(&sr) = elems.first().and_then(|v| val_reg.get(v)) {
-                                out.push(PhaseStmt::Mov { dst, src: sr });
-                            } else {
-                                out.push(PhaseStmt::ConstI32 { dst, imm: 0 });
+                        Expr::Bitcast(src, _) => {
+                            let Some(&sr) = val_reg.get(src) else { return false };
+                            let src_pt = g.reg_types.get(sr as usize).copied().unwrap_or(PhaseType::I32);
+                            match (src_pt, ty) {
+                                (a, b) if a == b => out.push(PhaseStmt::Mov { dst, src: sr }),
+                                (PhaseType::F32, PhaseType::I32) => out.push(PhaseStmt::Convert {
+                                    dst,
+                                    src: sr,
+                                    sub_op: sub::CVT_F32_BITS_TO_I32,
+                                }),
+                                (PhaseType::I32, PhaseType::F32) => out.push(PhaseStmt::Convert {
+                                    dst,
+                                    src: sr,
+                                    sub_op: sub::CVT_I32_BITS_TO_F32,
+                                }),
+                                _ => return false,
                             }
+                        }
+                        Expr::Extract(src, comp) if *comp == 0 => {
+                            let Some(&sr) = val_reg.get(src) else { return false };
+                            if g.reg_types.get(sr as usize).copied() != Some(ty) {
+                                return false;
+                            }
+                            out.push(PhaseStmt::Mov { dst, src: sr });
+                        }
+                        Expr::Construct(_, elems) if elems.len() == 1 => {
+                            let Some(&sr) = val_reg.get(&elems[0]) else { return false };
+                            if g.reg_types.get(sr as usize).copied() != Some(ty) {
+                                return false;
+                            }
+                            out.push(PhaseStmt::Mov { dst, src: sr });
                         }
                         Expr::Select { cond, if_true, if_false } => {
                             let (Some(&rc), Some(&rt), Some(&rf)) =
@@ -313,10 +357,16 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
                         }
                         Expr::Load(place) => match place.root {
                             PlaceRoot::Local(l) => {
+                                if !place.path.is_empty() {
+                                    return false;
+                                }
                                 let Some(&sr) = local_reg.get(&l.0) else { return false };
                                 out.push(PhaseStmt::Mov { dst, src: sr });
                             }
                             PlaceRoot::Param(i) => {
+                                if !place.path.is_empty() {
+                                    return false;
+                                }
                                 let Some(&sr) = param_reg.get(i as usize) else { return false };
                                 out.push(PhaseStmt::Mov { dst, src: sr });
                             }
@@ -324,26 +374,33 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
                         },
                         Expr::Unary(UnOp::Neg, a) => {
                             let Some(&ra) = val_reg.get(a) else { return false };
-                            let z = g.alloc_reg(ty);
+                            let Some(z) = g.alloc_reg(ty) else { return false };
                             if ty == PhaseType::F32 {
                                 out.push(PhaseStmt::ConstF32 { dst: z, val: 0.0 });
                                 out.push(PhaseStmt::AluF32 { dst, op: op::F32_SUB, a: z, b: ra });
-                            } else {
+                            } else if ty == PhaseType::I32 {
                                 out.push(PhaseStmt::ConstI32 { dst: z, imm: 0 });
                                 out.push(PhaseStmt::AluI32 { dst, op: op::I32_SUB, a: z, b: ra });
+                            } else {
+                                return false;
                             }
                         }
                         Expr::Unary(UnOp::Not, a) => {
                             let Some(&ra) = val_reg.get(a) else { return false };
-                            let z = g.alloc_reg(PhaseType::I32);
+                            let Some(z) = g.alloc_reg(PhaseType::I32) else { return false };
                             out.push(PhaseStmt::ConstI32 { dst: z, imm: 0 });
-                            out.push(PhaseStmt::CmpI32 { dst, sub_op: 0, a: ra, b: z });
+                            out.push(PhaseStmt::CmpI32 { dst, sub_op: sub::CMP_EQ, a: ra, b: z });
                         }
                         Expr::Binary(bop, a, b) => {
                             let (Some(&ra), Some(&rb)) = (val_reg.get(a), val_reg.get(b)) else {
                                 return false;
                             };
                             let aty = g.reg_types.get(ra as usize).copied().unwrap_or(PhaseType::I32);
+                            let is_unsigned = f
+                                .values
+                                .get(a.index())
+                                .and_then(|&tid| m.types.as_scalar(tid))
+                                .is_some_and(|sc| matches!(sc, Scalar::U32 | Scalar::U64));
                             if aty == PhaseType::F32 {
                                 let pop = match bop {
                                     BinOp::Add => op::F32_ADD,
@@ -353,32 +410,41 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
                                     _ => return false,
                                 };
                                 out.push(PhaseStmt::AluF32 { dst, op: pop, a: ra, b: rb });
-                            } else if bop.is_comparison() {
-                                let sub_op = match bop {
-                                    BinOp::Eq => 0,
-                                    BinOp::Ne => 1,
-                                    BinOp::Lt => 2,
-                                    BinOp::Le => 3,
-                                    BinOp::Gt => 4,
-                                    BinOp::Ge => 5,
-                                    _ => 0,
+                            } else if aty == PhaseType::I32 && bop.is_comparison() {
+                                let sub_op = match (bop, is_unsigned) {
+                                    (BinOp::Eq, _) => sub::CMP_EQ,
+                                    (BinOp::Ne, _) => sub::CMP_NE,
+                                    (BinOp::Lt, true) => sub::CMP_LT_U,
+                                    (BinOp::Le, true) => sub::CMP_LE_U,
+                                    (BinOp::Gt, true) => sub::CMP_GT_U,
+                                    (BinOp::Ge, true) => sub::CMP_GE_U,
+                                    (BinOp::Lt, false) => sub::CMP_LT_S,
+                                    (BinOp::Le, false) => sub::CMP_LE_S,
+                                    (BinOp::Gt, false) => sub::CMP_GT_S,
+                                    (BinOp::Ge, false) => sub::CMP_GE_S,
+                                    _ => return false,
                                 };
                                 out.push(PhaseStmt::CmpI32 { dst, sub_op, a: ra, b: rb });
-                            } else {
-                                let pop = match bop {
-                                    BinOp::Add => op::I32_ADD,
-                                    BinOp::Sub => op::I32_SUB,
-                                    BinOp::Mul => op::I32_MUL,
-                                    BinOp::Div => op::I32_DIV_S,
-                                    BinOp::Rem => op::I32_REM_S,
-                                    BinOp::BitAnd | BinOp::And => op::I32_AND,
-                                    BinOp::BitOr | BinOp::Or => op::I32_OR,
-                                    BinOp::BitXor => op::I32_XOR,
-                                    BinOp::Shl => op::I32_SHL,
-                                    BinOp::Shr => op::I32_SHR_S,
+                            } else if aty == PhaseType::I32 {
+                                let pop = match (bop, is_unsigned) {
+                                    (BinOp::Add, _) => op::I32_ADD,
+                                    (BinOp::Sub, _) => op::I32_SUB,
+                                    (BinOp::Mul, _) => op::I32_MUL,
+                                    (BinOp::Div, true) => op::I32_DIV_U,
+                                    (BinOp::Div, false) => op::I32_DIV_S,
+                                    (BinOp::Rem, true) => op::I32_REM_U,
+                                    (BinOp::Rem, false) => op::I32_REM_S,
+                                    (BinOp::BitAnd | BinOp::And, _) => op::I32_AND,
+                                    (BinOp::BitOr | BinOp::Or, _) => op::I32_OR,
+                                    (BinOp::BitXor, _) => op::I32_XOR,
+                                    (BinOp::Shl, _) => op::I32_SHL,
+                                    (BinOp::Shr, true) => op::I32_SHR_U,
+                                    (BinOp::Shr, false) => op::I32_SHR_S,
                                     _ => return false,
                                 };
                                 out.push(PhaseStmt::AluI32 { dst, op: pop, a: ra, b: rb });
+                            } else {
+                                return false;
                             }
                         }
                         _ => return false,
@@ -387,6 +453,9 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
                 }
                 Stmt::Store(place, vid) => {
                     if let PlaceRoot::Local(l) = place.root {
+                        if !place.path.is_empty() {
+                            return false;
+                        }
                         let (Some(&dst), Some(&src)) = (local_reg.get(&l.0), val_reg.get(vid)) else {
                             return false;
                         };
@@ -397,23 +466,23 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
                 }
                 Stmt::If { cond, then, else_, results } => {
                     let Some(&rc) = val_reg.get(cond) else { return false };
-                    let res_regs: Vec<u8> = results
-                        .iter()
-                        .map(|vid| {
-                            let rty = f
-                                .values
-                                .get(vid.index())
-                                .map(|&tid| ir_type_to_phase(m, tid))
-                                .unwrap_or(PhaseType::I32);
-                            let r = g.alloc_reg(rty);
-                            val_reg.insert(*vid, r);
-                            r
-                        })
-                        .collect();
+                    let mut res_regs = Vec::with_capacity(results.len());
+                    for vid in results {
+                        let rty = f
+                            .values
+                            .get(vid.index())
+                            .map(|&tid| ir_type_to_phase(m, tid))
+                            .unwrap_or(PhaseType::I32);
+                        let Some(r) = g.alloc_reg(rty) else { return false };
+                        val_reg.insert(*vid, r);
+                        res_regs.push(r);
+                    }
                     let mut tb = Vec::new();
                     let mut eb = Vec::new();
-                    if !lower_stmts(m, f, then, g, val_reg, param_reg, local_reg, &res_regs, &mut tb)
-                        || !lower_stmts(m, f, else_, g, val_reg, param_reg, local_reg, &res_regs, &mut eb)
+                    let next_bd = loop_break_depth.map(|d| d + 1);
+                    let next_cd = loop_cont_depth.map(|d| d + 1);
+                    if !lower_stmts(m, f, then, g, val_reg, param_reg, local_reg, &res_regs, next_bd, next_cd, &mut tb)
+                        || !lower_stmts(m, f, else_, g, val_reg, param_reg, local_reg, &res_regs, next_bd, next_cd, &mut eb)
                     {
                         return false;
                     }
@@ -433,27 +502,34 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
                             .get(param.index())
                             .map(|&tid| ir_type_to_phase(m, tid))
                             .unwrap_or(PhaseType::I32);
-                        let r = g.alloc_reg(rty);
+                        let Some(r) = g.alloc_reg(rty) else { return false };
                         if let Some(&src) = val_reg.get(&init) {
                             out.push(PhaseStmt::Mov { dst: r, src });
                         }
                         val_reg.insert(param, r);
                     }
-                    let res_regs: Vec<u8> = results
-                        .iter()
-                        .map(|vid| {
-                            let r = g.alloc_reg(PhaseType::I32);
-                            val_reg.insert(*vid, r);
-                            r
-                        })
-                        .collect();
+                    let mut res_regs = Vec::with_capacity(results.len());
+                    for vid in results {
+                        let rty = f
+                            .values
+                            .get(vid.index())
+                            .map(|&tid| ir_type_to_phase(m, tid))
+                            .unwrap_or(PhaseType::I32);
+                        let Some(r) = g.alloc_reg(rty) else { return false };
+                        val_reg.insert(*vid, r);
+                        res_regs.push(r);
+                    }
                     let mut lb = Vec::new();
-                    if !lower_stmts(m, f, body, g, val_reg, param_reg, local_reg, &res_regs, &mut lb)
-                        || !lower_stmts(m, f, continuing, g, val_reg, param_reg, local_reg, &res_regs, &mut lb)
+                    // Wrap `Theta` (LOOP) inside `BlockRegion` (BLOCK):
+                    // `Continue` targets depth 0 (LOOP header); `Break` targets depth 1 (BLOCK exit)!
+                    if !lower_stmts(m, f, body, g, val_reg, param_reg, local_reg, &res_regs, Some(1), Some(0), &mut lb)
+                        || !lower_stmts(m, f, continuing, g, val_reg, param_reg, local_reg, &res_regs, Some(1), Some(0), &mut lb)
                     {
                         return false;
                     }
-                    out.push(PhaseStmt::Theta { body: lb });
+                    out.push(PhaseStmt::BlockRegion {
+                        body: vec![PhaseStmt::Theta { body: lb }],
+                    });
                 }
                 Stmt::Break(vs) => {
                     for (dst, vid) in yield_regs.iter().zip(vs.iter()) {
@@ -461,9 +537,13 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
                             out.push(PhaseStmt::Mov { dst: *dst, src });
                         }
                     }
-                    out.push(PhaseStmt::Break { depth: 0 });
+                    let Some(bd) = loop_break_depth else { return false };
+                    out.push(PhaseStmt::Break { depth: bd });
                 }
-                Stmt::Continue(_) => {}
+                Stmt::Continue(_) => {
+                    let Some(cd) = loop_cont_depth else { return false };
+                    out.push(PhaseStmt::Continue { depth: cd });
+                }
                 Stmt::Return(v) => {
                     let rv = v.and_then(|vid| val_reg.get(&vid).copied());
                     out.push(PhaseStmt::Return { val: rv });
@@ -476,7 +556,7 @@ pub fn compile_ir_fn_to_phase(m: &Module, f: &Function) -> Option<PhaseCompiledF
     }
 
     let mut body = Vec::new();
-    if !lower_stmts(m, f, &f.body, &mut g, &mut val_reg, &param_reg, &local_reg, &[], &mut body) {
+    if !lower_stmts(m, f, &f.body, &mut g, &mut val_reg, &param_reg, &local_reg, &[], None, None, &mut body) {
         return None;
     }
     g.body = body;
@@ -494,12 +574,70 @@ fn ir_type_to_phase(m: &Module, tid: crate::TypeId) -> PhaseType {
     }
 }
 
-/// Emits a [`PhaseGraph`] into certified 32-bit `PHASE` words + `DATA_POOL`.
+/// Emits a [`PhaseGraph`] into certified 32-bit `PHASE` words + `DATA_POOL`,
+/// patching every Format B `BR` / `BR_IF` relative offset via a structured label stack.
 pub fn emit_phase_graph(g: &PhaseGraph) -> Result<PhaseCompiledFn, String> {
     let mut words: Vec<u32> = Vec::new();
     let mut pool: Vec<u128> = Vec::new();
 
-    fn emit_list(stmts: &[PhaseStmt], words: &mut Vec<u32>, pool: &mut Vec<u128>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FrameKind {
+        Block,
+        Loop,
+        If,
+    }
+    struct CtrlFrame {
+        kind: FrameKind,
+        start_pc: usize,
+        /// `(br_pc, opcode, r_cond, depth)` patched when `END` is emitted for `Block`/`If`.
+        pending_end_brs: Vec<(usize, u8, u8, u8)>,
+    }
+
+    fn emit_br(
+        code: u8,
+        r_cond: u8,
+        depth: u8,
+        words: &mut Vec<u32>,
+        stack: &mut [CtrlFrame],
+    ) -> Result<(), String> {
+        let d = depth as usize;
+        if d >= stack.len() {
+            return Err(format!("branch depth {depth} exceeds control stack {}", stack.len()));
+        }
+        let target_idx = stack.len() - 1 - d;
+        let br_pc = words.len();
+        if stack[target_idx].kind == FrameKind::Loop {
+            let target_pc = stack[target_idx].start_pc + 1;
+            let rel = target_pc as isize - br_pc as isize;
+            if !(-4096..=4095).contains(&rel) {
+                return Err(format!("loop backedge relative offset {rel} out of 13-bit range"));
+            }
+            words.push(pack_b_br(code, r_cond, depth, rel as i16));
+        } else {
+            words.push(0); // patched on matching END
+            stack[target_idx].pending_end_brs.push((br_pc, code, r_cond, depth));
+        }
+        Ok(())
+    }
+
+    fn patch_frame_end(frame: CtrlFrame, end_pc: usize, words: &mut [u32]) -> Result<(), String> {
+        let target_pc = end_pc + 1;
+        for (br_pc, code, r_cond, depth) in frame.pending_end_brs {
+            let rel = target_pc as isize - br_pc as isize;
+            if !(-4096..=4095).contains(&rel) {
+                return Err(format!("forward branch offset {rel} out of 13-bit range"));
+            }
+            words[br_pc] = pack_b_br(code, r_cond, depth, rel as i16);
+        }
+        Ok(())
+    }
+
+    fn emit_list(
+        stmts: &[PhaseStmt],
+        words: &mut Vec<u32>,
+        pool: &mut Vec<u128>,
+        stack: &mut Vec<CtrlFrame>,
+    ) -> Result<(), String> {
         for s in stmts {
             match s {
                 PhaseStmt::ConstI32 { dst, imm } => {
@@ -511,7 +649,17 @@ pub fn emit_phase_graph(g: &PhaseGraph) -> Result<PhaseCompiledFn, String> {
                         words.push(pack_i(op::CONST_POOL, *dst, 0, idx & 0x1FFF));
                     }
                 }
+                PhaseStmt::ConstI64 { dst, val } => {
+                    let idx = pool.len() as u16;
+                    pool.push(*val as u128);
+                    words.push(pack_i(op::CONST_POOL, *dst, 0, idx & 0x1FFF));
+                }
                 PhaseStmt::ConstF32 { dst, val } => {
+                    let idx = pool.len() as u16;
+                    pool.push(val.to_bits() as u128);
+                    words.push(pack_i(op::CONST_POOL, *dst, 0, idx & 0x1FFF));
+                }
+                PhaseStmt::ConstF64 { dst, val } => {
                     let idx = pool.len() as u16;
                     pool.push(val.to_bits() as u128);
                     words.push(pack_i(op::CONST_POOL, *dst, 0, idx & 0x1FFF));
@@ -520,6 +668,9 @@ pub fn emit_phase_graph(g: &PhaseGraph) -> Result<PhaseCompiledFn, String> {
                     if dst != src {
                         words.push(pack_r(op::MOV, *dst, *src, 0, 0));
                     }
+                }
+                PhaseStmt::Convert { dst, src, sub_op } => {
+                    words.push(pack_r(op::CONVERT, *dst, *src, 0, *sub_op));
                 }
                 PhaseStmt::AluI32 { dst, op: o, a, b } | PhaseStmt::AluF32 { dst, op: o, a, b } => {
                     words.push(pack_r(*o, *dst, *a, *b, 0));
@@ -536,43 +687,53 @@ pub fn emit_phase_graph(g: &PhaseGraph) -> Result<PhaseCompiledFn, String> {
                 PhaseStmt::Gamma { cond, then_body, else_body } => {
                     let if_pc = words.len();
                     words.push(0); // patch IF
-                    emit_list(then_body, words, pool);
+                    stack.push(CtrlFrame { kind: FrameKind::If, start_pc: if_pc, pending_end_brs: Vec::new() });
+                    emit_list(then_body, words, pool, stack)?;
                     if else_body.is_empty() {
                         let end_pc = words.len();
                         words.push(pack_b_block(op::END, 0));
                         let rel = (end_pc - if_pc) as u32;
                         words[if_pc] = pack_b_if(*cond, rel);
+                        let frame = stack.pop().unwrap();
+                        patch_frame_end(frame, end_pc, words)?;
                     } else {
                         let else_pc = words.len();
                         words.push(0); // patch ELSE
-                        emit_list(else_body, words, pool);
+                        emit_list(else_body, words, pool, stack)?;
                         let end_pc = words.len();
                         words.push(pack_b_block(op::END, 0));
                         words[if_pc] = pack_b_if(*cond, (else_pc - if_pc) as u32);
                         words[else_pc] = pack_b_block(op::ELSE, (end_pc - else_pc) as u32);
+                        let frame = stack.pop().unwrap();
+                        patch_frame_end(frame, end_pc, words)?;
                     }
                 }
                 PhaseStmt::BlockRegion { body } => {
                     let blk_pc = words.len();
                     words.push(0);
-                    emit_list(body, words, pool);
+                    stack.push(CtrlFrame { kind: FrameKind::Block, start_pc: blk_pc, pending_end_brs: Vec::new() });
+                    emit_list(body, words, pool, stack)?;
                     let end_pc = words.len();
                     words.push(pack_b_block(op::END, 0));
                     words[blk_pc] = pack_b_block(op::BLOCK, (end_pc - blk_pc) as u32);
+                    let frame = stack.pop().unwrap();
+                    patch_frame_end(frame, end_pc, words)?;
                 }
                 PhaseStmt::Theta { body } => {
                     let loop_pc = words.len();
                     words.push(0);
-                    emit_list(body, words, pool);
+                    stack.push(CtrlFrame { kind: FrameKind::Loop, start_pc: loop_pc, pending_end_brs: Vec::new() });
+                    emit_list(body, words, pool, stack)?;
                     let end_pc = words.len();
                     words.push(pack_b_block(op::END, 0));
                     words[loop_pc] = pack_b_block(op::LOOP, (end_pc - loop_pc) as u32);
+                    let _ = stack.pop();
                 }
-                PhaseStmt::Break { depth } => {
-                    words.push(pack_b_br(op::BR, 0, *depth, 1));
+                PhaseStmt::Break { depth } | PhaseStmt::Continue { depth } => {
+                    emit_br(op::BR, 0, *depth, words, stack)?;
                 }
                 PhaseStmt::BreakIf { cond, depth } => {
-                    words.push(pack_b_br(op::BR_IF, *cond, *depth, 1));
+                    emit_br(op::BR_IF, *cond, *depth, words, stack)?;
                 }
                 PhaseStmt::Return { val } => {
                     if let Some(r) = val {
@@ -591,9 +752,11 @@ pub fn emit_phase_graph(g: &PhaseGraph) -> Result<PhaseCompiledFn, String> {
                 PhaseStmt::FiberYield { .. } => {}
             }
         }
+        Ok(())
     }
 
-    emit_list(&g.body, &mut words, &mut pool);
+    let mut stack: Vec<CtrlFrame> = Vec::new();
+    emit_list(&g.body, &mut words, &mut pool, &mut stack)?;
     if words.last().copied().map(|w| w & 0x7F) != Some(op::RETURN as u32) {
         words.push(pack_b_block(op::RETURN, 0));
     }
@@ -666,5 +829,44 @@ mod tests {
         assert!(mem.sim_rewind(mark));
         let r_replay = eval_phase_ref(&compiled.words, &compiled.pool, &mut mem, &[], 1024).unwrap();
         assert_eq!(r_replay[0] as u32, 99);
+    }
+
+    #[test]
+    fn phase_ir_patches_structured_loop_break_and_continue_offsets() {
+        // Sum 1..=5 (=15) using BlockRegion { Theta { ... BreakIf(depth=1) ... Continue(depth=0) } }.
+        let g = PhaseGraph {
+            name: "sum5".into(),
+            is_fiber: false,
+            exact: true,
+            reg_types: vec![PhaseType::I32; 5], // r0=sum, r1=i, r2=limit, r3=one, r4=cond
+            argc: 0,
+            retc: 1,
+            cap_mask: PhaseCapBits::NONE,
+            tokens: StateTokens::default(),
+            body: vec![
+                PhaseStmt::ConstI32 { dst: 0, imm: 0 },
+                PhaseStmt::ConstI32 { dst: 1, imm: 1 },
+                PhaseStmt::ConstI32 { dst: 2, imm: 6 },
+                PhaseStmt::ConstI32 { dst: 3, imm: 1 },
+                PhaseStmt::BlockRegion {
+                    body: vec![PhaseStmt::Theta {
+                        body: vec![
+                            PhaseStmt::CmpI32 { dst: 4, sub_op: sub::CMP_GE_S, a: 1, b: 2 },
+                            PhaseStmt::BreakIf { cond: 4, depth: 1 }, // exit BlockRegion
+                            PhaseStmt::AluI32 { dst: 0, op: op::I32_ADD, a: 0, b: 1 },
+                            PhaseStmt::AluI32 { dst: 1, op: op::I32_ADD, a: 1, b: 3 },
+                            PhaseStmt::Continue { depth: 0 }, // jump back to Theta header
+                        ],
+                    }],
+                },
+                PhaseStmt::Return { val: Some(0) },
+            ],
+            fiber_states: 0,
+            coalesce_stats: SimCoalesceStats { total_sim_stores: 0, unique_cachelines: 0 },
+        };
+        let compiled = emit_phase_graph(&g).expect("certify patched loop/break/continue");
+        let mut mem = PhaseMemory::new(256, 256, 256, &[]);
+        let regs = eval_phase_ref(&compiled.words, &compiled.pool, &mut mem, &[], 512).unwrap();
+        assert_eq!(regs[0] as u32, 15);
     }
 }

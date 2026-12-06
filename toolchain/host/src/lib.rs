@@ -2021,6 +2021,7 @@ impl CpuHost {
 }
 
 /// `s` as a JSON string literal.
+#[cfg(feature = "gpu")]
 pub(crate) fn json_string(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {

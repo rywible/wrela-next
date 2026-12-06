@@ -474,8 +474,11 @@ impl FluxGraph {
                     FluxOp::Min(a, b) | FluxOp::Max(a, b) if a == b => {
                         Some(self.nodes[a.0 as usize].op.clone())
                     }
-                    // Rule 7: `abs(x) = x` when `x >= 0`
-                    FluxOp::Abs(a) if self.nodes[a.0 as usize].facts.is_nonneg() => {
+                    // Rule 7: `abs(x) = x` when `x >= 0` AND `no_neg_zero` (matches `Rules.lean`: `abs(-0.0) = +0.0`!)
+                    FluxOp::Abs(a)
+                        if self.nodes[a.0 as usize].facts.is_nonneg()
+                            && self.nodes[a.0 as usize].facts.no_neg_zero =>
+                    {
                         Some(self.nodes[a.0 as usize].op.clone())
                     }
                     // Rate hoisting check for `Theta`
@@ -559,61 +562,77 @@ pub fn compile_ir_fn_to_flux(m: &Module, f: &Function) -> Option<FluxCompiledFn>
                         Expr::Const(Const::Bool(b)) => g.push(FluxOp::Const(if *b { 1.0 } else { 0.0 })),
                         Expr::Zero(_) => g.push(FluxOp::Const(0.0)),
                         Expr::Convert(src, _) | Expr::Bitcast(src, _) | Expr::Splat(src, _) => {
-                            val_map.get(src).copied().unwrap_or_else(|| g.push(FluxOp::Const(0.0)))
+                            let Some(&base) = val_map.get(src) else { return false };
+                            base
                         }
                         Expr::Swizzle(src, comps) => {
-                            if let Some(&base) = val_map.get(src) {
-                                if matches!(g.nodes[base.0 as usize].op, FluxOp::CoordX | FluxOp::Param(0)) {
-                                    match comps.first().copied().unwrap_or(0) {
-                                        0 => g.push(FluxOp::CoordX),
-                                        1 => g.push(FluxOp::CoordY),
-                                        2 => g.push(FluxOp::CoordZ),
-                                        _ => base,
-                                    }
-                                } else {
-                                    base
+                            let Some(&base) = val_map.get(src) else { return false };
+                            if comps.len() != 1 {
+                                return false;
+                            }
+                            let c = comps[0];
+                            if matches!(g.nodes[base.0 as usize].op, FluxOp::CoordX | FluxOp::Param(0)) {
+                                match c {
+                                    0 => g.push(FluxOp::CoordX),
+                                    1 => g.push(FluxOp::CoordY),
+                                    2 => g.push(FluxOp::CoordZ),
+                                    _ => return false,
                                 }
+                            } else if c == 0 {
+                                base
                             } else {
-                                g.push(FluxOp::Const(0.0))
+                                return false;
                             }
                         }
-                        Expr::Construct(_, elems) => elems
-                            .first()
-                            .and_then(|v| val_map.get(v).copied())
-                            .unwrap_or_else(|| g.push(FluxOp::Const(0.0))),
+                        Expr::Construct(_, elems) => {
+                            if elems.len() != 1 {
+                                return false;
+                            }
+                            let Some(&v) = val_map.get(&elems[0]) else { return false };
+                            v
+                        }
                         Expr::Load(place) => match place.root {
                             PlaceRoot::Param(i) => {
                                 if let Some(crate::Proj::Comp(c)) = place.path.first() {
-                                    match c {
-                                        0 => g.push(FluxOp::CoordX),
-                                        1 => g.push(FluxOp::CoordY),
-                                        2 => g.push(FluxOp::CoordZ),
-                                        _ => g.push(FluxOp::Const(0.0)),
+                                    if i == 0 {
+                                        match c {
+                                            0 => g.push(FluxOp::CoordX),
+                                            1 => g.push(FluxOp::CoordY),
+                                            2 => g.push(FluxOp::CoordZ),
+                                            _ => return false,
+                                        }
+                                    } else {
+                                        return false;
                                     }
                                 } else {
-                                    param_nodes.get(i as usize).copied().unwrap_or_else(|| g.push(FluxOp::Const(0.0)))
+                                    let Some(pn) = param_nodes.get(i as usize).copied() else {
+                                        return false;
+                                    };
+                                    pn
                                 }
                             }
-                            PlaceRoot::Local(l) => local_map
-                                .get(&l.0)
-                                .copied()
-                                .unwrap_or_else(|| g.push(FluxOp::Const(0.0))),
+                            PlaceRoot::Local(l) => {
+                                if !place.path.is_empty() {
+                                    return false;
+                                }
+                                let Some(&lv) = local_map.get(&l.0) else { return false };
+                                lv
+                            }
                             _ => return false,
                         },
                         Expr::Extract(src, comp) => {
-                            if let Some(&base) = val_map.get(src) {
-                                if matches!(g.nodes[base.0 as usize].op, FluxOp::CoordX | FluxOp::Param(0)) {
-                                    match comp {
-                                        0 => g.push(FluxOp::CoordX),
-                                        1 => g.push(FluxOp::CoordY),
-                                        2 => g.push(FluxOp::CoordZ),
-                                        _ => base,
-                                    }
-                                } else {
-                                    base
+                            let Some(&base) = val_map.get(src) else { return false };
+                            if matches!(g.nodes[base.0 as usize].op, FluxOp::CoordX | FluxOp::Param(0)) {
+                                match comp {
+                                    0 => g.push(FluxOp::CoordX),
+                                    1 => g.push(FluxOp::CoordY),
+                                    2 => g.push(FluxOp::CoordZ),
+                                    _ => return false,
                                 }
+                            } else if *comp == 0 {
+                                base
                             } else {
-                                g.push(FluxOp::Const(0.0))
+                                return false;
                             }
                         }
                         Expr::Unary(UnOp::Neg, a) => {
@@ -634,9 +653,6 @@ pub fn compile_ir_fn_to_flux(m: &Module, f: &Function) -> Option<FluxCompiledFn>
                                 BinOp::Sub => g.push(FluxOp::Sub(fa, fb)),
                                 BinOp::Mul => g.push(FluxOp::Mul(fa, fb)),
                                 BinOp::Div => g.push(FluxOp::Div(fa, fb)),
-                                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
-                                    g.push(FluxOp::Sub(fa, fb))
-                                }
                                 _ => return false,
                             }
                         }
@@ -677,7 +693,7 @@ pub fn compile_ir_fn_to_flux(m: &Module, f: &Function) -> Option<FluxCompiledFn>
                                     let z = g.push(FluxOp::CoordZ);
                                     g.push(FluxOp::Len3(x, y, z))
                                 } else {
-                                    g.push(FluxOp::Abs(base))
+                                    return false;
                                 }
                             }
                             _ => return false,
@@ -710,12 +726,33 @@ pub fn compile_ir_fn_to_flux(m: &Module, f: &Function) -> Option<FluxCompiledFn>
                 }
                 Stmt::If { cond, then, else_, results } => {
                     let Some(&rc) = val_map.get(cond) else { return false };
+                    let mut then_locals = local_map.clone();
+                    let mut else_locals = local_map.clone();
                     let mut then_ret = None;
                     let mut else_ret = None;
-                    if !lower_block(then, g, val_map, local_map, param_nodes, &mut then_ret)
-                        || !lower_block(else_, g, val_map, local_map, param_nodes, &mut else_ret)
+                    if !lower_block(then, g, val_map, &mut then_locals, param_nodes, &mut then_ret)
+                        || !lower_block(else_, g, val_map, &mut else_locals, param_nodes, &mut else_ret)
                     {
                         return false;
+                    }
+                    // Merge locals modified in either branch via predicated Gamma.
+                    let all_keys: Vec<u32> = local_map
+                        .keys()
+                        .chain(then_locals.keys())
+                        .chain(else_locals.keys())
+                        .copied()
+                        .collect();
+                    for k in all_keys {
+                        match (then_locals.get(&k).copied(), else_locals.get(&k).copied()) {
+                            (Some(tv), Some(ev)) if tv != ev => {
+                                let merged = g.push(FluxOp::Gamma { cond: rc, then_val: tv, else_val: ev });
+                                local_map.insert(k, merged);
+                            }
+                            (Some(tv), Some(_)) => {
+                                local_map.insert(k, tv);
+                            }
+                            _ => {}
+                        }
                     }
                     if let (Some(tv), Some(ev)) = (then_ret, else_ret) {
                         let sel = g.push(FluxOp::Gamma { cond: rc, then_val: tv, else_val: ev });
@@ -744,15 +781,105 @@ pub fn compile_ir_fn_to_flux(m: &Module, f: &Function) -> Option<FluxCompiledFn>
     let root = ret_node?;
     g.root = root;
     g.saturate();
-    Some(emit_flux_graph(&g))
+    try_emit_flux_graph(&g)
 }
 
-/// Emits a saturated [`FluxGraph`] into a certified 32-bit `FLUX` word stream with register allocation.
-pub fn emit_flux_graph(g: &FluxGraph) -> FluxCompiledFn {
+/// Emits a saturated [`FluxGraph`] into a certified 32-bit `FLUX` word stream with liveness-driven
+/// register reuse, returning `None` if live registers exceed `32` or an unhoisted `Theta` remains.
+pub fn try_emit_flux_graph(g: &FluxGraph) -> Option<FluxCompiledFn> {
+    // 1. Collect reachable post-order schedule + exact remaining-use counts for register reuse.
+    let mut order: Vec<FluxId> = Vec::new();
+    let mut visited = vec![false; g.nodes.len()];
+    let mut use_count = vec![0usize; g.nodes.len()];
+    fn dfs_order(g: &FluxGraph, id: FluxId, visited: &mut [bool], use_count: &mut [usize], order: &mut Vec<FluxId>) -> bool {
+        let idx = id.0 as usize;
+        if idx >= g.nodes.len() {
+            return false;
+        }
+        if visited[idx] {
+            return true;
+        }
+        visited[idx] = true;
+        let children: [Option<FluxId>; 3] = match g.nodes[idx].op {
+            FluxOp::Neg(a) | FluxOp::Abs(a) | FluxOp::Sqrt(a) | FluxOp::Sin(a) | FluxOp::Cos(a) => {
+                [Some(a), None, None]
+            }
+            FluxOp::Add(a, b)
+            | FluxOp::Sub(a, b)
+            | FluxOp::Mul(a, b)
+            | FluxOp::Div(a, b)
+            | FluxOp::Min(a, b)
+            | FluxOp::Max(a, b)
+            | FluxOp::Smin(a, b, _)
+            | FluxOp::Smax(a, b, _) => [Some(a), Some(b), None],
+            FluxOp::Fma(a, b, c) | FluxOp::Len3(a, b, c) => [Some(a), Some(b), Some(c)],
+            FluxOp::Gamma { cond, then_val, else_val } => [Some(cond), Some(then_val), Some(else_val)],
+            FluxOp::Theta { iters, init, step_val } => {
+                if iters > 1 && init != step_val {
+                    return false;
+                }
+                [Some(step_val), None, None]
+            }
+            FluxOp::Const(_)
+            | FluxOp::CoordX
+            | FluxOp::CoordY
+            | FluxOp::CoordZ
+            | FluxOp::Time
+            | FluxOp::Param(_) => [None, None, None],
+        };
+        for c in children.into_iter().flatten() {
+            use_count[c.0 as usize] += 1;
+            if !dfs_order(g, c, visited, use_count, order) {
+                return false;
+            }
+        }
+        order.push(id);
+        true
+    }
+    if !dfs_order(g, g.root, &mut visited, &mut use_count, &mut order) {
+        return None;
+    }
+    use_count[g.root.0 as usize] += 1;
+
     let mut words: Vec<u32> = Vec::new();
     let mut consts: Vec<f32> = Vec::new();
     let mut reg_of: HashMap<u32, u8> = HashMap::new();
-    let mut next_reg: u8 = 0;
+    let mut live_mask: u32 = 0; // bits 0..31
+    let mut peak_regs: u8 = 0;
+
+    let alloc_reg = |live_mask: &mut u32, peak_regs: &mut u8| -> Option<u8> {
+        let free = !*live_mask;
+        if free == 0 {
+            return None;
+        }
+        let r = free.trailing_zeros() as u8;
+        if r >= 32 {
+            return None;
+        }
+        *live_mask |= 1u32 << r;
+        *peak_regs = (*peak_regs).max(r + 1);
+        Some(r)
+    };
+    let alloc_contig3 = |live_mask: &mut u32, peak_regs: &mut u8| -> Option<u8> {
+        for r in 0..30u8 {
+            let m = 0b111u32 << r;
+            if (*live_mask & m) == 0 {
+                *live_mask |= m;
+                *peak_regs = (*peak_regs).max(r + 3);
+                return Some(r);
+            }
+        }
+        None
+    };
+    let release = |id: FluxId, use_count: &mut [usize], reg_of: &HashMap<u32, u8>, live_mask: &mut u32| {
+        let idx = id.0 as usize;
+        use_count[idx] = use_count[idx].saturating_sub(1);
+        if use_count[idx] == 0 {
+            if let Some(&r) = reg_of.get(&id.0) {
+                *live_mask &= !(1u32 << r);
+            }
+        }
+    };
 
     fn add_const(consts: &mut Vec<f32>, v: f32) -> u32 {
         let bits = v.to_bits();
@@ -764,193 +891,147 @@ pub fn emit_flux_graph(g: &FluxGraph) -> FluxCompiledFn {
         idx
     }
 
-    fn emit_node(
-        g: &FluxGraph,
-        id: FluxId,
-        words: &mut Vec<u32>,
-        consts: &mut Vec<f32>,
-        reg_of: &mut HashMap<u32, u8>,
-        next_reg: &mut u8,
-    ) -> u8 {
-        if let Some(&r) = reg_of.get(&id.0) {
-            return r;
-        }
+    for id in order {
         let op = &g.nodes[id.0 as usize].op;
-        let alloc = |nr: &mut u8| -> u8 {
-            let r = *nr;
-            *nr = (*nr + 1).min(31);
-            r
-        };
         let dst = match *op {
             FluxOp::Const(v) => {
-                let d = alloc(next_reg);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
                 if let Some(f12) = encode_f12_v5(v) {
                     words.push(pack_i(v5::CONST, d.into(), 0, f12, false));
                 } else {
-                    let ci = add_const(consts, v);
+                    let ci = add_const(&mut consts, v);
                     words.push(pack_i(v5::CONST, d.into(), 0, ci, true));
                 }
                 d
             }
             FluxOp::CoordX => {
-                let d = alloc(next_reg);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
                 words.push(pack_i(v5::X, d.into(), 0, 0, false));
                 d
             }
             FluxOp::CoordY => {
-                let d = alloc(next_reg);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
                 words.push(pack_i(v5::Y, d.into(), 0, 0, false));
                 d
             }
             FluxOp::CoordZ => {
-                let d = alloc(next_reg);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
                 words.push(pack_i(v5::Z, d.into(), 0, 0, false));
                 d
             }
             FluxOp::Time => {
-                let d = alloc(next_reg);
-                words.push(pack_i(v5::ENV, d.into(), 0, 0, false));
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
+                words.push(pack_i(v5::ENV, d.into(), 0, wrela_isa::spec::env::T_HI, false));
                 d
             }
             FluxOp::Param(idx) => {
-                let d = alloc(next_reg);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
                 words.push(pack_i(v5::ENV, d.into(), 0, idx & 0x7FF, false));
                 d
             }
-            FluxOp::Neg(a) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::NEG, d.into(), ra.into(), 0, 0));
+            FluxOp::Neg(a) | FluxOp::Abs(a) | FluxOp::Sqrt(a) | FluxOp::Sin(a) | FluxOp::Cos(a) => {
+                let ra = *reg_of.get(&a.0)?;
+                release(a, &mut use_count, &reg_of, &mut live_mask);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
+                let code = match *op {
+                    FluxOp::Neg(_) => v5::NEG,
+                    FluxOp::Abs(_) => v5::ABS,
+                    FluxOp::Sqrt(_) => v5::SQRT,
+                    FluxOp::Sin(_) => v5::SIN,
+                    _ => v5::COS,
+                };
+                words.push(pack_r(code, d.into(), ra.into(), 0, 0));
                 d
             }
-            FluxOp::Abs(a) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::ABS, d.into(), ra.into(), 0, 0));
-                d
-            }
-            FluxOp::Sqrt(a) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::SQRT, d.into(), ra.into(), 0, 0));
-                d
-            }
-            FluxOp::Sin(a) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::SIN, d.into(), ra.into(), 0, 0));
-                d
-            }
-            FluxOp::Cos(a) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::COS, d.into(), ra.into(), 0, 0));
-                d
-            }
-            FluxOp::Add(a, b) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::ADD, d.into(), ra.into(), rb.into(), 0));
-                d
-            }
-            FluxOp::Sub(a, b) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::SUB, d.into(), ra.into(), rb.into(), 0));
-                d
-            }
-            FluxOp::Mul(a, b) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::MUL, d.into(), ra.into(), rb.into(), 0));
-                d
-            }
-            FluxOp::Div(a, b) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::DIV, d.into(), ra.into(), rb.into(), 0));
-                d
-            }
-            FluxOp::Min(a, b) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::MIN, d.into(), ra.into(), rb.into(), 0));
-                d
-            }
-            FluxOp::Max(a, b) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::MAX, d.into(), ra.into(), rb.into(), 0));
+            FluxOp::Add(a, b)
+            | FluxOp::Sub(a, b)
+            | FluxOp::Mul(a, b)
+            | FluxOp::Div(a, b)
+            | FluxOp::Min(a, b)
+            | FluxOp::Max(a, b) => {
+                let ra = *reg_of.get(&a.0)?;
+                let rb = *reg_of.get(&b.0)?;
+                release(a, &mut use_count, &reg_of, &mut live_mask);
+                release(b, &mut use_count, &reg_of, &mut live_mask);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
+                let code = match *op {
+                    FluxOp::Add(..) => v5::ADD,
+                    FluxOp::Sub(..) => v5::SUB,
+                    FluxOp::Mul(..) => v5::MUL,
+                    FluxOp::Div(..) => v5::DIV,
+                    FluxOp::Min(..) => v5::MIN,
+                    _ => v5::MAX,
+                };
+                words.push(pack_r(code, d.into(), ra.into(), rb.into(), 0));
                 d
             }
             FluxOp::Fma(a, b, c) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let rc = emit_node(g, c, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
+                let ra = *reg_of.get(&a.0)?;
+                let rb = *reg_of.get(&b.0)?;
+                let rc = *reg_of.get(&c.0)?;
+                release(a, &mut use_count, &reg_of, &mut live_mask);
+                release(b, &mut use_count, &reg_of, &mut live_mask);
+                release(c, &mut use_count, &reg_of, &mut live_mask);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
                 words.push(pack_r(v5::FMA, d.into(), ra.into(), rb.into(), rc.into()));
                 d
             }
-            FluxOp::Smin(a, b, k) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let ci = add_const(consts, k);
-                let d = alloc(next_reg);
-                words.push(pack_s(v5::SMIN, d.into(), ra.into(), rb.into(), ci));
-                d
-            }
-            FluxOp::Smax(a, b, k) => {
-                let ra = emit_node(g, a, words, consts, reg_of, next_reg);
-                let rb = emit_node(g, b, words, consts, reg_of, next_reg);
-                let ci = add_const(consts, k);
-                let d = alloc(next_reg);
-                words.push(pack_s(v5::SMAX, d.into(), ra.into(), rb.into(), ci));
+            FluxOp::Smin(a, b, k) | FluxOp::Smax(a, b, k) => {
+                let ra = *reg_of.get(&a.0)?;
+                let rb = *reg_of.get(&b.0)?;
+                release(a, &mut use_count, &reg_of, &mut live_mask);
+                release(b, &mut use_count, &reg_of, &mut live_mask);
+                let ci = add_const(&mut consts, k);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
+                let code = if matches!(*op, FluxOp::Smin(..)) { v5::SMIN } else { v5::SMAX };
+                words.push(pack_s(code, d.into(), ra.into(), rb.into(), ci));
                 d
             }
             FluxOp::Len3(x, y, z) => {
-                let rx = emit_node(g, x, words, consts, reg_of, next_reg);
-                let ry = emit_node(g, y, words, consts, reg_of, next_reg);
-                let rz = emit_node(g, z, words, consts, reg_of, next_reg);
-                let base = if ry == rx + 1 && rz == rx + 2 {
-                    rx
+                let rx = *reg_of.get(&x.0)?;
+                let ry = *reg_of.get(&y.0)?;
+                let rz = *reg_of.get(&z.0)?;
+                let (base, tmp_triple) = if ry == rx + 1 && rz == rx + 2 {
+                    (rx, None)
                 } else {
-                    let b = alloc(next_reg);
-                    let b1 = alloc(next_reg);
-                    let b2 = alloc(next_reg);
+                    let b = alloc_contig3(&mut live_mask, &mut peak_regs)?;
                     words.push(pack_r(v5::COPY, b.into(), rx.into(), 0, 0));
-                    words.push(pack_r(v5::COPY, b1.into(), ry.into(), 0, 0));
-                    words.push(pack_r(v5::COPY, b2.into(), rz.into(), 0, 0));
-                    b
+                    words.push(pack_r(v5::COPY, (b + 1).into(), ry.into(), 0, 0));
+                    words.push(pack_r(v5::COPY, (b + 2).into(), rz.into(), 0, 0));
+                    (b, Some(b))
                 };
-                let d = alloc(next_reg);
+                release(x, &mut use_count, &reg_of, &mut live_mask);
+                release(y, &mut use_count, &reg_of, &mut live_mask);
+                release(z, &mut use_count, &reg_of, &mut live_mask);
+                if let Some(b) = tmp_triple {
+                    live_mask &= !(0b111u32 << b);
+                }
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
                 words.push(pack_r(v5::LEN3, d.into(), base.into(), 0, 0));
                 d
             }
             FluxOp::Gamma { cond, then_val, else_val } => {
-                let rc = emit_node(g, cond, words, consts, reg_of, next_reg);
-                let rt = emit_node(g, then_val, words, consts, reg_of, next_reg);
-                let re = emit_node(g, else_val, words, consts, reg_of, next_reg);
-                let d = alloc(next_reg);
-                words.push(pack_r(v5::SELECT, d.into(), rt.into(), re.into(), rc.into()));
+                let rc = *reg_of.get(&cond.0)?;
+                let rt = *reg_of.get(&then_val.0)?;
+                let re = *reg_of.get(&else_val.0)?;
+                release(cond, &mut use_count, &reg_of, &mut live_mask);
+                release(then_val, &mut use_count, &reg_of, &mut live_mask);
+                release(else_val, &mut use_count, &reg_of, &mut live_mask);
+                let d = alloc_reg(&mut live_mask, &mut peak_regs)?;
+                // `v5::SELECT(dst, a, b, t)` evaluates `a > 0.0 ? b : t`, so `(rc, rt, re)`.
+                words.push(pack_r(v5::SELECT, d.into(), rc.into(), rt.into(), re.into()));
                 d
             }
-            FluxOp::Theta { step_val, .. } => emit_node(g, step_val, words, consts, reg_of, next_reg),
+            FluxOp::Theta { step_val, .. } => *reg_of.get(&step_val.0)?,
         };
         reg_of.insert(id.0, dst);
-        dst
     }
 
-    let out_reg = emit_node(g, g.root, &mut words, &mut consts, &mut reg_of, &mut next_reg);
-    let peak_regs = next_reg.max(out_reg + 1);
+    let out_reg = *reg_of.get(&g.root.0)?;
+    let peak_regs = peak_regs.max(out_reg + 1);
     let tier = if peak_regs <= 12 { VmTier::Micro12 } else { VmTier::Fast32 };
     let facts = g.nodes[g.root.0 as usize].facts;
-    FluxCompiledFn {
+    Some(FluxCompiledFn {
         name: g.name.clone(),
         words,
         consts,
@@ -958,7 +1039,12 @@ pub fn emit_flux_graph(g: &FluxGraph) -> FluxCompiledFn {
         peak_regs,
         tier,
         facts,
-    }
+    })
+}
+
+/// Convenience wrapper for tests expecting a compiled `FluxGraph` within `32` registers.
+pub fn emit_flux_graph(g: &FluxGraph) -> FluxCompiledFn {
+    try_emit_flux_graph(g).expect("FluxGraph exceeded 32 live registers or had unhoisted Theta")
 }
 
 #[cfg(test)]
@@ -1002,5 +1088,39 @@ mod tests {
         let v_rx = f32::from_bits(eval_v5_u32(&c_relaxed.words, &c_relaxed.consts, &env, c_relaxed.out_reg));
         assert!((v_ex - 2.75).abs() < 1e-6);
         assert!((v_rx - 2.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flux_ir_gamma_select_order_time_env_and_neg_zero_abs_exact() {
+        // 1. Gamma `cond > 0 ? 10.0 : 20.0` (regression for P0.6 SELECT operand order).
+        let mut g = FluxGraph::new("gamma_test", AccuracyClass::Exact);
+        let cond = g.push(FluxOp::CoordX);
+        let tv = g.push(FluxOp::Const(10.0));
+        let ev = g.push(FluxOp::Const(20.0));
+        g.root = g.push(FluxOp::Gamma { cond, then_val: tv, else_val: ev });
+        let compiled = emit_flux_graph(&g);
+        let mut env = V5Env::default();
+        env.p = [1.0, 0.0, 0.0];
+        assert_eq!(f32::from_bits(eval_v5_u32(&compiled.words, &compiled.consts, &env, compiled.out_reg)), 10.0);
+        env.p = [-1.0, 0.0, 0.0];
+        assert_eq!(f32::from_bits(eval_v5_u32(&compiled.words, &compiled.consts, &env, compiled.out_reg)), 20.0);
+
+        // 2. Time reads env::T_HI (3), not env::PX (0).
+        let mut gt = FluxGraph::new("time_test", AccuracyClass::Exact);
+        gt.root = gt.push(FluxOp::Time);
+        let ct = emit_flux_graph(&gt);
+        let mut env_t = V5Env::default();
+        env_t.p = [1.0, 2.0, 3.0];
+        env_t.t_hi = 42.5;
+        assert_eq!(f32::from_bits(eval_v5_u32(&ct.words, &ct.consts, &env_t, ct.out_reg)), 42.5);
+
+        // 3. abs(-0.0) under @exact must produce +0.0 (not elided to -0.0!).
+        let mut ga = FluxGraph::new("abs_neg_zero", AccuracyClass::Exact);
+        let nz = ga.push(FluxOp::Const(-0.0));
+        ga.root = ga.push(FluxOp::Abs(nz));
+        ga.saturate();
+        let ca = emit_flux_graph(&ga);
+        let bits = eval_v5_u32(&ca.words, &ca.consts, &V5Env::default(), ca.out_reg);
+        assert_eq!(bits, 0.0f32.to_bits(), "abs(-0.0) under @exact must clear sign bit to +0.0");
     }
 }

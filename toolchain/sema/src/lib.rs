@@ -490,7 +490,7 @@ fn check(
     diags.extend(check::opaque_cycles(p, &hidden));
     let (effect_diags, direct) = effects::check(p, &mir);
     diags.extend(effect_diags);
-    diags.extend(flux::check(p, &direct));
+    diags.extend(flux::check(p, &mir, &direct));
     diags.extend(phase::check(p, &mir));
     for i in 0..p.adts.len() {
         diags.extend(check::check_field_defaults(p, &const_tys, ty::AdtId(i as u32)));

@@ -10,7 +10,9 @@ use wrela_deck::flux_jit::compile_modal16_audio_wasm;
 use wrela_deck::phase_vm::DeckRuntime;
 use wrela_deck::simd_chunk::{ChunkProfile, eval_batch_chunked};
 use wrela_isa::encode::{encode_f12_v5, pack_i as flux_pack_i, pack_r as flux_pack_r};
-use wrela_isa::gpu_ring::{DispatchUbo, RingCmd, cmd, slab, tier};
+#[cfg(feature = "gpu")]
+use wrela_isa::gpu_ring::{DispatchUbo, RingCmd, cmd, slab};
+use wrela_isa::gpu_ring::tier;
 use wrela_isa::phase::{
     PhaseCapBits, PhaseFnHeader, PhaseRegion, PhaseType, certify_phase_fn, op, pack_b_block,
     pack_b_br, pack_c, pack_i, pack_m, pack_r, sub,
@@ -187,7 +189,7 @@ pub fn run_wreel_bytes_verified(
         }
         #[cfg(not(feature = "gpu"))]
         {
-            let _ = (width, height);
+            let _ = (width, height, fr);
             None
         }
     } else {

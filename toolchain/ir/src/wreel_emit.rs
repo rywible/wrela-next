@@ -7,12 +7,14 @@
 
 use crate::flux::{FluxCompiledFn, compile_ir_fn_to_flux};
 use crate::phase::{PhaseCompiledFn, compile_ir_fn_to_phase};
-use crate::{Function, Module};
+use crate::{Const, ConstValue, Function, Module};
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::hash::Hasher;
 use std::sync::{Mutex, OnceLock};
-use wrela_isa::phase::{PhaseCapBits, pack_type_table};
+use wrela_isa::phase::PhaseCapBits;
 use wrela_isa::wreel::{
-    ContentEntry, ContentKind, ExportEntry, WreelBundle, content_digest128,
+    ContentEntry, ContentKind, ExportEntry, FluxRecord, PhaseRecord, WreelBundle, content_digest128,
 };
 
 /// Cached per-function compilation artifact keyed by structural function hash.
@@ -47,59 +49,105 @@ pub struct WreelBuildReport {
     pub bundle_bytes: usize,
 }
 
-fn fn_fingerprint(exact: bool, f: &Function) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(exact);
-    for b in f.name.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x1000_0000_01b3);
+/// Streaming FNV-1a 64-bit `fmt::Write` / `Hasher` sink that hashes structured IR fields
+/// (including `m.types`, `f.locals`, `f.values`, `f.params`, `f.ret`, `f.body`) with zero heap
+/// `String` allocation.
+struct Fnv64(u64);
+impl Fnv64 {
+    fn new(seed: u64) -> Self {
+        Self(0xcbf2_9ce4_8422_2325 ^ seed)
     }
-    let dbg = format!("{:?}:{:?}:{:?}", f.params, f.ret, f.body);
-    for b in dbg.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x1000_0000_01b3);
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x1000_0000_01b3);
+        }
     }
-    h
+}
+impl Hasher for Fnv64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.write_bytes(bytes);
+    }
+}
+impl std::fmt::Write for Fnv64 {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.write_bytes(s.as_bytes());
+        Ok(())
+    }
 }
 
-/// Encodes a [`FluxCompiledFn`] into its canonical `FLUX` section slice:
-/// `[out_reg: u8, peak_regs: u8, tier: u8, 0, word_len: u32, const_len: u32, words..., consts...]`.
+fn fn_fingerprint(m: &Module, f: &Function) -> u64 {
+    let mut h = Fnv64::new(u64::from(m.exact));
+    h.write_bytes(f.name.as_bytes());
+    h.write_u8(0);
+    for p in &f.params {
+        let _ = write!(&mut h, "{:?}", m.types.get(p.ty));
+    }
+    if let Some(rt) = f.ret {
+        let _ = write!(&mut h, "{:?}", m.types.get(rt));
+    }
+    for l in &f.locals {
+        let _ = write!(&mut h, "{:?}", m.types.get(l.ty));
+    }
+    for &vt in &f.values {
+        let _ = write!(&mut h, "{:?}", m.types.get(vt));
+    }
+    let _ = write!(&mut h, "{:?}", f.body);
+    h.finish()
+}
+
+fn serialize_const_value(v: &ConstValue, out: &mut Vec<u8>) {
+    match v {
+        ConstValue::Scalar(c) => match c {
+            Const::Bool(b) => out.push(u8::from(*b)),
+            Const::I32(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Const::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Const::I64(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Const::U64(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Const::Small(_, x) => out.extend_from_slice(&x.to_le_bytes()),
+            Const::F16(x) | Const::F32(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Const::F64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        },
+        ConstValue::Parts(ps) => {
+            for p in ps {
+                serialize_const_value(p, out);
+            }
+        }
+        ConstValue::Variant(tag, payload) => {
+            out.extend_from_slice(&tag.to_le_bytes());
+            if let Some(p) = payload {
+                serialize_const_value(p, out);
+            }
+        }
+        ConstValue::Bytes(bs) => out.extend_from_slice(bs),
+        ConstValue::Addr(did) => out.extend_from_slice(&(did.0).to_le_bytes()),
+    }
+}
+
+/// Encodes a [`FluxCompiledFn`] into its canonical `FLUX` section record (`wrela_isa::wreel::FluxRecord`).
 pub fn encode_flux_record(f: &FluxCompiledFn) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + f.words.len() * 4 + f.consts.len() * 4);
-    out.push(f.out_reg);
-    out.push(f.peak_regs);
-    out.push(f.tier as u8);
-    out.push(0);
-    out.extend_from_slice(&(f.words.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(f.consts.len() as u32).to_le_bytes());
-    for &w in &f.words {
-        out.extend_from_slice(&w.to_le_bytes());
+    FluxRecord {
+        out_reg: f.out_reg,
+        peak_regs: f.peak_regs,
+        tier: f.tier as u8,
+        flags: 0,
+        words: f.words.clone(),
+        consts: f.consts.clone(),
     }
-    for &c in &f.consts {
-        out.extend_from_slice(&c.to_le_bytes());
-    }
-    out
+    .encode()
 }
 
-/// Encodes a [`PhaseCompiledFn`] into its canonical `PHASE` section slice:
-/// `[n_regs: u8, argc: u8, retc: u8, types_len: u8, cap_mask: u32, word_len: u32, pool_len: u32, types..., words..., pool...]`.
+/// Encodes a [`PhaseCompiledFn`] into its canonical `PHASE` section record (`wrela_isa::wreel::PhaseRecord`).
 pub fn encode_phase_record(p: &PhaseCompiledFn) -> Vec<u8> {
-    let tbytes = pack_type_table(&p.header.reg_types);
-    let mut out = Vec::with_capacity(16 + tbytes.len() + p.words.len() * 4 + p.pool.len() * 16);
-    out.push(p.header.reg_types.len() as u8);
-    out.push(p.header.argc);
-    out.push(p.header.retc);
-    out.push(tbytes.len() as u8);
-    out.extend_from_slice(&p.header.cap_mask.0.to_le_bytes());
-    out.extend_from_slice(&(p.words.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(p.pool.len() as u32).to_le_bytes());
-    out.extend_from_slice(&tbytes);
-    for &w in &p.words {
-        out.extend_from_slice(&w.to_le_bytes());
+    PhaseRecord {
+        header: p.header.clone(),
+        words: p.words.clone(),
+        pool: p.pool.clone(),
     }
-    for &v in &p.pool {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+    .encode()
 }
 
 /// Compiles a `wrela_ir::Module` into an unsigned [`WreelBundle`] (ready for Ed25519 signing)
@@ -110,7 +158,7 @@ pub fn emit_wreel_bundle(m: &Module) -> (WreelBundle, WreelBuildReport) {
     let mut dedup: HashMap<[u8; 16], u16> = HashMap::new();
 
     for f in &m.functions {
-        let fp = fn_fingerprint(m.exact, f);
+        let fp = fn_fingerprint(m, f);
         let cached = cache().lock().ok().and_then(|g| g.get(&fp).cloned());
         let item = match cached {
             Some(c) => {
@@ -213,11 +261,21 @@ pub fn emit_wreel_bundle(m: &Module) -> (WreelBundle, WreelBuildReport) {
     if report.phase_fns > 0 {
         bundle.phase_cap_mask |= PhaseCapBits::CAP_SIM.0;
     }
-    // Record deterministic metadata for any constant data items in DATA section.
+    // Serialize constant data item payloads into DATA section and content-address them.
     for d in &m.data {
-        let len = d.name.len() as u32;
-        bundle.data_section.extend_from_slice(&len.to_le_bytes());
-        bundle.data_section.extend_from_slice(d.name.as_bytes());
+        let off = bundle.data_section.len() as u32;
+        serialize_const_value(&d.value, &mut bundle.data_section);
+        let len = (bundle.data_section.len() as u32) - off;
+        let digest = content_digest128(ContentKind::DataBlob, &bundle.data_section[off as usize..]);
+        let id = bundle.content_table.len() as u16;
+        bundle.content_table.push(ContentEntry {
+            digest128: digest,
+            kind: ContentKind::DataBlob,
+            flags: 0,
+            index: id,
+            byte_offset: off,
+            byte_len: len,
+        });
     }
 
     report.dedup_entries = bundle.content_table.len();
@@ -277,6 +335,18 @@ mod tests {
         let wire = b1.encode();
         let decoded = WreelBundle::decode(&wire).expect("decode wreel");
         assert_eq!(decoded.exports.len(), 2);
+        // Verify canonical FluxRecord & PhaseRecord decode cleanly from the emitted `.wreel`!
+        let flux_exp = decoded.exports.iter().find(|e| e.kind == ContentKind::FluxSubtape).unwrap();
+        let phase_exp = decoded.exports.iter().find(|e| e.kind == ContentKind::PhaseFunc).unwrap();
+        let fr = decoded.decode_flux_record(flux_exp.index).expect("decode FluxRecord");
+        let pr = decoded.decode_phase_record(phase_exp.index).expect("decode PhaseRecord");
+        assert!(!fr.words.is_empty());
+        assert!(!pr.words.is_empty());
+        // Execute the decoded PHASE record `(10 + 5) ^ 7 == 8`!
+        let mut mem = wrela_isa::phase::PhaseMemory::new(256, 256, 256, &[]);
+        let regs = wrela_isa::phase::eval_phase_ref(&pr.words, &pr.pool, &mut mem, &[0, 10, 5], 128)
+            .expect("eval emitted PhaseRecord");
+        assert_eq!(regs[0] as u32, (10 + 5) ^ 7);
 
         // Second build hits per-function incremental cache!
         let (_b2, r2) = emit_wreel_bundle(&m);

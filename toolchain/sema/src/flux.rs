@@ -8,14 +8,39 @@
 
 use crate::defs::{Mode, PackageKind};
 use crate::effects::{BodyId, Direct, Effect};
+use crate::mir::{Body, Callee, Rvalue, StatementKind};
 use crate::program::Program;
 use crate::ty::FnId;
-use std::collections::BTreeMap;
-use wrela_diag::{Diagnostic, codes};
+use std::collections::{BTreeMap, HashMap};
+use wrela_diag::{Diagnostic, Span, codes};
 use wrela_syntax::ast::FnKind;
 
-/// Runs Pure Wrela `FLUX` semantic validation (`field fn` and `kernel flux fn`) over `p`.
-pub fn check(p: &Program, direct: &Direct) -> Vec<Diagnostic> {
+/// Runs Pure Wrela `FLUX` semantic validation (`field fn` and `kernel flux fn`) over `p`,
+/// including transitive call-graph effect propagation across helper functions and closures.
+pub fn check(p: &Program, mir: &BTreeMap<FnId, Body>, direct: &Direct) -> Vec<Diagnostic> {
+    // Build direct call graph `caller -> [(callee, call_span)]` across all lowered MIR bodies.
+    let mut call_graph: HashMap<FnId, Vec<(FnId, Span)>> = HashMap::new();
+    for (&f, body) in mir {
+        let mut edges = Vec::new();
+        for fbody in &body.fns {
+            for blk in &fbody.blocks {
+                for stmt in &blk.stmts {
+                    let call_opt = match &stmt.kind {
+                        StatementKind::Assign(_, Rvalue::Call(c))
+                        | StatementKind::Eval(Rvalue::Call(c)) => Some(c),
+                        _ => None,
+                    };
+                    if let Some(call) = call_opt {
+                        if let Callee::Fn { func: callee, .. } = call.callee {
+                            edges.push((callee, call.span));
+                        }
+                    }
+                }
+            }
+        }
+        call_graph.insert(f, edges);
+    }
+
     let mut diags = Vec::new();
     for i in 0..p.fns.len() {
         let f = FnId(i as u32);
@@ -40,9 +65,12 @@ pub fn check(p: &Program, direct: &Direct) -> Vec<Diagnostic> {
                     }
                 }
                 check_forbidden_effects(
+                    p,
                     def.name.as_str(),
                     "field fn",
                     f,
+                    mir,
+                    &call_graph,
                     direct,
                     &[
                         Effect::Alloc,
@@ -61,15 +89,14 @@ pub fn check(p: &Program, direct: &Direct) -> Vec<Diagnostic> {
                 let allowed_layer = pkg.kind == PackageKind::Std
                     || pkg.name == "engine"
                     || pkg.name.starts_with("lib/engine")
-                    || mod_path.first().is_some_and(|s| s == "engine" || s == "std")
-                    || def.attrs.test.is_some();
-                if !allowed_layer && (pkg.name == "game" || pkg.name == "kit" || mod_path.first().is_some_and(|s| s == "game" || s == "kit")) {
+                    || mod_path.first().is_some_and(|s| s == "engine" || s == "std");
+                if !allowed_layer {
                     diags.push(
                         Diagnostic::new(
                             codes::E0600,
                             def.sig_span,
                             format!(
-                                "`kernel flux fn {}` is restricted to `lib/engine/` (found in package `{}`)",
+                                "`kernel flux fn {}` is restricted to `lib/engine/` and `std` (found in package `{}`)",
                                 def.name, pkg.name
                             ),
                         )
@@ -79,9 +106,12 @@ pub fn check(p: &Program, direct: &Direct) -> Vec<Diagnostic> {
                     );
                 }
                 check_forbidden_effects(
+                    p,
                     def.name.as_str(),
                     "kernel flux fn",
                     f,
+                    mir,
+                    &call_graph,
                     direct,
                     &[
                         Effect::Alloc,
@@ -99,33 +129,112 @@ pub fn check(p: &Program, direct: &Direct) -> Vec<Diagnostic> {
     diags
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_forbidden_effects(
+    p: &Program,
     fn_name: &str,
     kind_label: &str,
-    f: FnId,
+    root: FnId,
+    mir: &BTreeMap<FnId, Body>,
+    call_graph: &HashMap<FnId, Vec<(FnId, Span)>>,
     direct: &Direct,
     forbidden: &[Effect],
     diags: &mut Vec<Diagnostic>,
 ) {
-    let Some(fx) = direct.get(&BodyId { func: f, closure: None }) else {
-        return;
-    };
+    // DFS with 3-color cycle detection (`0=unvisited, 1=on-stack, 2=done`) so ANY cycle reachable
+    // from a `field fn` or `kernel flux fn` (including `field fn -> helper -> helper`) is caught.
+    let mut color: HashMap<FnId, u8> = HashMap::new();
     let mut reported: BTreeMap<Effect, bool> = BTreeMap::new();
-    for &(eff, span, ref detail) in fx {
-        if forbidden.contains(&eff) && reported.insert(eff, true).is_none() {
-            diags.push(
-                Diagnostic::new(
-                    codes::E0600,
-                    span,
-                    format!(
-                        "`{kind_label} {fn_name}` {} ({detail}), which is forbidden in `FLUX`",
-                        eff.verb()
-                    ),
-                )
-                .with_note("`FLUX` streams are statically bounded-WCET, NaN-free, and pure"),
-            );
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        p: &Program,
+        fn_name: &str,
+        kind_label: &str,
+        root: FnId,
+        cur: FnId,
+        via_span: Option<Span>,
+        mir: &BTreeMap<FnId, Body>,
+        call_graph: &HashMap<FnId, Vec<(FnId, Span)>>,
+        direct: &Direct,
+        forbidden: &[Effect],
+        color: &mut HashMap<FnId, u8>,
+        reported: &mut BTreeMap<Effect, bool>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        color.insert(cur, 1);
+        let num_closures = mir.get(&cur).map(|b| b.fns.len().saturating_sub(1)).unwrap_or(0);
+        let mut body_ids = Vec::with_capacity(1 + num_closures);
+        body_ids.push(BodyId { func: cur, closure: None });
+        for ci in 0..num_closures {
+            body_ids.push(BodyId { func: cur, closure: Some(crate::ty::ClosureId(ci as u32)) });
         }
+        for bid in body_ids {
+            if let Some(fx) = direct.get(&bid) {
+                for &(eff, span, ref detail) in fx {
+                    if forbidden.contains(&eff) && reported.insert(eff, true).is_none() {
+                        let diag_span = via_span.unwrap_or(span);
+                        let origin = if cur == root {
+                            detail.clone()
+                        } else {
+                            format!("via `{}`: {detail}", p.func(cur).name)
+                        };
+                        diags.push(
+                            Diagnostic::new(
+                                codes::E0600,
+                                diag_span,
+                                format!(
+                                    "`{kind_label} {fn_name}` {} ({origin}), which is forbidden in `FLUX`",
+                                    eff.verb()
+                                ),
+                            )
+                            .with_note("`FLUX` streams are statically bounded-WCET, NaN-free, and pure"),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(edges) = call_graph.get(&cur) {
+            for &(callee, cspan) in edges {
+                let c = color.get(&callee).copied().unwrap_or(0);
+                if c == 1
+                    && forbidden.contains(&Effect::Recursion)
+                    && reported.insert(Effect::Recursion, true).is_none()
+                {
+                    diags.push(
+                        Diagnostic::new(
+                            codes::E0600,
+                            via_span.unwrap_or(cspan),
+                            format!(
+                                "`{kind_label} {fn_name}` reaches recursive call to `{}`, which is forbidden in `FLUX`",
+                                p.func(callee).name
+                            ),
+                        )
+                        .with_note("`FLUX` streams are statically bounded-WCET, NaN-free, and pure"),
+                    );
+                } else if c == 0 {
+                    dfs(
+                        p,
+                        fn_name,
+                        kind_label,
+                        root,
+                        callee,
+                        via_span.or(Some(cspan)),
+                        mir,
+                        call_graph,
+                        direct,
+                        forbidden,
+                        color,
+                        reported,
+                        diags,
+                    );
+                }
+            }
+        }
+        color.insert(cur, 2);
     }
+
+    dfs(p, fn_name, kind_label, root, root, None, mir, call_graph, direct, forbidden, &mut color, &mut reported, diags);
 }
 
 #[cfg(test)]
@@ -200,5 +309,21 @@ mod tests {
         let mut d_eng = Vec::new();
         let _ = check_packages(test_units(src), &pkgs_eng, &mut d_eng);
         assert!(!has_errors(&d_eng), "expected kernel flux fn allowed in engine/: {d_eng:#?}");
+    }
+
+    #[test]
+    fn field_fn_rejects_transitive_impure_helper() {
+        let mut d = Vec::new();
+        let _ = crate::check_program(
+            test_units(
+                "fn impure_helper(n: i32) -> i32 { if n <= 0 { 0 } else { impure_helper(n - 1) } }\n\
+                 pub field fn bad_trans(x: f32) -> f32 {\n\
+                     let _ = impure_helper(3)\n\
+                     x\n\
+                 }\n",
+            ),
+            &mut d,
+        );
+        assert!(has_errors(&d), "expected transitive recursion/effect error in field fn");
     }
 }

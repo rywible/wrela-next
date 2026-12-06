@@ -45,23 +45,40 @@ const DEV_SIGNING_SEED: [u8; 32] = [
 pub fn emit_wreel_files(lowered: &Lowered) -> (Vec<(String, Vec<u8>)>, WreelBuildReport) {
     let (mut bundle, mut report) = emit_wreel_bundle(&lowered.cpu);
 
-    // Also harvest pure `FLUX` functions from lowered GPU pipelines so engine passes land in `FLUX`.
+    // Also harvest compiled `FLUX` & `PHASE` functions from lowered GPU pipelines,
+    // adjusting per-ContentKind section offsets cleanly and remapping export indices.
     for pipe in &lowered.pipelines {
         let (pb, pr) = emit_wreel_bundle(&pipe.module);
-        if !pb.flux_section.is_empty() {
-            let base_off = bundle.flux_section.len() as u32;
+        if !pb.flux_section.is_empty() || !pb.phase_section.is_empty() || !pb.data_section.is_empty() {
+            let flux_base = bundle.flux_section.len() as u32;
+            let phase_base = bundle.phase_section.len() as u32;
+            let data_base = bundle.data_section.len() as u32;
             bundle.flux_section.extend_from_slice(&pb.flux_section);
-            let base_idx = bundle.content_table.len() as u16;
+            bundle.phase_section.extend_from_slice(&pb.phase_section);
+            bundle.data_section.extend_from_slice(&pb.data_section);
+            bundle.flux_cap_mask |= pb.flux_cap_mask;
+            bundle.phase_cap_mask |= pb.phase_cap_mask;
+            let mut idx_map = std::collections::HashMap::with_capacity(pb.content_table.len());
             for mut ce in pb.content_table {
-                ce.byte_offset += base_off;
-                ce.index = bundle.content_table.len() as u16;
+                let old_idx = ce.index;
+                match ce.kind {
+                    wrela_isa::wreel::ContentKind::FluxSubtape => ce.byte_offset += flux_base,
+                    wrela_isa::wreel::ContentKind::PhaseFunc => ce.byte_offset += phase_base,
+                    wrela_isa::wreel::ContentKind::DataBlob => ce.byte_offset += data_base,
+                }
+                let new_idx = bundle.content_table.len() as u16;
+                ce.index = new_idx;
+                idx_map.insert(old_idx, new_idx);
                 bundle.content_table.push(ce);
             }
             for mut ex in pb.exports {
-                ex.index = ex.index.saturating_add(base_idx);
-                bundle.exports.push(ex);
+                if let Some(&mapped) = idx_map.get(&ex.index) {
+                    ex.index = mapped;
+                    bundle.exports.push(ex);
+                }
             }
             report.flux_fns += pr.flux_fns;
+            report.phase_fns += pr.phase_fns;
             report.cache_hits += pr.cache_hits;
             report.cache_misses += pr.cache_misses;
         }

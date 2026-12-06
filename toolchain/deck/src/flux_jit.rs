@@ -14,6 +14,19 @@ use alloc::vec::Vec;
 use wrela_isa::encode::decode_f12_from_word;
 use wrela_isa::spec::{Format, v5};
 
+/// Returns `true` if a WASM byte slice contains any `relaxed-simd` opcode (`0xFD` + `0x100..=0x113`).
+/// `flux_jit` guarantees `contains_relaxed_simd(&wasm) == false` for `@exact` bit-determinism.
+pub fn contains_relaxed_simd(wasm: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 < wasm.len() {
+        if wasm[i] == 0xFD && wasm[i + 2] == 0x02 && (0x80..=0x93).contains(&wasm[i + 1]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FluxJitError {
     UnsupportedOpcode(u32),
