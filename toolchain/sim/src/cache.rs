@@ -37,8 +37,9 @@ pub struct CacheReport {
 
 /// Deterministic set-associative LRU cache simulator.
 pub struct SetAssocCache {
-    sets: usize,
     ways: usize,
+    set_mask: usize,
+    set_shift: u32,
     line_shift: u32,
     tags: Vec<u64>,
     ages: Vec<u32>,
@@ -52,8 +53,9 @@ impl SetAssocCache {
         let sets = (capacity_bytes / (line_bytes * ways)).max(1).next_power_of_two();
         let total = sets * ways;
         Self {
-            sets,
             ways,
+            set_mask: sets - 1,
+            set_shift: sets.trailing_zeros(),
             line_shift: line_bytes.trailing_zeros(),
             tags: vec![u64::MAX; total],
             ages: vec![0; total],
@@ -65,27 +67,28 @@ impl SetAssocCache {
     #[inline]
     pub fn access(&mut self, addr: u64) -> bool {
         let line = addr >> self.line_shift;
-        let set = (line as usize) & (self.sets - 1);
+        let set = (line as usize) & self.set_mask;
         let base = set * self.ways;
-        let tag = line >> self.sets.trailing_zeros();
+        let tag = line >> self.set_shift;
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
 
+        let tags = &mut self.tags[base..base + self.ways];
+        let ages = &mut self.ages[base..base + self.ways];
         let mut victim = 0usize;
         let mut oldest = u32::MAX;
         for w in 0..self.ways {
-            let idx = base + w;
-            if self.tags[idx] == tag {
-                self.ages[idx] = now;
+            if tags[w] == tag {
+                ages[w] = now;
                 return true;
             }
-            if self.ages[idx] < oldest {
-                oldest = self.ages[idx];
-                victim = idx;
+            if ages[w] < oldest {
+                oldest = ages[w];
+                victim = w;
             }
         }
-        self.tags[victim] = tag;
-        self.ages[victim] = now;
+        tags[victim] = tag;
+        ages[victim] = now;
         false
     }
 }
@@ -318,17 +321,25 @@ pub fn measure_buffer_layout_utilization(
     let hot = hot_bytes_per_elem.clamp(1, stride);
     let lanes = warp_lanes.max(1);
 
-    // Count distinct cache lines touched by lanes `0..lanes` reading `[i*stride .. i*stride + hot)`.
-    let mut touched_lines = std::collections::HashSet::new();
+    // Count distinct cache lines touched by lanes `0..lanes` reading `[i*stride .. i*stride + hot)`
+    // in O(1) space (ranges are monotonically non-decreasing in `i`).
+    let mut touched = 0u32;
+    let mut next_line = 0u32;
     for i in 0..lanes {
         let start = i.saturating_mul(stride);
         let end = start.saturating_add(hot).saturating_sub(1);
-        for line_idx in (start / line)..=(end / line) {
-            touched_lines.insert(line_idx);
+        let lo = (start / line).max(next_line);
+        let hi = end / line;
+        if hi >= lo {
+            touched = touched.saturating_add(hi - lo + 1);
+            if hi == u32::MAX {
+                break;
+            }
+            next_line = hi + 1;
         }
     }
     let useful = lanes.saturating_mul(hot);
-    let fetched = (touched_lines.len() as u32).saturating_mul(line).max(1);
+    let fetched = touched.saturating_mul(line).max(1);
     let util = (f64::from(useful) / f64::from(fetched)).clamp(0.0, 1.0);
     let wasted = f64::from(line) * (1.0 - util);
     CacheLineTelemetry {
