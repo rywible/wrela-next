@@ -3,7 +3,7 @@
 // and hybrid glossy reflections (screen-space exponential ray march with binary refinement +
 // coarse SDF & active-emitter off-screen fallback + sub-pixel joint-bilateral upsample).
 
-use march::common::{GBUF_A, GBUF_C, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, pack_ao_depth, pack_rgb9e5, unpack_ao_depth, unpack_rgb9e5}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, pack_ao_depth, pack_rgb9e5, unpack_ao_depth, unpack_gbuf_ior, unpack_rgb9e5}
 use march::lights::{LIGHTS_MOST, Light}
 use march::radiance_cache::{RadianceField, rc_read, rc_read_fast, rc_specular_packed}
 use march::skylight::{sky_irradiance, sky_specular}
@@ -18,8 +18,7 @@ use std::field::Field
 use std::gpu::{
     FragCoord, GlobalId, GpuSpan, LocalId, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler,
     Shared, SharedAtomics, Texels, Texture, TextureArray, WorkgroupId, barrier,
-    begin_pass, copy_texture, dispatch, draw, kernel_work, label, limits, texture,
-    writable_texture,
+    begin_pass, dispatch, draw, kernel_work, label, limits, writable_texture,
 }
 use std::math::{PI, TAU}
 
@@ -108,15 +107,21 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
         let t2 = cross(n, t1)
         var bent_sum = n * 0.45
         var occ_w: f32 = 0.0
+        var ca = cos(ang0)
+        var sa = sin(ang0)
         for k in 0..3 {
-            let a = ang0 + f32(k) * (TAU / 3.0)
             let rad = if k == 0 { 0.25 } else if k == 1 { 0.70 } else { 1.50 }
+            let inv_rad = if k == 0 { 4.0 } else if k == 1 { 1.0 / 0.70 } else { 1.0 / 1.50 }
             let wt = if k == 0 { 0.45 } else if k == 1 { 0.35 } else { 0.20 }
-            let dir = normalize(n * 0.68 + (t1 * cos(a) + t2 * sin(a)) * 0.73)
+            // Exact unit weights `(0.68, 0.73) / sqrt(0.68^2 + 0.73^2)` on orthonormal `(n, t1, t2)`.
+            let dir = n * 0.6816035 + (t1 * ca + t2 * sa) * 0.7317214
             let dist = occ.distance(p + dir * rad)
-            let vis = clamp(dist / rad, 0.0, 1.0)
+            let vis = clamp(dist * inv_rad, 0.0, 1.0)
             bent_sum += dir * (0.15 + 0.85 * vis)
             occ_w += (1.0 - vis) * wt
+            let nca = -0.5 * ca - 0.86602540 * sa
+            sa = 0.86602540 * ca - 0.5 * sa
+            ca = nca
         }
         bent_n = normalize(bent_sum)
         macro_vis = clamp(1.0 - occ_w, 0.0, 1.0)
@@ -171,9 +176,10 @@ fn contact_ao_cs(
     let ang0 = ign(vec2(f32(hx) + 0.5, f32(hy) + 0.5)) * (TAU / 3.0)
 
     var occ_sum = 0.0
-    for di in 0..3 {
-        let ang = ang0 + f32(di) * (TAU / 3.0)
-        let dir2 = vec2(cos(ang), sin(ang))
+    var ca = cos(ang0)
+    var sa = sin(ang0)
+    for _di in 0..3 {
+        let dir2 = vec2(ca, sa)
         var max_h = 0.0
         for si in 0..2 {
             let frac = if si == 0 { 0.42 } else { 1.0 }
@@ -189,17 +195,23 @@ fn contact_ao_cs(
                     let dv = q - p
                     let dist2 = dot(dv, dv)
                     if dist2 > 1.0e-5 && dist2 < reach_m * reach_m {
-                        let dist = sqrt(dist2)
-                        let sin_h = dot(dv, n) / dist
-                        // Bias 0.16 prevents self-occlusion on gently curved surfaces; smooth range falloff.
-                        let falloff = 1.0 - dist / reach_m
-                        let h = max(sin_h - 0.16, 0.0) * (falloff * falloff)
-                        max_h = max(max_h, h)
+                        let dn = dot(dv, n)
+                        if dn > 0.0 {
+                            let dist = sqrt(dist2)
+                            let sin_h = dn / dist
+                            // Bias 0.16 prevents self-occlusion on gently curved surfaces; smooth range falloff.
+                            let falloff = 1.0 - dist * (1.0 / 0.16)
+                            let h = max(sin_h - 0.16, 0.0) * (falloff * falloff)
+                            max_h = max(max_h, h)
+                        }
                     }
                 }
             }
         }
         occ_sum += max_h
+        let nca = -0.5 * ca - 0.86602540 * sa
+        sa = 0.86602540 * ca - 0.5 * sa
+        ca = nca
     }
     let ss_ao = clamp(1.0 - occ_sum * 0.16, 0.78, 1.0)
 
@@ -385,7 +397,9 @@ fn reflect_offscreen_trace<O: Field<Substance>>(
     var off_alpha: f32 = 0.0
     var sdf_hit = false
     var t_sdf: f32 = 0.04
+    var t_hi: f32 = 0.0
     var dv_hit: f32 = 0.0
+    var can_march = false
     let ob = occ.bound()
     if ob.radius > 0.0 {
         let oc = start - ob.centre
@@ -394,54 +408,85 @@ fn reflect_offscreen_trace<O: Field<Substance>>(
         if h_o >= 0.0 {
             let sr = sqrt(h_o)
             let t_lo = max(-b_o - sr, 0.04)
-            let t_hi = min(-b_o + sr, t_light)
+            t_hi = min(-b_o + sr, t_light)
             if t_lo < t_hi {
                 t_sdf = t_lo
-                for _s in 0..20 {
-                    if t_sdf >= t_hi {
+                can_march = true
+            }
+        }
+    }
+    // Unified 3-phase state machine sharing ONE `occ.distance` call site across:
+    // phase 0 = 20-step reflection march, phase 1 = 3-tap normal, phase 2 = 4-step sun shadow.
+    var phase: u32 = 0
+    var step_i: u32 = 0
+    var qh = vec3(0.0)
+    var eh: f32 = 0.0
+    var gq = vec3(0.0)
+    var nq = vec3(0.0, 1.0, 0.0)
+    var ndl: f32 = 0.0
+    var os = vec3(0.0)
+    var u: f32 = 0.0
+    var lit_s = true
+    var sun_v: f32 = 0.0
+    if can_march {
+        for _total in 0..27 {
+            let tv = vec3(if step_i == 0 { 1.0 } else { 0.0 }, if step_i == 1 { 1.0 } else { 0.0 }, if step_i == 2 { 1.0 } else { 0.0 })
+            let q_eval = if phase == 0 {
+                start + refl * t_sdf
+            } else if phase == 1 {
+                qh + tv * eh
+            } else {
+                os + star.way * u
+            }
+            let d_val = occ.distance(q_eval)
+            if phase == 0 {
+                if d_val < 0.012 + 0.005 * t_sdf {
+                    sdf_hit = true
+                    dv_hit = d_val
+                    qh = start + refl * t_sdf
+                    eh = min(0.014 * t_sdf + 0.005, 0.08)
+                    phase = 1
+                    step_i = 0
+                } else {
+                    t_sdf += max(d_val, 0.04 + 0.02 * t_sdf)
+                    step_i += 1
+                    if t_sdf >= t_hi || step_i >= 20 {
                         break
                     }
-                    let dv = occ.distance(start + refl * t_sdf)
-                    if dv < 0.012 + 0.005 * t_sdf {
-                        sdf_hit = true
-                        dv_hit = dv
+                }
+            } else if phase == 1 {
+                gq += tv * (d_val - dv_hit)
+                step_i += 1
+                if step_i >= 3 {
+                    nq = normalize(gq + (-refl) * 1.0e-6)
+                    ndl = dot(nq, star.way)
+                    if ndl > 0.0 {
+                        os = qh + nq * (0.025 + 0.003 * t_sdf)
+                        phase = 2
+                        step_i = 0
+                    } else {
                         break
                     }
-                    t_sdf += max(dv, 0.04 + 0.02 * t_sdf)
+                }
+            } else {
+                if d_val < 0.01 + 0.004 * u {
+                    lit_s = false
+                    break
+                }
+                u += max(d_val, 0.04)
+                step_i += 1
+                if u >= 12.0 || step_i >= 4 {
+                    break
                 }
             }
+        }
+        if phase == 2 && lit_s {
+            sun_v = ndl
         }
     }
     let rough_fade = clamp(1.0 - (eff_rough - 0.22) / 0.38, 0.25, 1.0)
     if sdf_hit {
-        let qh = start + refl * t_sdf
-        let eh = min(0.014 * t_sdf + 0.005, 0.08)
-        var gq = vec3(0.0)
-        for ci in 0..3 {
-            let tv = vec3(if ci == 0 { 1.0 } else { 0.0 }, if ci == 1 { 1.0 } else { 0.0 }, if ci == 2 { 1.0 } else { 0.0 })
-            gq += tv * (occ.distance(qh + tv * eh) - dv_hit)
-        }
-        let nq = normalize(gq + (-refl) * 1.0e-6)
         let sh = occ.channels(qh)
-        var sun_v: f32 = 0.0
-        let ndl = dot(nq, star.way)
-        if ndl > 0.0 {
-            let os = qh + nq * (0.025 + 0.003 * t_sdf)
-            var u: f32 = 0.0
-            var lit_s = true
-            for _j in 0..4 {
-                if u >= 12.0 {
-                    break
-                }
-                let hs = occ.distance(os + star.way * u)
-                if hs < 0.01 + 0.004 * u {
-                    lit_s = false
-                    break
-                }
-                u += max(hs, 0.04)
-            }
-            sun_v = if lit_s { ndl } else { 0.0 }
-        }
         let (rc_irr, rc_sky, rc_trust) = rc_read_fast(rc, qh, nq)
         let sky_vis = if rc_trust > 0.0 { mix(1.0, rc_sky, rc_trust) } else { 1.0 }
         var e_h = star.light * sun_v + sky_irradiance(sky_maps, smp, nq) * sky_vis + rc_irr * rc_trust
@@ -450,11 +495,11 @@ fn reflect_offscreen_trace<O: Field<Substance>>(
                 if j < lights_n {
                     let l = lights[j]
                     let lv = l.at - qh
-                    let ld2 = dot(lv, lv)
-                    let ld = sqrt(max(ld2, 1.0e-8))
-                    let nd_l = dot(nq, lv / ld)
-                    if nd_l > 0.0 {
-                        e_h += l.power * (nd_l / max(ld2, l.radius * l.radius))
+                    let nd_raw = dot(nq, lv)
+                    if nd_raw > 0.0 {
+                        let ld2 = dot(lv, lv)
+                        let ld = sqrt(max(ld2, 1.0e-8))
+                        e_h += l.power * ((nd_raw / ld) / max(ld2, l.radius * l.radius))
                     }
                 }
             }
@@ -504,15 +549,13 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
     y_off: u32,
     smp: Sampler,
     sh: mut SharedAtomics<65>,
-    sh_ssr: mut Shared<vec4, 64>,
-    sh_refl: mut Shared<vec4, 64>,
+    sh_pack: mut Shared<vec4, 128>,
     refl_out: mut Texels<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
     let tid = lid.y * 8 + lid.x
-    let ch = sh_ssr.chunk(lid)
-    let ch_r = sh_refl.chunk(lid)
+    let ch = sh_pack.chunk(lid)
     if tid == 0 {
         sh.store(0, 0)
     }
@@ -542,17 +585,15 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
                 if at.w <= 0.0 {
                     refl_out.store_at(hx, hy, vec4(0.0))
                 } else {
-                    let s = gbuffer_substance(gbuf_ac, gbuf_bn, x, y)
-                    let has_spec = (s.spec_weight() > 1.0e-4 && eff_r < 0.42) || s.coat > 0.08
-                    if !has_spec || s.transmission > 0.5 {
+                    let has_spec = vc_g.w > 0.08 || (eff_r < 0.42 && (unpack_gbuf_ior(vc_g.x) > 1.000005 || gbuf_bn.load(x, y, GBUF_B).w > 1.0e-4))
+                    if !has_spec {
                         refl_out.store_at(hx, hy, vec4(0.0))
                     } else {
                         let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
                         let n = at.xyz
                         let p = v.at + d * at.w
                         let tilt = if two && which.load(x, y) == 0xFFFFFFFF { vec2(0.0) } else { gbuf_bn.load(x, y, GBUF_N).yz }
-                        let ns_raw = apply_tilt(n, tilt, -d)
-                        let ns = normalize(mix(n, ns_raw, 0.45))
+                        let ns = if dot(tilt, tilt) > 1.0e-8 { normalize(mix(n, apply_tilt(n, tilt, -d), 0.45)) } else { n }
                         let refl = ns * (2.0 * dot(ns, -d)) + d
                         refl_pack = vec4(refl, eff_r)
                         ssr_val = reflect_ssr_march(vec2(f32(hx) + 0.5, f32(hy) + 0.5), v, hdr, half_depth, hw, hh, p, n, refl, at.w, eff_r)
@@ -569,11 +610,9 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
             }
         }
     }
-    sh_ssr.write(ch, 0, ssr_val)
-    sh_refl.write(ch_r, 0, refl_pack)
-    barrier(mut sh_ssr)
-    barrier(mut sh_refl)
-    sh.barrier()
+    sh_pack.write(ch, 0, ssr_val)
+    sh_pack.write(ch, 1, refl_pack)
+    barrier(mut sh_pack)
     let n_miss = sh.load(0)
     if n_miss == 0 || tid >= n_miss {
         return
@@ -592,8 +631,8 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
     let n = at.xyz
     let p = v.at + d * at.w
     let slot = ly * 8 + lx
-    let rpk = sh_refl.get(slot)
-    let ssr_saved = sh_ssr.get(slot)
+    let ssr_saved = sh_pack.get(slot)
+    let rpk = sh_pack.get(64 + slot)
     let out_c = reflect_offscreen_trace(occ, v, star, lights, lights_n, sky_maps, rc, smp, p, n, rpk.xyz, at.w, rpk.w, ssr_saved)
     refl_out.store_at(hx, hy, out_c)
 }
@@ -673,8 +712,8 @@ fn reflect_composite(
     let hf = (px_f - vec2(0.5)) * 0.5
     let cx = i32(floor(hf.x))
     let cy = i32(floor(hf.y))
-    let fx = clamp(hf.x - floor(hf.x), 0.0, 1.0)
-    let fy = clamp(hf.y - floor(hf.y), 0.0, 1.0)
+    let fx = clamp(hf.x - f32(cx), 0.0, 1.0)
+    let fy = clamp(hf.y - f32(cy), 0.0, 1.0)
     var r_sum = vec4(0.0)
     var rc_sum = vec4(0.0)
     var r_w = 0.0
@@ -684,30 +723,31 @@ fn reflect_composite(
         let wy = if dy == 0 { 1.0 - fy } else { fy }
         for dx in 0..2 {
             let wx = if dx == 0 { 1.0 - fx } else { fx }
-            let hx = clamp(cx + dx, 0, hw - 1)
-            let hy = clamp(cy + dy, 0, hh - 1)
-            let r_tap = raw_refl.load(u32(hx), u32(hy))
-            let a_tap = raw_ao.load(u32(hx), u32(hy))
+            let hx = u32(clamp(cx + dx, 0, hw - 1))
+            let hy = u32(clamp(cy + dy, 0, hh - 1))
+            let a_tap = raw_ao.load(hx, hy)
             let a_t = unpack_ao_depth(a_tap.y)
-            let dz = abs(a_t - at.w) * inv_t
-            let dw = exp2(-dz * 18.0) * (if a_t > 0.0 { 1.0 } else { 0.0 })
-            let wt = (wx * wy) * dw
-            r_sum += r_tap * wt
-            ao_sum += a_tap.x * wt
-            rc_sum += raw_rc.load(u32(hx), u32(hy)) * wt
-            r_w += wt
+            if a_t > 0.0 {
+                let dz = abs(a_t - at.w) * inv_t
+                let wt = (wx * wy) * exp2(-dz * 18.0)
+                r_sum += raw_refl.load(hx, hy) * wt
+                ao_sum += a_tap.x * wt
+                rc_sum += raw_rc.load(hx, hy) * wt
+                r_w += wt
+            }
         }
     }
-    let r_avg = if r_w > 1.0e-5 { r_sum / r_w } else { vec4(0.0) }
+    let inv_rw = if r_w > 1.0e-5 { 1.0 / r_w } else { 0.0 }
+    let r_avg = r_sum * inv_rw
     if r_avg.w <= 0.01 {
         return base_u
     }
-    let ao_eff = if r_w > 1.0e-5 { ao_sum / r_w } else { 1.0 }
-    let rc_eff = if r_w > 1.0e-5 { rc_sum / r_w } else { vec4(0.0, 0.0, 0.0, 1.0) }
+    let ao_eff = if r_w > 1.0e-5 { ao_sum * inv_rw } else { 1.0 }
+    let rc_eff = if r_w > 1.0e-5 { rc_sum * inv_rw } else { vec4(0.0, 0.0, 0.0, 1.0) }
     let d = v.ray(px_f)
     let to = -d
     let n = at.xyz
-    let ns = apply_tilt(n, tilt, to)
+    let ns = if dot(tilt, tilt) > 1.0e-8 { apply_tilt(n, tilt, to) } else { n }
     let ndv = max(dot(ns, to), 1.0e-4)
     let refl = ns * (2.0 * dot(ns, to)) - to
     let r = clamp(s.roughness, 0.04, 1.0)
@@ -813,17 +853,20 @@ fn reflect_apply_field<W: Field<Substance>>(
 }
 
 /// Half-res contact AO, quarter-res SDF macro-AO, half-res radiance cache, and hybrid glossy reflection state.
+/// Ping-pongs `half_depth`, `macro_ao`, and `raw_refl` pairs in-place with zero per-frame `copy_texture` blits.
 pub struct ReflectAo {
-    raw_refl: Texture<Rgba16Float>,
-    raw_refl_prev: Texture<Rgba16Float>,
-    pub half_depth: Texture<R32Float>,
-    half_depth_prev: Texture<R32Float>,
-    macro_ao: Texture<Rgba8>,
-    macro_ao_prev: Texture<Rgba8>,
+    raw_refl_a: Texture<Rgba16Float>,
+    raw_refl_b: Texture<Rgba16Float>,
+    half_depth_a: Texture<R32Float>,
+    half_depth_b: Texture<R32Float>,
+    macro_ao_a: Texture<Rgba8>,
+    macro_ao_b: Texture<Rgba8>,
     pub raw_ao: Texture<Rgba8>,
     pub raw_rc: Texture<Rgba16Float>,
     prev_v: View,
     frame: u32,
+    ao_into_a: bool,
+    refl_into_a: bool,
     ao_warm: bool,
     refl_warm: bool,
     half_w: u32,
@@ -832,16 +875,18 @@ pub struct ReflectAo {
 
 pub fn reflect_ao() -> ReflectAo {
     ReflectAo {
-        raw_refl: writable_texture(width: 1, height: 1),
-        raw_refl_prev: texture(width: 1, height: 1),
-        half_depth: writable_texture(width: 1, height: 1),
-        half_depth_prev: texture(width: 1, height: 1),
-        macro_ao: writable_texture(width: 1, height: 1),
-        macro_ao_prev: texture(width: 1, height: 1),
+        raw_refl_a: writable_texture(width: 1, height: 1),
+        raw_refl_b: writable_texture(width: 1, height: 1),
+        half_depth_a: writable_texture(width: 1, height: 1),
+        half_depth_b: writable_texture(width: 1, height: 1),
+        macro_ao_a: writable_texture(width: 1, height: 1),
+        macro_ao_b: writable_texture(width: 1, height: 1),
         raw_ao: writable_texture(width: 1, height: 1),
         raw_rc: writable_texture(width: 1, height: 1),
         prev_v: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         frame: 0,
+        ao_into_a: false,
+        refl_into_a: false,
         ao_warm: false,
         refl_warm: false,
         half_w: 0,
@@ -856,14 +901,16 @@ impl ReflectAo {
         let qw = max(hw / 2, 1)
         let qh = max(hh / 2, 1)
         if self.half_w != hw || self.half_h != hh {
-            self.raw_refl = writable_texture(width: hw, height: hh)
-            self.raw_refl_prev = texture(width: hw, height: hh)
-            self.half_depth = writable_texture(width: hw, height: hh)
-            self.half_depth_prev = texture(width: hw, height: hh)
-            self.macro_ao = writable_texture(width: qw, height: qh)
-            self.macro_ao_prev = texture(width: qw, height: qh)
+            self.raw_refl_a = writable_texture(width: hw, height: hh)
+            self.raw_refl_b = writable_texture(width: hw, height: hh)
+            self.half_depth_a = writable_texture(width: hw, height: hh)
+            self.half_depth_b = writable_texture(width: hw, height: hh)
+            self.macro_ao_a = writable_texture(width: qw, height: qh)
+            self.macro_ao_b = writable_texture(width: qw, height: qh)
             self.raw_ao = writable_texture(width: hw, height: hh)
             self.raw_rc = writable_texture(width: hw, height: hh)
+            self.ao_into_a = false
+            self.refl_into_a = false
             self.ao_warm = false
             self.refl_warm = false
             self.half_w = hw
@@ -876,19 +923,34 @@ impl ReflectAo {
     pub fn trace_ao<O: Field<Substance>>(mut self, occ: O, v: View, place: Texture<Rg32Uint>, rc: RadianceField, fw: u32, fh: u32) {
         self.ensure(fw, fh)
         self.frame += 1
+        self.ao_into_a = !self.ao_into_a
         let same_cam_b = self.ao_warm && self.prev_v.at == v.at && self.prev_v.forward == v.forward && self.prev_v.right == v.right && self.prev_v.up == v.up && self.prev_v.focal == v.focal
         let same_cam: u32 = if same_cam_b { 1 } else { 0 }
+        let qw = max(self.half_w / 2, 1)
+        let qh = max(self.half_h / 2, 1)
+        let gx = (self.half_w + 7) / 8
+        let gy = (self.half_h + 7) / 8
         label("march_ao")
-        dispatch(
-            half_depth_macro_ao_cs.bind(occ: occ, v: v, place: place, macro_prev: self.macro_ao_prev, same_cam: same_cam, frame: self.frame, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, qw: max(self.half_w / 2, 1), qh: max(self.half_h / 2, 1), half_out: mut self.half_depth, macro_out: mut self.macro_ao),
-            groups: ((self.half_w + 7) / 8, (self.half_h + 7) / 8, 1),
-        )
-        copy_texture(from: self.macro_ao.level(0), to: self.macro_ao_prev.level_mut(0))
+        if self.ao_into_a {
+            dispatch(
+                half_depth_macro_ao_cs.bind(occ: occ, v: v, place: place, macro_prev: self.macro_ao_b, same_cam: same_cam, frame: self.frame, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, qw: qw, qh: qh, half_out: mut self.half_depth_a, macro_out: mut self.macro_ao_a),
+                groups: (gx, gy, 1),
+            )
+            dispatch(
+                contact_ao_cs.bind(v: v, place: place, half_depth: self.half_depth_a, macro_ao: self.macro_ao_a, rc: rc, hw: self.half_w, hh: self.half_h, raw_ao_out: mut self.raw_ao, raw_rc_out: mut self.raw_rc),
+                groups: (gx, gy, 1),
+            )
+        } else {
+            dispatch(
+                half_depth_macro_ao_cs.bind(occ: occ, v: v, place: place, macro_prev: self.macro_ao_a, same_cam: same_cam, frame: self.frame, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, qw: qw, qh: qh, half_out: mut self.half_depth_b, macro_out: mut self.macro_ao_b),
+                groups: (gx, gy, 1),
+            )
+            dispatch(
+                contact_ao_cs.bind(v: v, place: place, half_depth: self.half_depth_b, macro_ao: self.macro_ao_b, rc: rc, hw: self.half_w, hh: self.half_h, raw_ao_out: mut self.raw_ao, raw_rc_out: mut self.raw_rc),
+                groups: (gx, gy, 1),
+            )
+        }
         self.ao_warm = true
-        dispatch(
-            contact_ao_cs.bind(v: v, place: place, half_depth: self.half_depth, macro_ao: self.macro_ao, rc: rc, hw: self.half_w, hh: self.half_h, raw_ao_out: mut self.raw_ao, raw_rc_out: mut self.raw_rc),
-            groups: ((self.half_w + 7) / 8, (self.half_h + 7) / 8, 1),
-        )
     }
 
     /// Runs wavefront-compacted half-res hybrid SSR + coarse SDF/emitter off-screen reflections
@@ -914,31 +976,24 @@ impl ReflectAo {
         let fw = hdr_in.width()
         let fh = hdr_in.height()
         self.ensure(fw, fh)
+        self.refl_into_a = !self.refl_into_a
         let same_cam_b = self.refl_warm && self.prev_v.at == v.at && self.prev_v.forward == v.forward && self.prev_v.right == v.right && self.prev_v.up == v.up && self.prev_v.focal == v.focal
         let same_cam: u32 = if same_cam_b { 1 } else { 0 }
         label("march_reflect")
         let tw = (self.half_w + 7) / 8
-        let kw = kernel_work(reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: 0, smp: smp, refl_out: mut self.raw_refl))
-        let max_inv = max(u32(f32(limits().step_work) * 1000.0 * 0.40 / (f32(kw) + 250.0)), tw * 64)
-        let band_h = max(max_inv / max(tw * 64, 1), 1) * 8
-        var ry0: u32 = 0
-        while ry0 < self.half_h {
-            let bh = min(band_h, self.half_h - ry0)
-            let th = (bh + 7) / 8
-            dispatch(
-                reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, prev_depth: self.half_depth_prev, prev_refl: self.raw_refl_prev, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: self.frame, hw: self.half_w, hh: self.half_h, y_off: ry0, smp: smp, refl_out: mut self.raw_refl),
-                groups: (tw, th, 1),
-            )
-            ry0 += bh
+        if self.ao_into_a {
+            if self.refl_into_a {
+                dispatch_reflect_gbuf(occ, v, hdr_in, place, self.half_depth_a, self.half_depth_b, self.raw_refl_b, self.raw_ao, self.raw_rc, gbuf_ac, gbuf_bn, which, star, lights, lights_n, two, same_cam, self.frame, sky_maps, smp, rc, fw, fh, self.half_w, self.half_h, tw, mut self.raw_refl_a, mut hdr_out)
+            } else {
+                dispatch_reflect_gbuf(occ, v, hdr_in, place, self.half_depth_a, self.half_depth_b, self.raw_refl_a, self.raw_ao, self.raw_rc, gbuf_ac, gbuf_bn, which, star, lights, lights_n, two, same_cam, self.frame, sky_maps, smp, rc, fw, fh, self.half_w, self.half_h, tw, mut self.raw_refl_b, mut hdr_out)
+            }
+        } else if self.refl_into_a {
+            dispatch_reflect_gbuf(occ, v, hdr_in, place, self.half_depth_b, self.half_depth_a, self.raw_refl_b, self.raw_ao, self.raw_rc, gbuf_ac, gbuf_bn, which, star, lights, lights_n, two, same_cam, self.frame, sky_maps, smp, rc, fw, fh, self.half_w, self.half_h, tw, mut self.raw_refl_a, mut hdr_out)
+        } else {
+            dispatch_reflect_gbuf(occ, v, hdr_in, place, self.half_depth_b, self.half_depth_a, self.raw_refl_a, self.raw_ao, self.raw_rc, gbuf_ac, gbuf_bn, which, star, lights, lights_n, two, same_cam, self.frame, sky_maps, smp, rc, fw, fh, self.half_w, self.half_h, tw, mut self.raw_refl_b, mut hdr_out)
         }
-        copy_texture(from: self.raw_refl.level(0), to: self.raw_refl_prev.level_mut(0))
-        copy_texture(from: self.half_depth.level(0), to: self.half_depth_prev.level_mut(0))
         self.refl_warm = true
         self.prev_v = v
-        dispatch(
-            reflect_apply_cs.bind(v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, two: two, sky_maps: sky_maps, smp: smp, fw: fw, fh: fh, hdr_out: mut hdr_out),
-            groups: ((fw + 7) / 8, (fh + 7) / 8, 1),
-        )
     }
 
     /// Runs half-res hybrid glossy reflections for direct-field (`given == false`) reference scenes
@@ -960,13 +1015,66 @@ impl ReflectAo {
     ) {
         self.ensure(hdr_in.width(), hdr_in.height())
         label("march_reflect")
-        let p0 = begin_pass(mut self.raw_refl, keep: false)
-        draw(p0, cover, reflect_trace_field.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, smp: smp), vertices: 3)
+        let p0 = begin_pass(mut self.raw_refl_a, keep: false)
+        if self.ao_into_a {
+            draw(p0, cover, reflect_trace_field.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth_a, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, smp: smp), vertices: 3)
+        } else {
+            draw(p0, cover, reflect_trace_field.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, half_depth: self.half_depth_b, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, smp: smp), vertices: 3)
+        }
         p0.end()
         self.refl_warm = false
         self.prev_v = v
         let p1 = begin_pass(mut hdr_out, keep: false)
-        draw(p1, cover, reflect_apply_field.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, sky_maps: sky_maps, smp: smp), vertices: 3)
+        draw(p1, cover, reflect_apply_field.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl_a, raw_ao: self.raw_ao, raw_rc: self.raw_rc, place: place, sky_maps: sky_maps, smp: smp), vertices: 3)
         p1.end()
     }
+}
+
+fn dispatch_reflect_gbuf<O: Field<Substance>>(
+    occ: O,
+    v: View,
+    hdr_in: Texture<R32Uint>,
+    place: Texture<Rg32Uint>,
+    cur_depth: Texture<R32Float>,
+    prev_depth: Texture<R32Float>,
+    prev_refl: Texture<Rgba16Float>,
+    raw_ao: Texture<Rgba8>,
+    raw_rc: Texture<Rgba16Float>,
+    gbuf_ac: TextureArray<Rgba8>,
+    gbuf_bn: TextureArray<Rgba16Float>,
+    which: Texture<R32Uint>,
+    star: Sun,
+    lights: GpuSpan<Light>,
+    lights_n: u32,
+    two: bool,
+    same_cam: u32,
+    frame: u32,
+    sky_maps: Texture<Rgba16Float>,
+    smp: Sampler,
+    rc: RadianceField,
+    fw: u32,
+    fh: u32,
+    hw: u32,
+    hh: u32,
+    tw: u32,
+    cur_refl: mut Texture<Rgba16Float>,
+    hdr_out: mut Texture<R32Uint>,
+) {
+    let kw = kernel_work(reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: cur_depth, prev_depth: prev_depth, prev_refl: prev_refl, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: frame, hw: hw, hh: hh, y_off: 0, smp: smp, refl_out: mut cur_refl))
+    let max_inv = max(u32(f32(limits().step_work) * 1000.0 * 0.40 / (f32(kw) + 250.0)), tw * 64)
+    let band_h = max(max_inv / max(tw * 64, 1), 1) * 8
+    var ry0: u32 = 0
+    while ry0 < hh {
+        let bh = min(band_h, hh - ry0)
+        let th = (bh + 7) / 8
+        dispatch(
+            reflect_trace_wf_cs.bind(occ: occ, v: v, hdr: hdr_in, place: place, half_depth: cur_depth, prev_depth: prev_depth, prev_refl: prev_refl, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, star: star, lights: lights, lights_n: lights_n, sky_maps: sky_maps, rc: rc, two: two, same_cam: same_cam, frame: frame, hw: hw, hh: hh, y_off: ry0, smp: smp, refl_out: mut cur_refl),
+            groups: (tw, th, 1),
+        )
+        ry0 += bh
+    }
+    dispatch(
+        reflect_apply_cs.bind(v: v, hdr_in: hdr_in, raw_refl: cur_refl, raw_ao: raw_ao, raw_rc: raw_rc, place: place, gbuf_ac: gbuf_ac, gbuf_bn: gbuf_bn, which: which, two: two, sky_maps: sky_maps, smp: smp, fw: fw, fh: fh, hdr_out: mut hdr_out),
+        groups: ((fw + 7) / 8, (fh + 7) / 8, 1),
+    )
 }
