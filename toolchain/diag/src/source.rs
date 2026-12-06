@@ -1,6 +1,7 @@
 //! Source files and byte spans.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// A file in a [`SourceMap`]. Ids are dense and start at 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,7 +68,8 @@ impl SourceFile {
     pub fn new(name: impl Into<String>, text: impl Into<String>) -> SourceFile {
         let text = text.into();
         // A byte-order mark isn't part of the first line (L2): columns count from after it.
-        let mut line_starts = vec![if text.starts_with('\u{feff}') { 3 } else { 0 }];
+        let mut line_starts = Vec::with_capacity(text.len() / 36 + 2);
+        line_starts.push(if text.starts_with('\u{feff}') { 3 } else { 0 });
         let bytes = text.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
             if b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
@@ -125,7 +127,7 @@ impl SourceFile {
 /// Every file a compilation has read, by [`FileId`].
 #[derive(Debug, Default)]
 pub struct SourceMap {
-    files: Vec<SourceFile>,
+    files: Vec<Arc<SourceFile>>,
 }
 
 impl SourceMap {
@@ -134,7 +136,12 @@ impl SourceMap {
     }
 
     pub fn add(&mut self, name: impl Into<String>, text: impl Into<String>) -> FileId {
-        self.files.push(SourceFile::new(name, text));
+        self.add_shared(Arc::new(SourceFile::new(name, text)))
+    }
+
+    /// Adds a pre-indexed shared [`SourceFile`] without copying its text or rescanning line breaks.
+    pub fn add_shared(&mut self, file: Arc<SourceFile>) -> FileId {
+        self.files.push(file);
         FileId(self.files.len() as u32 - 1)
     }
 
@@ -143,7 +150,7 @@ impl SourceMap {
     }
 
     pub fn files(&self) -> impl Iterator<Item = (FileId, &SourceFile)> {
-        self.files.iter().enumerate().map(|(i, f)| (FileId(i as u32), f))
+        self.files.iter().enumerate().map(|(i, f)| (FileId(i as u32), f.as_ref()))
     }
 
     pub fn len(&self) -> usize {

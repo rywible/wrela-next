@@ -26,21 +26,41 @@ impl Parsed {
 }
 
 pub fn parse(file: FileId, text: &str) -> Parsed {
-    parse_tokens(file, text, crate::lexer::lex_raw(file, text))
+    parse_tokens_raw(file, text, crate::lexer::lex_raw_in(file, text, true))
+}
+
+/// Parses `text` for compilation without allocating comment `String`s.
+pub fn parse_code(file: FileId, text: &str) -> Parsed {
+    parse_tokens_raw(file, text, crate::lexer::lex_raw_in(file, text, false))
 }
 
 /// Parses what [`crate::lex`] made of `text`. Its NEWLINEs are left out: the parser decides
 /// them as it reads.
 pub fn parse_tokens(file: FileId, text: &str, lexed: Lexed) -> Parsed {
+    parse_with_tokens(file, text, Tokens::new(lexed.tokens), lexed.lifetimes, lexed.diagnostics, lexed.comments)
+}
+
+fn parse_tokens_raw(file: FileId, text: &str, lexed: Lexed) -> Parsed {
+    parse_with_tokens(file, text, Tokens::new_raw(lexed.tokens), lexed.lifetimes, lexed.diagnostics, lexed.comments)
+}
+
+fn parse_with_tokens(
+    file: FileId,
+    text: &str,
+    tokens: Tokens,
+    lifetimes: Vec<Span>,
+    diags: Vec<Diagnostic>,
+    comments: Vec<Comment>,
+) -> Parsed {
     let mut p = Parser {
         file,
         text,
-        lifetimes: lexed.lifetimes,
+        lifetimes,
         field_of: None,
-        tokens: Tokens::new(lexed.tokens),
+        tokens,
         brackets: (0, Brackets::default()),
         pos: 0,
-        diags: lexed.diagnostics,
+        diags,
         syntax_errors: 0,
         nesting: 0,
         recovered_at: None,
@@ -51,7 +71,7 @@ pub fn parse_tokens(file: FileId, text: &str, lexed: Lexed) -> Parsed {
     p.tokens.reach(AHEAD);
     let f = p.parse_file();
     p.settle_print_fixes(&f);
-    Parsed { file: f, comments: lexed.comments, diagnostics: p.diags }
+    Parsed { file: f, comments, diagnostics: p.diags }
 }
 
 /// Raised when a rule can't continue; the caller recovers.
@@ -105,8 +125,12 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn new(tokens: Vec<Token>) -> Tokens {
-        let mut tail: Vec<Token> = tokens.into_iter().filter(|t| t.kind != T::Newline).collect();
+    fn new(mut tokens: Vec<Token>) -> Tokens {
+        tokens.retain(|t| t.kind != T::Newline);
+        Self::new_raw(tokens)
+    }
+
+    fn new_raw(mut tail: Vec<Token>) -> Tokens {
         tail.reverse();
         let head = Vec::with_capacity(tail.len() + tail.len() / 4);
         Tokens { head, tail, open: Brackets::default() }

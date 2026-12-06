@@ -9,6 +9,7 @@ fn frontend_perf_punctuation_dispatch_preserves_longest_match() {
             src: text.as_bytes(),
             text,
             pos: 0,
+            keep_comments: true,
             out: Lexed::default(),
             holes: Vec::new(),
         };

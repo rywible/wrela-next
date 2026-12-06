@@ -1744,19 +1744,19 @@ fn load_scoped(
         manifests: Vec::new(),
         workspaces: Vec::new(),
     };
-    for (k, (name, text)) in STD_SOURCES.iter().enumerate() {
-        // std's files come first in every compile, so their file ids, and what parsing them
-        // gives, are the same each time: parsed once a process.
-        let file = l.sources.add(format!("<{name}>"), text.to_string());
-        let (ast, text, diags) = &std_parsed()[k];
-        assert_eq!(ast.span.file, file, "std's files are added first, in order");
-        l.diags.extend(diags.iter().cloned());
+    for (k, entry) in std_parsed().iter().enumerate() {
+        // std's files come first in every compile, so their file ids, pre-indexed SourceFiles,
+        // and parsed ASTs are the same each time: built once per process in parallel.
+        let file = l.sources.add_shared(Arc::clone(&entry.source));
+        assert_eq!(entry.ast.span.file, file, "std's files are added first, in order");
+        assert_eq!(file.0 as usize, k, "std's files are added first, in order");
+        l.diags.extend(entry.diags.iter().cloned());
         l.units.push(SourceUnit {
-            path: name.split("::").map(String::from).collect(),
-            ast: Arc::clone(ast),
+            path: entry.path.clone(),
+            ast: Arc::clone(&entry.ast),
             package: 0,
             syntax_errors: Vec::new(),
-            text: Arc::clone(text),
+            text: Arc::clone(&entry.text),
         });
     }
     l.package(root, None, PackageKind::Program, None);
@@ -2000,40 +2000,58 @@ impl Loader {
         let mut tops = std::collections::BTreeSet::new();
         for pf in &files {
             tops.insert(pf.module[0].clone());
+        }
+        // Read all package files in parallel (keeping exact deterministic FileId & diagnostic order).
+        let read_results: Vec<Result<String, String>> = consts::each_at_once(&files, |pf| {
             let stand_in = if self.overlay.is_empty() {
                 None
             } else {
                 std::fs::canonicalize(&pf.path).ok().and_then(|c| self.overlay.get(&c))
             };
-            let text = match stand_in {
+            match stand_in {
                 Some(t) => Ok(t.clone()),
                 None => self.reach.read(&pf.path).map_err(|e| e.to_string()).and_then(|b| {
                     String::from_utf8(b).map_err(|_| "the file isn't valid UTF-8 (L1)".to_string())
                 }),
-            };
+            }
+        });
+        let mut to_parse: Vec<(wrela_diag::FileId, usize)> = Vec::with_capacity(files.len());
+        let mut read_errors: Vec<Diagnostic> = Vec::new();
+        for (i, (pf, text)) in files.iter().zip(read_results).enumerate() {
             let display = format!("{prefix}{}", pf.display);
-            let text = match text {
-                Ok(t) => t,
+            match text {
+                Ok(t) => {
+                    let f = self.sources.add(display, t);
+                    to_parse.push((f, i));
+                }
                 Err(why) => {
                     let f = self.sources.add(display.clone(), "");
-                    self.diags.push(Diagnostic::new(
+                    read_errors.push(Diagnostic::new(
                         codes::E0205,
                         Span::new(f, 0, 0),
                         format!("can't read `{display}`: {why}"),
                     ));
-                    continue;
                 }
-            };
-            let u = add_unit(
-                &mut self.sources,
-                &mut self.diags,
-                display,
-                text,
-                pf.module.clone(),
-                index,
-            );
-            self.files.push((u.ast.span.file, index, pf.path.clone()));
-            self.units.push(u);
+            }
+        }
+        // Parse all files in parallel, preserving exact order for diagnostics and units.
+        let parsed_units = parse_units_parallel(&self.sources, &to_parse, &files, index);
+        let mut parse_iter = parsed_units.into_iter();
+        let mut err_iter = read_errors.into_iter();
+        let mut next_parse_i = to_parse.first().map(|&(_, i)| i);
+        let mut parse_cursor = 0usize;
+        for i in 0..files.len() {
+            if next_parse_i == Some(i) {
+                if let Some((u, diags)) = parse_iter.next() {
+                    self.diags.extend(diags);
+                    self.files.push((u.ast.span.file, index, files[i].path.clone()));
+                    self.units.push(u);
+                }
+                parse_cursor += 1;
+                next_parse_i = to_parse.get(parse_cursor).map(|&(_, idx)| idx);
+            } else if let Some(d) = err_iter.next() {
+                self.diags.push(d);
+            }
         }
         for dep in &manifest.deps {
             if tops.contains(&dep.name) || dep.name == "std" {
@@ -2157,25 +2175,37 @@ impl Loader {
     }
 }
 
-/// One of std's files, parsed: its tree, its text, and its diagnostics.
-type StdParsed = (Arc<wrela_syntax::ast::File>, Arc<str>, Vec<Diagnostic>);
+/// One of std's files, pre-indexed and parsed: its shared `SourceFile`, module path, AST,
+/// text, and diagnostics.
+struct StdParsed {
+    source: Arc<wrela_diag::SourceFile>,
+    path: Vec<String>,
+    ast: Arc<wrela_syntax::ast::File>,
+    text: Arc<str>,
+    diags: Vec<Diagnostic>,
+}
 
-/// std's files, parsed as the first files of a source map (file `k` is std's `k`th).
+/// std's files, pre-indexed and parsed in parallel as the first files of a source map.
 fn std_parsed() -> &'static [StdParsed] {
     static PARSED: std::sync::OnceLock<Vec<StdParsed>> = std::sync::OnceLock::new();
     PARSED.get_or_init(|| {
-        STD_SOURCES
-            .iter()
-            .enumerate()
-            .map(|(k, (name, text))| {
-                let parsed = wrela_syntax::parse(wrela_diag::FileId(k as u32), text);
-                assert!(
-                    !parsed.diagnostics.iter().any(Diagnostic::is_error),
-                    "std's {name} has syntax errors"
-                );
-                (Arc::new(parsed.file), Arc::from(*text), parsed.diagnostics)
-            })
-            .collect()
+        let items: Vec<(usize, &str, &str)> =
+            STD_SOURCES.iter().enumerate().map(|(k, &(n, t))| (k, n, t)).collect();
+        consts::each_at_once(&items, |&(k, name, text)| {
+            let source = Arc::new(wrela_diag::SourceFile::new(format!("<{name}>"), text));
+            let parsed = wrela_syntax::parse_code(wrela_diag::FileId(k as u32), text);
+            assert!(
+                !parsed.diagnostics.iter().any(Diagnostic::is_error),
+                "std's {name} has syntax errors"
+            );
+            StdParsed {
+                source,
+                path: name.split("::").map(String::from).collect(),
+                ast: Arc::new(parsed.file),
+                text: Arc::from(text),
+                diags: parsed.diagnostics,
+            }
+        })
     })
 }
 
@@ -2273,51 +2303,74 @@ pub fn set_fn_cache_enabled(enabled: bool) {
     wrela_sema::set_fn_cache_enabled(enabled);
 }
 
-/// Adds a file to `sources` and parses it as the module `path`. Its lexical and syntax
-/// diagnostics go to `diags`. Uses a process-local RAM cache keyed by `(FileId, Sha256(text))` so
-/// unchanged files in `wrela daemon` skip lexing and parsing with bit-exact AST & span identity.
-fn add_unit(
-    sources: &mut SourceMap,
-    diags: &mut Vec<Diagnostic>,
-    name: String,
-    text: String,
-    path: Vec<String>,
+/// Parses package files in parallel using `parse_code` (skipping unused comment allocations) and
+/// the process-local `(FileId, Sha256(text))` RAM parse cache for `wrela daemon`.
+fn parse_units_parallel(
+    sources: &SourceMap,
+    to_parse: &[(wrela_diag::FileId, usize)],
+    files: &[package::PackageFile],
     package: usize,
-) -> SourceUnit {
+) -> Vec<(SourceUnit, Vec<Diagnostic>)> {
     use sha2::{Digest, Sha256};
 
-    let file = sources.add(name, text);
-    let src_text = sources.file(file).text.as_str();
-    let digest: [u8; 32] = Sha256::digest(src_text.as_bytes()).into();
-    let key = (file.0, digest);
     let cache = ram_parse_cache();
-    if let Ok(guard) = cache.read()
-        && let Some((ast, cached_diags, syntax_errors)) = guard.get(&key)
-    {
-        diags.extend(cached_diags.iter().cloned());
-        return SourceUnit {
-            path,
-            ast: Arc::clone(ast),
-            package,
-            syntax_errors: syntax_errors.clone(),
-            text: src_text.into(),
-        };
-    }
-
-    let parsed = wrela_syntax::parse(file, src_text);
-    let syntax_errors: Vec<Span> =
-        parsed.diagnostics.iter().filter(|d| d.is_error()).filter_map(Diagnostic::span).collect();
-    let ast = Arc::new(parsed.file);
+    let results: Vec<(SourceUnit, Vec<Diagnostic>, Option<((u32, [u8; 32]), CachedParse)>)> =
+        consts::each_at_once(to_parse, |&(file, idx)| {
+            let src_text = sources.file(file).text.as_str();
+            let path = files[idx].module.clone();
+            let digest: [u8; 32] = Sha256::digest(src_text.as_bytes()).into();
+            let key = (file.0, digest);
+            if let Ok(guard) = cache.read()
+                && let Some((ast, cached_diags, syntax_errors)) = guard.get(&key)
+            {
+                return (
+                    SourceUnit {
+                        path,
+                        ast: Arc::clone(ast),
+                        package,
+                        syntax_errors: syntax_errors.clone(),
+                        text: src_text.into(),
+                    },
+                    cached_diags.clone(),
+                    None,
+                );
+            }
+            let parsed = wrela_syntax::parse_code(file, src_text);
+            let syntax_errors: Vec<Span> = parsed
+                .diagnostics
+                .iter()
+                .filter(|d| d.is_error())
+                .filter_map(Diagnostic::span)
+                .collect();
+            let ast = Arc::new(parsed.file);
+            let store = (key, (Arc::clone(&ast), parsed.diagnostics.clone(), syntax_errors.clone()));
+            (
+                SourceUnit { path, ast, package, syntax_errors, text: src_text.into() },
+                parsed.diagnostics,
+                Some(store),
+            )
+        });
     let cap = if wrela_host::low_ram_machine() { 256 } else { 512 };
-    if let Ok(mut guard) = cache.write() {
-        if guard.len() >= cap {
+    let mut out = Vec::with_capacity(results.len());
+    let mut to_store = Vec::new();
+    for (u, d, s) in results {
+        out.push((u, d));
+        if let Some(entry) = s {
+            to_store.push(entry);
+        }
+    }
+    if !to_store.is_empty()
+        && let Ok(mut guard) = cache.write()
+    {
+        if guard.len() + to_store.len() >= cap {
             guard.clear();
             guard.shrink_to_fit();
         }
-        guard.insert(key, (Arc::clone(&ast), parsed.diagnostics.clone(), syntax_errors.clone()));
+        for (k, v) in to_store {
+            guard.insert(k, v);
+        }
     }
-    diags.extend(parsed.diagnostics);
-    SourceUnit { path, ast, package, syntax_errors, text: src_text.into() }
+    out
 }
 
 /// A regular file's text, an error for anything present that cannot be read as one, or `None`

@@ -29,12 +29,24 @@ pub fn lex(file: FileId, text: &str) -> Lexed {
 /// [`lex`] without NEWLINEs: the parser decides them as it reads (it can change what's open),
 /// and the formatter's code tokens leave them out.
 pub(crate) fn lex_raw(file: FileId, text: &str) -> Lexed {
+    lex_raw_in(file, text, true)
+}
+
+/// [`lex_raw`] with optional comment capture (`keep_comments = false` skips allocating a `String`
+/// per comment when compiling code where comments are unused).
+pub(crate) fn lex_raw_in(file: FileId, text: &str, keep_comments: bool) -> Lexed {
     let mut lx = Lexer {
         file,
         src: text.as_bytes(),
         text,
         pos: 0,
-        out: Lexed::default(),
+        keep_comments,
+        out: Lexed {
+            tokens: Vec::with_capacity(text.len() / 5 + 8),
+            comments: Vec::new(),
+            diagnostics: Vec::new(),
+            lifetimes: Vec::new(),
+        },
         holes: Vec::new(),
     };
     lx.run();
@@ -46,6 +58,7 @@ struct Lexer<'a> {
     src: &'a [u8],
     text: &'a str,
     pos: usize,
+    keep_comments: bool,
     out: Lexed,
     /// The f-string holes open (L22), innermost last: each with where it opened and the
     /// brackets open inside it.
@@ -181,14 +194,16 @@ impl<'a> Lexer<'a> {
             }
             self.pos += 1;
         }
-        let text = &self.text[start..self.pos];
-        let doc = text.starts_with("///") && !text.starts_with("////");
-        self.out.comments.push(Comment {
-            span: self.span(start, self.pos),
-            text: text.trim_end().to_string(),
-            doc,
-            own_line: !after_code,
-        });
+        if self.keep_comments {
+            let text = &self.text[start..self.pos];
+            let doc = text.starts_with("///") && !text.starts_with("////");
+            self.out.comments.push(Comment {
+                span: self.span(start, self.pos),
+                text: text.trim_end().to_string(),
+                doc,
+                own_line: !after_code,
+            });
+        }
     }
 
     /// L9. Returns whether the comment held a line break.
@@ -231,12 +246,14 @@ impl<'a> Lexer<'a> {
             d = d.with_fix("rewrite it as a `//` comment", sp, format!("// {inner}"));
         }
         self.error(d);
-        self.out.comments.push(Comment {
-            span: sp,
-            text: body.to_string(),
-            doc: false,
-            own_line: !after_code,
-        });
+        if self.keep_comments {
+            self.out.comments.push(Comment {
+                span: sp,
+                text: body.to_string(),
+                doc: false,
+                own_line: !after_code,
+            });
+        }
         had_break
     }
 
