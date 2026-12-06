@@ -209,7 +209,7 @@ pub(crate) fn check_budget_msg(
         return Err((2, format!("error: budget `{}` must be a JSON object\n", path.display())));
     };
     for k in root.keys() {
-        if !matches!(k.as_str(), "default" | "pipelines" | "note" | "comment") {
+        if !matches!(k.as_str(), "default" | "pipelines" | "deck_modules" | "flux_passes" | "note" | "comment") {
             return Err((
                 2,
                 format!("error: unknown top-level key `{k}` in budget `{}`\n", path.display()),

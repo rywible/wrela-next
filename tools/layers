@@ -734,6 +734,7 @@ def main():
         if not any(seg in fp for seg in excl_segs)
     ]
     check_rule11_size_ratchet(root, faults, file_cache=file_cache, prewalked=rule11_files)
+    check_deck_and_pure_wrela(root, sorted_sources, faults, file_cache=file_cache)
     check_isa_drift(root, faults)
     check_sim_drift(root, faults)
 
@@ -784,6 +785,52 @@ def check_isa_drift(root, faults):
     if r.returncode != 0:
         msg = (r.stderr or r.stdout).strip().replace("\n", "; ")
         faults.append(f"toolchain/isa/src/spec.rs: ISA drift detected ({msg})")
+
+
+def check_deck_and_pure_wrela(root, wrela_sources, faults, file_cache=None):
+    """Enforces Tape-native DECK architectural budgets:
+    - <= 8 fixed Core WebGPU 1.0 `toolchain/deck/wgsl/deck_*.wgsl` modules matching `cost-budget.json`
+    - `web/host.ts <= 550` lines (zero legacy `web/worker.js` or `web/ui/engine-bridge.js`)
+    - Zero `kernel flux fn` outside `lib/engine/` or `lib/std/`
+    - Zero re-introduction of `toolchain/tape-jit`, `lib/std/tool`, or `toolchain/host/src/tool`."""
+    if file_cache is None:
+        file_cache = {}
+    wgsl_dir = os.path.join(root, "toolchain", "deck", "wgsl")
+    if os.path.isdir(wgsl_dir):
+        wgsl_files = sorted(f for f in os.listdir(wgsl_dir) if f.endswith(".wgsl"))
+        if len(wgsl_files) > 8:
+            faults.append(f"toolchain/deck/wgsl: {len(wgsl_files)} WGSL modules exceeds hard cap of 8")
+        budget_path = os.path.join(root, "tools", "cost-budget.json")
+        if os.path.isfile(budget_path):
+            try:
+                deck_mods = json.load(open(budget_path, encoding="utf-8")).get("deck_modules", {})
+                for wf in wgsl_files:
+                    if wf not in deck_mods:
+                        faults.append(f"toolchain/deck/wgsl/{wf}: missing from tools/cost-budget.json deck_modules")
+                    elif int(deck_mods[wf].get("kept", 0)) != 0:
+                        faults.append(f"tools/cost-budget.json: deck_modules.{wf}.kept must be 0")
+            except Exception as e:
+                faults.append(f"tools/cost-budget.json: invalid deck_modules JSON ({e})")
+    host_ts = os.path.join(root, "web", "host.ts")
+    if os.path.isfile(host_ts):
+        lines = _read_text(host_ts, file_cache).count("\n")
+        if lines > 550:
+            faults.append(f"web/host.ts: {lines} lines exceeds hard 550-line DECK browser shim budget")
+    for forbidden in (
+        "web/worker.js",
+        "web/ui/engine-bridge.js",
+        "toolchain/tape-jit",
+        "lib/std/tool",
+        "toolchain/host/src/tool",
+    ):
+        if os.path.exists(os.path.join(root, forbidden)):
+            faults.append(f"{forbidden}: deleted legacy artifact must not be re-introduced")
+    for path in wrela_sources:
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        if rel.startswith(("game/", "lib/kit/")):
+            txt = _read_text(path, file_cache)
+            if "kernel flux fn " in txt:
+                faults.append(f"{rel}: `kernel flux fn` is restricted to `lib/engine/` (rule 1)")
 
 
 def check_sim_drift(root, faults):
