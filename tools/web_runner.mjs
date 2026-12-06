@@ -12,16 +12,19 @@ import { stripTypeScriptTypes } from "node:module";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const WEB_DIR = path.join(ROOT, "web");
-const ENGINE_WASM = path.join(
+const DECK_WASM = path.join(
   ROOT,
-  "toolchain/target/wasm32-unknown-unknown/release/wrela_tape_jit.wasm",
+  "toolchain/target/deck-wasm/wasm32-unknown-unknown/release/deck.wasm",
 );
+const DECK_WGSL_DIR = path.join(ROOT, "toolchain/deck/wgsl");
 const WRELA_HOME = path.join(os.homedir(), ".wrela");
 const CHROME_STATE = path.join(WRELA_HOME, "web-chrome.json");
 const IDLE_MS = 15 * 60 * 1000;
 const COLD_BOOT_BUDGET_KIB = 500.0;
-const ENGINE_WASM_BUDGET_KIB = 350.0;
-const BOOT_WTAPE_BUDGET_KIB = 150.0;
+const DECK_WASM_RAW_BUDGET_KIB = 96.0;
+const DECK_WASM_BR_BUDGET_KIB = 42.0;
+const HOST_TS_MAX_LINES = 550;
+const BUNDLE_WREEL_BUDGET_KIB = 150.0;
 const INDEX_HTML_BUDGET_KIB = 2.0;
 
 const COLD_BOOT_WEB_FILES = [
@@ -31,7 +34,6 @@ const COLD_BOOT_WEB_FILES = [
   "ui/overlay.js",
   "ui/wheel.js",
   "ui/focus.js",
-  "ui/engine-bridge.js",
 ];
 
 const MIME = {
@@ -42,7 +44,7 @@ const MIME = {
   ".ts": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".wasm": "application/wasm",
-  ".wtape": "application/octet-stream",
+  ".wreel": "application/octet-stream",
   ".wgsl": "text/plain; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
@@ -123,21 +125,26 @@ function measureColdBootPayload(buildDir) {
     }
   }
 
-  let engineWasmRawBytes = 0;
-  if (fs.existsSync(ENGINE_WASM)) {
-    const buf = fs.readFileSync(ENGINE_WASM);
-    engineWasmRawBytes = buf.length;
-    addBuf("engine.wasm", buf);
+  let deckWasmRawBytes = 0;
+  let forbiddenSymbol = "";
+  if (fs.existsSync(DECK_WASM)) {
+    const buf = fs.readFileSync(DECK_WASM);
+    deckWasmRawBytes = buf.length;
+    for (const bad of ["core::fmt", "flt2dec", "workbench"]) {
+      if (buf.includes(Buffer.from(bad))) forbiddenSymbol = bad;
+    }
+    addBuf("deck.wasm", buf);
   }
 
-  let bootWtapeRawBytes = 0;
-  const bootWtapePath = buildDir ? path.join(buildDir, "boot.wtape") : "";
-  if (bootWtapePath && fs.existsSync(bootWtapePath)) {
-    const buf = fs.readFileSync(bootWtapePath);
-    bootWtapeRawBytes = buf.length;
-    addBuf("boot.wtape", buf);
+  let bundleWreelRawBytes = 0;
+  const bundleWreelPath = buildDir ? path.join(buildDir, "bundle.wreel") : "";
+  if (bundleWreelPath && fs.existsSync(bundleWreelPath)) {
+    const buf = fs.readFileSync(bundleWreelPath);
+    bundleWreelRawBytes = buf.length;
+    addBuf("bundle.wreel", buf);
   }
 
+  const hostTsLines = fs.readFileSync(path.join(WEB_DIR, "host.ts"), "utf8").split("\n").length;
   const indexRawBytes = breakdown["index.html"]?.rawBytes || 0;
   return {
     fileCount: Object.keys(breakdown).length,
@@ -145,11 +152,13 @@ function measureColdBootPayload(buildDir) {
     brKib: brBytes / 1024,
     zstdKib: zstdBytes / 1024,
     indexRawKib: indexRawBytes / 1024,
-    engineWasmRawKib: engineWasmRawBytes / 1024,
-    engineWasmBrKib: (breakdown["engine.wasm"]?.brBytes || 0) / 1024,
-    bootWtapeKib: bootWtapeRawBytes / 1024,
-    hasEngineWasm: engineWasmRawBytes > 0,
-    hasBootWtape: bootWtapeRawBytes > 0,
+    deckWasmRawKib: deckWasmRawBytes / 1024,
+    deckWasmBrKib: (breakdown["deck.wasm"]?.brBytes || 0) / 1024,
+    bundleWreelKib: bundleWreelRawBytes / 1024,
+    hostTsLines,
+    forbiddenSymbol,
+    hasDeckWasm: deckWasmRawBytes > 0,
+    hasBundleWreel: bundleWreelRawBytes > 0,
     breakdown,
   };
 }
@@ -192,8 +201,8 @@ function startCoopCoepServer(buildDir, port = 0) {
   const tsCache = new Map();
   const compCache = new Map();
   const earlyHintLinks = [
-    "</engine.wasm>; rel=preload; as=fetch; crossorigin",
-    "</build/boot.wtape>; rel=preload; as=fetch; crossorigin",
+    "</deck.wasm>; rel=preload; as=fetch; crossorigin",
+    "</build/bundle.wreel>; rel=preload; as=fetch; crossorigin",
     "</host.js>; rel=modulepreload; crossorigin",
     "</styles.css>; rel=preload; as=style",
   ];
@@ -217,8 +226,16 @@ function startCoopCoepServer(buildDir, port = 0) {
 
     let filePath = null;
     let stripTs = false;
-    if (pathname === "/engine.wasm") {
-      filePath = ENGINE_WASM;
+    if (pathname === "/deck.wasm") {
+      filePath = DECK_WASM;
+    } else if (pathname.startsWith("/wgsl/")) {
+      const rel = pathname.slice("/wgsl/".length);
+      if (!rel || rel.includes("..")) {
+        res.writeHead(400);
+        res.end("bad path");
+        return;
+      }
+      filePath = path.join(DECK_WGSL_DIR, rel);
     } else if (pathname.startsWith("/build/")) {
       const rel = pathname.slice("/build/".length);
       if (!rel || rel.includes("..")) {
@@ -516,25 +533,31 @@ async function runInBrowser(opts) {
   let cdp = null;
   try {
     const payload = measureColdBootPayload(opts.buildDir);
-    if (!payload.hasEngineWasm) {
-      throw new Error(`Missing engine.wasm at ${ENGINE_WASM}`);
+    if (!payload.hasDeckWasm) {
+      throw new Error(`Missing deck.wasm at ${DECK_WASM}`);
     }
-    if (!payload.hasBootWtape) {
-      throw new Error(`Missing boot.wtape in ${opts.buildDir}`);
+    if (!payload.hasBundleWreel) {
+      throw new Error(`Missing bundle.wreel in ${opts.buildDir}`);
+    }
+    if (payload.forbiddenSymbol) {
+      throw new Error(`Forbidden symbol '${payload.forbiddenSymbol}' found in deck.wasm`);
+    }
+    if (payload.hostTsLines > HOST_TS_MAX_LINES) {
+      throw new Error(`web/host.ts has ${payload.hostTsLines} lines (budget <= ${HOST_TS_MAX_LINES})`);
     }
     if (payload.indexRawKib > INDEX_HTML_BUDGET_KIB) {
       throw new Error(
         `index.html ${payload.indexRawKib.toFixed(2)} KiB exceeds ${INDEX_HTML_BUDGET_KIB.toFixed(1)} KiB budget`,
       );
     }
-    if (payload.engineWasmRawKib > ENGINE_WASM_BUDGET_KIB) {
+    if (payload.deckWasmRawKib > DECK_WASM_RAW_BUDGET_KIB || payload.deckWasmBrKib > DECK_WASM_BR_BUDGET_KIB) {
       throw new Error(
-        `engine.wasm ${payload.engineWasmRawKib.toFixed(1)} KiB exceeds ${ENGINE_WASM_BUDGET_KIB.toFixed(1)} KiB budget`,
+        `deck.wasm ${payload.deckWasmRawKib.toFixed(1)} KiB raw / ${payload.deckWasmBrKib.toFixed(1)} KiB br exceeds ${DECK_WASM_RAW_BUDGET_KIB}/${DECK_WASM_BR_BUDGET_KIB} KiB budget`,
       );
     }
-    if (payload.bootWtapeKib > BOOT_WTAPE_BUDGET_KIB) {
+    if (payload.bundleWreelKib > BUNDLE_WREEL_BUDGET_KIB) {
       throw new Error(
-        `boot.wtape ${payload.bootWtapeKib.toFixed(1)} KiB exceeds ${BOOT_WTAPE_BUDGET_KIB.toFixed(1)} KiB budget`,
+        `bundle.wreel ${payload.bundleWreelKib.toFixed(1)} KiB exceeds ${BUNDLE_WREEL_BUDGET_KIB.toFixed(1)} KiB budget`,
       );
     }
     if (payload.brKib > COLD_BOOT_BUDGET_KIB || payload.zstdKib > COLD_BOOT_BUDGET_KIB) {
@@ -630,10 +653,11 @@ async function runInBrowser(opts) {
     // Grimoire schema validation, zero backdrop-filter rules, offline shell guards, and replay codec.
     const uiCheck = await cdp.send("Runtime.evaluate", {
       expression: `(async () => {
-        const bridge = await import("/ui/engine-bridge.js");
-        const spellTree = await bridge.getSpellTree();
-        const parryRes = await bridge.compileSpell("through sand", "burn air strike");
-        const bootInfo = await bridge.inspectBootWtape();
+        const spellTree = window.__wrelaSpellTree;
+        const parryRes = window.__wrelaCompileSpell ? await window.__wrelaCompileSpell("through sand", "burn air strike") : null;
+        const h = window.__wrelaHost;
+        const d = h ? h.getDiagnostics() : null;
+        const wreelOk = Boolean(d && d.wreelLoaded && d.wreelBytes > 0 && d.wgslModules <= 8 && d.modal16Bytes > 0 && d.modal16Bytes < 1536);
 
         // Verify zero backdrop-filter declarations exist in loaded stylesheets.
         let backdropRules = 0;
@@ -692,8 +716,7 @@ async function runInBrowser(opts) {
             parryRes?.wireBytes > 0 &&
             parryRes?.wireBytes <= 1200,
           spellParry: parryRes,
-          bootWtapeOk: Boolean(bootInfo?.ok && bootInfo?.coarseBytes > 0),
-          bootWtape: bootInfo,
+          wreelOk,
           zeroBackdropFilter: backdropRules === 0,
           grimInertWheel,
           replayRoundTripOk: parsed && parsed.seasonSeed === "s01-test" && parsed.scene === 16 && Math.abs(parsed.t - 1.18) < 0.01,
@@ -749,7 +772,7 @@ async function runInBrowser(opts) {
         diag?.wedges === 8 &&
         calOk &&
         Boolean(ui.spellWorkbenchOk) &&
-        Boolean(ui.bootWtapeOk) &&
+        Boolean(ui.wreelOk) &&
         Boolean(ui.zeroBackdropFilter) &&
         Boolean(ui.grimInertWheel) &&
         Boolean(ui.replayRoundTripOk) &&
@@ -769,9 +792,10 @@ async function runInBrowser(opts) {
         zstdKib: Number(payload.zstdKib.toFixed(1)),
         budgetKib: COLD_BOOT_BUDGET_KIB,
         indexRawKib: Number(payload.indexRawKib.toFixed(2)),
-        engineWasmRawKib: Number(payload.engineWasmRawKib.toFixed(1)),
-        engineWasmBrKib: Number(payload.engineWasmBrKib.toFixed(1)),
-        bootWtapeKib: Number(payload.bootWtapeKib.toFixed(1)),
+        deckWasmRawKib: Number(payload.deckWasmRawKib.toFixed(1)),
+        deckWasmBrKib: Number(payload.deckWasmBrKib.toFixed(1)),
+        bundleWreelKib: Number(payload.bundleWreelKib.toFixed(1)),
+        hostTsLines: payload.hostTsLines,
       },
       calibration: cal,
       crossOriginIsolated: Boolean(diag?.crossOriginIsolated),

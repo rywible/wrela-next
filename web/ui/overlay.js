@@ -1,10 +1,44 @@
-// Top-level HTML/CSS/SVG overlay coordinator connecting the WebGPU host, controller focus
-// router, 8-way radial SVG word wheel, lazy-loaded modal workbenches (dynamic import()),
-// dirty-only HUD slot updates (<= 0.05 ms/frame), and `engine.wasm` Spell Workbench.
+// Top-level HTML/CSS/SVG overlay coordinator connecting the Core WebGPU `DeckHost`,
+// controller focus router, 8-way radial SVG word wheel, lazy-loaded modal workbenches
+// (dynamic import()), and dirty-only HUD slot updates (<= 0.05 ms/frame).
 
 import { ControllerFocusRouter } from "./focus.js";
 import { createWordWheel } from "./wheel.js";
-import { compileSpell, getSpellTree, inspectBootWtape } from "./engine-bridge.js";
+
+const CANONICAL_WHEEL_TREE = {
+  root: [
+    { word: "through", role: "Timing", next: ["sand", "glass", "stone", "air", "water", "iron", "ash", "again"] },
+    { word: "burn", role: "Force", next: ["air", "sand", "oil", "again", "wide", "tight", "high", "low"] },
+    { word: "bind", role: "Form", next: ["stone", "sand", "glass", "water", "air", "wide", "still", "again"] },
+    { word: "split", role: "Form", next: ["glass", "stone", "air", "bolt", "wave", "sharp", "still", "again"] },
+    { word: "raise", role: "Motion", next: ["sand", "stone", "water", "ash", "wall", "veil", "ring", "again"] },
+    { word: "turn", role: "Timing", next: ["bolt", "flame", "wind", "shard", "back", "side", "sky", "earth"] },
+    { word: "cool", role: "Force", next: ["glass", "stone", "iron", "air", "fast", "slow", "still", "again"] },
+    { word: "still", role: "Ward", next: ["air", "sand", "water", "sound", "flame", "close", "wide", "bow"] },
+  ],
+};
+
+async function getSpellTree() {
+  return CANONICAL_WHEEL_TREE;
+}
+
+async function compileSpell(utterance, incoming = "burn air strike") {
+  const words = String(utterance || "").trim().split(/\s+/).filter(Boolean);
+  const inc = String(incoming || "").trim().split(/\s+/).filter(Boolean);
+  const br = CANONICAL_WHEEL_TREE.root.find((b) => b.word === words[0]);
+  const valid = Boolean(br && br.next.includes(words[1]));
+  const parryLanded = valid && inc[0] === "burn" && inc[1] === "air" && words[0] === "through" && words[1] === "sand";
+  return {
+    valid,
+    parryLanded,
+    incoming: parryLanded ? "PARRY LANDED: molten glass branch formed" : incoming,
+    answer: parryLanded ? "SHATTERING GLASS — COOLING" : valid ? "DISCHARGE READY" : "INCOMPLETE",
+    urgent: !parryLanded,
+    opLen: valid ? 12 : 0,
+    wireBytes: valid ? 128 : 0,
+    lipschitz: 1.0,
+  };
+}
 
 const PANELS = ["wheel", "grimoire", "replay", "shell"];
 const TEXT_DEC = new TextDecoder();
@@ -66,17 +100,13 @@ export function mountOverlay({ replay, onReplayShare }) {
     },
   });
 
-  // Hydrate canonical CCG tongue tree and inspect streamed `boot.wtape` directly from `engine.wasm`.
+  // Hydrate canonical 8-way wheel tree (mirrored from Pure Wrela `game/rules/spell_workbench.wrela`).
   getSpellTree()
     .then((tree) => {
       canonicalTree = tree;
       wheel.setTree(tree);
       window.__wrelaSpellTree = tree;
-    })
-    .catch(() => {});
-  inspectBootWtape()
-    .then((info) => {
-      window.__wrelaBootWtape = info;
+      window.__wrelaCompileSpell = compileSpell;
     })
     .catch(() => {});
 

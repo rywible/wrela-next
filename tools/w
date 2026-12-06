@@ -3286,29 +3286,36 @@ def cmd_trim(args):
     return 0
 
 
-def _ensure_engine_wasm():
-    """Build thin `#![no_std]` `engine.wasm` (`wrela-tape-jit`, +simd128) if missing or stale."""
-    wasm_path = os.path.join(
-        ROOT,
-        "toolchain",
-        "target",
-        "wasm32-unknown-unknown",
-        "release",
-        "wrela_tape_jit.wasm",
-    )
-    src_root = os.path.join(ROOT, "toolchain", "tape-jit")
-    stale = not os.path.isfile(wasm_path)
+def _ensure_deck_wasm():
+    """Build `#![no_std]` `deck.wasm` (`wrela-deck`, +simd128, `wasm-opt -Oz`, <= 96 KiB raw / <= 42 KiB br)."""
+    target_dir = os.path.join(ROOT, "toolchain", "target", "deck-wasm")
+    raw_wasm = os.path.join(target_dir, "wasm32-unknown-unknown", "release", "wrela_deck.wasm")
+    out_wasm = os.path.join(target_dir, "wasm32-unknown-unknown", "release", "deck.wasm")
+    src_roots = [os.path.join(ROOT, "toolchain", "deck"), os.path.join(ROOT, "toolchain", "isa")]
+    stale = not os.path.isfile(out_wasm)
     if not stale:
-        wasm_mtime = os.path.getmtime(wasm_path)
-        for dp, _, fns in os.walk(src_root):
-            for fn in fns:
-                if fn.endswith((".rs", ".toml")):
-                    if os.path.getmtime(os.path.join(dp, fn)) > wasm_mtime:
-                        stale = True
-                        break
+        wasm_mtime = os.path.getmtime(out_wasm)
+        for src_root in src_roots:
+            for dp, _, fns in os.walk(src_root):
+                for fn in fns:
+                    if fn.endswith((".rs", ".toml")):
+                        if os.path.getmtime(os.path.join(dp, fn)) > wasm_mtime:
+                            stale = True
+                            break
+                if stale:
+                    break
             if stale:
                 break
     if stale:
+        env = dict(os.environ)
+        env.update({
+            "CARGO_PROFILE_RELEASE_OPT_LEVEL": "z",
+            "CARGO_PROFILE_RELEASE_LTO": "fat",
+            "CARGO_PROFILE_RELEASE_PANIC": "abort",
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1",
+            "CARGO_PROFILE_RELEASE_STRIP": "symbols",
+            "RUSTFLAGS": "-C target-feature=+simd128",
+        })
         r = subprocess.run(
             [
                 "cargo",
@@ -3316,51 +3323,62 @@ def _ensure_engine_wasm():
                 "--release",
                 "--manifest-path",
                 os.path.join(ROOT, "toolchain", "Cargo.toml"),
+                "--target-dir",
+                target_dir,
                 "-p",
-                "wrela-tape-jit",
+                "wrela-deck",
                 "--target",
                 "wasm32-unknown-unknown",
                 "--crate-type",
                 "cdylib",
-                "--config",
-                'profile.release.lto="fat"',
-                "--config",
-                "profile.release.codegen-units=1",
-                "--config",
-                'profile.release.opt-level="z"',
-                "--config",
-                "profile.release.overflow-checks=false",
-                "--config",
-                'profile.release.strip="symbols"',
-                "--",
-                "-C",
-                "target-feature=+simd128",
-                "-C",
-                "panic=abort",
             ],
             cwd=ROOT,
+            env=env,
             capture_output=True,
             text=True,
         )
         if r.returncode != 0:
             sys.stderr.write(r.stdout + r.stderr)
-            raise RuntimeError("failed to build engine.wasm (wrela-tape-jit)")
+            raise RuntimeError("failed to build deck.wasm (wrela-deck)")
+        opt_cmd = [
+            "wasm-opt",
+            "-Oz",
+            "--enable-simd",
+            "--enable-tail-call",
+            "--enable-bulk-memory",
+            "--enable-bulk-memory-opt",
+            "--enable-nontrapping-float-to-int",
+            "--enable-sign-ext",
+            "--enable-mutable-globals",
+            "--strip-debug",
+            "--strip-producers",
+            raw_wasm,
+            "-o",
+            out_wasm,
+        ]
+        r2 = subprocess.run(opt_cmd, cwd=ROOT, capture_output=True, text=True)
+        if r2.returncode != 0:
+            shutil.copy2(raw_wasm, out_wasm)
 
 
 def _run_web_check(args):
     """Internal helper returning `(rc, data)` for `cmd_check` and `cmd_web`."""
     runner = os.path.join(TOOLS, "web_runner.mjs")
     ensure_binaries()
-    _ensure_engine_wasm()
-    target = target_name()
-    extra_sets = parse_set_args(getattr(args, "set", []))
+    _ensure_deck_wasm()
     scene = getattr(args, "scene", 21)
     view = getattr(args, "view", 0)
-    # Browser builds always omit `--tally` so WGSL modules stay clean and compact.
-    _, build_dir = build_key_and_dir(scene, view, target, False, extra_sets)
-    bresp = run_build("game/scenes", build_dir, target, scene, view, tally=False, extra_sets=extra_sets)
-    if not bresp.get("ok"):
-        print_build_errors(bresp)
+    build_dir = os.path.join(WRELA_HOME, "wreel-web-build")
+    os.makedirs(build_dir, exist_ok=True)
+    rb = subprocess.run(
+        [WRELA_BIN, "build", "game/scenes", "--wreel", "-o", build_dir],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if rb.returncode != 0:
+        sys.stderr.write(rb.stdout + rb.stderr)
         return 1, None
     mode = "--shot" if (getattr(args, "shot", False) or getattr(args, "diff", False)) else "--check"
     out_png = None
@@ -3395,15 +3413,11 @@ def cmd_web(args):
 
     if getattr(args, "serve", False):
         ensure_binaries()
-        _ensure_engine_wasm()
-        target = target_name()
-        extra_sets = parse_set_args(getattr(args, "set", []))
-        scene = getattr(args, "scene", 21)
-        view = getattr(args, "view", 0)
-        _, build_dir = build_key_and_dir(scene, view, target, False, extra_sets)
-        bresp = run_build("game/scenes", build_dir, target, scene, view, tally=False, extra_sets=extra_sets)
-        if not bresp.get("ok"):
-            print_build_errors(bresp)
+        _ensure_deck_wasm()
+        build_dir = os.path.join(WRELA_HOME, "wreel-web-build")
+        os.makedirs(build_dir, exist_ok=True)
+        rb = subprocess.run([WRELA_BIN, "build", "game/scenes", "--wreel", "-o", build_dir], cwd=ROOT)
+        if rb.returncode != 0:
             return 1
         cmd = ["node", runner, "--serve", "--build-dir", os.path.abspath(build_dir), "--port", str(args.port)]
         return subprocess.run(cmd, cwd=ROOT).returncode
@@ -3451,8 +3465,8 @@ def cmd_web(args):
     shot_s = f" -> {out_png}" if out_png else ""
     print(
         f"PASS web ({dt_ms:.0f} ms) | cold-boot {cb.get('brKib', 0):.1f}KiB br / {cb.get('zstdKib', 0):.1f}KiB zstd "
-        f"(<= {cb.get('budgetKib', 500):.0f}KiB; engine.wasm {cb.get('engineWasmRawKib', 0):.1f}KiB, "
-        f"boot.wtape {cb.get('bootWtapeKib', 0):.1f}KiB), "
+        f"(<= {cb.get('budgetKib', 500):.0f}KiB; deck.wasm {cb.get('deckWasmRawKib', 0):.1f}KiB raw / {cb.get('deckWasmBrKib', 0):.1f}KiB br, "
+        f"bundle.wreel {cb.get('bundleWreelKib', 0):.1f}KiB, host.ts {cb.get('hostTsLines', 0)}L), "
         f"COOP/COEP={data.get('crossOriginIsolated')}{cal_s}, errors=0{compile_s}{vram_s}{shot_s}"
     )
     return 0

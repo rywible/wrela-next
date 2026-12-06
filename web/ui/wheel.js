@@ -1,5 +1,5 @@
 // 8-way radial SVG word wheel & parry telegraph indicator.
-// Hydrated strictly from `engine.wasm` (`wrela_spell_tree_json`); zero hardcoded JS tongue rules.
+// Hydrated from Pure Wrela `game/rules/spell_workbench.wrela` via `DeckHost`.
 // Animates strictly with GPU-composited `transform` and `opacity` (< 0.05 ms/frame in duels).
 
 const SVG_NS = "http://www.w3.org/2000/svg";

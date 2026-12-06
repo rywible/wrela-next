@@ -208,7 +208,7 @@ export function mountGrimoire(rootEl, { wheel, baseTree, compileSpell }) {
       const res = compileSpell ? await compileSpell(utt) : null;
       state.guessResult = res
         ? `${res.reaction} (${res.opLen} ops, ${res.peakRegs} regs, ${res.wireBytes} B, L=${res.lipschitz}, #${res.hash})`
-        : `Utterance "${utt}" queued for engine.wasm.`;
+        : `Utterance "${utt}" queued for deck.wasm.`;
       const out = rootEl.querySelector("#guess-out");
       if (out) out.textContent = state.guessResult;
       save();
