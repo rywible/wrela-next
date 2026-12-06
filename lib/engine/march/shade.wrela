@@ -805,35 +805,6 @@ pub fn lit_field<M: Field<Substance>>(
     lit_shade_final(x, y, d, at, p_raw, fp, s_prep, ns, caustic_irr, local_e, ao, sky_n, rc_packed, false, w, med_tex, med_depth, sun, star, sky_maps, smp, false, false, sun_vis, two, many_n, restir_res, fb_w, rc_on, has_caustics, has_med)
 }
 
-/// Fast 3-tap forward-difference outward normal for refraction exit/background hits (single loop
-/// call site keeps pipeline weight small and reuses `far_live` when tile-pruned).
-pub fn refract_normal_w<M: Field<Substance>>(w: Asked<M>, p: vec3, d0: f32, h: f32, live: Live, use_live: bool) -> vec3 {
-    var g = vec3(0.0)
-    var k: u32 = 0
-    while k < 3 {
-        let e = vec3(if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 })
-        let dv = if use_live { w.far_live(p + e * h, live) } else { w.within(p + e * h) }
-        g += e * (dv - d0)
-        k += 1
-    }
-    let l2 = dot(g, g)
-    if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
-}
-
-pub fn refract_normal_occ<O: Field<Substance>>(occ: O, p: vec3, d0: f32, h: f32) -> vec3 {
-    var g = vec3(0.0)
-    var k: u32 = 0
-    while k < 3 {
-        let e = vec3(if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 })
-        g += e * (occ.distance(p + e * h) - d0)
-        k += 1
-    }
-    let l2 = dot(g, g)
-    if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
-}
-
-/// Snell's law refraction of unit incident ray `inc` against outward normal `n` with ratio `eta = n1 / n2`.
-/// Returns `(dir, ok)` where `ok == false` signals total internal reflection.
 /// Sky radiance along `way` including the sun's disc and roughness blur.
 pub fn refract_sky(
     sky_maps: Texture<Rgba16Float>,
@@ -929,19 +900,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     let base = unpack_rgb9e5(base_u)
     let ior = max(s.ior, 1.001)
     let is_water = ior > 1.25 && ior < 1.38
-    if is_water && two {
-        let d_sol = occ.distance(p)
-        if d_sol > 0.0005 && d_sol < 0.09 {
-            let g_sol = refract_normal_occ(occ, p, d_sol, 0.015)
-            let mw = 1.0 - d_sol / 0.09
-            // Concave capillary meniscus tilting water normal upward/away from solid rock/shore.
-            n = normalize(n + g_sol * (0.45 * mw * mw))
-        }
-    }
     let to = -d
-    let ndv = clamp(dot(n, to), 0.0, 1.0)
-    let f_in_rgb = s.fresnel(vec3(ior_to_f0(ior)), ndv)
-    let f_in = (f_in_rgb.x + f_in_rgb.y + f_in_rgb.z) * (1.0 / 3.0)
     let emit_rad = s.given_off()
     let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
     let is_shimmer = ior < 1.04 && !has_emit
@@ -965,281 +924,424 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
         therm_e = s_hot.emissivity
     }
     let has_core = (has_emit || has_therm_gbuf) && core_k > surf_k + 1.0 && therm_e > 0.0
-
-    // 1. Snell refraction into the dielectric interior (up to 14 steps for hot glowing glass,
-    // 6 steps for cold dielectrics / low-IOR refractive spell envelopes).
-    let (r_in, _) = snell(d, n, 1.0 / ior)
-    // Fast 1-step deep absorbing bulk early-out (e.g. open deep ocean away from solid shore):
-    // keeps shallow coastal water (`<= 3.5 m` from solid shoreline) marching for real Beer-Lambert
-    // seabed refraction while open deep ocean returns physical oceanic in-scattering + Fresnel.
-    if !has_emit && min_sigma > 2.2 && !(from_store && two) {
-        let probe_d = 1.8 / min_sigma
-        let p_deep = p + r_in * probe_d
-        let shore_pad = if is_water { 3.5 } else { 0.35 }
-        if !two || occ.distance(p_deep) > shore_pad {
-            let dv_deep = if use_live { w.far_live(p_deep, live) } else { w.within(p_deep) }
-            if dv_deep < -0.20 {
-                var deep_col = base
-                if is_water {
-                    let sky_up = sky_irradiance(sky_maps, smp, vec3(0.0, 1.0, 0.0))
-                    deep_col += s.albedo * (sky_up * (0.14 * (1.0 - f_in) * trans))
-                }
-                if has_med {
-                    let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, at.w)
-                    deep_col = deep_col * m_tr + m_add
-                }
-                return pack_rgb9e5(deep_col)
-            }
-        }
-    }
     let inv_steep = 1.0 / max(w.steep(), 1.0)
     let init_step = if has_core { max(fp * 1.2, 0.003) } else { max(fp * 2.0, 0.02) }
-    var p_cur = p + r_in * init_step
-    var thick: f32 = init_step
-    var dv_exit: f32 = 0.0
     let nh = if from_store { max(fp * 2.5, 0.014) } else { max(fp * 1.5, 0.0025) }
-    var cur_dir = r_in
+    let max_int_steps: u32 = if has_core { 16 } else if is_shimmer { 16 } else if is_water { 10 } else { 16 }
+    let use_water_sub = is_water && two && !from_store && !has_emit
+    let use_store_int = store_trans && from_store && two
+    let can_deep = !has_emit && min_sigma > 2.2 && !(from_store && two)
+    let shore_pad = if is_water { 3.5 } else { 0.35 }
+    let exit_pad = max(fp * 2.5, 0.012)
+
+    // Unified 8-phase state machine sharing ONE `occ.distance` and ONE `w.far_live`/`w.within`
+    // call site across: phase 0/1 = capillary meniscus, phase 2 = deep absorbing bulk probe,
+    // phase 3 = interior/coastal march, phase 4 = 3-step exit bisection, phase 5 = 3-tap
+    // exit/GRIN normal, phase 6 = 32-step exit ray march, phase 7 = 3-tap background normal.
+    var f_in: f32 = 0.0
+    var r_in = d
+    var p_cur = p
+    var cur_dir = d
+    var r_out = d
+    var phase: u32 = 0
+    if !(is_water && two) {
+        let ndv0 = clamp(dot(n, to), 0.0, 1.0)
+        let f_in_rgb0 = s.fresnel(vec3(ior_to_f0(ior)), ndv0)
+        f_in = (f_in_rgb0.x + f_in_rgb0.y + f_in_rgb0.z) * (1.0 / 3.0)
+        r_in = snell(d, n, 1.0 / ior).0
+        p_cur = p + r_in * init_step
+        cur_dir = r_in
+        r_out = r_in
+        phase = if can_deep { 2 } else { 3 }
+    }
+    var step_i: u32 = 0
+    var int_step: u32 = 0
+    var d_ref: f32 = 0.0
+    var g_acc = vec3(0.0)
+    var thick: f32 = init_step
+    var last_adv: f32 = init_step
+    var dv_exit: f32 = 0.0
+    var lo_p = vec3(0.0)
+    var hi_p = vec3(0.0)
+    var lo_t: f32 = 0.004
+    var hi_t: f32 = init_step
+    var norm_for_exit = false
     var n_exit = vec3(0.0, 1.0, 0.0)
-    var r_out = r_in
     var exited = false
-    var hit_submerged = false
-    var sub_dv: f32 = 0.0
     var bounces: u32 = 0
     var vol_rad = vec3(0.0)
     var vol_trans = vec3(1.0)
-    let max_int_steps: u32 = if has_core { 16 } else if is_shimmer { 16 } else if is_water { 10 } else { 16 }
-    var last_adv: f32 = init_step
-    // 1-2. Single flat interior march + volumetric blackbody integration + thermal GRIN + TIR
-    // + submerged shoreline seabed detection inside coastal water (`is_water && two`).
-    for is_step in 0..16 {
-        if is_step >= max_int_steps {
+    var early_deep = false
+    var o_bg = p
+    var t_bg: f32 = 0.0
+    var hit_bg = false
+    var dv_bg: f32 = 0.0
+    var hit_moving = false
+    var occ_t_lo: f32 = 1.0e30
+    var occ_t_hi: f32 = -1.0
+    var p_bg = p
+    var bg_h: f32 = 0.004
+    var used_ss = false
+    var bg_rad = vec3(0.0)
+    var n_bg = vec3(0.0, 1.0, 0.0)
+    var done = false
+
+    for _total in 0..96 {
+        if done {
             break
         }
-        if is_water && two && !from_store && !has_emit {
-            let d_sub = occ.distance(p_cur)
-            if d_sub <= max(fp * 1.8, 0.025) {
-                hit_submerged = true
-                sub_dv = d_sub
-                break
-            }
-            let adv_w = clamp(min(d_sub * 0.85, 0.72), 0.08, 0.72)
-            p_cur += cur_dir * adv_w
-            thick += adv_w
-            if thick > 4.6 {
-                break
-            }
-            continue
-        }
-        let dv = if store_trans && from_store && two {
-            occ.distance(p_cur)
-        } else if use_live {
-            w.far_live(p_cur, live)
+        let e_ax = vec3(if step_i == 0 { 1.0 } else { 0.0 }, if step_i == 1 { 1.0 } else { 0.0 }, if step_i == 2 { 1.0 } else { 0.0 })
+        let in_occ6 = two && t_bg >= occ_t_lo && t_bg <= occ_t_hi
+        let q_eval = if phase == 0 {
+            p
+        } else if phase == 1 {
+            p + e_ax * 0.015
+        } else if phase == 2 {
+            p + r_in * (1.8 / min_sigma)
+        } else if phase == 3 {
+            p_cur
+        } else if phase == 4 {
+            0.5 * (lo_p + hi_p)
+        } else if phase == 5 {
+            p_cur + e_ax * nh
+        } else if phase == 6 {
+            o_bg + r_out * t_bg
         } else {
-            w.within(p_cur) * inv_steep
+            p_bg + e_ax * bg_h
         }
-        dv_exit = dv
-        let do_grin = dv < 0.0 && has_core && (-dv) > 0.002 && (is_step & 1) == 1
-        var n_step = vec3(0.0, 1.0, 0.0)
-        if dv >= 0.0 || do_grin {
-            if dv >= 0.0 && last_adv > 0.004 {
-                // 3-step bisection between `p_cur - cur_dir * last_adv` (inside) and `p_cur`
-                // (outside) so curved dielectrics and `Baked` SOLID bricks land within <1 mm of
-                // the true exit zero-crossing without overshooting onto neighboring surfaces.
-                var lo_p = p_cur - cur_dir * last_adv
-                var hi_p = p_cur
-                var lo_t = max(thick - last_adv, 0.004)
-                var hi_t = thick
-                for _bi in 0..3 {
-                    let mid_p = 0.5 * (lo_p + hi_p)
-                    let mid_t = 0.5 * (lo_t + hi_t)
-                    let dm = if store_trans && from_store && two {
-                        occ.distance(mid_p)
-                    } else if use_live {
-                        w.far_live(mid_p, live)
-                    } else {
-                        w.within(mid_p) * inv_steep
-                    }
-                    if dm >= 0.0 {
-                        hi_p = mid_p
-                        hi_t = mid_t
-                        dv_exit = dm
-                    } else {
-                        lo_p = mid_p
-                        lo_t = mid_t
+        let eval_occ = if phase <= 1 {
+            true
+        } else if phase == 2 {
+            two
+        } else if phase == 3 {
+            use_water_sub || use_store_int
+        } else if phase <= 5 {
+            use_store_int
+        } else if phase == 6 {
+            in_occ6
+        } else {
+            two && !hit_moving
+        }
+        let d_occ = if eval_occ { occ.distance(q_eval) } else { 1.0e30 }
+        let eval_w = if phase <= 1 {
+            false
+        } else if phase == 2 {
+            !two || d_occ > shore_pad
+        } else if phase == 3 {
+            !use_water_sub && !use_store_int
+        } else if phase <= 5 {
+            !use_store_int
+        } else if phase == 6 {
+            true
+        } else {
+            !(two && !hit_moving)
+        }
+        let d_w_raw = if eval_w {
+            if use_live { w.far_live(q_eval, live) } else { w.within(q_eval) }
+        } else {
+            1.0e30
+        }
+        let d_w = if use_live { d_w_raw } else { d_w_raw * inv_steep }
+
+        var need_enter = false
+        var need_exit_setup = false
+        var need_bg_check = false
+        if phase == 0 {
+            if d_occ > 0.0005 && d_occ < 0.09 {
+                d_ref = d_occ
+                g_acc = vec3(0.0)
+                phase = 1
+                step_i = 0
+            } else {
+                need_enter = true
+            }
+        } else if phase == 1 {
+            g_acc += e_ax * (d_occ - d_ref)
+            step_i += 1
+            if step_i >= 3 {
+                let l2 = dot(g_acc, g_acc)
+                let g_sol = if l2 > 1.0e-18 { g_acc * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+                let mw = 1.0 - d_ref / 0.09
+                n = normalize(n + g_sol * (0.45 * mw * mw))
+                need_enter = true
+            }
+        } else if phase == 2 {
+            if (!two || d_occ > shore_pad) && d_w_raw < -0.20 {
+                early_deep = true
+                done = true
+            } else {
+                phase = 3
+                step_i = 0
+            }
+        } else if phase == 3 {
+            if use_water_sub {
+                if d_occ <= max(fp * 1.8, 0.025) {
+                    hit_bg = true
+                    dv_bg = d_occ
+                    o_bg = p_cur
+                    t_bg = 0.0
+                    need_bg_check = true
+                } else {
+                    let adv_w = clamp(min(d_occ * 0.85, 0.72), 0.08, 0.72)
+                    p_cur += cur_dir * adv_w
+                    thick += adv_w
+                    int_step += 1
+                    if thick > 4.6 || int_step >= max_int_steps {
+                        need_exit_setup = true
                     }
                 }
+            } else {
+                let dv = if use_store_int { d_occ } else { d_w }
+                dv_exit = dv
+                let do_grin = dv < 0.0 && has_core && (-dv) > 0.002 && (int_step & 1) == 1
+                if dv >= 0.0 && last_adv > 0.004 {
+                    lo_p = p_cur - cur_dir * last_adv
+                    hi_p = p_cur
+                    lo_t = max(thick - last_adv, 0.004)
+                    hi_t = thick
+                    phase = 4
+                    step_i = 0
+                } else if dv >= 0.0 || do_grin {
+                    g_acc = vec3(0.0)
+                    norm_for_exit = dv >= 0.0
+                    phase = 5
+                    step_i = 0
+                } else {
+                    let depth = -dv
+                    let adv = if has_core {
+                        min(max(depth, 0.004), 0.012)
+                    } else if is_shimmer {
+                        max(depth * 1.45, 0.045)
+                    } else {
+                        max(depth * 1.45, 0.035)
+                    }
+                    last_adv = adv
+                    if has_core {
+                        let t_loc = core_temp_at(surf_k, core_k, depth + 0.35 * adv, 0.036)
+                        let emit_loc = glow(t_loc) * therm_e
+                        vol_rad += emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans)
+                        vol_trans *= exp(-sigma_a * adv)
+                    }
+                    p_cur += cur_dir * adv
+                    thick += adv
+                    int_step += 1
+                    if int_step >= max_int_steps || thick > 6.0 || (!has_emit && !is_shimmer && thick * min_sigma > 4.0) {
+                        need_exit_setup = true
+                    }
+                }
+            }
+        } else if phase == 4 {
+            let mid_p = 0.5 * (lo_p + hi_p)
+            let mid_t = 0.5 * (lo_t + hi_t)
+            let dm = if use_store_int { d_occ } else { d_w }
+            if dm >= 0.0 {
+                hi_p = mid_p
+                hi_t = mid_t
+                dv_exit = dm
+            } else {
+                lo_p = mid_p
+                lo_t = mid_t
+            }
+            step_i += 1
+            if step_i >= 3 {
                 p_cur = hi_p
                 thick = max(hi_t, 0.004)
+                g_acc = vec3(0.0)
+                norm_for_exit = true
+                phase = 5
+                step_i = 0
             }
-            n_step = if store_trans && from_store && two {
-                refract_normal_occ(occ, p_cur, dv_exit, nh)
-            } else {
-                refract_normal_w(w, p_cur, dv_exit, nh, live, use_live)
-            }
-        }
-        if dv >= 0.0 {
-            n_exit = n_step
-            if dot(n_exit, cur_dir) < 0.0 {
-                n_exit = -n_exit
-            }
-            let (ro, ok_exit) = snell(cur_dir, -n_exit, ior)
-            r_out = ro
-            if ok_exit || bounces >= 2 {
-                exited = ok_exit
-                break
-            }
-            // Multi-bounce TIR (up to 2 internal bounces for crisp gem/glass/fulgurite facets).
-            bounces += 1
-            cur_dir = ro
-            p_cur = p_cur - n_exit * max(fp * 1.5, 0.004)
-        } else {
-            let depth = -dv
-            let adv = if has_core {
-                min(max(depth, 0.004), 0.012)
-            } else if is_shimmer {
-                max(depth * 1.45, 0.045)
-            } else {
-                // Step past shallow `Baked` SOLID-cell distance bounds while bisection above
-                // recovers exact `<1 mm` exit intersections on curved dielectrics.
-                max(depth * 1.45, 0.035)
-            }
-            last_adv = adv
-            if has_core {
-                // Accumulate depth-dependent blackbody emission attenuated by Beer-Lambert absorption
-                // using midpoint depth so 16 steps match the 64-step reference core radiance.
-                let t_loc = core_temp_at(surf_k, core_k, depth + 0.35 * adv, 0.036)
-                let emit_loc = glow(t_loc) * therm_e
-                vol_rad += emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans)
-                vol_trans *= exp(-sigma_a * adv)
-                // Thermal GRIN ray bending along `grad(n(T))` every 2nd deep step.
-                if do_grin {
+        } else if phase == 5 {
+            let dn_tap = if use_store_int { d_occ } else { d_w_raw }
+            g_acc += e_ax * (dn_tap - dv_exit)
+            step_i += 1
+            if step_i >= 3 {
+                let l2 = dot(g_acc, g_acc)
+                let n_step = if l2 > 1.0e-18 { g_acc * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+                if norm_for_exit {
+                    n_exit = n_step
+                    if dot(n_exit, cur_dir) < 0.0 {
+                        n_exit = -n_exit
+                    }
+                    let (ro, ok_exit) = snell(cur_dir, -n_exit, ior)
+                    r_out = ro
+                    if ok_exit || bounces >= 2 {
+                        exited = ok_exit
+                        need_exit_setup = true
+                    } else {
+                        bounces += 1
+                        cur_dir = ro
+                        p_cur = p_cur - n_exit * max(fp * 1.5, 0.004)
+                        int_step += 1
+                        if int_step >= max_int_steps {
+                            need_exit_setup = true
+                        } else {
+                            phase = 3
+                            step_i = 0
+                        }
+                    }
+                } else {
+                    let depth = -dv_exit
+                    let adv = min(max(depth, 0.004), 0.012)
+                    last_adv = adv
+                    let t_loc = core_temp_at(surf_k, core_k, depth + 0.35 * adv, 0.036)
+                    let emit_loc = glow(t_loc) * therm_e
+                    vol_rad += emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans)
+                    vol_trans *= exp(-sigma_a * adv)
                     let dt_dd = (core_k - surf_k) * (2.8 / 0.036) * exp(-2.8 * clamp(depth / 0.036, 0.0, 1.0))
                     let dn_grad = n_step * (-GRIN_DN_DT * dt_dd)
                     let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / ior)
                     cur_dir = normalize(cur_dir + bend)
+                    p_cur += cur_dir * adv
+                    thick += adv
+                    int_step += 1
+                    if int_step >= max_int_steps || thick > 6.0 {
+                        need_exit_setup = true
+                    } else {
+                        phase = 3
+                        step_i = 0
+                    }
                 }
             }
-            p_cur += cur_dir * adv
-            thick += adv
-            // Once Beer-Lambert transmittance drops below ~1.8% across RGB (deep water/dark glass)
-            // and emission is absent, deeper interior steps cannot affect the pixel.
-            if thick > 6.0 || (!has_emit && !is_shimmer && thick * min_sigma > 4.0) {
-                break
+        } else if phase == 6 {
+            let d_occ6 = if in_occ6 { d_occ } else if two && t_bg < occ_t_lo { max(occ_t_lo - t_bg, 0.03) } else { 1.0e30 }
+            let dv = if two { min(d_occ6, d_w) } else { d_w }
+            dv_bg = dv
+            var skip_shimmer = false
+            if dv < max(0.005, 0.005 * t_bg) {
+                let mov_hit = !two || !in_occ6 || d_w < d_occ6
+                if is_shimmer && mov_hit {
+                    let s_chk = w.m.made_of_surface(q_eval)
+                    if s_chk.transmission > 0.85 && s_chk.ior < 1.04 {
+                        skip_shimmer = true
+                        t_bg += max(min(d_occ6 * 0.5, 0.12), 0.04)
+                        step_i += 1
+                        if t_bg > 30.0 || step_i >= 32 {
+                            done = true
+                        }
+                    }
+                }
+                if !skip_shimmer {
+                    hit_bg = true
+                    hit_moving = mov_hit
+                    need_bg_check = true
+                }
+            } else {
+                t_bg += max(dv, 0.03)
+                step_i += 1
+                if t_bg > 30.0 || step_i >= 32 {
+                    done = true
+                }
+            }
+        } else {
+            let db_tap = if two && !hit_moving { d_occ } else { d_w_raw }
+            g_acc += e_ax * (db_tap - dv_bg)
+            step_i += 1
+            if step_i >= 3 {
+                let l2 = dot(g_acc, g_acc)
+                n_bg = if l2 > 1.0e-18 { g_acc * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+                done = true
             }
         }
+
+        if need_enter {
+            let ndv = clamp(dot(n, to), 0.0, 1.0)
+            let f_in_rgb = s.fresnel(vec3(ior_to_f0(ior)), ndv)
+            f_in = (f_in_rgb.x + f_in_rgb.y + f_in_rgb.z) * (1.0 / 3.0)
+            r_in = snell(d, n, 1.0 / ior).0
+            p_cur = p + r_in * init_step
+            cur_dir = r_in
+            r_out = r_in
+            phase = if can_deep { 2 } else { 3 }
+            step_i = 0
+        }
+        if need_exit_setup {
+            if is_shimmer && !exited {
+                exited = true
+                r_out = cur_dir
+                n_exit = cur_dir
+            }
+            if exited {
+                o_bg = p_cur + n_exit * exit_pad + r_out * exit_pad
+                t_bg = 0.0
+                if two {
+                    let ob = occ.bound()
+                    let oc = o_bg - ob.centre
+                    let b_o = dot(oc, r_out)
+                    let h_o = b_o * b_o - (dot(oc, oc) - ob.radius * ob.radius)
+                    if h_o >= 0.0 {
+                        let sr = sqrt(h_o)
+                        occ_t_lo = max(-b_o - sr, 0.0)
+                        occ_t_hi = -b_o + sr
+                    }
+                }
+                phase = 6
+                step_i = 0
+            } else {
+                done = true
+            }
+        }
+        if need_bg_check {
+            p_bg = o_bg + r_out * t_bg
+            let sp = v.pixel_of(p_bg) - v.jitter
+            if sp.x >= 1.0 && sp.y >= 1.0 && sp.x < v.size.x - 1.0 && sp.y < v.size.y - 1.0 {
+                let sx = u32(sp.x)
+                let sy = u32(sp.y)
+                let ss_h = unpack_rgb9e5(hdr_in.load(sx, sy))
+                let ss_trans = if given { gbuf_ac.load(sx, sy, GBUF_C).y } else { 0.0 }
+                let ss_p_w = load_place_t(place, sx, sy)
+                let eye_dist = length(p_bg - v.at)
+                if ss_trans <= 0.01 && ss_p_w > 0.0 && abs(ss_p_w - eye_dist) < 0.25 + 0.08 * eye_dist {
+                    if !is_shimmer && ior > 1.15 && t_bg > 0.02 {
+                        var disp_acc = vec3(0.0)
+                        for bnd in 0..4 {
+                            let ior_b = sellmeier_ior(ior, bnd)
+                            let (rb, ok_b) = snell(cur_dir, -n_exit, ior_b)
+                            let pb = o_bg + (if ok_b { rb } else { r_out }) * t_bg
+                            let spb = v.pixel_of(pb) - v.jitter
+                            let bx = u32(clamp(spb.x, 0.0, v.size.x - 1.0))
+                            let by = u32(clamp(spb.y, 0.0, v.size.y - 1.0))
+                            let b_col = unpack_rgb9e5(hdr_in.load(bx, by))
+                            disp_acc += b_col * spectral_band_rgb(bnd)
+                        }
+                        bg_rad = disp_acc
+                    } else {
+                        bg_rad = ss_h
+                    }
+                    used_ss = true
+                }
+            }
+            if used_ss {
+                done = true
+            } else {
+                bg_h = max(0.004, 0.004 * t_bg)
+                g_acc = vec3(0.0)
+                phase = 7
+                step_i = 0
+            }
+        }
+    }
+
+    if early_deep {
+        var deep_col = base
+        if is_water {
+            let sky_up = sky_irradiance(sky_maps, smp, vec3(0.0, 1.0, 0.0))
+            deep_col += s.albedo * (sky_up * (0.14 * (1.0 - f_in) * trans))
+        }
+        if has_med {
+            let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, at.w)
+            deep_col = deep_col * m_tr + m_add
+        }
+        return pack_rgb9e5(deep_col)
     }
     thick = max(thick, 0.006)
-
-    // 3. Trace refracted exit ray through both stored and moving scenes in <= 24 steps, skipping
-    // `occ.distance` completely whenever the exit ray misses `occ`'s bounding sphere.
-    let exit_pad = max(fp * 2.5, 0.012)
-    let o_bg = if hit_submerged { p_cur } else { p_cur + n_exit * exit_pad + r_out * exit_pad }
-    var t_bg: f32 = 0.0
-    var hit_bg = hit_submerged
-    var dv_bg: f32 = sub_dv
-    var hit_moving = false
-    if is_shimmer && !exited {
-        exited = true
-        r_out = cur_dir
-        n_exit = cur_dir
-    }
-    if exited && !hit_submerged {
-        var occ_t_lo: f32 = 1.0e30
-        var occ_t_hi: f32 = -1.0
-        if two {
-            let ob = occ.bound()
-            let oc = o_bg - ob.centre
-            let b_o = dot(oc, r_out)
-            let h_o = b_o * b_o - (dot(oc, oc) - ob.radius * ob.radius)
-            if h_o >= 0.0 {
-                let sr = sqrt(h_o)
-                occ_t_lo = max(-b_o - sr, 0.0)
-                occ_t_hi = -b_o + sr
-            }
-        }
-        let max_ex: u32 = 32
-        for ex_step in 0..32 {
-            if ex_step >= max_ex {
-                break
-            }
-            let q = o_bg + r_out * t_bg
-            let in_occ = two && t_bg >= occ_t_lo && t_bg <= occ_t_hi
-            let d_occ = if in_occ { occ.distance(q) } else if two && t_bg < occ_t_lo { max(occ_t_lo - t_bg, 0.03) } else { 1.0e30 }
-            let d_mov = if use_live { w.far_live(q, live) } else { w.within(q) * inv_steep }
-            let dv = if two { min(d_occ, d_mov) } else { d_mov }
-            dv_bg = dv
-            if dv < max(0.005, 0.005 * t_bg) {
-                let mov_hit = !two || !in_occ || d_mov < d_occ
-                if is_shimmer && mov_hit {
-                    // Avoid stopping on the air-shimmer envelope itself while still seeing solid
-                    // or glowing moving objects behind it (e.g. `GlassBranch` behind `HeatPlume`).
-                    let s_chk = w.m.made_of_surface(q)
-                    if s_chk.transmission > 0.85 && s_chk.ior < 1.04 {
-                        t_bg += max(min(d_occ * 0.5, 0.12), 0.04)
-                        if t_bg > 30.0 {
-                            break
-                        }
-                        continue
-                    }
-                }
-                hit_bg = true
-                hit_moving = mov_hit
-                break
-            }
-            t_bg += max(dv, 0.03)
-            if t_bg > 30.0 {
-                break
-            }
-        }
-    }
-
     let rough_bg = clamp(s.roughness * 0.5, 0.0, 0.6)
-    var bg_rad = vec3(0.0)
-    var used_ss = false
     if hit_bg {
-        let p_bg = o_bg + r_out * t_bg
-        // Try screen-space linear HDR first when the refracted background hit is visible and
-        // unoccluded on screen (carries full shadows, local lights, and reflections for free).
-        let sp = v.pixel_of(p_bg) - v.jitter
-        if sp.x >= 1.0 && sp.y >= 1.0 && sp.x < v.size.x - 1.0 && sp.y < v.size.y - 1.0 {
-            let sx = u32(sp.x)
-            let sy = u32(sp.y)
-            let ss_h = unpack_rgb9e5(hdr_in.load(sx, sy))
-            let ss_trans = if given { gbuf_ac.load(sx, sy, GBUF_C).y } else { 0.0 }
-            let ss_p_w = load_place_t(place, sx, sy)
-            let eye_dist = length(p_bg - v.at)
-            if ss_trans <= 0.01 && ss_p_w > 0.0 && abs(ss_p_w - eye_dist) < 0.25 + 0.08 * eye_dist {
-                if !is_shimmer && ior > 1.15 && t_bg > 0.02 {
-                    // 4-band hero-wavelength Sellmeier screen-space prism dispersion (Wilkie et al. 2014).
-                    var disp_acc = vec3(0.0)
-                    for bnd in 0..4 {
-                        let ior_b = sellmeier_ior(ior, bnd)
-                        let (rb, ok_b) = snell(cur_dir, -n_exit, ior_b)
-                        let pb = o_bg + (if ok_b { rb } else { r_out }) * t_bg
-                        let spb = v.pixel_of(pb) - v.jitter
-                        let bx = u32(clamp(spb.x, 0.0, v.size.x - 1.0))
-                        let by = u32(clamp(spb.y, 0.0, v.size.y - 1.0))
-                        let b_col = unpack_rgb9e5(hdr_in.load(bx, by))
-                        disp_acc += b_col * spectral_band_rgb(bnd)
-                    }
-                    bg_rad = disp_acc
-                } else {
-                    bg_rad = ss_h
-                }
-                used_ss = true
-            }
-        }
         if !used_ss {
             let s_bg = if two && !hit_moving {
                 occ.channels(p_bg)
             } else {
                 w.m.made_of_surface(p_bg)
-            }
-            let bg_h = max(0.004, 0.004 * t_bg)
-            let n_bg = if two && !hit_moving {
-                refract_normal_occ(occ, p_bg, dv_bg, bg_h)
-            } else {
-                refract_normal_w(w, p_bg, dv_bg, bg_h, live, use_live)
             }
             let to_bg = -r_out
             let ndl_bg = max(dot(n_bg, star.way), 0.0)
