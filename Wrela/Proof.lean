@@ -10,3 +10,4 @@ import Wrela.Proof.DeckWasm
 import Wrela.Proof.WgslVm
 import Wrela.Proof.GpuRing
 import Wrela.Proof.UiA11y
+import Wrela.Proof.CompilerTV

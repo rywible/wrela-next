@@ -14,6 +14,7 @@ import Wrela.Impl.Deck.EmitWasm
 import Wrela.Impl.Wgsl.EmitWgsl
 import Wrela.Impl.JsEmit.EmitJs
 import Wrela.Impl.Codec.Png
+import Wrela.Impl.Ir.Compiler
 
 namespace Wrela.Impl.Cli.Main
 
@@ -177,6 +178,13 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
   if stage >= 2 && (← System.FilePath.pathExists "web/host.gen.js") then
     let s2 ← checkStage2Artifacts
     if s2 != 0 then return s2
+  -- Stage 3+: Dual RVSDG Compiler, deterministic PGO, context-keyed TV, and 5-solver check
+  if stage >= 3 then
+    match Wrela.Impl.Ir.Compiler.runStage3SelfCheck with
+    | .ok msg => IO.println msg
+    | .error err =>
+      IO.eprintln s!"FAIL stage3-compiler-tv: {err}"
+      return 1
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
