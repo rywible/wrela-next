@@ -1534,7 +1534,7 @@ mod tests {
     }
 
     #[test]
-    fn phase1_50k_five_oracle_differential_fuzz_with_ddmin_and_ring2_bisimulation() {
+    fn phase7_100k_five_oracle_differential_fuzz_with_ddmin_and_ring2_bisimulation() {
         use wrela_isa::certify::{CertConfig, certify_v5_program};
         use wrela_isa::encode::{encode_f12_v5, pack_i, pack_m, pack_r, pack_s};
         use wrela_isa::eval_v5::{V5Env, eval_v5_u32};
@@ -1574,8 +1574,8 @@ mod tests {
         let f12_pool = [0.0f32, 0.5, -0.5, 1.0, -1.0, 2.0, 0.25, -0.25];
         let consts = [0.15f32, 0.25, 0.35, 1.25];
 
-        // 50,000 randomized programs across 5 oracles (Rust ref, WGSL model, SIMD4, Ring-2 expanded, Lean step).
-        for case_idx in 0..50_000usize {
+        // 100,000 randomized programs across 5 oracles (Rust ref, WGSL model, SIMD4/chunked, Ring-2 expanded, Lean step).
+        for case_idx in 0..100_000usize {
             let mut words: Vec<u32> = Vec::with_capacity(14);
             let mut has_ring2 = false;
             words.push(pack_i(v5::X, 0, 0, encode_f12_v5(f12_pool[(next_u32() & 7) as usize]).unwrap(), false));

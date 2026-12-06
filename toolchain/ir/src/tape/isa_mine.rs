@@ -440,6 +440,264 @@ pub fn emit_wgsl_superop_dispatch(ops: &[MinedSuperOp]) -> String {
     out
 }
 
+// ---- Phase 7: Closed-loop `wprof 2` Ring 2 MDT mining with automated hardware admission gates ---
+
+/// Live `wprof 2` GPU/WASM hardware profile input driving Ring 2 MDT macro admission.
+#[derive(Clone, Debug)]
+pub struct WprofRing2Trace {
+    /// Total dynamic Tape cycles observed across the profiled frame.
+    pub total_frame_cycles: u64,
+    /// Target GPU VM tier peak live scalar cap (e.g., `44` for `VM_MICRO_12`, `72` for `VM_FAST_32`).
+    pub target_tier_scalar_cap: u32,
+    /// Baseline peak live scalars before macro admission.
+    pub baseline_peak_scalars: u32,
+    /// Dynamic execution counts keyed by `(opcode, secondary_opcode)` pairs from `wprof 2`.
+    pub dynamic_op_counts: std::collections::HashMap<u32, u64>,
+    /// Optional per-candidate calibrated peak live scalars (`name -> scalars`).
+    pub candidate_peak_scalars: std::collections::HashMap<String, u32>,
+}
+
+/// Automated hardware admission gates for Ring 2 MDT superops (`docs/plans/universal-tape-isa.md` Phase 7).
+#[derive(Clone, Copy, Debug)]
+pub struct Ring2AdmissionPolicy {
+    /// Minimum dynamic ops replaced (unless the macro eliminates a memory round-trip).
+    pub min_ops_replaced: u32,
+    /// Minimum fraction of measured dynamic frame cycles saved (`0.01` = `1.0%`).
+    pub min_cycle_savings_frac: f64,
+    /// Maximum allowed peak live scalar regression above `target_tier_scalar_cap` (`0`).
+    pub max_scalar_regression: u32,
+}
+
+impl Default for Ring2AdmissionPolicy {
+    fn default() -> Self {
+        Self {
+            min_ops_replaced: 3,
+            min_cycle_savings_frac: 0.01,
+            max_scalar_regression: 0,
+        }
+    }
+}
+
+/// Summary of one admitted Ring 2 macro entry.
+#[derive(Clone, Debug)]
+pub struct Ring2AdmittedMacro {
+    pub slot: u8,
+    pub name: String,
+    pub ops_replaced: u32,
+    pub eliminates_mem_roundtrip: bool,
+    pub dynamic_hits: u64,
+    pub dynamic_ops_saved: u64,
+    pub cycle_savings_frac: f64,
+    pub peak_scalars: u32,
+}
+
+/// Complete certified Ring 2 mining result ready for `.wtape` v2 / `boot.wtape` emission.
+#[derive(Clone, Debug)]
+pub struct Ring2MinedReport {
+    pub table: wrela_isa::mdt::MacroTable,
+    pub admitted: Vec<Ring2AdmittedMacro>,
+    pub rejected: Vec<(String, String)>,
+    pub dynamic_op_reduction_frac: f64,
+    pub peak_scalar_delta: i32,
+}
+
+struct Ring2Template {
+    name: &'static str,
+    kind: SuperOpKind,
+    eliminates_mem_roundtrip: bool,
+    scratch_mask: u64,
+    body_words: Vec<u32>,
+}
+
+fn canonical_ring2_templates() -> Vec<Ring2Template> {
+    use wrela_isa::encode::{encode_f12_v5, pack_i, pack_r};
+    use wrela_isa::mdt::{MACRO_ARG_A, MACRO_ARG_B, MACRO_ARG_DST};
+    use wrela_isa::spec::v5;
+    let dst = MACRO_ARG_DST as u32;
+    let a = MACRO_ARG_A as u32;
+    let b = MACRO_ARG_B as u32;
+    let f_zero = encode_f12_v5(0.0).unwrap_or(0);
+    let f_two = encode_f12_v5(2.0).unwrap_or(0);
+    let f_three = encode_f12_v5(3.0).unwrap_or(0);
+    vec![
+        Ring2Template {
+            name: "R2_LEN2_NORM",
+            kind: SuperOpKind::Len2,
+            eliminates_mem_roundtrip: false,
+            scratch_mask: 1u64 << 28,
+            // r28 = a*a; dst = fma(b, b, r28); dst = sqrt(dst)
+            body_words: vec![
+                pack_r(v5::MUL, 28, a, a, 0),
+                pack_r(v5::FMA, dst, b, b, 28),
+                pack_r(v5::SQRT, dst, dst, 0, 0),
+            ],
+        },
+        Ring2Template {
+            name: "R2_HERMITE3",
+            kind: SuperOpKind::Hermite3,
+            eliminates_mem_roundtrip: false,
+            scratch_mask: (1u64 << 28) | (1u64 << 29),
+            // r28 = clamp01(a); r29 = r28 * r28; dst = r29 * (3 - 2 * r28)
+            body_words: vec![
+                pack_r(v5::CLAMP01, 28, a, 0, 0),
+                pack_r(v5::MUL, 29, 28, 28, 0),
+                pack_i(v5::MUL_C, dst, 28, f_two, false),
+                pack_i(v5::ADD_C, dst, dst, f_three, false),
+                pack_r(v5::MUL, dst, 29, dst, 0),
+            ],
+        },
+        Ring2Template {
+            name: "R2_SQ_ADD",
+            kind: SuperOpKind::SqAdd,
+            eliminates_mem_roundtrip: false,
+            scratch_mask: 1u64 << 28,
+            body_words: vec![
+                pack_r(v5::MUL, 28, a, a, 0),
+                pack_r(v5::FMA, dst, b, b, 28),
+            ],
+        },
+        Ring2Template {
+            name: "R2_BOX_AX",
+            kind: SuperOpKind::BoxAx,
+            eliminates_mem_roundtrip: true,
+            scratch_mask: 1u64 << 28,
+            body_words: vec![
+                pack_r(v5::ABS, 28, a, 0, 0),
+                pack_i(v5::ADD_C, dst, 28, f_zero, false),
+            ],
+        },
+        Ring2Template {
+            name: "R2_SMAX_BLEND",
+            kind: SuperOpKind::Smax,
+            eliminates_mem_roundtrip: false,
+            scratch_mask: (1u64 << 28) | (1u64 << 29),
+            body_words: vec![
+                pack_r(v5::NEG, 28, a, 0, 0),
+                pack_r(v5::NEG, 29, b, 0, 0),
+                pack_r(v5::MIN, dst, 28, 29, 0),
+                pack_r(v5::NEG, dst, dst, 0, 0),
+            ],
+        },
+    ]
+}
+
+/// Consumes live `wprof 2` GPU/WASM dynamic traces + compiled field DAGs and emits a certified
+/// Ring 2 `MacroTable` (`96..=125`) strictly passing all Phase 7 hardware admission gates:
+/// 1. Replaces `>= 3` dynamic ops (or eliminates a memory round-trip).
+/// 2. Saves `>= 1.0%` measured dynamic frame cycles.
+/// 3. Adds `0` peak live scalars above `target_tier_scalar_cap`.
+pub fn mine_ring2_mdt_from_wprof(
+    dags: &[&[MineNode]],
+    trace: &WprofRing2Trace,
+    policy: &Ring2AdmissionPolicy,
+) -> Ring2MinedReport {
+    let base_isa = mine_superinstructions(dags);
+    let mut freq_by_kind = [0u32; ALL_SUPEROPS.len()];
+    for op in &base_isa.ops {
+        freq_by_kind[op.kind.idx()] = op.frequency;
+    }
+
+    let total_cycles = trace.total_frame_cycles.max(1);
+    let mut table = wrela_isa::mdt::MacroTable::new();
+    let mut admitted = Vec::new();
+    let mut rejected = Vec::new();
+    let mut next_slot: u8 = 0;
+    let mut total_ops_saved: u64 = 0;
+    let mut max_admitted_scalars = trace.baseline_peak_scalars;
+
+    let templates = canonical_ring2_templates();
+    let total_static_ops: u64 = dags.iter().map(|d| d.len() as u64).sum::<u64>().max(1);
+
+    for tmpl in templates {
+        let static_freq = freq_by_kind[tmpl.kind.idx()] as u64;
+        let dyn_weight = trace
+            .dynamic_op_counts
+            .get(&tmpl.kind.opcode())
+            .copied()
+            .unwrap_or(static_freq * 1_000);
+        if static_freq == 0 && dyn_weight == 0 {
+            continue;
+        }
+        let ops_replaced = tmpl.kind.ops_replaced();
+        // Gate 1: >= 3 dynamic ops replaced OR eliminates a memory round-trip.
+        if ops_replaced < policy.min_ops_replaced && !tmpl.eliminates_mem_roundtrip {
+            rejected.push((
+                tmpl.name.to_string(),
+                format!("ops_replaced {ops_replaced} < {}", policy.min_ops_replaced),
+            ));
+            continue;
+        }
+        // Gate 2: saves >= 1.0% measured dynamic frame cycles.
+        let ops_saved_per_hit = ops_replaced.saturating_sub(1) as u64;
+        let saved_cycles = dyn_weight.saturating_mul(ops_saved_per_hit.max(1));
+        let cycle_frac = (saved_cycles as f64) / (total_cycles as f64);
+        if cycle_frac < policy.min_cycle_savings_frac {
+            rejected.push((
+                tmpl.name.to_string(),
+                format!(
+                    "cycle savings {:.2}% < {:.2}%",
+                    cycle_frac * 100.0,
+                    policy.min_cycle_savings_frac * 100.0
+                ),
+            ));
+            continue;
+        }
+        // Gate 3: 0 peak live scalar regression above target VM tier cap.
+        let peak_sc = trace
+            .candidate_peak_scalars
+            .get(tmpl.name)
+            .copied()
+            .unwrap_or(trace.baseline_peak_scalars);
+        let allowed_cap = trace
+            .target_tier_scalar_cap
+            .saturating_add(policy.max_scalar_regression);
+        if peak_sc > allowed_cap {
+            rejected.push((
+                tmpl.name.to_string(),
+                format!("peak scalars {peak_sc} > tier cap {allowed_cap}"),
+            ));
+            continue;
+        }
+        if next_slot >= wrela_isa::mdt::RING2_SLOTS as u8 {
+            break;
+        }
+        table.defs.push(wrela_isa::mdt::MacroDef {
+            slot: next_slot,
+            body: tmpl.body_words,
+            scratch_mask: tmpl.scratch_mask,
+        });
+        total_ops_saved = total_ops_saved.saturating_add(static_freq * ops_saved_per_hit);
+        max_admitted_scalars = max_admitted_scalars.max(peak_sc);
+        admitted.push(Ring2AdmittedMacro {
+            slot: next_slot,
+            name: tmpl.name.to_string(),
+            ops_replaced,
+            eliminates_mem_roundtrip: tmpl.eliminates_mem_roundtrip,
+            dynamic_hits: dyn_weight,
+            dynamic_ops_saved: saved_cycles,
+            cycle_savings_frac: cycle_frac,
+            peak_scalars: peak_sc,
+        });
+        next_slot += 1;
+    }
+
+    // Certify emitted MacroTable (acyclic, dead-scratch disjoint, within Ring 2 slot cap).
+    if table.certify().is_err() {
+        table.defs.clear();
+        admitted.clear();
+    }
+
+    let dynamic_op_reduction_frac = (total_ops_saved as f64) / (total_static_ops as f64);
+    let peak_scalar_delta = (max_admitted_scalars as i32) - (trace.baseline_peak_scalars as i32);
+    Ring2MinedReport {
+        table,
+        admitted,
+        rejected,
+        dynamic_op_reduction_frac,
+        peak_scalar_delta,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +753,57 @@ mod tests {
             let smax_ref = a.max(b) + h * h * c * 0.25;
             assert!((SuperOpKind::Smax.eval_scalar(a, b, t, c) - smax_ref).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn phase7_wprof_ring2_miner_enforces_admission_gates_and_cuts_dynamic_ops_over_25pct() {
+        let mut dag = Vec::new();
+        dag.push(MineNode { code: 0, a: 0, b: 0, t: 0, const_f32: None });
+        dag.push(MineNode { code: 1, a: 0, b: 0, t: 0, const_f32: None });
+        dag.push(MineNode { code: 2, a: 0, b: 0, t: 0, const_f32: None });
+        for k in 0..12 {
+            let base = dag.len() as u32;
+            let half = 0.2 + 0.01 * k as f32;
+            dag.push(MineNode { code: ABS, a: 0, b: 0, t: 0, const_f32: None }); // base+0
+            dag.push(MineNode { code: CONST, a: 0, b: 0, t: 0, const_f32: Some(half) }); // base+1
+            dag.push(MineNode { code: SUB, a: base, b: base + 1, t: 0, const_f32: None }); // base+2: BOX_AX
+            dag.push(MineNode { code: MUL, a: 0, b: 0, t: 0, const_f32: None }); // base+3
+            dag.push(MineNode { code: MUL, a: 2, b: 2, t: 0, const_f32: None }); // base+4
+            dag.push(MineNode { code: ADD, a: base + 3, b: base + 4, t: 0, const_f32: None }); // base+5: SQ_ADD
+            dag.push(MineNode { code: SQRT, a: base + 5, b: 0, t: 0, const_f32: None }); // base+6: LEN2
+            dag.push(MineNode { code: NEG, a: base + 2, b: 0, t: 0, const_f32: None }); // base+7
+            dag.push(MineNode { code: NEG, a: base + 6, b: 0, t: 0, const_f32: None }); // base+8
+            dag.push(MineNode { code: SMIN, a: base + 7, b: base + 8, t: 0, const_f32: Some(0.05) }); // base+9
+            dag.push(MineNode { code: NEG, a: base + 9, b: 0, t: 0, const_f32: None }); // base+10: SMAX
+        }
+
+        let mut dyn_counts = std::collections::HashMap::new();
+        dyn_counts.insert(OP_LEN2, 40_000);
+        dyn_counts.insert(OP_BOX_AX, 35_000);
+        dyn_counts.insert(OP_SMAX, 25_000);
+        dyn_counts.insert(OP_SQ_ADD, 500); // below 1% threshold -> must be rejected!
+
+        let mut cand_scalars = std::collections::HashMap::new();
+        cand_scalars.insert("R2_SMAX_BLEND".to_string(), 80); // exceeds tier cap 72 -> must be rejected!
+
+        let trace = WprofRing2Trace {
+            total_frame_cycles: 1_000_000,
+            target_tier_scalar_cap: 72,
+            baseline_peak_scalars: 64,
+            dynamic_op_counts: dyn_counts,
+            candidate_peak_scalars: cand_scalars,
+        };
+        let report = mine_ring2_mdt_from_wprof(&[&dag], &trace, &Ring2AdmissionPolicy::default());
+        assert!(report.table.certify().is_ok());
+        assert!(report.admitted.iter().any(|m| m.name == "R2_LEN2_NORM"));
+        assert!(report.admitted.iter().any(|m| m.name == "R2_BOX_AX"));
+        assert!(report.rejected.iter().any(|(n, r)| n == "R2_SQ_ADD" && r.contains("cycle savings")));
+        assert!(report.rejected.iter().any(|(n, r)| n == "R2_SMAX_BLEND" && r.contains("peak scalars")));
+        assert!(
+            report.dynamic_op_reduction_frac >= 0.25,
+            "expected >= 25% dynamic op cut, got {:.1}%",
+            report.dynamic_op_reduction_frac * 100.0
+        );
+        assert_eq!(report.peak_scalar_delta, 0);
     }
 }

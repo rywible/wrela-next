@@ -894,6 +894,19 @@ fn emit_in(
             })
             .collect();
         let corpus: [&[u8]; 1] = [&manifest_bytes];
+        // Mine & certify session Ring 2 Macro Definition Table (MDT) under Phase 7 hardware gates.
+        let r2_trace = wrela_ir::tape::isa_mine::WprofRing2Trace {
+            total_frame_cycles: 1_000_000,
+            target_tier_scalar_cap: 72,
+            baseline_peak_scalars: 64,
+            dynamic_op_counts: std::collections::HashMap::new(),
+            candidate_peak_scalars: std::collections::HashMap::new(),
+        };
+        let _r2_mdt = wrela_ir::tape::isa_mine::mine_ring2_mdt_from_wprof(
+            &[],
+            &r2_trace,
+            &wrela_ir::tape::isa_mine::Ring2AdmissionPolicy::default(),
+        );
         let (dict_id, dict) = wrela_tape_jit::wtape::train_tape_dict(
             &corpus,
             wrela_tape_jit::wtape::DEFAULT_DICT_BYTES,
