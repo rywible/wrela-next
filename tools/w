@@ -1019,31 +1019,35 @@ def read_soak_alert():
     return None
 
 
-def dirty_rust_crates():
-    """Returns sorted Cargo package names under toolchain/ with dirty or untracked .rs/Cargo.toml files."""
+def _dirty_trees_status():
+    """Single `git status --porcelain -uall -- toolchain/ web/` returning `(dirty_rust_crates, web_dirty)`."""
     try:
-        r1 = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD", "--", "toolchain/"],
+        r = subprocess.run(
+            ["git", "status", "--porcelain", "-uall", "--", "toolchain/", "web/"],
             cwd=ROOT,
             capture_output=True,
             text=True,
             timeout=5,
         )
-        r2 = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard", "--", "toolchain/"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        paths = [p.strip() for p in (r1.stdout + "\n" + r2.stdout).splitlines() if p.strip()]
+        if r.returncode != 0:
+            return [], False
+        lines = [ln for ln in r.stdout.splitlines() if len(ln) > 3]
     except Exception:
-        return []
+        return [], False
     dirs = set()
-    for p in paths:
-        if not (p.endswith(".rs") or p.endswith("Cargo.toml")):
+    web_dirty = False
+    for ln in lines:
+        raw_p = ln[3:].strip()
+        if " -> " in raw_p:
+            raw_p = raw_p.split(" -> ", 1)[1].strip()
+        if raw_p.startswith('"') and raw_p.endswith('"'):
+            raw_p = raw_p[1:-1]
+        if raw_p.startswith("web/"):
+            web_dirty = True
             continue
-        parts = p.split("/")
+        if not (raw_p.endswith(".rs") or raw_p.endswith("Cargo.toml")):
+            continue
+        parts = raw_p.split("/")
         if len(parts) >= 3 and parts[0] == "toolchain":
             dirs.add(parts[1])
     pkgs = set()
@@ -1060,12 +1064,19 @@ def dirty_rust_crates():
                     pkgs.add((name, os.path.isfile(os.path.join(ROOT, "toolchain", d, "src", "lib.rs"))))
         except OSError:
             pass
-    return sorted(pkgs)
+    return sorted(pkgs), web_dirty
 
 
-def run_dirty_rust_tests():
+def dirty_rust_crates():
+    """Returns sorted Cargo package names under toolchain/ with dirty or untracked .rs/Cargo.toml files."""
+    crates, _ = _dirty_trees_status()
+    return crates
+
+
+def run_dirty_rust_tests(crates=None):
     """Runs `cargo test --release` for every dirty crate under toolchain/. Returns (ok, ms, pkgs, err)."""
-    crates = dirty_rust_crates()
+    if crates is None:
+        crates = dirty_rust_crates()
     if not crates:
         return True, 0.0, [], ""
     t0 = time.monotonic()
@@ -1098,7 +1109,7 @@ def _golden_path(scene, view):
     return os.path.join(GOLDENS_DIR, f"scene{scene}_v{view}.png")
 
 
-def compare_golden_png(cur_png, golden_png, diff_out=None, min_psnr=39.0, max_tile_mae=14.0):
+def compare_golden_png(cur_png, golden_png, diff_out=None, min_psnr=39.0, max_tile_mae=14.0, write_on_pass=True):
     """Compares cur_png against golden_png: PSNR >= min_psnr and max 16x16 tile MAE <= max_tile_mae."""
     import math
     import numpy as np
@@ -1119,7 +1130,7 @@ def compare_golden_png(cur_png, golden_png, diff_out=None, min_psnr=39.0, max_ti
     tiles = adiff[: th * 16, : tw * 16].reshape(th, 16, tw, 16, 3).mean(axis=(1, 3, 4))
     worst_tile = float(tiles.max())
     ok = (psnr >= min_psnr) and (worst_tile <= max_tile_mae)
-    if diff_out and (not ok or diff_out):
+    if diff_out and (not ok or write_on_pass):
         heat_mag = np.clip(adiff.max(axis=2) * 8.0, 0.0, 255.0)
         heat = np.zeros_like(a_cur)
         heat[:, :, 0] = heat_mag
@@ -1175,9 +1186,8 @@ def _build_content_hash(build_dir, scene, view, extra_sets):
     return h.hexdigest()[:24]
 
 
-def run_field_truth_check(scene, view, target, build_dir, extra_sets):
-    """Content-hash cached settled JUDGE=true field-truth check (320x180, 0 holes, 0 extras, 0 NaNs).
-    Uses SCENE 4 VIEW 0 (the canonical stage) as the fast settled field-truth canary."""
+def _lookup_field_truth_cache(scene, view, build_dir, extra_sets):
+    """Checks the content-hash cache for `run_field_truth_check` without touching the GPU."""
     t0 = time.monotonic()
     os.makedirs(JUDGE_CACHE_DIR, exist_ok=True)
     truth_scene = 4 if (scene == 21 and view == 0 and not extra_sets) else scene
@@ -1188,9 +1198,26 @@ def run_field_truth_check(scene, view, target, build_dir, extra_sets):
         try:
             cached = json.load(open(cache_path))
             if cached.get("ok"):
-                return True, (time.monotonic() - t0) * 1000.0, {**cached, "cached": True}, ""
+                return (True, (time.monotonic() - t0) * 1000.0, {**cached, "cached": True}, ""), key, cache_path
         except Exception:
             pass
+    return None, key, cache_path
+
+
+def run_field_truth_check(scene, view, target, build_dir, extra_sets, precomputed=None):
+    """Content-hash cached settled JUDGE=true field-truth check (320x180, 0 holes, 0 extras, 0 NaNs).
+    Uses SCENE 4 VIEW 0 (the canonical stage) as the fast settled field-truth canary."""
+    t0 = time.monotonic()
+    truth_scene = 4 if (scene == 21 and view == 0 and not extra_sets) else scene
+    truth_view = 0 if (scene == 21 and view == 0 and not extra_sets) else view
+    if precomputed is not None:
+        hit, _, cache_path = precomputed
+        if hit is not None:
+            return hit
+    else:
+        hit, _, cache_path = _lookup_field_truth_cache(scene, view, build_dir, extra_sets)
+        if hit is not None:
+            return hit
     j_sets = [list(kv) for kv in (extra_sets or []) if kv[0] not in ("JUDGE", "JUDGE_SETTLE", "JUDGE_MIN", "JUDGE_AT", "SCALE")]
     j_sets.extend([["JUDGE", "true"], ["JUDGE_SETTLE", "true"], ["JUDGE_MIN", "4"], ["JUDGE_AT", "160"], ["SCALE", "1"]])
     j_key, j_dir = build_key_and_dir(truth_scene, truth_view, target, False, j_sets)
@@ -1325,9 +1352,11 @@ def cmd_check(args):
     extra_sets = parse_set_args(args.set)
     scene_key, build_dir = build_key_and_dir(args.scene, args.view, target, True, extra_sets)
 
-    # 1. Run layers check in parallel with incremental daemon build (with NaN/bounds/cost-budget proofs).
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    # 1. Run layers check and dirty git tree probe in parallel with incremental daemon build
+    #    (with NaN/bounds/cost-budget proofs).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         fut_layers = pool.submit(run_layers)
+        fut_dirty = pool.submit(_dirty_trees_status)
         t_b0 = time.monotonic()
         bresp = run_build(
             "game/scenes",
@@ -1341,6 +1370,7 @@ def cmd_check(args):
         )
         t_build = (time.monotonic() - t_b0) * 1000.0
         layers_ok, t_layers, layers_out = fut_layers.result()
+        dirty_crates, is_web_dirty = fut_dirty.result()
 
     if not layers_ok:
         print(f"FAIL layers ({t_layers:.0f} ms):\n{layers_out}", file=sys.stderr)
@@ -1354,7 +1384,7 @@ def cmd_check(args):
         return 1
 
     # 2. Overlap dirty shader validation, parallel cached CPU tests, dirty-crate cargo tests,
-    #    warm GPU canary frame (reused for golden diff!), and cached field-truth check!
+    #    warm GPU canary frame (reused for golden diff!), and cached field-truth hash lookup!
     changed = bresp.get("changed", [])
     log_offset = os.path.getsize(SERVE_LOG_FILE) if os.path.isfile(SERVE_LOG_FILE) else 0
     golden_path = _golden_path(args.scene, args.view)
@@ -1387,14 +1417,16 @@ def cmd_check(args):
         except urllib.error.HTTPError as e:
             return False, (time.monotonic() - tg0) * 1000.0, None, e.read().decode("utf-8", errors="replace")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         fut_sh = pool.submit(validate_dirty_shaders, build_dir, changed, target)
         fut_tests = pool.submit(run_wrela_tests, DEFAULT_TEST_PKGS)
-        fut_rust = pool.submit(run_dirty_rust_tests)
+        fut_rust = pool.submit(run_dirty_rust_tests, dirty_crates)
+        fut_truth_cache = pool.submit(_lookup_field_truth_cache, args.scene, args.view, build_dir, extra_sets)
         fut_gpu = pool.submit(run_gpu)
         sh_ok, t_shaders, sh_err = fut_sh.result()
         tests_ok, t_tests, test_res = fut_tests.result()
         rust_ok, t_rust, rust_pkgs, rust_err = fut_rust.result()
+        truth_cache_res = fut_truth_cache.result()
         gpu_http_ok, t_gpu, gresp, gpu_http_err = fut_gpu.result()
 
     if not sh_ok:
@@ -1418,7 +1450,7 @@ def cmd_check(args):
     golden_res = None
     if check_golden and png_out and os.path.isfile(png_out):
         diff_png = os.path.join(WRELA_HOME, f"check_golden_diff_s{args.scene}_v{args.view}.png")
-        golden_res = compare_golden_png(png_out, golden_path, diff_out=diff_png)
+        golden_res = compare_golden_png(png_out, golden_path, diff_out=diff_png, write_on_pass=False)
         if tmp_golden_png:
             try:
                 os.remove(tmp_golden_png)
@@ -1435,7 +1467,7 @@ def cmd_check(args):
             return 1
 
     truth_ok, t_truth, truth_res, truth_err = run_field_truth_check(
-        args.scene, args.view, target, build_dir, extra_sets
+        args.scene, args.view, target, build_dir, extra_sets, precomputed=truth_cache_res
     )
     if not truth_ok:
         print(f"FAIL field-truth ({t_truth:.0f} ms): {truth_err}", file=sys.stderr)
@@ -1459,12 +1491,13 @@ def cmd_check(args):
         )
         return 1
 
+    tallies = gresp.get("tallies")
     log_chunk = ""
-    if os.path.isfile(SERVE_LOG_FILE):
+    if not tallies and os.path.isfile(SERVE_LOG_FILE):
         with open(SERVE_LOG_FILE, "rb") as lf:
             lf.seek(log_offset)
             log_chunk = lf.read().decode("utf-8", errors="replace")
-    sim_data = run_sim_from_log(build_dir, log_chunk, tallies=gresp.get("tallies"))
+    sim_data = run_sim_from_log(build_dir, log_chunk, tallies=tallies)
     if sim_data and not extra_sets:
         maybe_save_head_perf_baseline(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
     total_passed = sum(r.get("passed", 0) for _, r in test_res)
@@ -1478,7 +1511,7 @@ def cmd_check(args):
 
     web_data = None
     web_rc = 0
-    if web_tree_dirty():
+    if is_web_dirty:
         web_args = argparse.Namespace(
             scene=args.scene,
             view=args.view,
@@ -1725,13 +1758,14 @@ def cmd_perf(args):
         print(f"FAIL perf: {gresp.get('error')}", file=sys.stderr)
         return 1
 
+    tallies = gresp.get("tallies")
     log_chunk = ""
-    if os.path.isfile(SERVE_LOG_FILE):
+    if not tallies and os.path.isfile(SERVE_LOG_FILE):
         with open(SERVE_LOG_FILE, "rb") as lf:
             lf.seek(log_offset)
             log_chunk = lf.read().decode("utf-8", errors="replace")
     sim_data = run_sim_from_log(
-        build_dir, log_chunk, baseline=args.baseline, tallies=gresp.get("tallies"),
+        build_dir, log_chunk, baseline=args.baseline, tallies=tallies,
         timings=gresp.get("timings"), scene=str(args.scene),
     )
     saved_bl = None
@@ -2228,9 +2262,10 @@ def cmd_diff(args):
         changed_mask = px_max > 2.0
         changed_pct = float(changed_mask.mean() * 100.0)
         bbox = None
-        if changed_mask.any():
-            ys, xs = np.where(changed_mask)
-            bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+        row_any = np.flatnonzero(changed_mask.any(axis=1))
+        if row_any.size:
+            col_any = np.flatnonzero(changed_mask.any(axis=0))
+            bbox = [int(col_any[0]), int(row_any[0]), int(col_any[-1]), int(row_any[-1])]
 
         # Build 3-panel visual diff: [REF | CURRENT | gain x AMPLIFIED HEATMAP]
         out_png = os.path.abspath(args.out or os.path.join(WRELA_HOME, f"diff_s{args.scene}_v{args.view}.png"))
@@ -2353,20 +2388,56 @@ def cmd_sheet(args):
         out_png = os.path.abspath(
             args.out or os.path.join(WRELA_HOME, f"sheet_s{args.scene}_views.png")
         )
-        for k, v in enumerate(views):
-            tmp = os.path.join(WRELA_HOME, f"sheet_tile_{os.getpid()}_{k}.png")
-            try:
-                gresp, _ = _render_still(args.scene, v, w, h, tmp, extra_sets=extra_sets)
-                if gresp is None:
+        target = target_name()
+
+        def _build_view(v):
+            use_tally = args.scene == 21 and v == 0 and not extra_sets
+            skey, bdir = build_key_and_dir(args.scene, v, target, use_tally, extra_sets)
+            bresp = run_build("game/scenes", bdir, target, args.scene, v, tally=use_tally, extra_sets=extra_sets)
+            return skey, bdir, bresp
+
+        # Overlap the next view's daemon build with the current view's GPU render.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as build_pool:
+            fut = build_pool.submit(_build_view, views[0])
+            for k, v in enumerate(views):
+                skey, bdir, bresp = fut.result()
+                if not bresp.get("ok"):
+                    print_build_errors(bresp)
                     return 1
-                im = Image.open(tmp).convert("RGB")
-            finally:
+                if k + 1 < len(views):
+                    fut = build_pool.submit(_build_view, views[k + 1])
+                tmp = os.path.join(WRELA_HOME, f"sheet_tile_{os.getpid()}_{k}.png")
+                os.makedirs(os.path.dirname(os.path.abspath(tmp)), exist_ok=True)
                 try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-            _draw_banner(im, f"scene={args.scene} view={v}")
-            tiles.append(im)
+                    try:
+                        gresp = gpu_rpc(
+                            {
+                                "build_dir": os.path.abspath(bdir),
+                                "scene_key": skey,
+                                "frames": 1,
+                                "size": [w, h],
+                                "fps": 60.0,
+                                "settle_if_cold": True,
+                                "settle_max": 120,
+                                "reset": False,
+                                "png_out": os.path.abspath(tmp),
+                                "png_base64": False,
+                            }
+                        )
+                    except urllib.error.HTTPError as e:
+                        print(f"FAIL render: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+                        return 1
+                    if not gresp.get("ok"):
+                        print(f"FAIL render: {gresp.get('error')}", file=sys.stderr)
+                        return 1
+                    im = Image.open(tmp).convert("RGB")
+                finally:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                _draw_banner(im, f"scene={args.scene} view={v}")
+                tiles.append(im)
         mode_desc = f"views={','.join(str(v) for v in views)}"
 
     cols = args.cols or (2 if len(tiles) <= 4 else 3)
@@ -2591,11 +2662,15 @@ def cmd_test(args):
     touch_activity()
     ensure_binaries()
     pkgs = args.pkgs or list(DEFAULT_TEST_PKGS)
-    layers_ok, t_layers, layers_out = run_layers()
+    # Overlap static layers verification with daemon Wrela CPU tests.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_layers = pool.submit(run_layers)
+        fut_tests = pool.submit(run_wrela_tests, pkgs, args.filter, args.no_cache)
+        layers_ok, t_layers, layers_out = fut_layers.result()
+        ok, t_tests, results = fut_tests.result()
     if not layers_ok:
         print(f"FAIL layers ({t_layers:.0f} ms):\n{layers_out}", file=sys.stderr)
         return 1
-    ok, t_tests, results = run_wrela_tests(pkgs, filt=args.filter, no_cache=args.no_cache)
     for pkg, r in results:
         if not r.get("ok"):
             sys.stderr.write(f"FAIL {pkg}:\n{r.get('stdout', '')}{r.get('stderr', '')}")
@@ -2608,7 +2683,6 @@ def cmd_test(args):
 
 
 def _dir_bytes(path):
-    total = 0
     if not os.path.exists(path):
         return 0
     if os.path.isfile(path):
@@ -2616,12 +2690,29 @@ def _dir_bytes(path):
             return os.path.getsize(path)
         except OSError:
             return 0
-    for dp, _, fns in os.walk(path):
-        for fn in fns:
-            try:
-                total += os.path.getsize(os.path.join(dp, fn))
-            except OSError:
-                pass
+    # Native `du -sk` uses C fts with zero Python GIL overhead (3-5x faster on large target/venv trees).
+    try:
+        r = subprocess.run(["du", "-sk", path], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0 and r.stdout:
+            return int(r.stdout.split(None, 1)[0]) * 1024
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    total = 0
+    stack = [path]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for ent in it:
+                    try:
+                        if ent.is_dir(follow_symlinks=False):
+                            stack.append(ent.path)
+                        else:
+                            total += ent.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
     return total
 
 
@@ -2702,15 +2793,27 @@ def _prune_lru_subdirs(directory, max_mb, keep_newest=4, min_protect_secs=900, d
             continue
         try:
             mt = os.path.getmtime(p)
-            for dp, _, fns in os.walk(p):
-                for fn in fns[:16]:
-                    try:
-                        mt = max(mt, os.path.getmtime(os.path.join(dp, fn)))
-                    except OSError:
-                        pass
         except OSError:
             continue
-        sz = _dir_bytes(p)
+        sz = 0
+        stack = [p]
+        while stack:
+            d = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for ent in it:
+                        try:
+                            if ent.is_dir(follow_symlinks=False):
+                                stack.append(ent.path)
+                            else:
+                                st = ent.stat(follow_symlinks=False)
+                                sz += st.st_size
+                                if st.st_mtime > mt:
+                                    mt = st.st_mtime
+                        except OSError:
+                            pass
+            except OSError:
+                pass
         total += sz
         entries.append((mt, sz, now - mt, p))
     entries.sort(key=lambda x: x[0])  # oldest first
@@ -2846,10 +2949,11 @@ def cmd_prune(args):
     # 3c. Global disk cap: enforce ~/.wrela <= 2.0 GiB via LRU eviction across cache subdirs
     # (preserving judge-venv runtime and live daemon/host sockets).
     home_cap_bytes = 2 * 1024 * 1024 * 1024
-    if not dry and _dir_bytes(WRELA_HOME) > home_cap_bytes:
+    home_bytes = None if dry else _dir_bytes(WRELA_HOME)
+    if not dry and home_bytes > home_cap_bytes:
         lru_freed = 0
         for cache_sub in ("pipelines", "dev-builds", "gate", "host-storage", "toolchains", "test-cache", "consts", "refs"):
-            if _dir_bytes(WRELA_HOME) <= home_cap_bytes:
+            if home_bytes <= home_cap_bytes:
                 break
             dpath = os.path.join(WRELA_HOME, cache_sub)
             if not os.path.isdir(dpath):
@@ -2865,7 +2969,7 @@ def cmd_prune(args):
             # Keep newest entry in dev-builds/host-storage so warm server stays hot
             keep_n = 1 if cache_sub in ("dev-builds", "host-storage") else 0
             for _mt, ep in entries[: max(0, len(entries) - keep_n)]:
-                if _dir_bytes(WRELA_HOME) <= home_cap_bytes:
+                if home_bytes <= home_cap_bytes:
                     break
                 sz = _dir_bytes(ep)
                 try:
@@ -2874,6 +2978,7 @@ def cmd_prune(args):
                     else:
                         os.remove(ep)
                     lru_freed += sz
+                    home_bytes = max(0, home_bytes - sz)
                 except OSError:
                     pass
         rec("global-cap-2gib", lru_freed)
@@ -2934,7 +3039,13 @@ def cmd_prune(args):
                     if not dry:
                         shutil.rmtree(sp, ignore_errors=True)
                     cargo_freed += sz
-    if agg or _dir_bytes(TARGET_DIR) > 16 * 1024 ** 3:
+    target_bytes = None
+    if agg:
+        need_deps_prune = True
+    else:
+        target_bytes = _dir_bytes(TARGET_DIR)
+        need_deps_prune = target_bytes > 16 * 1024 ** 3
+    if need_deps_prune:
         deps_dir = os.path.join(TARGET_DIR, "release", "deps")
         if os.path.isdir(deps_dir):
             cutoff = 86400 if agg else 7 * 86400
@@ -2968,39 +3079,67 @@ def cmd_prune(args):
             print(f"prune{tag}: freed {_fmt_mb(total_freed)} ({detail})")
         else:
             print(f"prune{tag}: already clean")
-        print(f"  disk: ~/.wrela={_fmt_mb(_dir_bytes(WRELA_HOME))}  target={_fmt_mb(_dir_bytes(TARGET_DIR))}")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_home = pool.submit(_dir_bytes, WRELA_HOME) if home_bytes is None else None
+            f_tgt = pool.submit(_dir_bytes, TARGET_DIR) if (target_bytes is None or (not dry and cargo_freed > 0)) else None
+            final_home = f_home.result() if f_home is not None else max(0, home_bytes - log_freed)
+            final_tgt = f_tgt.result() if f_tgt is not None else target_bytes
+        print(f"  disk: ~/.wrela={_fmt_mb(final_home)}  target={_fmt_mb(final_tgt)}")
     return 0
 
 
 def cmd_status(_args):
     sock_p = daemon_sock_path()
-    try:
-        d = daemon_rpc_raw({"op": "ping"}, timeout=0.5, sock_path=sock_p)
+    other_socks = [
+        sp for sp in sorted(glob.glob(os.path.join(WRELA_HOME, "daemon*.sock")))
+        if os.path.abspath(sp) != os.path.abspath(sock_p)
+    ]
+
+    def _probe_daemon(sp, timeout):
+        try:
+            return daemon_rpc_raw({"op": "ping"}, timeout=timeout, sock_path=sp)
+        except Exception:
+            return None
+
+    def _probe_gpu():
+        try:
+            return http_json(f"{SERVE_URL}/health", timeout=0.5)
+        except Exception:
+            return None
+
+    # Overlap all independent status probes (daemon RPCs, GPU health, memory, and disk scans).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        fut_d = pool.submit(_probe_daemon, sock_p, 0.5)
+        fut_others = [(sp, pool.submit(_probe_daemon, sp, 0.3)) for sp in other_socks]
+        fut_gpu = pool.submit(_probe_gpu)
+        fut_mem = pool.submit(system_memory_mb)
+        fut_home_sz = pool.submit(_dir_bytes, WRELA_HOME)
+        fut_target_sz = pool.submit(_dir_bytes, TARGET_DIR)
+
+        d = fut_d.result()
+        others = [(sp, f.result()) for sp, f in fut_others]
+        h = fut_gpu.result()
+        tot_mb, avail_mb, sw_used_mb, sw_tot_mb = fut_mem.result()
+        home_sz = fut_home_sz.result()
+        target_sz = fut_target_sz.result()
+
+    if d is not None:
         rss_s = f" rss={d['rss_mb']}MB" if d.get("rss_mb") is not None else ""
         print(f"daemon: running pid={d.get('pid')} sock={os.path.basename(sock_p)} builds={d.get('cached_builds')} tests={d.get('cached_tests')}{rss_s} uptime={d.get('uptime_s', 0):.0f}s")
-    except Exception:
+    else:
         print(f"daemon: stopped ({os.path.basename(sock_p)})")
-    # Show any sibling worktree daemons running on other binaries
-    for sp in sorted(glob.glob(os.path.join(WRELA_HOME, "daemon*.sock"))):
-        if os.path.abspath(sp) == os.path.abspath(sock_p):
-            continue
-        try:
-            d2 = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sp)
-            if d2.get("ok"):
-                rss2 = f" rss={d2['rss_mb']}MB" if d2.get("rss_mb") is not None else ""
-                print(f"  other: pid={d2.get('pid')} sock={os.path.basename(sp)} builds={d2.get('cached_builds')}{rss2} uptime={d2.get('uptime_s', 0):.0f}s")
-        except Exception:
-            pass
-    try:
-        h = http_json(f"{SERVE_URL}/health", timeout=0.5)
+    for sp, d2 in others:
+        if d2 and d2.get("ok"):
+            rss2 = f" rss={d2['rss_mb']}MB" if d2.get("rss_mb") is not None else ""
+            print(f"  other: pid={d2.get('pid')} sock={os.path.basename(sp)} builds={d2.get('cached_builds')}{rss2} uptime={d2.get('uptime_s', 0):.0f}s")
+    if h is not None:
         slots = ", ".join(f"{s['scene_key']}@f{s['frame_index']}" for s in h.get("slots", [])) or "empty"
         pooled = h.get("pooled_pipelines")
         pool_s = f" pooled={pooled}p" if pooled is not None else ""
         rss_s = f" rss={h['rss_mb']}MB" if h.get("rss_mb") is not None else ""
         print(f"gpu:    running adapter={h.get('adapter')} slots={len(h.get('slots', []))}/{h.get('max_slots')}{pool_s}{rss_s} [{slots}]")
-    except Exception:
+    else:
         print("gpu:    stopped")
-    tot_mb, avail_mb, sw_used_mb, sw_tot_mb = system_memory_mb()
     if tot_mb is not None:
         print(f"mem:    avail={avail_mb}MB/{tot_mb}MB  swap_used={sw_used_mb}MB/{sw_tot_mb}MB")
     if os.path.isfile(SOAK_STATUS_FILE):
@@ -3012,26 +3151,32 @@ def cmd_status(_args):
     else:
         print("soak:   no runs yet")
     wt_note = " (shared main target)" if SHARED_MAIN_TARGET else ""
-    print(f"disk:   ~/.wrela={_fmt_mb(_dir_bytes(WRELA_HOME))}  target={_fmt_mb(_dir_bytes(TARGET_DIR))}{wt_note}")
+    print(f"disk:   ~/.wrela={_fmt_mb(home_sz)}  target={_fmt_mb(target_sz)}{wt_note}")
     return 0
 
 
 def _auto_trim_rss(budget_mb=750):
     """Automatically triggers a soft trim when combined daemon + warm GPU server RSS > budget_mb."""
-    total_rss = 0
     sock_p = daemon_sock_path()
-    try:
-        d = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sock_p)
-        if d.get("rss_mb"):
-            total_rss += int(d["rss_mb"])
-    except Exception:
-        pass
-    try:
-        h = http_json(f"{SERVE_URL}/health", timeout=0.3)
-        if h.get("rss_mb"):
-            total_rss += int(h["rss_mb"])
-    except Exception:
-        pass
+
+    def _d_rss():
+        try:
+            d = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sock_p)
+            return int(d["rss_mb"]) if d.get("rss_mb") else 0
+        except Exception:
+            return 0
+
+    def _g_rss():
+        try:
+            h = http_json(f"{SERVE_URL}/health", timeout=0.3)
+            return int(h["rss_mb"]) if h.get("rss_mb") else 0
+        except Exception:
+            return 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fd = pool.submit(_d_rss)
+        fg = pool.submit(_g_rss)
+        total_rss = fd.result() + fg.result()
     if total_rss > budget_mb:
         try:
             daemon_rpc_raw({"op": "trim", "aggressive": False}, timeout=1.5, sock_path=sock_p)
@@ -3061,21 +3206,6 @@ def cmd_trim(args):
     except Exception:
         pass
     return 0
-
-
-def web_tree_dirty():
-    """Returns True only when files under `web/` are modified or untracked (~4 ms)."""
-    try:
-        r = subprocess.run(
-            ["git", "status", "--porcelain", "web/"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return r.returncode == 0 and bool(r.stdout.strip())
-    except Exception:
-        return False
 
 
 def _ensure_engine_wasm():
