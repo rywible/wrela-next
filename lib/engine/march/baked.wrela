@@ -678,12 +678,9 @@ impl Baked {
         self.world_vec4(self.wl.nodes + (node + k) * 4)
     }
 
-    /// A plane or solid node's finish.
-    fn node_finish(self, node: u32) -> Substance {
-        let a = self.node(node, 1)
-        let b = self.node(node, 2)
-        let c = self.node(node, 3)
-        Substance { albedo: a.xyz, roughness: a.w, emits: b.xyz, metallic: b.w, ior: c.x, transmission: c.y, subsurface: c.z, coat: c.w, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
+    /// A plane or solid node's finish as raw `(va, vb, vc)` vec4s (single-Substance return in `channels`).
+    fn node_finish_raw(self, node: u32) -> (vec4, vec4, vec4) {
+        (self.node(node, 1), self.node(node, 2), self.node(node, 3))
     }
 
     /// What the index holds for the brick of level `k` at `c` (`brick_at`): its slot, or
@@ -749,26 +746,8 @@ impl Baked {
         self.world_vec4(self.wl.kind_uniform + kind * 12 + idx * 4)
     }
 
-    fn kind_uniform_stuff(self, kind: u32) -> Substance {
-        let va = self.kind_uniform_vec4(kind, 0)
-        let vb = self.kind_uniform_vec4(kind, 1)
-        let vc = self.kind_uniform_vec4(kind, 2)
-        Substance {
-            albedo: va.xyz,
-            roughness: va.w,
-            emits: vb.xyz,
-            metallic: vb.w,
-            ior: vc.x,
-            transmission: vc.y,
-            subsurface: vc.z,
-            coat: vc.w,
-            micro: 0.0,
-            bump: 0.0,
-            kelvin: 0.0,
-            emissivity: 0.0,
-            film_nm: 0.0,
-            core_kelvin: 0.0,
-        }
+    fn kind_uniform_raw(self, kind: u32) -> (vec4, vec4, vec4) {
+        (self.kind_uniform_vec4(kind, 0), self.kind_uniform_vec4(kind, 1), self.kind_uniform_vec4(kind, 2))
     }
 
     /// Decoupled `(qa_slot, qb_slot | (qc_slot << 16))` pair for distance brick `slot`.
@@ -776,10 +755,10 @@ impl Baked {
         vec2u(self.index.load(self.il.qa_of + slot), self.index.load(self.il.qbc_of + slot))
     }
 
-    /// The substance at `q` (`within`) of the brick in slot `slot` of kind `kind`, hardware-
-    /// trilinear filtered across its decoupled 5³ substance slots (falling back to `kind_uniform`
-    /// where `qb`/`qc` are omitted for non-emissive/non-metallic/opaque uniform-IOR kinds).
-    fn brick_stuff(self, kind: u32, slot: u32, q: vec3) -> Substance {
+    /// Raw `(va, vb, vc)` substance channels at `q` (`within`) of the brick in slot `slot` of kind
+    /// `kind`, hardware-trilinear filtered across its decoupled 5³ substance slots (falling back
+    /// to `kind_uniform` where `qb`/`qc` are omitted for non-emissive/non-metallic/opaque kinds).
+    fn brick_stuff_raw(self, kind: u32, slot: u32, q: vec3) -> (vec4, vec4, vec4) {
         let sm = self.stuff_slot(slot)
         let qa_slot = sm.x
         let va = if is_real(qa_slot) {
@@ -805,22 +784,7 @@ impl Baked {
         } else {
             self.kind_uniform_vec4(kind, 2)
         }
-        Substance {
-            albedo: va.xyz,
-            roughness: va.w,
-            emits: vb.xyz,
-            metallic: vb.w,
-            ior: vc.x,
-            transmission: vc.y,
-            subsurface: vc.z,
-            coat: vc.w,
-            micro: 0.0,
-            bump: 0.0,
-            kelvin: 0.0,
-            emissivity: 0.0,
-            film_nm: 0.0,
-            core_kelvin: 0.0,
-        }
+        (va, vb, vc)
     }
 
     /// The level the eye's pixel asks at `p`, in the store's levels (0 its finest).
@@ -879,13 +843,13 @@ impl Baked {
         a
     }
 
-    /// A samples node's substance at the store's `q` for kind `kind`, reading `kind_stuff`
-    /// directly for uniform kinds or the finest brick at `>= want` that holds a decoupled `qa`
-    /// slot (stepping up to `>= STUFF_FINE_SKIP` on patterned kinds).
-    fn samples_stuff(self, kind: u32, q: vec3, want: u32, fr: f32) -> Substance {
+    /// A samples node's raw `(va, vb, vc)` channels at the store's `q` for kind `kind`, reading
+    /// `kind_uniform_raw` directly for uniform kinds or the finest brick at `>= want` that holds a
+    /// decoupled `qa` slot (single-site `brick_stuff_raw` loop for minimal code size and registers).
+    fn samples_stuff_raw(self, kind: u32, q: vec3, want: u32, fr: f32) -> (vec4, vec4, vec4) {
         let flags = self.world.load(self.wl.kind_flags + kind)
         if (flags & KIND_UNIFORM) != 0 {
-            return self.kind_uniform_stuff(kind)
+            return self.kind_uniform_raw(kind)
         }
         let start = if (flags & KIND_PATTERNED) != 0 { max(want, STUFF_FINE_SKIP) } else { want }
         var at = LEVELS
@@ -906,17 +870,37 @@ impl Baked {
             }
         }
         if at == LEVELS {
-            return self.kind_uniform_stuff(kind)
+            return self.kind_uniform_raw(kind)
         }
-        let a = self.brick_stuff(kind, slot, self.within(q, at, c))
-        if at == want && fr > 0.0 && at + 1 < LEVELS {
-            let c2 = brick_at(q, self.origin, self.fine, at + 1)
-            let s2 = self.found(at + 1, c2)
-            if is_real(s2) && is_real(self.stuff_slot(s2).x) {
-                return a.blend(self.brick_stuff(kind, s2, self.within(q, at + 1, c2)), fr)
+        var va = vec4(0.0)
+        var vb = vec4(0.0)
+        var vc = vec4(0.0)
+        for pass in 0..2 {
+            let pk = at + pass
+            var pc = c
+            var ps = slot
+            if pass == 1 {
+                if at != want || fr <= 0.0 || pk >= LEVELS {
+                    break
+                }
+                pc = brick_at(q, self.origin, self.fine, pk)
+                ps = self.found(pk, pc)
+                if !is_real(ps) || !is_real(self.stuff_slot(ps).x) {
+                    break
+                }
+            }
+            let (ta, tb, tc) = self.brick_stuff_raw(kind, ps, self.within(q, pk, pc))
+            if pass == 0 {
+                va = ta
+                vb = tb
+                vc = tc
+            } else {
+                va = mix(va, ta, vec4(fr))
+                vb = mix(vb, tb, vec4(fr))
+                vc = mix(vc, tc, vec4(fr))
             }
         }
-        a
+        (va, vb, vc)
     }
 
     /// How far matter of instance `i` is from the world's `p`, as its kind's tree and bricks say
@@ -934,16 +918,17 @@ impl Baked {
         }
         let what = cell_what(w)
         if what == SAMPLES {
+            var sw = want
+            var sf = fr
             if want + 1 < LEVELS {
                 let np = self.node(cell_node(w), 0)
                 if np.w > 0.5 {
                     let lc = clamp(curv_want(self.asked(p), length(p - self.eye) * self.pixel, np, self.fine), 0.0, f32(LEVELS - 1))
-                    let wc = min(u32(floor(lc)), LEVELS - 1)
-                    let fc = if wc + 1 < LEVELS { lc - f32(wc) } else { 0.0 }
-                    return (self.samples_far(q, wc, fc), w, q)
+                    sw = min(u32(floor(lc)), LEVELS - 1)
+                    sf = if sw + 1 < LEVELS { lc - f32(sw) } else { 0.0 }
                 }
             }
-            return (self.samples_far(q, want, fr), w, q)
+            return (self.samples_far(q, sw, sf), w, q)
         }
         let nd = cell_node(w)
         let n = self.node(nd, 0)
@@ -1100,15 +1085,28 @@ impl Surface for Baked {
         self.distance(p)
     }
 
-    /// Its distance's slope over half a voxel of the level asked there.
+    /// Its distance's slope over half a voxel of the level asked there (single-site loop to keep
+    /// compiled code size and register pressure minimal in every shader calling `Baked::channels`).
     fn gradient(self, p: vec3) -> vec3 {
         let (want, _) = self.level_at(p)
         let h = 0.5 * self.fine * f32(1 << want)
-        vec3(
-            self.distance(p + vec3(h, 0.0, 0.0)) - self.distance(p - vec3(h, 0.0, 0.0)),
-            self.distance(p + vec3(0.0, h, 0.0)) - self.distance(p - vec3(0.0, h, 0.0)),
-            self.distance(p + vec3(0.0, 0.0, h)) - self.distance(p - vec3(0.0, 0.0, h)),
-        ) / (2.0 * h)
+        var g = vec3(0.0)
+        for ci in 0..6 {
+            let ax = ci >> 1
+            let sgn = if (ci & 1) == 0 { 1.0 } else { -1.0 }
+            let off = vec3(
+                if ax == 0 { sgn * h } else { 0.0 },
+                if ax == 1 { sgn * h } else { 0.0 },
+                if ax == 2 { sgn * h } else { 0.0 },
+            )
+            let d = self.distance(p + off)
+            g += vec3(
+                if ax == 0 { sgn * d } else { 0.0 },
+                if ax == 1 { sgn * d } else { 0.0 },
+                if ax == 2 { sgn * d } else { 0.0 },
+            )
+        }
+        g / (2.0 * h)
     }
 
     fn sample(self, p: vec3) -> (f32, vec3) {
@@ -1136,41 +1134,104 @@ impl Field<Substance> for Baked {
     /// node's.
     fn channels(self, p: vec3) -> Substance {
         let (want, fr) = self.level_at(p)
-        let (w0, q0, solid, k0) = self.surface_at(p, want, fr)
-        var w = w0
-        var q = q0
-        var kind = k0
+        var w = OUTSIDE
+        var q = p
+        var solid = OUTSIDE
+        var kind: u32 = 0
+        var qp = p
+        for attempt in 0..2 {
+            let (wi, qi, si, ki) = self.surface_at(qp, want, fr)
+            if attempt == 0 {
+                solid = si
+            }
+            w = wi
+            q = qi
+            kind = ki
+            if w != OUTSIDE || attempt == 1 {
+                break
+            }
+            // Single-site 7-tap `distance` + `gradient` snap onto the nearest surface.
+            let h = 0.5 * self.fine * f32(1 << want)
+            var d0: f32 = 0.0
+            var g = vec3(0.0)
+            for ci in 0..7 {
+                let off = if ci == 0 {
+                    vec3(0.0)
+                } else {
+                    let ax = (ci - 1) >> 1
+                    let sgn = if ((ci - 1) & 1) == 0 { 1.0 } else { -1.0 }
+                    vec3(
+                        if ax == 0 { sgn * h } else { 0.0 },
+                        if ax == 1 { sgn * h } else { 0.0 },
+                        if ax == 2 { sgn * h } else { 0.0 },
+                    )
+                }
+                let d = self.distance(p + off)
+                if ci == 0 {
+                    d0 = d
+                } else {
+                    let ax = (ci - 1) >> 1
+                    let sgn = if ((ci - 1) & 1) == 0 { 1.0 } else { -1.0 }
+                    g += vec3(
+                        if ax == 0 { sgn * d } else { 0.0 },
+                        if ax == 1 { sgn * d } else { 0.0 },
+                        if ax == 2 { sgn * d } else { 0.0 },
+                    )
+                }
+            }
+            if dot(g, g) <= 1.0e-12 {
+                break
+            }
+            qp = p - normalize(g) * d0
+        }
+        var va = vec4(0.0, 0.0, 0.0, 1.0)
+        var vb = vec4(0.0)
+        var vc = vec4(1.0, 0.0, 0.0, 0.0)
         if w == OUTSIDE {
-            let g = self.gradient(p)
-            if dot(g, g) > 1.0e-12 {
-                let (w2, q2, _, k2) = self.surface_at(p - normalize(g) * self.distance(p), want, fr)
-                w = w2
-                q = q2
-                kind = k2
+            if solid != OUTSIDE {
+                let (fa, fb, fc) = self.node_finish_raw(cell_node(solid))
+                va = fa
+                vb = fb
+                vc = fc
+            }
+        } else {
+            let what = cell_what(w)
+            if is_analytic(what) {
+                let (fa, fb, fc) = self.node_finish_raw(cell_node(w))
+                va = fa
+                vb = fb
+                vc = if what >= BERNSTEIN_2 && what <= BERNSTEIN_3 { vec4(fc.x, 0.0, fc.z, fc.w) } else { fc }
+            } else if what == SAMPLES {
+                var sw = want
+                var sf = fr
+                let np = self.node(cell_node(w), 0)
+                if np.w > 0.5 {
+                    let lc = clamp(curv_want(self.asked(p), length(p - self.eye) * self.pixel, np, self.fine), 0.0, f32(LEVELS - 1))
+                    sw = min(u32(floor(lc)), LEVELS - 1)
+                    sf = if sw + 1 < LEVELS { lc - f32(sw) } else { 0.0 }
+                }
+                let (fa, fb, fc) = self.samples_stuff_raw(kind, q, sw, sf)
+                va = fa
+                vb = fb
+                vc = fc
             }
         }
-        if w == OUTSIDE {
-            return if solid != OUTSIDE { self.node_finish(cell_node(solid)) } else { lambertless() }
+        Substance {
+            albedo: va.xyz,
+            roughness: va.w,
+            emits: vb.xyz,
+            metallic: vb.w,
+            ior: vc.x,
+            transmission: vc.y,
+            subsurface: vc.z,
+            coat: vc.w,
+            micro: 0.0,
+            bump: 0.0,
+            kelvin: 0.0,
+            emissivity: 0.0,
+            film_nm: 0.0,
+            core_kelvin: 0.0,
         }
-        let what = cell_what(w)
-        if is_analytic(what) {
-            var fin = self.node_finish(cell_node(w))
-            if what >= BERNSTEIN_2 && what <= BERNSTEIN_3 {
-                fin.transmission = 0.0
-            }
-            return fin
-        }
-        if what == SAMPLES {
-            let np = self.node(cell_node(w), 0)
-            if np.w > 0.5 {
-                let lc = clamp(curv_want(self.asked(p), length(p - self.eye) * self.pixel, np, self.fine), 0.0, f32(LEVELS - 1))
-                let wc = min(u32(floor(lc)), LEVELS - 1)
-                let fc = if wc + 1 < LEVELS { lc - f32(wc) } else { 0.0 }
-                return self.samples_stuff(kind, q, wc, fc)
-            }
-            return self.samples_stuff(kind, q, want, fr)
-        }
-        lambertless()
     }
 
     fn channels_filtered(self, p: vec3, _width: vec3) -> Substance {

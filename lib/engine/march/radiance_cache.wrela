@@ -7,9 +7,10 @@
 //    deduplicates active cells via atomic frame stamp into `active`, and records representative
 //    `(world_pos, normal, cascade)` per slot. Opposing sides of thin walls carry opposite
 //    quantized normals and small normal-offset coordinates, guaranteeing zero thin-wall leaks.
-// 2. `rc_trace_rays` traces `RC_RAYS` cosine-weighted hemisphere rays per active cell through
-//    `Baked` / `Beside`, evaluating direct sun, shadowed local lights, and previous-frame
-//    radiance-cache indirect bounce (and seeding hit off-screen bounce cells for multi-bounce).
+// 2. `rc_march_cs` + `rc_shade_cs` (wavefront split) trace `RC_RAYS` cosine-weighted hemisphere
+//    rays per active cell through `Baked` / `Beside`, writing compact 16-byte hit records in
+//    `hit_buf`, then shading direct sun, shadowed local lights, and previous-frame radiance-cache
+//    indirect bounce (and seeding hit off-screen bounce cells for multi-bounce) at high occupancy.
 // 3. `rc_resolve` reduces the traced rays and blends into the ping-pong cache textures with
 //    emitter-driven temporal hysteresis: steady frames converge smoothly over 16 frames while
 //    sudden flash / emitter power jumps or CSG edits switch to fast 2-pass multi-bounce response
@@ -61,7 +62,7 @@ const RC_STEP_2: f32 = 4.0
 /// Frames an untouched cache entry stays resident before LRU eviction may reclaim its way.
 const RC_KEEP_FRAMES: u32 = 24
 
-/// Share of the GPU's step (`limits().step_work`) one dispatch of `rc_trace_rays` may use.
+/// Share of the GPU's step (`limits().step_work`) one dispatch of `rc_march_cs`/`rc_shade_cs` may use.
 const RC_RAY_SHARE: f32 = 0.45
 
 /// Read-only GPU view of the world-space radiance cache passed to lighting and reflection shaders.
@@ -117,8 +118,8 @@ fn rc_bucket(k0: u32, k1: u32) -> u32 {
     (h ^ (h >> 16)) & RC_MASK
 }
 
-/// Packs unit normal `n` (8+8-bit octahedral) and 2-bit cascade `c` into an exact f32 (`< 2^18`).
-fn rc_pack_nc(n: vec3, c: u32) -> f32 {
+/// Packs unit normal `n` into 16-bit (8+8) octahedral bits `0..15`.
+fn rc_pack_oct16(n: vec3) -> u32 {
     let l1 = abs(n.x) + abs(n.y) + abs(n.z)
     let p = n / max(l1, 1.0e-30)
     var ox = p.x
@@ -133,12 +134,11 @@ fn rc_pack_nc(n: vec3, c: u32) -> f32 {
     }
     let ix = u32(clamp(floor((ox + 1.0) * 127.0 + 0.5), 0.0, 254.0))
     let iy = u32(clamp(floor((oy + 1.0) * 127.0 + 0.5), 0.0, 254.0))
-    f32(ix | (iy << 8) | ((c & 3) << 16))
+    ix | (iy << 8)
 }
 
-/// Unpacks `(normal, cascade)` encoded by `rc_pack_nc`.
-fn rc_unpack_nc(packed: f32) -> (vec3, u32) {
-    let u = u32(round(max(packed, 0.0)))
+/// Unpacks a unit normal encoded by `rc_pack_oct16`.
+fn rc_unpack_oct16(u: u32) -> vec3 {
     let ox = f32(u & 255) * (1.0 / 127.0) - 1.0
     let oy = f32((u >> 8) & 255) * (1.0 / 127.0) - 1.0
     let oz = 1.0 - abs(ox) - abs(oy)
@@ -150,7 +150,18 @@ fn rc_unpack_nc(packed: f32) -> (vec3, u32) {
         x = (1.0 - abs(oy)) * sx
         y = (1.0 - abs(ox)) * sy
     }
-    (normalize(vec3(x, y, oz)), (u >> 16) & 3)
+    normalize(vec3(x, y, oz))
+}
+
+/// Packs unit normal `n` (8+8-bit octahedral) and 2-bit cascade `c` into an exact f32 (`< 2^18`).
+fn rc_pack_nc(n: vec3, c: u32) -> f32 {
+    f32(rc_pack_oct16(n) | ((c & 3) << 16))
+}
+
+/// Unpacks `(normal, cascade)` encoded by `rc_pack_nc`.
+fn rc_unpack_nc(packed: f32) -> (vec3, u32) {
+    let u = u32(round(max(packed, 0.0)))
+    (rc_unpack_oct16(u), (u >> 16) & 3)
 }
 
 /// Looks up one exact `(p, n, c)` cell in the 4-way spatial hash texture.
@@ -177,7 +188,7 @@ fn rc_lookup_one(f: RadianceField, p: vec3, n: vec3, c: u32) -> (vec3, f32, bool
     (vec3(0.0), 1.0, false)
 }
 
-/// Fast single-tap radiance cache lookup for secondary bounce rays inside `rc_trace_rays`:
+/// Fast single-tap radiance cache lookup for secondary bounce rays inside `rc_shade_cs`:
 /// skips the tangent-plane neighbor smoothing tap needed only for primary-pixel shading.
 pub fn rc_read_fast(f: RadianceField, p: vec3, n: vec3) -> (vec3, f32, f32) {
     if f.on == 0 {
@@ -542,22 +553,11 @@ fn rc_admin_cs(
     if op == 6 {
         let gw = (width + 1) / 2
         let gh = (height + 1) / 2
-        let bx_stride = (gw + 63) / 64
-        let by_stride = (gh + 63) / 64
-        let row_w = bx_stride * 64
-        let ix = id.x % row_w
-        let iy = id.x / row_w
-        if iy >= by_stride * 64 {
-            return
-        }
-        let lane_x = ix / bx_stride
-        let idx_x = ix - lane_x * bx_stride
-        let lane_y = iy / by_stride
-        let idx_y = iy - lane_y * by_stride
-        let ox = u32(fract(f32(frame) * 0.75487766) * 64.0) & 63
-        let oy = u32(fract(f32(frame) * 0.56984029) * 64.0) & 63
-        let gx = idx_x * 64 + ((lane_x ^ ox) & 63)
-        let gy = idx_y * 64 + ((lane_y ^ oy) & 63)
+        let tx = (gw + 7) / 8
+        let tile = id.x >> 6
+        let local = id.x & 63
+        let gx = (tile % tx) * 8 + (local & 7)
+        let gy = (tile / tx) * 8 + (local >> 3)
         if gx >= gw || gy >= gh {
             return
         }
@@ -639,27 +639,56 @@ fn rc_hemi_ray(n: vec3, r: u32, slot: u32, turn: f32) -> vec3 {
     normalize(t1 * (r_disk * cos(phi)) + t2 * (r_disk * sin(phi)) + n * z)
 }
 
-/// Traces `RC_RAYS` cosine-weighted hemisphere rays per active surface cell through `stored`
-/// (`Baked` / `Beside`), accumulating direct sun, shadowed local lights, and previous-frame
-/// multi-bounce radiance from `prev_rc`, and pushing secondary bounce hit points into `seeds`.
+/// Checks whether any cascade `(c0..2)` holds a valid cached radiance entry at `(p, n)` using
+/// ONLY `keys` (zero `rad` reads) so `rc_march_cs` skips the 6-step upward sky probe on ~98% of
+/// already-cached secondary hit points.
+fn rc_has_cached(keys: Texture3dHandle<Rg32Uint>, eye: vec3, on: u32, p: vec3, n: vec3) -> bool {
+    if on == 0 {
+        return false
+    }
+    let c0 = rc_cascade_of(length(p - eye))
+    for attempt in 0..3 {
+        let c = if attempt == 0 { c0 } else if attempt == 1 { 1 } else { 2 }
+        if attempt == 0 || (attempt == 1 && c0 < 1) || (attempt == 2 && c0 < 2) {
+            let key = rc_key(p, n, c)
+            let b = rc_bucket(key.x, key.y)
+            let bx = b & 255
+            let by = b >> 8
+            for w in 0..RC_WAYS {
+                let kv = keys.load(bx, by, w)
+                if kv.x == 0 {
+                    break
+                }
+                if kv.x == key.x && (kv.y & 0x1FFFFF) == key.y {
+                    if (kv.y & (1 << 29)) != 0 {
+                        return true
+                    }
+                    break
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Wavefront Stage 1 (`rc_march_cs`): traces `RC_RAYS` cosine-weighted hemisphere rays, normal
+/// finite differences, direct sun shadow ray, and conditional upward sky visibility probe using
+/// ONLY `stored.distance` (zero materials, lights, or radiance shading) for high wave occupancy.
+/// Writes one coalesced 16-byte `Rgba32Float` hit record per ray into `hits_out(r, cell&255, cell>>8)`:
+/// `(q.x, q.y, q.z, bitcast_f32(status(2) | (sun_v_u8 << 2) | (est_sky << 10) | (oct16_nq << 11)))`.
 @compute(64)
-fn rc_trace_rays<S: Field<Substance>>(
+fn rc_march_cs<S: Field<Substance>>(
     stored: S,
-    diff: Texture<Rgba16Float>,
-    smp: Sampler,
-    star: Sun,
-    lights: [Light],
-    patches: [LightPatch],
-    light_depth: Texture3d<R32Float>,
-    count_lights: u32,
-    prev_rc: RadianceField,
+    surf: Texture3dHandle<Rgba32Float>,
+    prev_keys: Texture3dHandle<Rg32Uint>,
+    prev_eye: vec3,
+    prev_on: u32,
+    star_way: vec3,
     active: [u32],
     first_ray: u32,
     ray_chunk: u32,
     turn: f32,
-    seed_bounce: u32,
-    seeds: mut Atomics<u32>,
-    rays_out: mut Texels3d<Rgba16Float>,
+    hits_out: mut Texels3d<Rgba32Float>,
     id: GlobalId,
 ) {
     let n_cells = min(active[0], RC_ACTIVE_CAP)
@@ -672,17 +701,12 @@ fn rc_trace_rays<S: Field<Substance>>(
     let r = ray_idx % RC_RAYS
     let slot = active[1 + cell_i]
     let b = slot >> 2
-    let way = slot & 3
-    let bx = b & 255
-    let by = b >> 8
-    let sd = prev_rc.surf.load(bx, by, way)
-    let p = sd.xyz
+    let sd = surf.load(b & 255, b >> 8, slot & 3)
     let (n, c) = rc_unpack_nc(sd.w)
     let step = rc_step(c)
     let reach = 28.0 * step
     let w = rc_hemi_ray(n, r, slot, turn)
-    let o = p + n * max(0.12 * step, 0.035)
-    var out = vec4(0.0, 0.0, 0.0, 1.0)
+    let o = sd.xyz + n * max(0.12 * step, 0.035)
 
     var t: f32 = 0.0
     var last_h: f32 = 0.0
@@ -701,136 +725,172 @@ fn rc_trace_rays<S: Field<Substance>>(
                 break
             }
         } else {
-            // Minimum stride `0.015 + 0.025 * t` prevents Zeno-creeping along Lipschitz-scaled
-            // grazing surfaces (arches, fluted columns, basalt ledges) while preserving exact
-            // hits on walls and enclosed ceilings.
             t += max(h, 0.015 + 0.025 * t)
         }
     }
     if !met {
-        // A ray that marched all `RC_STEPS` without hitting solid geometry escaped to sky unless
-        // it stayed trapped tightly against a surface (`last_h <= 0.05 m` and short travel).
-        out = vec4(0.0, 0.0, 0.0, if t >= reach * 0.5 || last_h > 0.06 { 1.0 } else { 0.0 })
-    } else {
-        let q = o + w * t
-        let eh = min(0.014 * t + 0.004, 0.25 * step)
-        var gq = vec3(0.0)
-        for ci in 0..3 {
-            let tv = vec3(if ci == 0 { 1.0 } else { 0.0 }, if ci == 1 { 1.0 } else { 0.0 }, if ci == 2 { 1.0 } else { 0.0 })
-            gq += tv * (stored.distance(q + tv * eh) - last_h)
-        }
-        let nq = normalize(gq + (-w) * 1.0e-6)
-        if dot(nq, w) > 0.15 {
-            // Backface hit (ray started clipped inside geometry): treat as fully occluded.
-            out = vec4(0.0, 0.0, 0.0, 0.0)
-        } else {
-            // 1. Direct sun at secondary hit point (must actually escape `sun_reach` to be sunlit).
-            var sun_v = 0.0
-            let facing = dot(nq, star.way)
-            let sun_reach = min(reach, 16.0)
-            if facing > 0.0 {
-                let from_s = q + nq * (0.02 + 0.002 * t)
-                var u: f32 = 0.0
-                var last_hs: f32 = 0.0
-                var out_sun = true
-                for _j in 0..RC_SUN_STEPS {
-                    if u >= sun_reach {
-                        break
-                    }
-                    let hs = stored.distance(from_s + star.way * u)
-                    last_hs = hs
-                    if hs < 0.005 + 0.0025 * u {
-                        out_sun = false
-                        break
-                    }
-                    u += max(hs, 0.02 + 0.03 * u)
-                }
-                sun_v = if out_sun && (u >= sun_reach * 0.5 || last_hs > 0.12) { facing } else { 0.0 }
+        let escaped = t >= reach * 0.5 || last_h > 0.06
+        hits_out.store_at(r, cell_i & 255, cell_i >> 8, vec4(0.0, 0.0, 0.0, bitcast_f32(if escaped { 0 } else { 1 })))
+        return
+    }
+    let q = o + w * t
+    let eh = min(0.014 * t + 0.004, 0.25 * step)
+    var gq = vec3(0.0)
+    for ci in 0..3 {
+        let tv = vec3(if ci == 0 { 1.0 } else { 0.0 }, if ci == 1 { 1.0 } else { 0.0 }, if ci == 2 { 1.0 } else { 0.0 })
+        gq += tv * (stored.distance(q + tv * eh) - last_h)
+    }
+    let nq = normalize(gq + (-w) * 1.0e-6)
+    if dot(nq, w) > 0.15 {
+        hits_out.store_at(r, cell_i & 255, cell_i >> 8, vec4(0.0, 0.0, 0.0, bitcast_f32(1)))
+        return
+    }
+    var sun_v = 0.0
+    let facing = dot(nq, star_way)
+    let sun_reach = min(reach, 16.0)
+    if facing > 0.0 {
+        let from_s = q + nq * (0.02 + 0.002 * t)
+        var u: f32 = 0.0
+        var last_hs: f32 = 0.0
+        var out_sun = true
+        for _j in 0..RC_SUN_STEPS {
+            if u >= sun_reach {
+                break
             }
-            var e = star.light * sun_v
-            // 2. Direct local lights (shadowed by shadow cubes), tracking dominant emitter for
-            //    glossy 1-bounce specular GI without keeping `Substance` live across loops.
-            var dom_irr = vec3(0.0)
-            var dom_dir = vec3(0.0, 1.0, 0.0)
-            var dom_ang: f32 = 0.0
-            var dom_w: f32 = 0.0
-            if count_lights > 0 {
-                for j in 0..LIGHTS_MOST {
-                    if j < count_lights {
-                        let l = lights[j]
-                        if luminance(l.power) > 0.0 {
-                            let irrad = light_irradiance_of(l, patches, j, q, nq)
-                            let iw = irrad.x + irrad.y + irrad.z
-                            if iw > 0.0 {
-                                let d_l = l.at - q
-                                let l_dist = max(length(d_l), 1.0e-4)
-                                let lit_i = irrad * light_seen_fast(l, j, q + nq * (0.002 * l_dist), light_depth)
-                                e += lit_i
-                                let lw = lit_i.x + lit_i.y + lit_i.z
-                                if lw > dom_w {
-                                    dom_w = lw
-                                    dom_irr = lit_i
-                                    dom_dir = d_l / l_dist
-                                    dom_ang = clamp(l.radius / max(2.0 * l_dist, 1.0e-3), 0.0, 0.5)
-                                }
-                            }
+            let hs = stored.distance(from_s + star_way * u)
+            last_hs = hs
+            if hs < 0.005 + 0.0025 * u {
+                out_sun = false
+                break
+            }
+            u += max(hs, 0.02 + 0.03 * u)
+        }
+        sun_v = if out_sun && (u >= sun_reach * 0.5 || last_hs > 0.12) { facing } else { 0.0 }
+    }
+    var est_sky: u32 = 0
+    if !rc_has_cached(prev_keys, prev_eye, prev_on, q, nq) {
+        let up_d = normalize(nq + vec3(0.0, 1.1, 0.0))
+        let up_o = q + nq * 0.04
+        var uu: f32 = 0.0
+        var last_hu: f32 = 0.0
+        var up_ok = true
+        for _u in 0..6 {
+            if uu >= 4.0 {
+                break
+            }
+            let hu = stored.distance(up_o + up_d * uu)
+            last_hu = hu
+            if hu < 0.015 {
+                up_ok = false
+                break
+            }
+            uu += max(hu, 0.22 + 0.15 * uu)
+        }
+        est_sky = if up_ok && (uu >= 2.2 || last_hu > 0.22) { 1 } else { 0 }
+    }
+    let sun_u8 = u32(clamp(floor(sun_v * 255.0 + 0.5), 0.0, 255.0))
+    let flags = 2 | (sun_u8 << 2) | (est_sky << 10) | (rc_pack_oct16(nq) << 11)
+    hits_out.store_at(r, cell_i & 255, cell_i >> 8, vec4(q.x, q.y, q.z, bitcast_f32(flags)))
+}
+
+/// Wavefront Stage 2 (`rc_shade_cs`): shades hit records from `hits` using `stored.channels`,
+/// local lights, previous-frame `prev_rc`, and sky irradiance.
+@compute(64)
+fn rc_shade_cs<S: Field<Substance>>(
+    stored: S,
+    diff: Texture<Rgba16Float>,
+    smp: Sampler,
+    star: Sun,
+    lights: [Light],
+    patches: [LightPatch],
+    light_depth: Texture3d<R32Float>,
+    count_lights: u32,
+    prev_rc: RadianceField,
+    active: [u32],
+    hits: Texture3dHandle<Rgba32Float>,
+    first_ray: u32,
+    ray_chunk: u32,
+    turn: f32,
+    seed_bounce: u32,
+    seeds: mut Atomics<u32>,
+    rays_out: mut Texels3d<Rgba16Float>,
+    id: GlobalId,
+) {
+    let n_cells = min(active[0], RC_ACTIVE_CAP)
+    let total_rays = n_cells * RC_RAYS
+    let ray_idx = first_ray + id.x
+    if id.x >= ray_chunk || ray_idx >= total_rays {
+        return
+    }
+    let cell_i = ray_idx / RC_RAYS
+    let r = ray_idx % RC_RAYS
+    let hit_v = hits.load(r, cell_i & 255, cell_i >> 8)
+    let flags = bitcast_u32(hit_v.w)
+    let status = flags & 3
+    if status != 2 {
+        rays_out.store_at(r, cell_i & 255, cell_i >> 8, vec4(0.0, 0.0, 0.0, if status == 0 { 1.0 } else { 0.0 }))
+        return
+    }
+    let q = hit_v.xyz
+    let nq = rc_unpack_oct16((flags >> 11) & 0xFFFF)
+    let sun_v = f32((flags >> 2) & 255) * (1.0 / 255.0)
+    let est_sky = f32((flags >> 10) & 1)
+    var e = star.light * sun_v
+    var dom_irr = vec3(0.0)
+    var dom_dir = vec3(0.0, 1.0, 0.0)
+    var dom_ang: f32 = 0.0
+    var dom_w: f32 = 0.0
+    if count_lights > 0 {
+        for j in 0..LIGHTS_MOST {
+            if j < count_lights {
+                let l = lights[j]
+                if luminance(l.power) > 0.0 {
+                    let irrad = light_irradiance_of(l, patches, j, q, nq)
+                    let iw = irrad.x + irrad.y + irrad.z
+                    if iw > 0.0 {
+                        let d_l = l.at - q
+                        let l_dist = max(length(d_l), 1.0e-4)
+                        let lit_i = irrad * light_seen_fast(l, j, q + nq * (0.002 * l_dist), light_depth)
+                        e += lit_i
+                        let lw = lit_i.x + lit_i.y + lit_i.z
+                        if lw > dom_w {
+                            dom_w = lw
+                            dom_irr = lit_i
+                            dom_dir = d_l / l_dist
+                            dom_ang = clamp(l.radius / max(2.0 * l_dist, 1.0e-3), 0.0, 0.5)
                         }
                     }
                 }
             }
-            // 3. Multi-bounce indirect radiance from previous frame's radiance cache at `(q, nq)`.
-            //    When `q` has not been cached yet (`prev_trust < 0.99`), test one short upward sky
-            //    ray so outdoor bounce surfaces retain open sky while sealed rooms stay at 0.0.
-            let (prev_irr, prev_sky, prev_trust) = rc_read_fast(prev_rc, q, nq)
-            var est_sky: f32 = 0.0
-            if prev_trust < 0.99 {
-                let up_d = normalize(nq + vec3(0.0, 1.1, 0.0))
-                let up_o = q + nq * 0.04
-                var uu: f32 = 0.0
-                var last_hu: f32 = 0.0
-                var up_ok = true
-                for _u in 0..6 {
-                    if uu >= 4.0 {
-                        break
-                    }
-                    let hu = stored.distance(up_o + up_d * uu)
-                    last_hu = hu
-                    if hu < 0.015 {
-                        up_ok = false
-                        break
-                    }
-                    uu += max(hu, 0.22 + 0.15 * uu)
-                }
-                est_sky = if up_ok && (uu >= 2.2 || last_hu > 0.22) { 1.0 } else { 0.0 }
-            }
-            let seen_sky = mix(est_sky, prev_sky, prev_trust)
-            e += sky_irradiance(diff, smp, nq) * seen_sky + prev_irr * prev_trust
-            // Record off-screen hit cell so 2-bounce flash lighting propagates in 1-2 frames.
-            if seed_bounce != 0 && r < 2 {
-                let ch = min(rc_cascade_of(length(q - prev_rc.eye)), 2)
-                let si = seeds.add(i: 0, value: 1)
-                if si < RC_SEEDS_CAP {
-                    let so = 1 + si * 4
-                    seeds.store(i: so, value: bitcast_u32(q.x))
-                    seeds.store(i: so + 1, value: bitcast_u32(q.y))
-                    seeds.store(i: so + 2, value: bitcast_u32(q.z))
-                    seeds.store(i: so + 3, value: bitcast_u32(rc_pack_nc(nq, ch)))
-                }
-            }
-            // Evaluate hit substance after all secondary ray marches so the 18-scalar `Substance`
-            // struct never stays live across ray loops (keeps `peak_live_scalars <= 256` with zero spill).
-            let s: Substance = stored.channels(q)
-            let direct_em = if count_lights > 0 { vec3(0.0) } else { s.given_off() }
-            let metal_bounce = clamp(s.metallic, 0.0, 1.0) * clamp((s.roughness - 0.15) * (1.0 / 0.35), 0.0, 1.0)
-            let diff_keep = (1.0 - clamp(s.metallic, 0.0, 1.0) + metal_bounce) * (1.0 - clamp(s.transmission, 0.0, 1.0))
-            // Cosine-weighted hemisphere estimator: irradiance = PI * mean(L_i).
-            var spec_b = vec3(0.0)
-            if dom_w > 0.0 && s.roughness < 0.45 && s.spec_weight() > 1.0e-4 {
-                spec_b = s.scatters_spec(nq, dom_dir, -w, dom_ang) * dom_irr
-            }
-            out = vec4(min(max(direct_em + s.albedo * (e * (diff_keep / PI)) + spec_b, vec3(0.0)), vec3(60000.0)), 0.0)
         }
     }
+    let (prev_irr, prev_sky, prev_trust) = rc_read_fast(prev_rc, q, nq)
+    let seen_sky = mix(est_sky, prev_sky, prev_trust)
+    e += sky_irradiance(diff, smp, nq) * seen_sky + prev_irr * prev_trust
+    if seed_bounce != 0 && r < 2 {
+        let ch = min(rc_cascade_of(length(q - prev_rc.eye)), 2)
+        let si = seeds.add(i: 0, value: 1)
+        if si < RC_SEEDS_CAP {
+            let so = 1 + si * 4
+            seeds.store(i: so, value: bitcast_u32(q.x))
+            seeds.store(i: so + 1, value: bitcast_u32(q.y))
+            seeds.store(i: so + 2, value: bitcast_u32(q.z))
+            seeds.store(i: so + 3, value: bitcast_u32(rc_pack_nc(nq, ch)))
+        }
+    }
+    let s: Substance = stored.channels(q)
+    let direct_em = if count_lights > 0 { vec3(0.0) } else { s.given_off() }
+    let metal_bounce = clamp(s.metallic, 0.0, 1.0) * clamp((s.roughness - 0.15) * (1.0 / 0.35), 0.0, 1.0)
+    let diff_keep = (1.0 - clamp(s.metallic, 0.0, 1.0) + metal_bounce) * (1.0 - clamp(s.transmission, 0.0, 1.0))
+    var spec_b = vec3(0.0)
+    if dom_w > 0.0 && s.roughness < 0.45 && s.spec_weight() > 1.0e-4 {
+        let slot = active[1 + cell_i]
+        let b = slot >> 2
+        let (n_src, _) = rc_unpack_nc(prev_rc.surf.load(b & 255, b >> 8, slot & 3).w)
+        let w_ray = rc_hemi_ray(n_src, r, slot, turn)
+        spec_b = s.scatters_spec(nq, dom_dir, -w_ray, dom_ang) * dom_irr
+    }
+    let out = vec4(min(max(direct_em + s.albedo * (e * (diff_keep / PI)) + spec_b, vec3(0.0)), vec3(60000.0)), 0.0)
     rays_out.store_at(r, cell_i & 255, cell_i >> 8, out)
 }
 
@@ -844,6 +904,7 @@ pub struct RadianceCache {
     rays_dummy: Texture3d<Rgba16Float>,
     surf: Texture3d<Rgba32Float>,
     rays: Texture3d<Rgba16Float>,
+    hits: Texture3d<Rgba32Float>,
     resolved: GpuBuffer<u32>,
     active: GpuBuffer<u32>,
     active_b: GpuBuffer<u32>,
@@ -870,6 +931,7 @@ pub fn radiance_cache() -> RadianceCache {
         rays_dummy: texture3d(width: 1, height: 1, depth: 1),
         surf: texture3d(width: 1, height: 1, depth: 1),
         rays: texture3d(width: 1, height: 1, depth: 1),
+        hits: texture3d(width: 1, height: 1, depth: 1),
         resolved: buffer(2),
         active: buffer(1),
         active_b: buffer(1),
@@ -922,8 +984,24 @@ impl RadianceCache {
     ) {
         let prev = self.field()
         let total_cap = RC_ACTIVE_CAP * RC_RAYS
-        let w = kernel_work(
-            rc_trace_rays.bind(
+        let w_m = kernel_work(
+            rc_march_cs.bind(
+                stored: stored,
+                surf: prev.surf,
+                prev_keys: prev.keys,
+                prev_eye: prev.eye,
+                prev_on: prev.on,
+                star_way: star.way,
+                active: self.active.items(),
+                first_ray: 0,
+                ray_chunk: 0,
+                turn: turn,
+                hits_out: mut self.hits,
+            ),
+        )
+        let hits_h = self.hits.to_handle()
+        let w_s = kernel_work(
+            rc_shade_cs.bind(
                 stored: stored,
                 diff: diff,
                 smp: smp,
@@ -934,6 +1012,7 @@ impl RadianceCache {
                 count_lights: count,
                 prev_rc: prev,
                 active: self.active.items(),
+                hits: hits_h,
                 first_ray: 0,
                 ray_chunk: 0,
                 turn: turn,
@@ -942,6 +1021,7 @@ impl RadianceCache {
                 rays_out: mut self.rays,
             ),
         )
+        let w = max(w_m, w_s)
         let per = clamp(u32(f32(limits().step_work) * 1000.0 * RC_RAY_SHARE / (f32(w) + 250.0)), 64, total_cap)
         let slices = min(max((total_cap + per - 1) / per, 1), 32)
         let chunk = (total_cap + slices - 1) / slices
@@ -958,7 +1038,48 @@ impl RadianceCache {
             let first = s * chunk
             if use_active_b {
                 dispatch(
-                    rc_trace_rays.bind(
+                    rc_march_cs.bind(
+                        stored: stored,
+                        surf: prev.surf,
+                        prev_keys: prev.keys,
+                        prev_eye: prev.eye,
+                        prev_on: prev.on,
+                        star_way: star.way,
+                        active: self.active_b.items(),
+                        first_ray: first,
+                        ray_chunk: chunk,
+                        turn: turn,
+                        hits_out: mut self.hits,
+                    ),
+                    groups: self.ray_args.at(s),
+                    most: max_groups,
+                )
+            } else {
+                dispatch(
+                    rc_march_cs.bind(
+                        stored: stored,
+                        surf: prev.surf,
+                        prev_keys: prev.keys,
+                        prev_eye: prev.eye,
+                        prev_on: prev.on,
+                        star_way: star.way,
+                        active: self.active.items(),
+                        first_ray: first,
+                        ray_chunk: chunk,
+                        turn: turn,
+                        hits_out: mut self.hits,
+                    ),
+                    groups: self.ray_args.at(s),
+                    most: max_groups,
+                )
+            }
+        }
+        let hits_h = self.hits.to_handle()
+        for s in 0..slices {
+            let first = s * chunk
+            if use_active_b {
+                dispatch(
+                    rc_shade_cs.bind(
                         stored: stored,
                         diff: diff,
                         smp: smp,
@@ -969,6 +1090,7 @@ impl RadianceCache {
                         count_lights: count,
                         prev_rc: prev,
                         active: self.active_b.items(),
+                        hits: hits_h,
                         first_ray: first,
                         ray_chunk: chunk,
                         turn: turn,
@@ -981,7 +1103,7 @@ impl RadianceCache {
                 )
             } else {
                 dispatch(
-                    rc_trace_rays.bind(
+                    rc_shade_cs.bind(
                         stored: stored,
                         diff: diff,
                         smp: smp,
@@ -992,6 +1114,7 @@ impl RadianceCache {
                         count_lights: count,
                         prev_rc: prev,
                         active: self.active.items(),
+                        hits: hits_h,
                         first_ray: first,
                         ray_chunk: chunk,
                         turn: turn,
@@ -1043,6 +1166,7 @@ impl RadianceCache {
             self.rad = texture3d(width: RC_W, height: RC_H, depth: RC_WAYS)
             self.surf = texture3d(width: RC_W, height: RC_H, depth: RC_WAYS)
             self.rays = texture3d(width: RC_RAYS, height: 256, depth: RC_ACTIVE_CAP / 256)
+            self.hits = texture3d(width: RC_RAYS, height: 256, depth: RC_ACTIVE_CAP / 256)
             self.resolved = buffer(RC_ACTIVE_CAP * 2)
             self.active = buffer(1 + RC_ACTIVE_CAP)
             self.active_b = buffer(1 + RC_ACTIVE_CAP)
@@ -1075,11 +1199,11 @@ impl RadianceCache {
         let ph = place.height()
         let gw = (pw + 1) / 2
         let gh = (ph + 1) / 2
-        let bx_stride = (gw + 63) / 64
-        let by_stride = (gh + 63) / 64
+        let tx = (gw + 7) / 8
+        let ty = (gh + 7) / 8
         dispatch(
             rc_admin_cs.bind(op: 6, v: v, place: place, rays: rays_d, prev_rad: dummy_h, width: pw, height: ph, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.bounce_seeds.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active, resolved: mut self.resolved, rc_args: mut self.ray_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf),
-            groups: (((bx_stride * 64) * (by_stride * 64) + 63) / 64, 1, 1),
+            groups: (tx * ty, 1, 1),
         )
         // Pass 1: update active visible surface cells (and collect off-screen bounce hit seeds).
         let do_bounce = fast || (self.frame & 3) == 0
