@@ -191,25 +191,25 @@ impl RayJet2 {
         Self { f: s, df, d2f }
     }
 
-    /// Parabolic safe march step along a ray using `(f, f', f'')` and Lipschitz bound `L`,
-    /// cutting grazing silhouette march steps by `2.5x–4x` vs standard `f / L` sphere tracing.
+    /// Parabolic safe march step along a ray using `(f, f', f'')`, Lipschitz bound `L`, and
+    /// certified global/interval curvature bound `max_curvature` (`0.0` ONLY for proven convex SDFs).
     #[inline]
     pub fn safe_step(self, lipschitz: f32, max_curvature: f32) -> f32 {
         let base = self.f / lipschitz.max(1.0e-6);
         if self.f <= 0.0 {
             return 0.0;
         }
-        // Conservative parabolic minorant: `f + df * s + 0.5 * min(d2f, -max_curvature) * s^2 >= 0`
-        // When `df >= 0` and `d2f >= 0` on convex silhouettes, the ray is receding!
-        let k_low = if self.d2f >= 0.0 { 0.0 } else { self.d2f.min(-max_curvature) };
-        if self.df >= -1.0e-5 && k_low >= 0.0 {
-            return (base * 4.0).max(0.25);
-        }
-        if self.df < -1.0e-4 && k_low >= 0.0 {
-            // Convex along ray (`f'' >= 0`): tangent step `f / (-f')` is strictly certified (`Air/Step.lean`)!
+        // Sound global parabolic minorant: `f + df * s + 0.5 * k_low * s^2 >= 0` where
+        // `k_low = -max_curvature.abs()` (NEVER overridden to `0.0` from pointwise `d2f`).
+        let k_low = -max_curvature.abs();
+        if k_low >= 0.0 {
+            // Certified convex along the entire ray segment (`max_curvature == 0.0`).
+            if self.df >= -1.0e-5 {
+                return (base * 4.0).max(0.25);
+            }
             return (self.f / (-self.df)).max(base);
         }
-        // General quadratic lower bound root:
+        // General quadratic lower bound root: `-0.5 * k_low * s^2 - df * s - f = 0`
         let a = -0.5 * k_low;
         let b = -self.df;
         let disc = (b * b + 4.0 * a * self.f).max(0.0);
@@ -305,13 +305,12 @@ impl ChebAff {
     /// Exact sound outward-rounded interval enclosure of `ChebAff` over `u ∈ [-1, 1]^3`.
     #[inline]
     pub fn to_interval(self) -> FiniteInterval {
-        let rad = self.g[0].abs()
-            + self.g[1].abs()
-            + self.g[2].abs()
-            + self.q[0].abs()
-            + self.q[1].abs()
-            + self.q[2].abs()
-            + self.err;
+        let mut rad = next_up_f32(self.g[0].abs() + self.g[1].abs());
+        rad = next_up_f32(rad + self.g[2].abs());
+        rad = next_up_f32(rad + self.q[0].abs());
+        rad = next_up_f32(rad + self.q[1].abs());
+        rad = next_up_f32(rad + self.q[2].abs());
+        rad = next_up_f32(rad + self.err);
         FiniteInterval {
             lo: next_down_f32(self.c - rad),
             hi: next_up_f32(self.c + rad),
@@ -323,25 +322,40 @@ impl ChebAff {
         let c = self.c + o.c;
         let g = [self.g[0] + o.g[0], self.g[1] + o.g[1], self.g[2] + o.g[2]];
         let q = [self.q[0] + o.q[0], self.q[1] + o.q[1], self.q[2] + o.q[2]];
-        let ulp_pad = next_up_f32(c.abs() + g[0].abs() + g[1].abs() + g[2].abs()) - (c.abs() + g[0].abs() + g[1].abs() + g[2].abs());
-        Self { c, g, q, err: next_up_f32(self.err + o.err + ulp_pad) }
+        // Bound rounding error of all 7 RNE additions (c, g[0..3], q[0..3]) via 1-ULP per term.
+        let mut pad = (next_up_f32(c.abs()) - c.abs()).max(0.0);
+        for k in 0..3 {
+            let gk = g[k].abs();
+            let qk = q[k].abs();
+            pad = next_up_f32(pad + (next_up_f32(gk) - gk));
+            pad = next_up_f32(pad + (next_up_f32(qk) - qk));
+        }
+        Self { c, g, q, err: next_up_f32(next_up_f32(self.err + o.err) + pad) }
     }
 
     /// Exact quadratic square capturing 100% of `u_i^2 = 0.5 * (1 + T_2(u_i))` convexity!
     #[inline]
     pub fn sq(self) -> Self {
         // (c + g.u)^2 = c^2 + 0.5*sum(g_i^2) + 2*c*g.u + 0.5*sum(g_i^2 * T_2(u_i)) + cross_err
+        let g0 = self.g[0].abs();
+        let g1 = self.g[1].abs();
+        let g2 = self.g[2].abs();
         let g2_sum = self.g[0] * self.g[0] + self.g[1] * self.g[1] + self.g[2] * self.g[2];
-        let cross = 2.0
-            * (self.g[0].abs() * self.g[1].abs()
-                + self.g[1].abs() * self.g[2].abs()
-                + self.g[2].abs() * self.g[0].abs());
-        let tail = self.q[0].abs() + self.q[1].abs() + self.q[2].abs() + self.err;
-        let lin_mag = self.c.abs() + self.g[0].abs() + self.g[1].abs() + self.g[2].abs();
+        let cross = next_up_f32(
+            2.0 * next_up_f32(
+                next_up_f32(next_up_f32(g0 * g1) + next_up_f32(g1 * g2)) + next_up_f32(g2 * g0),
+            ),
+        );
+        let tail = next_up_f32(
+            next_up_f32(next_up_f32(self.q[0].abs() + self.q[1].abs()) + self.q[2].abs()) + self.err,
+        );
+        let lin_mag = next_up_f32(next_up_f32(self.c.abs() + g0) + next_up_f32(g1 + g2));
         let c = self.c * self.c + 0.5 * g2_sum;
         let g = [2.0 * self.c * self.g[0], 2.0 * self.c * self.g[1], 2.0 * self.c * self.g[2]];
         let q = [0.5 * self.g[0] * self.g[0], 0.5 * self.g[1] * self.g[1], 0.5 * self.g[2] * self.g[2]];
-        let err = next_up_f32(cross + tail * (2.0 * lin_mag + tail) + next_up_f32(c.abs()) - c.abs());
+        let mag_pad = next_up_f32((c.abs() + g[0].abs() + g[1].abs() + g[2].abs() + g2_sum) * (8.0 * f32::EPSILON));
+        let tail_err = next_up_f32(tail * next_up_f32(2.0 * lin_mag + tail));
+        let err = next_up_f32(next_up_f32(cross + tail_err) + mag_pad);
         Self { c, g, q, err }
     }
 }
@@ -384,22 +398,26 @@ pub enum KrawczykStatus {
 /// `f_mid = f(mid)` and enclosure `df_x` of `f'(X)`.
 pub fn krawczyk_step(x: FiniteInterval, f_mid: f32, df_x: FiniteInterval) -> KrawczykStatus {
     let mid = 0.5 * (x.lo + x.hi);
-    let half = 0.5 * (x.hi - x.lo);
+    // Outward-rounded half-width covering `max(mid - x.lo, x.hi - mid)`.
+    let half = next_up_f32(next_up_f32(mid - x.lo).max(next_up_f32(x.hi - mid)));
     let df_mid = 0.5 * (df_x.lo + df_x.hi);
     if df_mid.abs() < 1.0e-12 {
         return KrawczykStatus::Tightened(x);
     }
     let y = 1.0 / df_mid;
-    // 1 - Y * F'(X)
-    let y_df_lo = (y * df_x.lo).min(y * df_x.hi);
-    let y_df_hi = (y * df_x.lo).max(y * df_x.hi);
+    // Outward-rounded enclosure of `1 - Y * F'(X)`.
+    let p0 = y * df_x.lo;
+    let p1 = y * df_x.hi;
+    let y_df_lo = next_down_f32(p0.min(p1));
+    let y_df_hi = next_up_f32(p0.max(p1));
     let rem_lo = next_down_f32(1.0 - y_df_hi);
     let rem_hi = next_up_f32(1.0 - y_df_lo);
     let contract = rem_lo.abs().max(rem_hi.abs());
-    let k_center = mid - y * f_mid;
+    let yf_lo = next_down_f32(y * f_mid);
+    let yf_hi = next_up_f32(y * f_mid);
     let k_rad = next_up_f32(contract * half);
-    let k_lo = next_down_f32(k_center - k_rad);
-    let k_hi = next_up_f32(k_center + k_rad);
+    let k_lo = next_down_f32(next_down_f32(mid - yf_hi) - k_rad);
+    let k_hi = next_up_f32(next_up_f32(mid - yf_lo) + k_rad);
 
     let int_lo = x.lo.max(k_lo);
     let int_hi = x.hi.min(k_hi);

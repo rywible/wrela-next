@@ -85,39 +85,58 @@ const FRAC_2_PI: f32 = 0.6366197723675814;
 const PI_2_HI: f32 = 1.570796012878418;
 const PI_2_LO: f32 = 3.1391647326017846e-7;
 
-/// Bit-reproducible `@strict` `sin(x)` built strictly from `CorrectlyRounded` `+ - *` (zero FMA).
+/// Internal quadrant-shifted trig kernel (`quad_offset = 0` for `sin`, `1` for `cos`),
+/// eliminating `+ pi/2` precision loss on large arguments and saturating `as i32` overflow.
 #[inline]
-pub fn strict_sin_f32(x: f32) -> f32 {
+fn strict_trig_f32(x: f32, quad_offset: i32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
-    let kf = (x * FRAC_2_PI + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
-    let k = kf as f32;
-    let r = (x - k * PI_2_HI) - k * PI_2_LO;
+    // Reduce large |x| via f64 2/pi before i32 quadrant extraction so |x| > 3.37e9 never saturates.
+    let (r, quad) = if x.abs() > 1.0e6 {
+        let xd = x as f64;
+        let kd = (xd * core::f64::consts::FRAC_2_PI).round();
+        let rd = xd - kd * core::f64::consts::FRAC_PI_2;
+        let q = ((kd as i64).rem_euclid(4) as i32 + quad_offset) & 3;
+        (rd as f32, q)
+    } else {
+        let kf = (x * FRAC_2_PI + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
+        let k = kf as f32;
+        let r = (x - k * PI_2_HI) - k * PI_2_LO;
+        (r, (kf.wrapping_add(quad_offset)) & 3)
+    };
     let r2 = r * r;
-    let quad = kf & 3;
     let eval_sin = (quad & 1) == 0;
     let mag = if eval_sin {
-        // Degree-7 minimax odd polynomial on [-pi/4, pi/4]
+        // Degree-7 minimax odd polynomial on [-pi/4, pi/4] (Cephes sinf).
         let p = ((-1.950727e-4 * r2 + 8.332161e-3) * r2 - 1.6666655e-1) * r2;
         r + r * p
     } else {
-        // Degree-6 minimax even polynomial on [-pi/4, pi/4]
-        let p = ((1.388889e-3 * r2 - 4.166664e-2) * r2 + 0.5) * r2;
-        1.0 - p
+        // Degree-8 minimax even polynomial on [-pi/4, pi/4] (Cephes cosf, < 1 ULP).
+        let p = (((2.4433157e-5 * r2 - 1.3887316e-3) * r2 + 4.1666646e-2) * r2 - 0.5) * r2;
+        1.0 + p
     };
     if (quad & 2) != 0 { -mag } else { mag }
+}
+
+/// Bit-reproducible `@strict` `sin(x)` built strictly from `CorrectlyRounded` `+ - *` (zero FMA).
+#[inline]
+pub fn strict_sin_f32(x: f32) -> f32 {
+    strict_trig_f32(x, 0)
 }
 
 /// Bit-reproducible `@strict` `cos(x)` built strictly from `CorrectlyRounded` `+ - *`.
 #[inline]
 pub fn strict_cos_f32(x: f32) -> f32 {
-    strict_sin_f32(x + core::f32::consts::FRAC_PI_2)
+    strict_trig_f32(x, 1)
 }
 
 /// Bit-reproducible `@strict` `exp(x)` via `2^(x / ln 2)` Cody-Waite reduction + degree-5 minimax.
 #[inline]
 pub fn strict_exp_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
     let xc = if x < -80.0 { -80.0 } else if x > 80.0 { 80.0 } else { x };
     const LOG2_E: f32 = 1.4426950408889634;
     const LN2_HI: f32 = 0.693145751953125;
@@ -133,6 +152,9 @@ pub fn strict_exp_f32(x: f32) -> f32 {
 /// Bit-reproducible `@strict` `ln(x)` (`x` clamped `>= 1e-30`) via IEEE-754 exponent extraction.
 #[inline]
 pub fn strict_log_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return if x.is_sign_positive() && x.is_infinite() { 88.72284 } else { -69.07755 };
+    }
     let xc = if x < 1.0e-30 { 1.0e-30 } else { x };
     let bits = xc.to_bits();
     let e = ((bits >> 23) & 0xFF) as i32 - 127;
@@ -206,12 +228,15 @@ pub fn eval_v5_u32(
         }
     };
     let set_u = |r: u8, val: u32, regs: &mut [u32; 64], acc: &mut u32, tos: &mut u32, nos: &mut u32| {
-        if r == 32 {
-            *nos = *tos;
-            *tos = *acc;
-            *acc = val;
-        } else {
-            regs[(r & 63) as usize] = val;
+        match r {
+            32 => {
+                *nos = *tos;
+                *tos = *acc;
+                *acc = val;
+            }
+            33 => *tos = val,
+            34 => *nos = val,
+            other => regs[(other & 63) as usize] = val,
         }
     };
 
@@ -266,9 +291,10 @@ pub fn eval_v5_u32(
                 ext::DF_MUL => {
                     let a_lo = f32::from_bits(regs[((a + 1) & 63) as usize]);
                     let b_lo = f32::from_bits(regs[((b + 1) & 63) as usize]);
-                    let p = va * vb;
-                    let e = (va * b_lo) + (a_lo * vb);
-                    let (hi, lo) = two_sum(p, e);
+                    // True 48-bit Dekker `TwoProd` + cross terms.
+                    let (p_hi, p_lo) = crate::math::phys::two_prod_rne(va, vb);
+                    let e = p_lo + (va * b_lo) + (a_lo * vb);
+                    let (hi, lo) = two_sum(p_hi, e);
                     regs[(dst & 63) as usize] = hi.to_bits();
                     regs[((dst + 1) & 63) as usize] = lo.to_bits();
                 }
@@ -535,8 +561,9 @@ pub fn eval_v5_u32(
                         }
                     }
                     v5::SKIP_IF_FALSE => {
+                        // Strictly ExactInt (`cond == 0`) so `CMP_MASK` (`1u32`) is immune to FTZ.
                         let cond = get_u(a, &regs, acc, tos, nos);
-                        if cond == 0 || f32::from_bits(cond) <= 0.0 {
+                        if cond == 0 {
                             pc += 1 + imm12 as usize;
                             continue;
                         }
@@ -545,6 +572,14 @@ pub fn eval_v5_u32(
                         let va = f32::from_bits(get_u(a, &regs, acc, tos, nos));
                         let vd = f32::from_bits(get_u(dst, &regs, acc, tos, nos));
                         if va > vd {
+                            pc += 1 + imm12 as usize;
+                            continue;
+                        }
+                    }
+                    v5::SKIP_IF_SCALE_LT => {
+                        let scale = env.w[0].max(env.w[1]).max(env.w[2]);
+                        let vd = f32::from_bits(get_u(dst, &regs, acc, tos, nos));
+                        if scale < vd {
                             pc += 1 + imm12 as usize;
                             continue;
                         }
@@ -705,11 +740,12 @@ pub fn eval_v5_u32(
 
 #[inline]
 fn smin_strict(a: f32, b: f32, k: f32) -> f32 {
-    if k <= 0.0 {
-        tape_min_strict(a, b)
+    let mn = tape_min_strict(a, b);
+    if k <= 1.0e-8 {
+        mn
     } else {
-        let h = (k - (a - b).abs()).max(0.0) / k;
-        tape_min_strict(a, b) - h * h * k * 0.25
+        let h = (k - (a - b).abs()).max(0.0) * (1.0 / k);
+        mn - (0.25 * k) * (h * h)
     }
 }
 

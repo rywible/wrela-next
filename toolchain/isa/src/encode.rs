@@ -51,8 +51,17 @@ pub fn f16_bits_from_f32(x: f32) -> u16 {
         if e < -10 {
             return sign;
         }
-        let m = (frac | 0x0080_0000) >> (14 - e);
-        return sign | (((m + 1) >> 1) as u16);
+        // True IEEE-754 round-to-nearest-even for binary16 subnormals.
+        let sig = frac | 0x0080_0000;
+        let shift = (14 - e) as u32; // in 14..=24
+        let half = 1u32 << (shift - 1);
+        let mask = (1u32 << shift) - 1;
+        let rem = sig & mask;
+        let mut q = sig >> shift;
+        if rem > half || (rem == half && (q & 1) != 0) {
+            q += 1;
+        }
+        return sign | (q as u16);
     }
     let half_m = frac + 0x0000_0FFF + ((frac >> 13) & 1);
     if (half_m & 0x0080_0000) != 0 {

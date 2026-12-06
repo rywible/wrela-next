@@ -238,22 +238,39 @@ impl Mboit4Moments {
         let c1 = u1 - l32 * c2;
         let c0 = u0 - l21 * c1 - l31 * c2;
 
-        // Roots of `c2 * t^2 + c1 * t + c0 = 0`
-        let disc = sqrtf((c1 * c1 - 4.0 * c2 * c0).max(0.0));
-        let denom = if c2.abs() < 1.0e-8 { 1.0e-8 } else { 2.0 * c2 };
-        let mut r0 = (-c1 - disc) / denom;
-        let mut r1 = (-c1 + disc) / denom;
-        if r0 > r1 {
-            core::mem::swap(&mut r0, &mut r1);
-        }
-        // Cumulative absorbance weight in [0, 1] from Vandermonde weights at (z, r0, r1).
-        let w = if z < r0 {
-            0.0
-        } else if z > r1 {
-            1.0
+        // Roots of `c2 * t^2 + c1 * t + c0 = 0` (preserving `c2`'s sign!)
+        let w = if c2.abs() < 1.0e-8 {
+            // Degenerate linear polynomial: single mass at `r = -c0 / c1`.
+            if c1.abs() < 1.0e-8 {
+                if z > b1 { 1.0 } else { 0.0 }
+            } else {
+                let r = -c0 / c1;
+                if z < r { 0.0 } else { 1.0 }
+            }
         } else {
-            let span = (r1 - r0).max(1.0e-5);
-            ((z - r0) / span).clamp(0.0, 1.0)
+            let disc = sqrtf((c1 * c1 - 4.0 * c2 * c0).max(0.0));
+            let denom = 2.0 * c2;
+            let mut r0 = (-c1 - disc) / denom;
+            let mut r1 = (-c1 + disc) / denom;
+            if r0 > r1 {
+                core::mem::swap(&mut r0, &mut r1);
+            }
+            // Exact closed-form 3-point Hamburger Vandermonde weight inversion
+            // (Münstermann et al., I3D 2018, Alg. 1):
+            // `[1, 1, 1; z, r0, r1; z^2, r0^2, r1^2] * [w_z, w_0, w_1]^T = [1, b1, b2]^T`.
+            if z <= r0 {
+                0.0
+            } else if z >= r1 {
+                1.0
+            } else {
+                let d0 = (r0 - z) * (r0 - r1);
+                let w0 = if d0.abs() > 1.0e-8 {
+                    (b2 - (z + r1) * b1 + z * r1) / d0
+                } else {
+                    0.5
+                };
+                w0.clamp(0.0, 1.0)
+            }
         };
         strict_exp_f32(-(self.b0 * w)).clamp(0.0, 1.0)
     }

@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::encode::{DecodedV5, decode_v5_word, pack_c, pack_e, pack_i, pack_r};
+use crate::encode::{DecodedV5, decode_v5_word, pack_c, pack_e, pack_i, pack_p, pack_r, pack_s};
 use crate::spec::{Format, Ring, v5, v5_spec};
 
 /// Maximum number of ephemeral Ring 2 PGO superinstruction slots (`96..=125`).
@@ -48,6 +48,8 @@ pub enum MdtError {
     InvalidMacroWord { slot: u8, pc: usize },
     UndefinedSlot { pc: usize, slot: u8 },
     ExpandedLenExceeded { expanded: usize, limit: usize },
+    RelocationOverflow { pc: usize },
+    ForbiddenMacroOp { slot: u8, pc: usize },
     MdtHashMismatch,
 }
 
@@ -92,10 +94,13 @@ impl MacroTable {
                     pc += 1;
                     d
                 };
-                let dst = match dec {
-                    DecodedV5::R { code, dst, .. } if code != v5::NOP as u8 => Some(dst),
-                    DecodedV5::I { code, dst, .. }
-                        if !matches!(
+                let dst_info: Option<(u8, u8)> = match dec {
+                    DecodedV5::R { code, dst, .. } if code != v5::NOP as u8 => {
+                        let w = if v5_spec(code).writes_vec3 { 3 } else { 1 };
+                        Some((dst, w))
+                    }
+                    DecodedV5::I { code, dst, .. } => {
+                        if matches!(
                             code as u32,
                             v5::FOR_BOUNDED
                                 | v5::END_FOR
@@ -103,19 +108,44 @@ impl MacroTable {
                                 | v5::SKIP_IF_SCALE_LT
                                 | v5::SKIP_IF_FALSE
                                 | v5::SEG_END
-                        ) =>
-                    {
-                        Some(dst)
+                        ) {
+                            return Err(MdtError::ForbiddenMacroOp { slot: m.slot, pc });
+                        }
+                        Some((dst, 1))
                     }
-                    DecodedV5::S { dst, .. } | DecodedV5::P { dst, .. } | DecodedV5::E { dst, .. } => {
-                        Some(dst)
+                    DecodedV5::S { dst, .. } => Some((dst, 1)),
+                    DecodedV5::P { code, dst, .. } => {
+                        let w = if v5_spec(code).writes_vec3 { 3 } else { 1 };
+                        Some((dst, w))
+                    }
+                    DecodedV5::E { ext_op, dst, .. } => {
+                        let w = match ext_op {
+                            crate::spec::ext::TWO_SUM
+                            | crate::spec::ext::DF_ADD
+                            | crate::spec::ext::DF_MUL => 2,
+                            crate::spec::ext::MBOIT4_ACCUM => 5,
+                            crate::spec::ext::SE3_EXP => 4,
+                            crate::spec::ext::MOD_CELL
+                            | crate::spec::ext::MOD_POLAR
+                            | crate::spec::ext::MAT4_ACT => 3,
+                            _ => 1,
+                        };
+                        Some((dst, w))
+                    }
+                    DecodedV5::M { .. } | DecodedV5::C { .. } => {
+                        return Err(MdtError::ForbiddenMacroOp { slot: m.slot, pc });
                     }
                     _ => None,
                 };
-                if let Some(d) = dst {
-                    let ok = d == MACRO_ARG_DST || (d < 60 && ((m.scratch_mask >> d) & 1) != 0);
-                    if !ok {
-                        return Err(MdtError::UndeclaredScratchWrite { slot: m.slot, reg: d });
+                if let Some((d, width)) = dst_info {
+                    for k in 0..width {
+                        let r = d.saturating_add(k);
+                        let ok = (r == MACRO_ARG_DST && width == 1)
+                            || (r < 60 && ((m.scratch_mask >> r) & 1) != 0)
+                            || (d == MACRO_ARG_DST && k == 0);
+                        if !ok {
+                            return Err(MdtError::UndeclaredScratchWrite { slot: m.slot, reg: r });
+                        }
                     }
                 }
             }
@@ -170,6 +200,9 @@ impl MacroTable {
             }
             defs.push(MacroDef { slot, body, scratch_mask });
         }
+        if off != bytes.len() {
+            return None;
+        }
         let tbl = Self { defs };
         tbl.certify().ok()?;
         Some(tbl)
@@ -197,6 +230,30 @@ pub fn expand_ring2_macros(
 ) -> Result<Vec<u32>, MdtError> {
     mdt.certify()?;
     let n = words.len();
+    // Pre-scan all `CALL_SUBTAPE` entry PCs so we pad each subtape entry to a 4-word quad boundary.
+    let mut subtape_heads = vec![false; n + 1];
+    {
+        let mut spc = 0usize;
+        while spc < n {
+            let w0 = words[spc];
+            let code = (w0 & 0x7F) as u8;
+            if Format::of_v5_code(code) == Format::E {
+                spc += 2;
+                continue;
+            }
+            if let Some(DecodedV5::C { rel_off, sub_len }) = decode_v5_word(w0, None)
+                && sub_len > 0
+            {
+                let target = (rel_off as usize) * 4;
+                if target >= n || target + sub_len as usize > n {
+                    return Err(MdtError::RelocationOverflow { pc: spc });
+                }
+                subtape_heads[target] = true;
+            }
+            spc += 1;
+        }
+    }
+
     let mut old_to_new: Vec<usize> = vec![0; n + 1];
     let mut out: Vec<u32> = Vec::with_capacity(n);
     // Track skip/call patch locations `(new_pc, old_pc, DecodedV5)` for exact relocation.
@@ -204,6 +261,11 @@ pub fn expand_ring2_macros(
 
     let mut pc = 0usize;
     while pc < n {
+        if subtape_heads[pc] {
+            while (out.len() & 3) != 0 {
+                out.push(v5::NOP);
+            }
+        }
         let w0 = words[pc];
         let code = (w0 & 0x7F) as u8;
         let fmt = Format::of_v5_code(code);
@@ -270,7 +332,21 @@ pub fn expand_ring2_macros(
                             imm12 as u32,
                             is_pool,
                         ),
-                        _ => mw0,
+                        DecodedV5::S { code: sc, dst: md, a: ma, b: mb, imm7 } => pack_s(
+                            sc as u32,
+                            subst_reg(md, dst, a, b, t),
+                            subst_reg(ma, dst, a, b, t),
+                            subst_reg(mb, dst, a, b, t),
+                            imm7 as u32,
+                        ),
+                        DecodedV5::P { code: pc_op, dst: md, a: ma, pool_idx, is_pose } => pack_p(
+                            pc_op as u32,
+                            subst_reg(md, dst, a, b, t),
+                            subst_reg(ma, dst, a, b, t),
+                            pool_idx as u32,
+                            is_pose,
+                        ),
+                        _ => return Err(MdtError::ForbiddenMacroOp { slot, pc }),
                     };
                     out.push(rewritten);
                     mpc += 1;
@@ -308,20 +384,33 @@ pub fn expand_ring2_macros(
     for (new_pc, old_pc, dec) in relocs {
         match dec {
             DecodedV5::I { code, dst, a, imm12, is_pool } => {
-                let old_target = (old_pc + 1 + imm12 as usize).min(n);
+                let old_target = old_pc + 1 + imm12 as usize;
+                if old_target > n {
+                    return Err(MdtError::RelocationOverflow { pc: old_pc });
+                }
                 let new_target = old_to_new[old_target];
                 let new_delta = new_target.saturating_sub(new_pc + 1);
+                if new_delta > 0xFFF {
+                    return Err(MdtError::RelocationOverflow { pc: old_pc });
+                }
                 out[new_pc] = pack_i(code as u32, dst as u32, a as u32, new_delta as u32, is_pool);
             }
             DecodedV5::C { rel_off, sub_len } => {
                 let old_sub_start = (rel_off as usize) * 4;
-                let old_sub_end = (old_sub_start + sub_len as usize).min(n);
+                let old_sub_end = old_sub_start + sub_len as usize;
+                if old_sub_end > n {
+                    return Err(MdtError::RelocationOverflow { pc: old_pc });
+                }
                 let new_sub_start = old_to_new[old_sub_start];
                 let new_sub_end = old_to_new[old_sub_end];
+                let new_len = new_sub_end.saturating_sub(new_sub_start);
+                if (new_sub_start & 3) != 0 || (new_sub_start / 4) > 0x3FFF || new_len > 0x7FF {
+                    return Err(MdtError::RelocationOverflow { pc: old_pc });
+                }
                 out[new_pc] = pack_c(
                     v5::CALL_SUBTAPE,
                     (new_sub_start / 4) as u32,
-                    new_sub_end.saturating_sub(new_sub_start) as u32,
+                    new_len as u32,
                 );
             }
             _ => {}

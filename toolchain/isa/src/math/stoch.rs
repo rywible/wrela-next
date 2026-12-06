@@ -44,12 +44,21 @@ pub fn qmc_sample_2d(px: u32, py: u32, frame_id: u32, dim_seed: u32) -> [f32; 2]
     // Integer spatial hash for per-pixel Owen scrambling seed + R2 golden/plastic-constant shift
     let pixel_hash = laine_karras_permutation(px.wrapping_mul(0x9E37_79B9) ^ py.wrapping_mul(0x85EB_CA6B), dim_seed);
     let idx = laine_karras_permutation(frame_id, pixel_hash ^ 0x1234_5678);
-    let u0 = (owen_sobol_dim0(idx, pixel_hash) as f32) * (1.0 / 4_294_967_296.0);
-    let u1 = (owen_sobol_dim1(idx, pixel_hash ^ 0xA5A5_5A5A) as f32) * (1.0 / 4_294_967_296.0);
-    // Spatiotemporal R2 plastic-constant Cranley-Patterson shift: a1 = 1/p = 0.75487766, a2 = 1/p^2 = 0.56984029
-    let sx = (u0 + (px as f32) * 0.75487766 + (py as f32) * 0.56984029) % 1.0;
-    let sy = (u1 + (px as f32) * 0.56984029 + (py as f32) * 0.43015971) % 1.0;
-    [sx, sy]
+    let u0 = owen_sobol_dim0(idx, pixel_hash);
+    let u1 = owen_sobol_dim1(idx, pixel_hash ^ 0xA5A5_5A5A);
+    // Spatiotemporal R2 plastic-constant Cranley-Patterson shift in 32-bit unsigned wrapping
+    // integer arithmetic (a1 = 2^32/p = 3242174889, a2 = 2^32/p^2 = 2447445414,
+    // a3 = 2^32/p^3 = 1847521985), preserving full mantissa stratification at large (px, py).
+    let sx_u = u0
+        .wrapping_add(px.wrapping_mul(3_242_174_889))
+        .wrapping_add(py.wrapping_mul(2_447_445_414));
+    let sy_u = u1
+        .wrapping_add(px.wrapping_mul(2_447_445_414))
+        .wrapping_add(py.wrapping_mul(1_847_521_985));
+    [
+        (sx_u as f32) * (1.0 / 4_294_967_296.0),
+        (sy_u as f32) * (1.0 / 4_294_967_296.0),
+    ]
 }
 
 // ---- Generalized RIS Reservoir with Pairwise MIS & Shift-Map Jacobian (`RES_UPDATE_RIS`) --------
