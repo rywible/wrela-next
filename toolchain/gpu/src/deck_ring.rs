@@ -603,7 +603,14 @@ impl DeckGpuExecutor {
     }
 
     /// Uploads dynamic `DispatchUbo` array into `@group(1) @binding(3)` at `256 B` stride.
-    pub fn upload_dispatch_ubos(&self, ubos: &[DispatchUbo]) {
+    /// Rejects `ubos.len() > 252` so slots `252..256` remain reserved for `PRESENT` UBOs.
+    pub fn upload_dispatch_ubos(&self, ubos: &[DispatchUbo]) -> crate::Result<()> {
+        if ubos.len() > 252 {
+            return Err(crate::Error(format!(
+                "deck_ring: {} DispatchUbos exceeds 252-slot cap (slots 252..256 reserved for PRESENT)",
+                ubos.len()
+            )));
+        }
         let mut staging = vec![0u8; ubos.len() * (DISPATCH_UBO_STRIDE as usize)];
         for (i, u) in ubos.iter().enumerate() {
             let base = i * (DISPATCH_UBO_STRIDE as usize);
@@ -614,6 +621,7 @@ impl DeckGpuExecutor {
         if !staging.is_empty() {
             self.queue.write_buffer(&self.dispatch_ubo, 0, &staging);
         }
+        Ok(())
     }
 
     /// Uploads `FrameUbo` (`256 B`) to `@group(0) @binding(5)`.
@@ -624,19 +632,31 @@ impl DeckGpuExecutor {
         self.queue.write_buffer(&self.frame_ubo, 0, &buf);
     }
 
+    fn slab_buffer(&self, slab_id: u32) -> Option<&wgpu::Buffer> {
+        match slab_id {
+            slab::RO_WORLD => Some(&self.ro_slab),
+            slab::PING_A => Some(&self.ping_a),
+            slab::PONG_B => Some(&self.pong_b),
+            slab::ATOMIC_MISC => Some(&self.atomic_slab),
+            slab::INDIRECT_ARGS => Some(&self.indirect_args),
+            _ => None,
+        }
+    }
+
     /// Executes a batch of fixed `DECK` GPU Command Ring records on `wgpu`.
     pub fn execute_ring(&self, cmds: &[RingCmd], ubos: &[DispatchUbo]) -> crate::Result<()> {
-        self.upload_dispatch_ubos(ubos);
+        self.upload_dispatch_ubos(ubos)?;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("deck-ring-enc"),
         });
+        let mut present_idx = 0u32;
 
         for c in cmds {
             match c.op {
                 cmd::NOP => {}
                 cmd::DISPATCH_VM => {
                     let t = (c.args[0] as usize).min(4);
-                    let ubo_off = c.args[1] * DISPATCH_UBO_STRIDE;
+                    let ubo_off = c.args[1].min(251) * DISPATCH_UBO_STRIDE;
                     let (gx, gy, gz) = (c.args[2], c.args[3], c.args[4]);
                     let parity = c.args[5] & 1;
                     let bg1 = if t == tier::ADMIN as usize {
@@ -654,7 +674,7 @@ impl DeckGpuExecutor {
                 }
                 cmd::DISPATCH_VM_INDIRECT => {
                     let t = (c.args[0] as usize).min(3);
-                    let ubo_off = c.args[1] * DISPATCH_UBO_STRIDE;
+                    let ubo_off = c.args[1].min(251) * DISPATCH_UBO_STRIDE;
                     let ind_off = u64::from(c.args[2]);
                     let parity = c.args[3] & 1;
                     let bg1 = if parity == 0 { &self.bg1_ab } else { &self.bg1_ba };
@@ -666,7 +686,7 @@ impl DeckGpuExecutor {
                 }
                 cmd::DISPATCH_TRACE => {
                     let entry = (c.args[0] as usize).min(2);
-                    let ubo_off = c.args[1] * DISPATCH_UBO_STRIDE;
+                    let ubo_off = c.args[1].min(251) * DISPATCH_UBO_STRIDE;
                     let (gx, gy, gz) = (c.args[2], c.args[3], c.args[4]);
                     let parity = c.args[5] & 1;
                     let bg1 = if parity == 0 { &self.bg1_ab } else { &self.bg1_ba };
@@ -681,8 +701,9 @@ impl DeckGpuExecutor {
                     let verts = c.args[1];
                     let insts = c.args[2];
                     let first_v = c.args[3];
-                    let clear = c.args[4] != 0;
-                    let ubo_off = c.args[5] * DISPATCH_UBO_STRIDE;
+                    let clear = (c.args[4] & 1) != 0;
+                    let parity = (c.args[4] >> 1) & 1;
+                    let ubo_off = c.args[5].min(251) * DISPATCH_UBO_STRIDE;
                     let v0 = self.vis_color0.create_view(&Default::default());
                     let v1 = self.vis_color1.create_view(&Default::default());
                     let vd = self.vis_depth.create_view(&Default::default());
@@ -717,19 +738,24 @@ impl DeckGpuExecutor {
                     });
                     rpass.set_pipeline(&self.vis_pipelines[pipe]);
                     rpass.set_bind_group(0, &self.bg0, &[]);
-                    rpass.set_bind_group(1, &self.bg1_vis_a, &[ubo_off]);
+                    let bg1 = if parity == 0 { &self.bg1_vis_a } else { &self.bg1_vis_b };
+                    rpass.set_bind_group(1, bg1, &[ubo_off]);
                     rpass.draw(first_v..first_v + verts, 0..insts);
                 }
                 cmd::PRESENT => {
                     let pv = self.present_tex.create_view(&Default::default());
-                    // Stage PresentUbo at slot 255 (`255 * 256` bytes).
-                    let pres_slot = 255u32 * DISPATCH_UBO_STRIDE;
+                    // Stage PresentUbo into reserved slots 252..256 so multiple PRESENTs don't clobber.
+                    let slot = 252u32 + (present_idx & 3);
+                    present_idx = present_idx.wrapping_add(1);
+                    let pres_slot = slot * DISPATCH_UBO_STRIDE;
                     let mut pres_bytes = [0u8; 16];
-                    pres_bytes[0..4].copy_from_slice(&c.args[0].to_le_bytes());
-                    pres_bytes[4..8].copy_from_slice(&c.args[1].to_le_bytes());
+                    pres_bytes[0..4].copy_from_slice(&c.args[0].max(1).to_le_bytes());
+                    pres_bytes[4..8].copy_from_slice(&c.args[1].max(1).to_le_bytes());
                     pres_bytes[8..12].copy_from_slice(&c.args[2].to_le_bytes());
                     pres_bytes[12..16].copy_from_slice(&c.args[3].to_le_bytes());
                     self.queue.write_buffer(&self.dispatch_ubo, u64::from(pres_slot), &pres_bytes);
+                    let parity = c.args[4] & 1;
+                    let bg1 = if parity == 0 { &self.bg1_vis_b } else { &self.bg1_vis_a };
                     let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("deck-present"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -746,8 +772,21 @@ impl DeckGpuExecutor {
                     });
                     rpass.set_pipeline(&self.present_pipeline);
                     rpass.set_bind_group(0, &self.bg0, &[]);
-                    rpass.set_bind_group(1, &self.bg1_vis_b, &[pres_slot]);
+                    rpass.set_bind_group(1, bg1, &[pres_slot]);
                     rpass.draw(0..3, 0..1);
+                }
+                cmd::COPY_SLAB => {
+                    let Some(src) = self.slab_buffer(c.args[0]) else { continue };
+                    let Some(dst) = self.slab_buffer(c.args[2]) else { continue };
+                    let src_off = u64::from(c.args[1]) & !3;
+                    let dst_off = u64::from(c.args[3]) & !3;
+                    let len = u64::from(c.args[4]) & !3;
+                    if len > 0
+                        && src_off.checked_add(len).is_some_and(|e| e <= src.size())
+                        && dst_off.checked_add(len).is_some_and(|e| e <= dst.size())
+                    {
+                        enc.copy_buffer_to_buffer(src, src_off, dst, dst_off, len);
+                    }
                 }
                 cmd::COPY_BUF_TO_TEX3D => {
                     let tex = if c.args[0] == 0 { &self.sdf_atlas_3d } else { &self.mat_atlas_3d };
@@ -799,13 +838,12 @@ impl DeckGpuExecutor {
                     );
                 }
                 cmd::CLEAR_SLAB => {
-                    let buf = match c.args[0] {
-                        slab::PING_A => &self.ping_a,
-                        slab::PONG_B => &self.pong_b,
-                        slab::ATOMIC_MISC => &self.atomic_slab,
-                        _ => continue,
-                    };
-                    enc.clear_buffer(buf, u64::from(c.args[1]), Some(u64::from(c.args[2])));
+                    let Some(buf) = self.slab_buffer(c.args[0]) else { continue };
+                    let off = u64::from(c.args[1]) & !3;
+                    let len = u64::from(c.args[2]) & !3;
+                    if len > 0 && off.checked_add(len).is_some_and(|e| e <= buf.size()) {
+                        enc.clear_buffer(buf, off, Some(len));
+                    }
                 }
                 _ => {}
             }
@@ -987,6 +1025,59 @@ mod tests {
                 (gpu_val - ref_val).abs() <= 1e-5,
                 "pt {i}: wgpu deck_micro12={gpu_val} vs ref={ref_val}"
             );
+        }
+
+        // Also test COPY_SLAB + deck_fast32 + deck_wide across randomized FLUX streams!
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        for case in 0..16usize {
+            let op_sel = match case % 4 {
+                0 => v5::ADD,
+                1 => v5::SUB,
+                2 => v5::MIN,
+                _ => v5::MAX,
+            };
+            let c0 = encode_f12_v5(((next_u32() % 5) as f32 - 2.0) * 0.25).unwrap_or(0);
+            let stream = [
+                pack_i(v5::X, 0, 0, c0, false),
+                pack_i(v5::Y, 1, 0, 0, false),
+                pack_i(v5::Z, 2, 0, 0, false),
+                pack_r(v5::LEN3, 3, 0, 0, 0),
+                pack_r(op_sel, 4, 3, 1, 2),
+                v5::SEG_END,
+                0,
+                0,
+            ];
+            let mut ro = Vec::new();
+            for &w in &stream { ro.extend_from_slice(&w.to_le_bytes()); }
+            exec.upload_slab(slab::RO_WORLD, 0, &ro);
+            let tier_sel = match case % 3 {
+                0 => tier::MICRO12,
+                1 => tier::FAST32,
+                _ => tier::WIDE,
+            };
+            exec.execute_ring(
+                &[
+                    RingCmd::new(cmd::DISPATCH_VM, [tier_sel, 0, 1, 1, 1, 0, 0]),
+                    RingCmd::new(cmd::COPY_SLAB, [slab::PONG_B, 0, slab::ATOMIC_MISC, 0, 16, 0, 0]),
+                ],
+                &[ubo],
+            )
+            .expect("execute randomized tier + copy_slab");
+            let rb2 = exec.readback_slab(slab::ATOMIC_MISC, 0, 16).expect("readback copied slab");
+            for (i, p) in pts.iter().enumerate() {
+                let gv = f32::from_le_bytes([rb2[i * 4], rb2[i * 4 + 1], rb2[i * 4 + 2], rb2[i * 4 + 3]]);
+                let mut env = V5Env::default();
+                env.p = [p[0], p[1], p[2]];
+                let rv = f32::from_bits(eval_v5_u32(&stream[..6], &[], &env, 4));
+                assert!(
+                    (gv - rv).abs() <= 1e-5,
+                    "case {case} tier {tier_sel} pt {i}: gpu={gv} vs ref={rv}"
+                );
+            }
         }
     }
 }

@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 use wrela_isa::phase::{
     DecodedPhase, MAX_PHASE_REGS, PhaseFormat, PhaseMemory, PhaseRegion, decode_phase_word,
-    eval_phase_ref, op, sub,
+    eval_phase_ref, op, step_phase_ref_inplace, sub,
 };
 
 use crate::graph::FrameGraphBuilder;
@@ -137,37 +137,9 @@ impl DeckRuntime {
                 }
                 DecodedPhase::BBlock { code: op::RETURN, .. } => break,
                 _ => {
-                    // Execute single non-domain instruction via `eval_phase_ref` slice.
-                    let slice = if is_ext { &words[pc..pc + 2] } else { &words[pc..pc + 1] };
-                    // Only non-branch ops fall here safely; branches execute directly:
-                    match dec {
-                        DecodedPhase::BBlock { code: op::ELSE, rel_end } => {
-                            pc = pc + rel_end as usize + 1;
-                        }
-                        DecodedPhase::BIf { r_cond, rel_target } => {
-                            if (regs[r_cond as usize] as u32) != 0 {
-                                pc = next_pc;
-                            } else {
-                                pc = pc + rel_target as usize + 1;
-                            }
-                        }
-                        DecodedPhase::BBr { code, r_cond, signed_rel, .. } => {
-                            let take = match code {
-                                op::BR => true,
-                                op::BR_IF => (regs[r_cond as usize] as u32) != 0,
-                                op::BR_IF_Z => (regs[r_cond as usize] as u32) == 0,
-                                _ => false,
-                            };
-                            if take {
-                                pc = (pc as isize + signed_rel as isize) as usize;
-                            } else {
-                                pc = next_pc;
-                            }
-                        }
-                        _ => {
-                            regs = eval_phase_ref(slice, pool, &mut self.mem, &regs, 4)?;
-                            pc = next_pc;
-                        }
+                    match step_phase_ref_inplace(dec, pc, next_pc, pool, &mut self.mem, &mut regs)? {
+                        Some(npc) => pc = npc,
+                        None => break,
                     }
                 }
             }

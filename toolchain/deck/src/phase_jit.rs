@@ -61,18 +61,23 @@ const W_LOCAL_TEE: u8 = 0x22;
 
 const W_I32_LOAD: u8 = 0x28;
 const W_I64_LOAD: u8 = 0x29;
+const W_F32_LOAD: u8 = 0x2A;
+const W_F64_LOAD: u8 = 0x2B;
 const W_I32_LOAD8_S: u8 = 0x2C;
 const W_I32_LOAD8_U: u8 = 0x2D;
 const W_I32_LOAD16_S: u8 = 0x2E;
 const W_I32_LOAD16_U: u8 = 0x2F;
 const W_I32_STORE: u8 = 0x36;
 const W_I64_STORE: u8 = 0x37;
+const W_F32_STORE: u8 = 0x38;
+const W_F64_STORE: u8 = 0x39;
 const W_I32_STORE8: u8 = 0x3A;
 const W_I32_STORE16: u8 = 0x3B;
 
 const W_I32_CONST: u8 = 0x41;
 const W_I64_CONST: u8 = 0x42;
 const W_F32_CONST: u8 = 0x43;
+const W_F64_CONST: u8 = 0x44;
 const W_I32_EQZ: u8 = 0x45;
 const W_I32_EQ: u8 = 0x46;
 const W_I32_NE: u8 = 0x47;
@@ -117,6 +122,10 @@ const W_F32_LE: u8 = 0x5F;
 const W_F32_GE: u8 = 0x60;
 const W_F32_ABS: u8 = 0x8B;
 const W_F32_NEG: u8 = 0x8C;
+const W_F32_CEIL: u8 = 0x8D;
+const W_F32_FLOOR: u8 = 0x8E;
+const W_F32_TRUNC: u8 = 0x8F;
+const W_F32_NEAREST: u8 = 0x90;
 const W_F32_SQRT: u8 = 0x91;
 const W_F32_ADD: u8 = 0x92;
 const W_F32_SUB: u8 = 0x93;
@@ -124,20 +133,25 @@ const W_F32_MUL: u8 = 0x94;
 const W_F32_DIV: u8 = 0x95;
 
 const W_I32_WRAP_I64: u8 = 0xA7;
-const W_I32_TRUNC_F32_S: u8 = 0xA8;
-const W_I32_TRUNC_F32_U: u8 = 0xA9;
 const W_I64_EXTEND_I32_S: u8 = 0xAC;
 const W_I64_EXTEND_I32_U: u8 = 0xAD;
 const W_F32_CONVERT_I32_S: u8 = 0xB2;
 const W_F32_CONVERT_I32_U: u8 = 0xB3;
+const W_F32_DEMOTE_F64: u8 = 0xB6;
+const W_F64_PROMOTE_F32: u8 = 0xBB;
 const W_I32_REINTERPRET_F32: u8 = 0xBC;
+const W_I64_REINTERPRET_F64: u8 = 0xBD;
 const W_F32_REINTERPRET_I32: u8 = 0xBE;
+const W_FC_PREFIX: u8 = 0xFC;
+const W_FC_I32_TRUNC_SAT_F32_S: u8 = 0x00;
+const W_FC_I32_TRUNC_SAT_F32_U: u8 = 0x01;
 
-// Imported host function indices (`0..4`).
+// Imported host function indices (`0..5`).
 const FN_SIM_COW_LINE: u32 = 0;
 const FN_SIM_MARK: u32 = 1;
 const FN_SIM_REWIND: u32 = 2;
 const FN_SIM_HASH_LO: u32 = 3;
+const FN_SIM_COMMIT: u32 = 4;
 
 fn push_uleb(out: &mut Vec<u8>, mut v: u32) {
     loop {
@@ -208,6 +222,23 @@ fn emit_local_tee(body: &mut Vec<u8>, idx: u32) {
 fn emit_i32_const(body: &mut Vec<u8>, v: i32) {
     body.push(W_I32_CONST);
     push_sleb(body, v);
+}
+
+fn emit_r0_as_i32(body: &mut Vec<u8>, ty: PhaseType) {
+    emit_local_get(body, 0);
+    match ty {
+        PhaseType::Unused | PhaseType::I32 => {}
+        PhaseType::F32 => body.push(W_I32_REINTERPRET_F32),
+        PhaseType::I64 => body.push(W_I32_WRAP_I64),
+        PhaseType::F64 => {
+            body.push(W_I64_REINTERPRET_F64);
+            body.push(W_I32_WRAP_I64);
+        }
+        PhaseType::V128 => {
+            // i32x4.extract_lane 0 (`0xFD 0x1B 0x00`)
+            body.extend_from_slice(&[0xFD, 0x1B, 0x00]);
+        }
+    }
 }
 
 fn wasm_valtype(ty: PhaseType) -> u8 {
@@ -300,11 +331,19 @@ pub fn compile_phase_to_wasm(
                     match rc_or_sub {
                         sub::CVT_I32_TO_F32_S => body.push(W_F32_CONVERT_I32_S),
                         sub::CVT_I32_TO_F32_U => body.push(W_F32_CONVERT_I32_U),
-                        sub::CVT_F32_TO_I32_S => body.push(W_I32_TRUNC_F32_S),
-                        sub::CVT_F32_TO_I32_U => body.push(W_I32_TRUNC_F32_U),
+                        sub::CVT_F32_TO_I32_S => {
+                            body.push(W_FC_PREFIX);
+                            body.push(W_FC_I32_TRUNC_SAT_F32_S);
+                        }
+                        sub::CVT_F32_TO_I32_U => {
+                            body.push(W_FC_PREFIX);
+                            body.push(W_FC_I32_TRUNC_SAT_F32_U);
+                        }
                         sub::CVT_I32_TO_I64_S => body.push(W_I64_EXTEND_I32_S),
                         sub::CVT_I32_TO_I64_U => body.push(W_I64_EXTEND_I32_U),
                         sub::CVT_I64_TO_I32 => body.push(W_I32_WRAP_I64),
+                        sub::CVT_F32_TO_F64 => body.push(W_F64_PROMOTE_F32),
+                        sub::CVT_F64_TO_F32 => body.push(W_F32_DEMOTE_F64),
                         sub::CVT_F32_BITS_TO_I32 => {
                             // Canonicalize `-0.0 -> +0.0` before bitcast!
                             emit_local_tee(&mut body, tmp_fa);
@@ -479,8 +518,39 @@ pub fn compile_phase_to_wasm(
                     match rc_or_sub {
                         sub::FUN_NEG => body.push(W_F32_NEG),
                         sub::FUN_ABS => body.push(W_F32_ABS),
-                        sub::FUN_SQRT => body.push(W_F32_SQRT),
-                        _ => {}
+                        sub::FUN_SQRT => {
+                            // Clamp <= 0.0 to +0.0 before f32.sqrt so negative inputs match eval_phase_ref (0.0, never NaN).
+                            emit_local_tee(&mut body, tmp_fa);
+                            body.push(W_F32_CONST);
+                            body.extend_from_slice(&0.0f32.to_le_bytes());
+                            body.push(W_F32_LE);
+                            body.push(W_IF);
+                            body.push(VAL_F32);
+                            body.push(W_F32_CONST);
+                            body.extend_from_slice(&0.0f32.to_le_bytes());
+                            body.push(W_ELSE);
+                            emit_local_get(&mut body, tmp_fa);
+                            body.push(W_F32_SQRT);
+                            body.push(W_END);
+                        }
+                        sub::FUN_FLOOR => body.push(W_F32_FLOOR),
+                        sub::FUN_CEIL => body.push(W_F32_CEIL),
+                        sub::FUN_TRUNC => body.push(W_F32_TRUNC),
+                        sub::FUN_NEAREST => body.push(W_F32_NEAREST),
+                        sub::FUN_CANON_ZERO => {
+                            emit_local_tee(&mut body, tmp_fa);
+                            body.push(W_F32_CONST);
+                            body.extend_from_slice(&0.0f32.to_le_bytes());
+                            body.push(W_F32_EQ);
+                            body.push(W_IF);
+                            body.push(VAL_F32);
+                            body.push(W_F32_CONST);
+                            body.extend_from_slice(&0.0f32.to_le_bytes());
+                            body.push(W_ELSE);
+                            emit_local_get(&mut body, tmp_fa);
+                            body.push(W_END);
+                        }
+                        _ => return Err(PhaseJitError::UnsupportedOp(code)),
                     }
                     emit_local_set(&mut body, rd as u32);
                 }
@@ -516,6 +586,10 @@ pub fn compile_phase_to_wasm(
                             PhaseType::F32 => {
                                 body.push(W_F32_CONST);
                                 body.extend_from_slice(&(v as u32).to_le_bytes());
+                            }
+                            PhaseType::F64 => {
+                                body.push(W_F64_CONST);
+                                body.extend_from_slice(&(v as u64).to_le_bytes());
                             }
                             _ => emit_i32_const(&mut body, v as u32 as i32),
                         }
@@ -633,13 +707,16 @@ pub fn compile_phase_to_wasm(
                     }
 
                     // Perform store with `reg_base` folded into WASM `memarg.offset`!
+                    let rd_ty = header.reg_types.get(rd as usize).copied().unwrap_or(PhaseType::I32);
                     emit_local_get(&mut body, tmp_addr);
                     emit_local_get(&mut body, rd as u32);
-                    let (wop, align_log2) = match code {
-                        op::ST_8 => (W_I32_STORE8, 0u32),
-                        op::ST_16 => (W_I32_STORE16, 1u32),
-                        op::ST_32 => (W_I32_STORE, 2u32),
-                        op::ST_64 => (W_I64_STORE, 3u32),
+                    let (wop, align_log2) = match (code, rd_ty) {
+                        (op::ST_8, _) => (W_I32_STORE8, 0u32),
+                        (op::ST_16, _) => (W_I32_STORE16, 1u32),
+                        (op::ST_32, PhaseType::F32) => (W_F32_STORE, 2u32),
+                        (op::ST_32, _) => (W_I32_STORE, 2u32),
+                        (op::ST_64, PhaseType::F64) => (W_F64_STORE, 3u32),
+                        (op::ST_64, _) => (W_I64_STORE, 3u32),
                         _ => return Err(PhaseJitError::UnsupportedOp(code)),
                     };
                     body.push(wop);
@@ -647,13 +724,16 @@ pub fn compile_phase_to_wasm(
                     push_uleb(&mut body, reg_base);
                 } else {
                     // Top of stack already holds sandboxed relative `addr`; fold `reg_base` into `memarg.offset`!
-                    let (wop, align_log2) = match code {
-                        op::LD_U8 => (W_I32_LOAD8_U, 0u32),
-                        op::LD_I8 => (W_I32_LOAD8_S, 0u32),
-                        op::LD_U16 => (W_I32_LOAD16_U, 1u32),
-                        op::LD_I16 => (W_I32_LOAD16_S, 1u32),
-                        op::LD_32 => (W_I32_LOAD, 2u32),
-                        op::LD_64 => (W_I64_LOAD, 3u32),
+                    let rd_ty = header.reg_types.get(rd as usize).copied().unwrap_or(PhaseType::I32);
+                    let (wop, align_log2) = match (code, rd_ty) {
+                        (op::LD_U8, _) => (W_I32_LOAD8_U, 0u32),
+                        (op::LD_I8, _) => (W_I32_LOAD8_S, 0u32),
+                        (op::LD_U16, _) => (W_I32_LOAD16_U, 1u32),
+                        (op::LD_I16, _) => (W_I32_LOAD16_S, 1u32),
+                        (op::LD_32, PhaseType::F32) => (W_F32_LOAD, 2u32),
+                        (op::LD_32, _) => (W_I32_LOAD, 2u32),
+                        (op::LD_64, PhaseType::F64) => (W_F64_LOAD, 3u32),
+                        (op::LD_64, _) => (W_I64_LOAD, 3u32),
                         _ => return Err(PhaseJitError::UnsupportedOp(code)),
                     };
                     body.push(wop);
@@ -674,7 +754,7 @@ pub fn compile_phase_to_wasm(
                 op::ELSE => body.push(W_ELSE),
                 op::END => body.push(W_END),
                 op::RETURN => {
-                    emit_local_get(&mut body, 0);
+                    emit_r0_as_i32(&mut body, header.reg_types.first().copied().unwrap_or(PhaseType::I32));
                     body.push(W_RETURN);
                 }
                 _ => return Err(PhaseJitError::UnsupportedOp(code)),
@@ -717,7 +797,16 @@ pub fn compile_phase_to_wasm(
                     }
                     sub::SIM_HASH | sub::SIM_COMMIT => {
                         body.push(W_CALL);
-                        push_uleb(&mut body, FN_SIM_HASH_LO);
+                        push_uleb(
+                            &mut body,
+                            if sym_or_sub == sub::SIM_COMMIT { FN_SIM_COMMIT } else { FN_SIM_HASH_LO },
+                        );
+                        let rd_ty = header.reg_types.get(rd as usize).copied().unwrap_or(PhaseType::I64);
+                        match rd_ty {
+                            PhaseType::I64 => {}
+                            PhaseType::I32 | PhaseType::Unused => body.push(W_I32_WRAP_I64),
+                            _ => return Err(PhaseJitError::UnsupportedOp(code)),
+                        }
                         emit_local_set(&mut body, rd as u32);
                     }
                     _ => return Err(PhaseJitError::UnsupportedOp(code)),
@@ -727,8 +816,8 @@ pub fn compile_phase_to_wasm(
         }
     }
 
-    // Default return r0 (as i32).
-    emit_local_get(&mut body, 0);
+    // Default return r0 (coerced to i32 bits).
+    emit_r0_as_i32(&mut body, header.reg_types.first().copied().unwrap_or(PhaseType::I32));
     body.push(W_END);
 
     // Assemble complete WASM module (zero custom sections, non-shared imported memory).
@@ -739,7 +828,7 @@ pub fn compile_phase_to_wasm(
     // 0: (i32) -> ()        [sim_cow_line]
     // 1: () -> (i32)        [sim_mark, run]
     // 2: (i32) -> (i32)     [sim_rewind]
-    // 3: () -> (i64)        [sim_hash_lo]
+    // 3: () -> (i64)        [sim_hash_lo, sim_commit]
     let mut sec_type = Vec::new();
     push_uleb(&mut sec_type, 4);
     sec_type.extend_from_slice(&[0x60, 1, VAL_I32, 0]);
@@ -748,15 +837,16 @@ pub fn compile_phase_to_wasm(
     sec_type.extend_from_slice(&[0x60, 0, 1, VAL_I64]);
     push_section(&mut wasm, SEC_TYPE, &sec_type);
 
-    // Import section: 5 imports (4 host fns + 1 non-shared Memory).
+    // Import section: 6 imports (5 host fns + 1 non-shared Memory).
     let min_pages = layout.total_bytes.div_ceil(65536).max(8);
     let mut sec_imp = Vec::new();
-    push_uleb(&mut sec_imp, 5);
+    push_uleb(&mut sec_imp, 6);
     for (name, ty_idx) in [
         ("sim_cow_line", 0u32),
         ("sim_mark", 1u32),
         ("sim_rewind", 2u32),
         ("sim_hash_lo", 3u32),
+        ("sim_commit", 3u32),
     ] {
         push_str(&mut sec_imp, "deck");
         push_str(&mut sec_imp, name);
@@ -776,12 +866,12 @@ pub fn compile_phase_to_wasm(
     push_uleb(&mut sec_fn, 1);
     push_section(&mut wasm, SEC_FUNCTION, &sec_fn);
 
-    // Export section: export `run` (func index 4, right after 4 imported fns).
+    // Export section: export `run` (func index 5, right after 5 imported fns).
     let mut sec_exp = Vec::new();
     push_uleb(&mut sec_exp, 1);
     push_str(&mut sec_exp, "run");
     sec_exp.push(0x00);
-    push_uleb(&mut sec_exp, 4);
+    push_uleb(&mut sec_exp, 5);
     push_section(&mut wasm, SEC_EXPORT, &sec_exp);
 
     // Code section.

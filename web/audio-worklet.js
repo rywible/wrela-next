@@ -11,10 +11,12 @@ class WrelaAudioProcessor extends AudioWorkletProcessor {
     const sab = options?.processorOptions?.sab || null;
     this.ctrl = sab ? new Int32Array(sab, 0, 4) : null;
     this.ring = sab ? new Float32Array(sab, 16) : null;
-    this.cap = this.ring ? this.ring.length >> 1 : 0;
+    const rawCap = this.ring ? this.ring.length >> 1 : 0;
+    // Clamp capacity to largest power-of-2 <= rawCap so bitwise `& mask` never skips slots.
+    this.cap = rawCap > 0 ? 1 << (31 - Math.clz32(rawCap)) : 0;
     this.mask = this.cap > 0 ? this.cap - 1 : 0;
     this.readIdx = this.ctrl ? Atomics.load(this.ctrl, 1) & this.mask : 0;
-    // Pre-allocated zero-GC 64-mode (`4 x Modal16Bank`) symplectic resonator arrays.
+    // Pre-allocated zero-GC 64-mode (`4 x Modal16Bank`) symplectic resonator arrays + optional WASM MODAL16.
     this.mS = new Float32Array(MODAL_MODES);
     this.mC = new Float32Array(MODAL_MODES);
     this.mW = new Float32Array(MODAL_MODES);
@@ -22,15 +24,35 @@ class WrelaAudioProcessor extends AudioWorkletProcessor {
     this.mG = new Float32Array(MODAL_MODES);
     this.mD.fill(1.0);
     this.modalActive = 0;
+    this.modalWasmStep = null;
+    this.modalWasmF32 = null;
     this.port.onmessage = (ev) => {
       const msg = ev.data;
-      if (msg && msg.type === "modal_strike") {
+      if (msg && msg.type === "modal16_wasm" && msg.bytes) {
+        try {
+          const mod = new WebAssembly.Module(msg.bytes);
+          const inst = new WebAssembly.Instance(mod, {});
+          if (inst.exports.memory && typeof inst.exports.step_quantum === "function") {
+            this.modalWasmF32 = new Float32Array(inst.exports.memory.buffer);
+            this.modalWasmStep = inst.exports.step_quantum;
+          }
+        } catch {
+          // Fall back cleanly to JS symplectic bank if AudioWorklet WASM compilation is unavailable.
+        }
+      } else if (msg && msg.type === "modal_strike") {
         const idx = msg.idx | 0;
         if (idx >= 0 && idx < MODAL_MODES) {
           this.mW[idx] = msg.w;
           this.mD[idx] = msg.d;
           this.mG[idx] = msg.gain;
           this.mC[idx] += msg.amp;
+          if (idx < 16 && this.modalWasmF32) {
+            // Layout in compile_modal16_audio_wasm: s=0..16, c=16..32, w=32..48, d=48..64, g=64..80, out=128..
+            this.modalWasmF32[16 + idx] += msg.amp;
+            this.modalWasmF32[32 + idx] = msg.w;
+            this.modalWasmF32[48 + idx] = msg.d;
+            this.modalWasmF32[64 + idx] = msg.gain;
+          }
           if (idx + 1 > this.modalActive) this.modalActive = idx + 1;
         }
       }
@@ -40,6 +62,16 @@ class WrelaAudioProcessor extends AudioWorkletProcessor {
   _mixModalSymplectic(left, right, n) {
     const active = this.modalActive;
     if (active === 0) return;
+    if (this.modalWasmStep && this.modalWasmF32 && active <= 16 && n <= 128) {
+      this.modalWasmStep(n);
+      const out = this.modalWasmF32;
+      for (let i = 0; i < n; i++) {
+        const v = out[128 + i];
+        left[i] += v;
+        if (right) right[i] += v;
+      }
+      return;
+    }
     const s = this.mS;
     const c = this.mC;
     const w = this.mW;

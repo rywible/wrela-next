@@ -35,17 +35,25 @@ pub struct RegionLayout {
 }
 
 impl RegionLayout {
-    /// Computes a power-of-2 partitioned layout with `64 B` guard pads between every region.
-    pub fn new(sim_bytes: u32, scratch_bytes: u32, persist_bytes: u32, data_bytes: u32) -> Self {
+    /// Computes a power-of-2 partitioned layout starting at linear address `base` with `64 B`
+    /// guard pads between every region. When `base == 0`, reserves `4 KiB` at address `0` for null
+    /// guard + control header.
+    pub fn at_base(
+        base: u32,
+        sim_bytes: u32,
+        scratch_bytes: u32,
+        persist_bytes: u32,
+        data_bytes: u32,
+    ) -> Self {
         let sim_sz = sim_bytes.max(SIM_LINE_BYTES as u32).next_power_of_two();
         let scratch_sz = scratch_bytes.max(SIM_LINE_BYTES as u32).next_power_of_two();
         let persist_sz = persist_bytes.max(SIM_LINE_BYTES as u32).next_power_of_two();
         let data_sz = data_bytes.max(SIM_LINE_BYTES as u32).next_power_of_two();
         let pad = REGION_GUARD_BYTES as u32;
 
-        // Reserve 4 KiB at 0 for DECK control header, then 16 KiB L1 dirty bitmap (covers up to 8 MiB SIM).
-        let dirty_bitmap_base = 4096u32;
-        let dirty_bitmap_bytes = ((sim_sz / SIM_LINE_BYTES as u32).div_ceil(8)).max(64);
+        let dirty_bitmap_base = if base == 0 { 4096u32 } else { (base + 63) & !63 };
+        // Cover all SIM cachelines + 1 trailing guard cacheline.
+        let dirty_bitmap_bytes = (((sim_sz / SIM_LINE_BYTES as u32) + 1).div_ceil(8)).max(64);
         let dirty_bitmap_aligned = (dirty_bitmap_bytes + 63) & !63;
 
         let undo_ring_base = dirty_bitmap_base + dirty_bitmap_aligned;
@@ -74,6 +82,11 @@ impl RegionLayout {
             gpu_ring_bytes,
             total_bytes,
         }
+    }
+
+    /// Computes a power-of-2 partitioned layout with `64 B` guard pads between every region.
+    pub fn new(sim_bytes: u32, scratch_bytes: u32, persist_bytes: u32, data_bytes: u32) -> Self {
+        Self::at_base(0, sim_bytes, scratch_bytes, persist_bytes, data_bytes)
     }
 
     /// Standard default layout: `256 KiB` SIM, `64 KiB` SCRATCH, `64 KiB` PERSIST, `64 KiB` DATA.
@@ -178,16 +191,20 @@ impl FreeListHeap {
         Self { capacity, free }
     }
 
-    /// Allocates an `align`-aligned block of `size` bytes (returns `None` on OOM — never wraps!).
+    /// Allocates a power-of-2 `align`-aligned block of `size` bytes (returns `None` on invalid align or OOM).
     pub fn alloc(&mut self, size: usize, align: usize) -> Option<usize> {
+        if align == 0 || !align.is_power_of_two() {
+            return None;
+        }
         let a = align.max(8);
         let need = size.max(8);
         for i in 0..self.free.len() {
             let (start, len) = self.free[i];
-            let aligned = (start + (a - 1)) & !(a - 1);
+            let aligned = start.checked_add(a - 1)? & !(a - 1);
             let pad = aligned - start;
-            if pad + need <= len {
-                let tail_start = aligned + need;
+            let total = pad.checked_add(need)?;
+            if total <= len {
+                let tail_start = aligned.checked_add(need)?;
                 let tail_len = (start + len) - tail_start;
                 if pad == 0 && tail_len == 0 {
                     self.free.remove(i);
@@ -205,13 +222,23 @@ impl FreeListHeap {
         None
     }
 
-    /// Frees a previously allocated block and coalesces adjacent free spans.
+    /// Frees a previously allocated block and coalesces adjacent free spans (rejects OOB/double-free/overlap).
     pub fn dealloc(&mut self, offset: usize, size: usize) {
         let len = size.max(8);
-        if offset >= self.capacity || offset + len > self.capacity {
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if offset >= self.capacity || end > self.capacity {
             return;
         }
         let pos = self.free.partition_point(|&(s, _)| s < offset);
+        // Reject overlap / double-free with adjacent free spans.
+        if pos > 0 && self.free[pos - 1].0 + self.free[pos - 1].1 > offset {
+            return;
+        }
+        if pos < self.free.len() && end > self.free[pos].0 {
+            return;
+        }
         self.free.insert(pos, (offset, len));
         // Coalesce right
         if pos + 1 < self.free.len() && self.free[pos].0 + self.free[pos].1 == self.free[pos + 1].0 {

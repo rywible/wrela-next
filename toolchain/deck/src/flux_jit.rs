@@ -185,6 +185,9 @@ pub fn compile_flux_to_wasm_simd128(
         let a = (w >> 13) & 0x3F;
         let b = (w >> 19) & 0x3F;
         let t = (w >> 25) & 0x3F;
+        let check_src = |r: u32| -> Result<(), FluxJitError> {
+            if r >= 32 { Err(FluxJitError::RegOutOfRange(r)) } else { Ok(()) }
+        };
         if code != v5::NOP && code != v5::SEG_END && dst >= 32 {
             return Err(FluxJitError::RegOutOfRange(dst));
         }
@@ -199,7 +202,7 @@ pub fn compile_flux_to_wasm_simd128(
                     _ => loc_vz,
                 };
                 emit_local_get(&mut op_body, src);
-                if c != 0.0 {
+                if c.to_bits() != 0 {
                     emit_v128_splat_f32(&mut op_body, c);
                     emit_simd(&mut op_body, SIMD_F32X4_SUB);
                 }
@@ -210,20 +213,24 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::COPY => {
+                check_src(a)?;
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::NEG => {
+                check_src(a)?;
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_simd(&mut op_body, SIMD_F32X4_NEG);
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::ABS => {
+                check_src(a)?;
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_simd(&mut op_body, SIMD_F32X4_ABS);
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::SQRT => {
+                check_src(a)?;
                 // Clamp >= 0 via `gt + bitselect` (matches `eval_v5` NaN-free sqrt).
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_v128_splat_f32(&mut op_body, 0.0);
@@ -235,11 +242,13 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::FLOOR => {
+                check_src(a)?;
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_simd(&mut op_body, SIMD_F32X4_FLOOR);
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::FRACT => {
+                check_src(a)?;
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_simd(&mut op_body, SIMD_F32X4_FLOOR);
@@ -247,6 +256,7 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::CLAMP01 => {
+                check_src(a)?;
                 // clamp(a, 0, 1) via strict `gt`/`lt` + `bitselect` (0-ULP -0.0 safe).
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_v128_splat_f32(&mut op_body, 0.0);
@@ -264,6 +274,8 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::ADD | v5::SUB | v5::MUL => {
+                check_src(a)?;
+                check_src(b)?;
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_local_get(&mut op_body, vreg_base + b);
                 emit_simd(
@@ -277,6 +289,8 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::DIV => {
+                check_src(a)?;
+                check_src(b)?;
                 // `abs(b) < 1e-30 ? 0.0 : a / b` (finite, zero division trap).
                 emit_local_get(&mut op_body, vreg_base + b);
                 emit_simd(&mut op_body, SIMD_F32X4_ABS);
@@ -299,6 +313,8 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::MIN | v5::MAX => {
+                check_src(a)?;
+                check_src(b)?;
                 // Bit-exact `lt/gt + v128.bitselect` (eliminates `-0.0` `f32x4.min`/`max` bug!).
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_local_get(&mut op_body, vreg_base + b);
@@ -309,6 +325,8 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::STEP => {
+                check_src(a)?;
+                check_src(b)?;
                 // `a < b ? 1.0 : 0.0`
                 emit_v128_splat_f32(&mut op_body, 1.0);
                 emit_v128_splat_f32(&mut op_body, 0.0);
@@ -319,6 +337,8 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::SQ_ADD | v5::LEN2 => {
+                check_src(a)?;
+                check_src(b)?;
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_simd(&mut op_body, SIMD_F32X4_MUL);
@@ -350,6 +370,9 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::FMA | v5::FMS | v5::SAT_FMA => {
+                check_src(a)?;
+                check_src(b)?;
+                check_src(t)?;
                 // Strictly unfused `a * b +/- t` (zero hardware FMA contraction for `@exact` parity!).
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_local_get(&mut op_body, vreg_base + b);
@@ -375,6 +398,9 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::MIX => {
+                check_src(a)?;
+                check_src(b)?;
+                check_src(t)?;
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_local_get(&mut op_body, vreg_base + b);
                 emit_local_get(&mut op_body, vreg_base + a);
@@ -385,6 +411,9 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::SELECT => {
+                check_src(a)?;
+                check_src(b)?;
+                check_src(t)?;
                 // `a > 0.0 ? b : t`
                 emit_local_get(&mut op_body, vreg_base + b);
                 emit_local_get(&mut op_body, vreg_base + t);
@@ -395,6 +424,7 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::ADD_C | v5::MUL_C | v5::BOX_AX => {
+                check_src(a)?;
                 let c = decode_imm_f32(w, consts);
                 emit_local_get(&mut op_body, vreg_base + a);
                 if code == v5::BOX_AX {
@@ -408,9 +438,10 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_local_set(&mut op_body, vreg_base + dst);
             }
             v5::SMIN | v5::SMAX => {
+                check_src(a)?;
+                check_src(b)?;
                 let k = consts.get(((w >> 25) & 0x7F) as usize).copied().unwrap_or(0.0).max(1.0e-6);
-                let inv_k = 1.0 / k;
-                // h = max(k - abs(a - b), 0.0) * inv_k
+                // h = max(k - abs(a - b), 0.0) / k (exact division matching wgsl.rs)
                 emit_v128_splat_f32(&mut op_body, k);
                 emit_local_get(&mut op_body, vreg_base + a);
                 emit_local_get(&mut op_body, vreg_base + b);
@@ -424,8 +455,8 @@ pub fn compile_flux_to_wasm_simd128(
                 emit_v128_splat_f32(&mut op_body, 0.0);
                 emit_simd(&mut op_body, SIMD_F32X4_GT);
                 emit_simd(&mut op_body, SIMD_V128_BITSELECT);
-                emit_v128_splat_f32(&mut op_body, inv_k);
-                emit_simd(&mut op_body, SIMD_F32X4_MUL);
+                emit_v128_splat_f32(&mut op_body, k);
+                emit_simd(&mut op_body, SIMD_F32X4_DIV);
                 emit_local_set(&mut op_body, loc_t1);
                 // term = h * h * (0.25 * k)
                 emit_local_get(&mut op_body, loc_t1);

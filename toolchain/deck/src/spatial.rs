@@ -1,6 +1,7 @@
 //! Native `#![no_std]` Morton-Code / AABB Spatial Index (`SPATIAL_UPDATE`, `SPATIAL_QUERY`,
 //! `SPATIAL_QUERY_MASK`, `docs/plans/tape-native-architecture.md` §5.1.4 & Stage 1).
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 /// One spatial entry stored in the `DECK` Morton-sorted BVH/overlap index.
@@ -11,6 +12,17 @@ pub struct SpatialEntry {
     pub lo: [f32; 3],
     pub hi: [f32; 3],
     pub morton: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BvhNode {
+    lo: [f32; 3],
+    hi: [f32; 3],
+    mask_or: u32,
+    /// When `count > 0`, leaf covering `entries[left..left+count]`. Otherwise internal with children `left` and `right`.
+    left: u32,
+    right: u32,
+    count: u32,
 }
 
 #[inline]
@@ -43,24 +55,28 @@ fn aabb_overlap(a_lo: [f32; 3], a_hi: [f32; 3], b_lo: [f32; 3], b_hi: [f32; 3]) 
         && a_hi[2] >= b_lo[2]
 }
 
-/// Deterministic Morton-ordered spatial index with capability-masked queries.
+/// Deterministic Morton-ordered LBVH spatial index with `O(log N)` updates & capability-masked queries.
 #[derive(Clone, Debug, Default)]
 pub struct SpatialIndex {
     entries: Vec<SpatialEntry>,
+    id_to_idx: BTreeMap<u32, usize>,
+    nodes: Vec<BvhNode>,
     dirty: bool,
 }
 
 impl SpatialIndex {
     pub fn new() -> Self {
-        Self { entries: Vec::new(), dirty: false }
+        Self { entries: Vec::new(), id_to_idx: BTreeMap::new(), nodes: Vec::new(), dirty: false }
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.id_to_idx.clear();
+        self.nodes.clear();
         self.dirty = false;
     }
 
-    /// Inserts or updates entity `id` with AABB `[lo, hi]` and capability `mask`.
+    /// Inserts or updates entity `id` with AABB `[lo, hi]` and capability `mask` in `O(log N)`.
     pub fn update(&mut self, id: u32, mask: u32, lo: [f32; 3], hi: [f32; 3]) {
         let center = [
             0.5 * (lo[0] + hi[0]),
@@ -68,39 +84,102 @@ impl SpatialIndex {
             0.5 * (lo[2] + hi[2]),
         ];
         let morton = morton3d(center);
-        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+        if let Some(&idx) = self.id_to_idx.get(&id) {
+            let e = &mut self.entries[idx];
             e.mask = mask;
             e.lo = lo;
             e.hi = hi;
             e.morton = morton;
         } else {
+            let idx = self.entries.len();
             self.entries.push(SpatialEntry { id, mask, lo, hi, morton });
+            self.id_to_idx.insert(id, idx);
         }
         self.dirty = true;
     }
 
-    /// Removes entity `id` from the spatial index.
+    /// Removes entity `id` from the spatial index in `O(log N)`.
     pub fn remove(&mut self, id: u32) {
-        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+        if let Some(pos) = self.id_to_idx.remove(&id) {
             self.entries.swap_remove(pos);
+            if pos < self.entries.len() {
+                let moved_id = self.entries[pos].id;
+                self.id_to_idx.insert(moved_id, pos);
+            }
             self.dirty = true;
         }
     }
 
-    fn ensure_sorted(&mut self) {
-        if self.dirty {
-            self.entries.sort_unstable_by_key(|e| (e.morton, e.id));
-            self.dirty = false;
+    fn build_node(entries: &[SpatialEntry], nodes: &mut Vec<BvhNode>, start: usize, end: usize) -> u32 {
+        let count = end - start;
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        let mut mask_or = 0u32;
+        for e in &entries[start..end] {
+            for k in 0..3 {
+                if e.lo[k] < lo[k] { lo[k] = e.lo[k]; }
+                if e.hi[k] > hi[k] { hi[k] = e.hi[k]; }
+            }
+            mask_or |= e.mask;
         }
+        let my_idx = nodes.len() as u32;
+        if count <= 4 {
+            nodes.push(BvhNode { lo, hi, mask_or, left: start as u32, right: 0, count: count as u32 });
+            return my_idx;
+        }
+        nodes.push(BvhNode { lo, hi, mask_or, left: 0, right: 0, count: 0 });
+        let mid = start + count / 2;
+        let left = Self::build_node(entries, nodes, start, mid);
+        let right = Self::build_node(entries, nodes, mid, end);
+        nodes[my_idx as usize].left = left;
+        nodes[my_idx as usize].right = right;
+        my_idx
+    }
+
+    fn ensure_bvh(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.entries.sort_unstable_by_key(|e| (e.morton, e.id));
+        self.id_to_idx.clear();
+        for (i, e) in self.entries.iter().enumerate() {
+            self.id_to_idx.insert(e.id, i);
+        }
+        self.nodes.clear();
+        if !self.entries.is_empty() {
+            self.nodes.reserve(self.entries.len());
+            Self::build_node(&self.entries, &mut self.nodes, 0, self.entries.len());
+        }
+        self.dirty = false;
     }
 
     /// Queries all entity IDs whose AABB overlaps `[lo, hi]` and `(entry.mask & req_mask) != 0`.
     pub fn query_mask(&mut self, lo: [f32; 3], hi: [f32; 3], req_mask: u32, out: &mut Vec<u32>) {
-        self.ensure_sorted();
+        self.ensure_bvh();
         out.clear();
-        for e in &self.entries {
-            if (req_mask == 0 || (e.mask & req_mask) != 0) && aabb_overlap(e.lo, e.hi, lo, hi) {
-                out.push(e.id);
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 {
+            sp -= 1;
+            let n = self.nodes[stack[sp] as usize];
+            if (req_mask != 0 && (n.mask_or & req_mask) == 0) || !aabb_overlap(n.lo, n.hi, lo, hi) {
+                continue;
+            }
+            if n.count > 0 {
+                let s = n.left as usize;
+                for e in &self.entries[s..s + n.count as usize] {
+                    if (req_mask == 0 || (e.mask & req_mask) != 0) && aabb_overlap(e.lo, e.hi, lo, hi) {
+                        out.push(e.id);
+                    }
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = n.right;
+                stack[sp + 1] = n.left;
+                sp += 2;
             }
         }
     }

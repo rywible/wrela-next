@@ -16,7 +16,9 @@ use wrela_isa::phase::{
     pack_b_br, pack_c, pack_i, pack_m, pack_r, sub,
 };
 use wrela_isa::spec::v5;
-use wrela_isa::wreel::WreelBundle;
+use wrela_isa::wreel::{
+    ContentEntry, ContentKind, FluxRecord, PhaseRecord, WreelBundle, content_digest128,
+};
 
 /// Summary returned by executing a `.wreel` bundle natively on `DECK`.
 #[derive(Clone, Debug)]
@@ -39,31 +41,71 @@ pub fn run_wreel_path(
     run_wreel_bytes(&bytes, width, height, use_gpu)
 }
 
-/// Runs a decoded `.wreel` binary byte slice natively on `DECK`.
+/// Runs a decoded `.wreel` binary byte slice natively on `DECK`, enforcing Ed25519 signature
+/// verification whenever `pubkey` is provided or privileged capabilities (`CAP_GRAPH`/`CAP_IO`)
+/// are requested.
 pub fn run_wreel_bytes(
     bytes: &[u8],
     width: u32,
     height: u32,
     use_gpu: bool,
 ) -> Result<WreelRunSummary, String> {
-    let bundle = WreelBundle::decode(bytes).map_err(|e| format!("invalid .wreel: {e:?}"))?;
+    run_wreel_bytes_verified(bytes, None, width, height, use_gpu)
+}
 
-    // Extract PHASE u32 words (`phase_section`) and FLUX u32 words (`flux_section`).
-    let phase_words: Vec<u32> = bundle
-        .phase_section
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let flux_words: Vec<u32> = bundle
-        .flux_section
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+/// Runs a decoded `.wreel` binary byte slice with optional Ed25519 public key verification.
+pub fn run_wreel_bytes_verified(
+    bytes: &[u8],
+    pubkey: Option<&[u8; 32]>,
+    width: u32,
+    height: u32,
+    use_gpu: bool,
+) -> Result<WreelRunSummary, String> {
+    let bundle = match pubkey {
+        Some(pk) => wrela_deck::verify_signed_wreel(bytes, pk)
+            .map_err(|e| format!("invalid or untrusted .wreel signature: {e:?}"))?,
+        None => {
+            let b = WreelBundle::decode(bytes).map_err(|e| format!("invalid .wreel: {e:?}"))?;
+            let privileged =
+                (b.phase_cap_mask & (PhaseCapBits::CAP_GRAPH.0 | PhaseCapBits::CAP_IO.0)) != 0;
+            if privileged && b.signature == [0u8; 64] {
+                return Err(
+                    "unsigned .wreel requesting privileged CAP_GRAPH/CAP_IO rejected".to_string(),
+                );
+            }
+            b
+        }
+    };
+
+    // Decode canonical `PhaseRecord` and `FluxRecord` via `WreelBundle::decode_*_record`.
+    let phase_rec = if !bundle.phase_section.is_empty() {
+        let idx = if bundle.entry_tick != wrela_isa::wreel::ENTRY_NONE {
+            bundle.entry_tick
+        } else {
+            0
+        };
+        Some(bundle.decode_phase_record(idx).map_err(|e| format!("malformed PHASE record: {e:?}"))?)
+    } else {
+        None
+    };
+    let flux_rec = if !bundle.flux_section.is_empty() {
+        let idx = bundle
+            .content_table
+            .iter()
+            .find(|e| e.kind == ContentKind::FluxSubtape)
+            .map(|e| e.index)
+            .unwrap_or(0);
+        Some(bundle.decode_flux_record(idx).map_err(|e| format!("malformed FLUX record: {e:?}"))?)
+    } else {
+        None
+    };
 
     let mut rt = DeckRuntime::new(64 * 1024, 256 * 1024, 64 * 1024, &bundle.data_section);
-    let phase_r0 = if !phase_words.is_empty() {
+    let phase_r0 = if let Some(ref pr) = phase_rec {
+        certify_phase_fn(&pr.header, &pr.words, PhaseCapBits(bundle.phase_cap_mask))
+            .map_err(|e| format!("phase certify: {e:?}"))?;
         let regs = rt
-            .exec_phase_vm(&phase_words, &[], &[], 65_536)
+            .exec_phase_vm(&pr.words, &pr.pool, &[], 65_536)
             .map_err(|e| format!("phase_vm: {e}"))?;
         regs[0] as u32
     } else {
@@ -73,24 +115,41 @@ pub fn run_wreel_bytes(
 
     // Evaluate transient FLUX natively via `simd_chunk` (zero `wasmtime::Store` retention leaks!).
     let mut flux_sample0 = 0.0f32;
-    if !flux_words.is_empty() {
+    if let Some(ref fr) = flux_rec {
         let px = [0.5f32, 1.5, 0.0, -1.0];
         let py = [-0.25f32, -0.25, 0.0, 2.0];
         let pz = [0.0f32, 0.0, 0.0, 0.5];
         let mut out = [0.0f32; 4];
-        let out_reg = (bundle.flux_cap_mask >> 24) as u8 & 0x1F;
-        eval_batch_chunked(&flux_words, &[], &px, &py, &pz, &mut out, out_reg, ChunkProfile::native());
+        eval_batch_chunked(
+            &fr.words,
+            &fr.consts,
+            &px,
+            &py,
+            &pz,
+            &mut out,
+            fr.out_reg,
+            ChunkProfile::native(),
+        );
         flux_sample0 = out[0];
     }
 
-    let gpu_sample0 = if use_gpu && !flux_words.is_empty() {
+    let gpu_sample0 = if use_gpu
+        && let Some(ref fr) = flux_rec
+    {
         #[cfg(feature = "gpu")]
         {
             let exec = wrela_gpu::deck_ring::DeckGpuExecutor::new(width, height)
                 .map_err(|e| e.to_string())?;
-            let mut ro_bytes = Vec::with_capacity(flux_words.len().div_ceil(4) * 16);
-            for &w in &flux_words {
+            let mut ro_bytes = Vec::with_capacity((fr.words.len().div_ceil(4) + fr.consts.len().div_ceil(4)) * 16);
+            for &w in &fr.words {
                 ro_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            while ro_bytes.len() % 16 != 0 {
+                ro_bytes.extend_from_slice(&0u32.to_le_bytes());
+            }
+            let const_off = (ro_bytes.len() / 16) as u32;
+            for &c in &fr.consts {
+                ro_bytes.extend_from_slice(&c.to_le_bytes());
             }
             while ro_bytes.len() % 16 != 0 {
                 ro_bytes.extend_from_slice(&0u32.to_le_bytes());
@@ -104,12 +163,11 @@ pub fn run_wreel_bytes(
                 in_bytes.extend_from_slice(&f.to_le_bytes());
             }
             exec.upload_slab(slab::PING_A, 0, &in_bytes);
-            let out_reg = (bundle.flux_cap_mask >> 24) & 0x1F;
             let ubo = DispatchUbo {
                 entry_pc: 0,
-                op_count: flux_words.len() as u32,
-                const_off: (ro_bytes.len() / 16) as u32,
-                out_reg_flags: out_reg,
+                op_count: fr.words.len() as u32,
+                const_off,
+                out_reg_flags: u32::from(fr.out_reg),
                 cap0_base: 0,
                 cap0_mask: 0xFFFF,
                 cap1_base: 0,
@@ -193,17 +251,41 @@ pub fn run_wreel_self_test(use_gpu: bool) -> Result<WreelRunSummary, String> {
     ];
 
     let mut b = WreelBundle::new();
-    b.flux_cap_mask = 4u32 << 24; // encode out_reg=4 in upper byte for fixture
-    b.phase_cap_mask = PhaseCapBits::ALL.0;
+    b.flux_cap_mask = 0;
+    b.phase_cap_mask = PhaseCapBits::CAP_SIM.0;
     b.entry_tick = 0;
-    for &w in &phase_words {
-        b.phase_section.extend_from_slice(&w.to_le_bytes());
+    let phase_bytes = PhaseRecord { header: hdr, words: phase_words, pool: Vec::new() }.encode();
+    let flux_bytes = FluxRecord {
+        out_reg: 4,
+        peak_regs: 5,
+        tier: tier::MICRO12 as u8,
+        flags: 0,
+        words: flux_words,
+        consts: Vec::new(),
     }
-    for &w in &flux_words {
-        b.flux_section.extend_from_slice(&w.to_le_bytes());
-    }
-    let bytes = b.encode();
-    let sum = run_wreel_bytes(&bytes, 64, 64, use_gpu)?;
+    .encode();
+    b.content_table.push(ContentEntry {
+        digest128: content_digest128(ContentKind::PhaseFunc, &phase_bytes),
+        kind: ContentKind::PhaseFunc,
+        flags: 0,
+        index: 0,
+        byte_offset: 0,
+        byte_len: phase_bytes.len() as u32,
+    });
+    b.content_table.push(ContentEntry {
+        digest128: content_digest128(ContentKind::FluxSubtape, &flux_bytes),
+        kind: ContentKind::FluxSubtape,
+        flags: 0,
+        index: 0,
+        byte_offset: 0,
+        byte_len: flux_bytes.len() as u32,
+    });
+    b.phase_section = phase_bytes;
+    b.flux_section = flux_bytes;
+    let seed = [0x5Au8; 32];
+    let pk = wrela_deck::ed25519::public_key_from_seed(&seed);
+    let bytes = wrela_deck::sign_wreel(&mut b, &seed);
+    let sum = run_wreel_bytes_verified(&bytes, Some(&pk), 64, 64, use_gpu)?;
     if sum.phase_r0 != 55 {
         return Err(format!("self-test failed: expected phase_r0=55, got {}", sum.phase_r0));
     }
@@ -347,7 +429,7 @@ pub fn run_wreel_scene_sweep(
                 RingCmd::new(cmd::DISPATCH_TRACE, [0, 1, wg_x8.min(8), wg_y8.min(8), 1, 0, 0]),
                 RingCmd::new(cmd::DISPATCH_VM, [tier::TILE, 1, wg_x16.min(8), wg_y16.min(8), 1, 0, 0]),
                 RingCmd::new(cmd::DISPATCH_VM, [tier::WIDE, 0, 1, 1, 1, 0, 0]),
-                RingCmd::new(cmd::PRESENT, [slab::PONG_B, 0, 0, 0, 0, 0, 0]),
+                RingCmd::new(cmd::PRESENT, [width, height, 0, 0, 0, 0, 0]),
             ];
 
             let t0 = Instant::now();

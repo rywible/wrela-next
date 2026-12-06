@@ -21,12 +21,14 @@ export const DECK_WGSL_MODULES = [
   "deck_present.wgsl",
 ] as const;
 
-const CMD_NOP = 0, CMD_UPLOAD_SLAB = 1, CMD_COPY_SLAB = 2, CMD_COPY_BUF_TO_TEX3D = 3;
-const CMD_COPY_BUF_TO_TEX2D_ARR = 4, CMD_CLEAR_SLAB = 5, CMD_DISPATCH_VM = 6;
-const CMD_DISPATCH_VM_INDIRECT = 7, CMD_DISPATCH_TRACE = 8, CMD_DRAW_VISBUF = 9;
-const CMD_PRESENT = 10, CMD_READBACK = 11;
+// Must match `toolchain/isa/src/gpu_ring.rs` 1:1.
+const CMD_NOP = 0, CMD_UPLOAD_SLAB = 1, CMD_COPY_BUF_TO_TEX3D = 2, CMD_COPY_BUF_TO_TEX2D_ARR = 3;
+const CMD_SET_FRAME_UBO = 4, CMD_DISPATCH_VM = 5, CMD_DISPATCH_VM_INDIRECT = 6, CMD_DISPATCH_TRACE = 7;
+const CMD_DRAW_VISBUF = 8, CMD_PRESENT = 9, CMD_COPY_SLAB = 10, CMD_CLEAR_SLAB = 11, CMD_READBACK = 12;
 const SLAB_PONG_B = 2, SLAB_INDIRECT = 4;
-const DISPATCH_UBO_STRIDE = 256, FRAME_UBO_BYTES = 256, AUDIO_SAB_BYTES = 65536;
+const DISPATCH_UBO_STRIDE = 256, FRAME_UBO_BYTES = 256;
+// 16-byte header + 8192 stereo float32 frames (exact power-of-2 capacity -> mask = 8191).
+const AUDIO_SAB_BYTES = 16 + 8192 * 8;
 const ASYNC_WASM_THRESHOLD = 4096;
 
 interface DeckExports {
@@ -75,6 +77,7 @@ export class DeckHost {
   overlay: ReturnType<typeof mountOverlay> | null = null;
 
   private readonly slabs: GPUBuffer[];
+  private readonly frameUbo: GPUBuffer;
   private readonly dispatchUbo: GPUBuffer;
   private readonly textures: {
     sdf: GPUTexture; mat: GPUTexture; arr: GPUTexture;
@@ -93,7 +96,8 @@ export class DeckHost {
   private constructor(
     device: GPUDevice, context: GPUCanvasContext, format: GPUTextureFormat,
     deck: DeckExports, table: WebAssembly.Table, audioSab: SharedArrayBuffer | null,
-    calibration: DeckCalibration, coldCompileMs: number, slabs: GPUBuffer[], dispatchUbo: GPUBuffer,
+    calibration: DeckCalibration, coldCompileMs: number, slabs: GPUBuffer[],
+    frameUbo: GPUBuffer, dispatchUbo: GPUBuffer,
     textures: { sdf: GPUTexture; mat: GPUTexture; arr: GPUTexture; c0: GPUTexture; c1: GPUTexture; depth: GPUTexture },
     bg0: GPUBindGroup,
     bg1C: [GPUBindGroup, GPUBindGroup, GPUBindGroup, GPUBindGroup],
@@ -109,6 +113,7 @@ export class DeckHost {
     this.calibration = calibration;
     this.coldCompileMs = coldCompileMs;
     this.slabs = slabs;
+    this.frameUbo = frameUbo;
     this.dispatchUbo = dispatchUbo;
     this.textures = textures;
     this.bg0 = bg0;
@@ -253,9 +258,9 @@ export class DeckHost {
       mkComp(mods[3], "main"), mkComp(mods[4], "main"),
     ];
     const tracePipes = [
-      mkComp(mods[5], "deck_trace_march"),
-      mkComp(mods[5], "deck_trace_shadow"),
-      mkComp(mods[5], "deck_mpm_step"),
+      mkComp(mods[5], "trace_march"),
+      mkComp(mods[5], "trace_shadow"),
+      mkComp(mods[5], "trace_mpm"),
     ];
     const mkVis = (vs: string, fs: string) =>
       device.createRenderPipeline({
@@ -291,6 +296,7 @@ export class DeckHost {
       },
       coldCompileMs,
       [roSlab, pingA, pongB, atomicSlab, indirectSlab],
+      frameUbo,
       dispatchUbo,
       { sdf: sdfAtlas3d, mat: matAtlas3d, arr: bilinear2dArr, c0: visColor0, c1: visColor1, depth: visDepth },
       bg0,
@@ -309,8 +315,16 @@ export class DeckHost {
     if (!ptr) return false;
     new Uint8Array(this.deck.memory.buffer, ptr, wreelBytes.length).set(wreelBytes);
     let pkPtr = 0;
-    if (pubkey32 && pubkey32.length === 32) {
+    if (pubkey32) {
+      if (pubkey32.length !== 32) {
+        this.deck.deck_free(ptr, wreelBytes.length);
+        return false;
+      }
       pkPtr = this.deck.deck_alloc(32);
+      if (!pkPtr) {
+        this.deck.deck_free(ptr, wreelBytes.length);
+        return false;
+      }
       new Uint8Array(this.deck.memory.buffer, pkPtr, 32).set(pubkey32);
     }
     const ok = this.deck.deck_load_wreel(ptr, wreelBytes.length, pkPtr) === 1;
@@ -335,31 +349,40 @@ export class DeckHost {
       this.device.queue.writeBuffer(this.dispatchUbo, 0, dispatchUboData);
     }
     const enc = this.device.createCommandEncoder();
+    let presentIdx = 0;
     for (let i = 0; i + 8 <= cmdWords.length; i += 8) {
       const op = cmdWords[i], a0 = cmdWords[i + 1], a1 = cmdWords[i + 2], a2 = cmdWords[i + 3];
       const a3 = cmdWords[i + 4], a4 = cmdWords[i + 5], a5 = cmdWords[i + 6], a6 = cmdWords[i + 7];
-      if (op === CMD_NOP || op === CMD_UPLOAD_SLAB || op === CMD_READBACK) continue;
-      if (op === CMD_COPY_SLAB) {
+      if (op === CMD_NOP || op === CMD_READBACK) continue;
+      if (op === CMD_UPLOAD_SLAB) {
+        const dst = this.slabs[a0];
+        if (dst && a3 > 0) this.device.queue.writeBuffer(dst, a1, new Uint8Array(this.deck.memory.buffer, a2, a3));
+      } else if (op === CMD_SET_FRAME_UBO) {
+        if (a1 > 0) this.device.queue.writeBuffer(this.frameUbo, 0, new Uint8Array(this.deck.memory.buffer, a0, Math.min(a1, FRAME_UBO_BYTES)));
+      } else if (op === CMD_COPY_SLAB) {
         enc.copyBufferToBuffer(this.slabs[a0], a1, this.slabs[a2], a3, a4);
       } else if (op === CMD_CLEAR_SLAB) {
         enc.clearBuffer(this.slabs[a0], a1, a2);
       } else if (op === CMD_COPY_BUF_TO_TEX3D) {
+        const oy = a5 & 0xffff, oz = (a5 >>> 16) & 0xffff;
+        const ew = Math.max(1, a6 & 0x3ff), eh = Math.max(1, (a6 >>> 10) & 0x3ff), ed = Math.max(1, (a6 >>> 20) & 0x3ff);
         enc.copyBufferToTexture(
-          { buffer: this.slabs[a0], offset: a1, bytesPerRow: a6 * 2, rowsPerImage: a6 },
-          { texture: a2 === 0 ? this.textures.sdf : this.textures.mat, origin: [a3, a4, a5] },
-          [a6, a6, a6],
+          { buffer: this.slabs[SLAB_PONG_B], offset: a1, bytesPerRow: Math.max(256, a2), rowsPerImage: Math.max(1, a3) },
+          { texture: a0 === 0 ? this.textures.sdf : this.textures.mat, origin: [a4, oy, oz] },
+          [ew, eh, ed],
         );
       } else if (op === CMD_COPY_BUF_TO_TEX2D_ARR) {
         enc.copyBufferToTexture(
-          { buffer: this.slabs[a0], offset: a1, bytesPerRow: a4 * 8, rowsPerImage: a5 },
-          { texture: this.textures.arr, origin: [0, 0, a3] },
-          [a4, a5, 1],
+          { buffer: this.slabs[SLAB_PONG_B], offset: a1, bytesPerRow: Math.max(256, a2) },
+          { texture: this.textures.arr, origin: [a3, a4, a0] },
+          [Math.max(1, a5), Math.max(1, a6), 1],
         );
       } else if (op === CMD_DISPATCH_VM || op === CMD_DISPATCH_VM_INDIRECT) {
+        const parity = (op === CMD_DISPATCH_VM ? a5 : a3) & 1;
         const pass = enc.beginComputePass();
         pass.setPipeline(this.pipes.vm[Math.min(a0, 4)]);
         pass.setBindGroup(0, this.bg0);
-        pass.setBindGroup(1, this.bg1C[(a0 === 4 ? 2 : 0) + (a5 & 1)], [a1 * DISPATCH_UBO_STRIDE]);
+        pass.setBindGroup(1, this.bg1C[(a0 === 4 ? 2 : 0) + parity], [Math.min(a1, 251) * DISPATCH_UBO_STRIDE]);
         if (op === CMD_DISPATCH_VM) pass.dispatchWorkgroups(Math.max(1, a2), Math.max(1, a3), Math.max(1, a4));
         else pass.dispatchWorkgroupsIndirect(this.slabs[SLAB_INDIRECT], a2);
         pass.end();
@@ -367,28 +390,32 @@ export class DeckHost {
         const pass = enc.beginComputePass();
         pass.setPipeline(this.pipes.trace[Math.min(a0, 2)]);
         pass.setBindGroup(0, this.bg0);
-        pass.setBindGroup(1, this.bg1C[a5 & 1], [a1 * DISPATCH_UBO_STRIDE]);
+        pass.setBindGroup(1, this.bg1C[a5 & 1], [Math.min(a1, 251) * DISPATCH_UBO_STRIDE]);
         pass.dispatchWorkgroups(Math.max(1, a2), Math.max(1, a3), Math.max(1, a4));
         pass.end();
       } else if (op === CMD_DRAW_VISBUF) {
+        const clear = (a4 & 1) !== 0, parity = (a4 >>> 1) & 1;
         const pass = enc.beginRenderPass({
           colorAttachments: [
-            { view: this.textures.c0.createView(), loadOp: a4 ? "clear" : "load", storeOp: "store" },
-            { view: this.textures.c1.createView(), loadOp: a4 ? "clear" : "load", storeOp: "store" },
+            { view: this.textures.c0.createView(), loadOp: clear ? "clear" : "load", storeOp: "store" },
+            { view: this.textures.c1.createView(), loadOp: clear ? "clear" : "load", storeOp: "store" },
           ],
           depthStencilAttachment: {
             view: this.textures.depth.createView(),
-            depthLoadOp: a4 ? "clear" : "load",
+            depthLoadOp: clear ? "clear" : "load",
             depthStoreOp: "store",
             depthClearValue: 1.0,
           },
         });
         pass.setPipeline(this.pipes.vis[Math.min(a0, 2)]);
         pass.setBindGroup(0, this.bg0);
-        pass.setBindGroup(1, this.bg1R[0], [a5 * DISPATCH_UBO_STRIDE]);
+        pass.setBindGroup(1, this.bg1R[parity], [Math.min(a5, 251) * DISPATCH_UBO_STRIDE]);
         pass.draw(Math.max(3, a1), Math.max(1, a2), a3, 0);
         pass.end();
       } else if (op === CMD_PRESENT) {
+        const presSlot = (252 + (presentIdx++ & 3)) * DISPATCH_UBO_STRIDE;
+        const presUbo = new Uint32Array([Math.max(1, a0), Math.max(1, a1), a2, a3]);
+        this.device.queue.writeBuffer(this.dispatchUbo, presSlot, presUbo);
         const pass = enc.beginRenderPass({
           colorAttachments: [{
             view: this.context.getCurrentTexture().createView(),
@@ -397,7 +424,7 @@ export class DeckHost {
         });
         pass.setPipeline(this.pipes.present);
         pass.setBindGroup(0, this.bg0);
-        pass.setBindGroup(1, this.bg1R[a0 === SLAB_PONG_B ? 1 : 0], [a1 * DISPATCH_UBO_STRIDE]);
+        pass.setBindGroup(1, this.bg1R[(a4 & 1) === 0 ? 1 : 0], [presSlot]);
         pass.draw(3, 1, 0, 0);
         pass.end();
       }
@@ -474,7 +501,7 @@ async function bootPage(): Promise<void> {
     const ring = new Uint32Array([
       CMD_DRAW_VISBUF, 0, 36, 1, 0, 1, 0, 0,
       CMD_DISPATCH_VM, 0, 0, 1, 1, 1, 0, 0,
-      CMD_PRESENT, SLAB_PONG_B, 0, 0, 0, 0, 0, 0,
+      CMD_PRESENT, canvas.width, canvas.height, 0, 0, 0, 0, 0,
     ]);
     const tick = () => {
       if (!host.running) return;

@@ -21,7 +21,7 @@ pub mod wasm_abi;
 
 #[cfg(not(target_arch = "wasm32"))]
 use alloc::vec::Vec;
-use wrela_isa::wreel::{WREEL_HEADER_BYTES, WreelBundle, WreelError};
+use wrela_isa::wreel::{WreelBundle, WreelError, wreel_signing_message};
 
 /// Pure `no_std` bit-exact IEEE-754 RNE square root (`f64` 5-step Newton, double-rounding-free).
 #[inline]
@@ -37,20 +37,24 @@ pub(crate) fn sqrt_f32(x: f32) -> f32 {
     y as f32
 }
 
-/// Verifies an Ed25519-signed `.wreel` bundle against a trusted 32-byte public key.
+/// Verifies an Ed25519-signed `.wreel` bundle against a trusted 32-byte public key over the
+/// full 256-bit domain-separated digest (`WREEL_SIGN_DOMAIN || header || sha256(payload)`).
 pub fn verify_signed_wreel(bytes: &[u8], pubkey: &[u8; 32]) -> Result<WreelBundle, WreelError> {
     let bundle = WreelBundle::decode(bytes)?;
-    if !ed25519::verify_ed25519(pubkey, &bytes[..WREEL_HEADER_BYTES], &bundle.signature) {
+    let msg = wreel_signing_message(bytes).ok_or(WreelError::Truncated)?;
+    if !ed25519::verify_ed25519(pubkey, &msg, &bundle.signature) {
         return Err(WreelError::DigestMismatch);
     }
     Ok(bundle)
 }
 
-/// Signs a `.wreel` bundle in-place with an Ed25519 32-byte seed and returns the signed wire bytes.
+/// Signs a `.wreel` bundle in-place with an Ed25519 32-byte seed over the full 256-bit
+/// domain-separated digest and returns the signed wire bytes.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sign_wreel(bundle: &mut WreelBundle, seed: &[u8; 32]) -> Vec<u8> {
     let unsigned = bundle.encode();
-    bundle.signature = ed25519::sign_ed25519(seed, &unsigned[..WREEL_HEADER_BYTES]);
+    let msg = wreel_signing_message(&unsigned).expect("encoded wreel has prefix");
+    bundle.signature = ed25519::sign_ed25519(seed, &msg);
     bundle.encode()
 }
 
@@ -318,11 +322,25 @@ mod tests {
             let hash_fn = wasmtime::Func::wrap(&mut store, |caller: wasmtime::Caller<'_, JitHost>| -> i64 {
                 caller.data().sim_hash[0] as i64
             });
+            let commit_fn = wasmtime::Func::wrap(&mut store, |mut caller: wasmtime::Caller<'_, JitHost>| -> i64 {
+                let d = caller.data_mut();
+                d.undo.clear();
+                d.marks.clear();
+                d.hashed_up_to = 0;
+                d.sim_hash[0] as i64
+            });
 
             let inst = wasmtime::Instance::new(
                 &mut store,
                 &module,
-                &[cow_fn.into(), mark_fn.into(), rewind_fn.into(), hash_fn.into(), shared_mem.into()],
+                &[
+                    cow_fn.into(),
+                    mark_fn.into(),
+                    rewind_fn.into(),
+                    hash_fn.into(),
+                    commit_fn.into(),
+                    shared_mem.into(),
+                ],
             )
             .expect("instantiate phase_jit");
             let run = inst.get_typed_func::<(), i32>(&mut store, "run").unwrap();
@@ -434,9 +452,11 @@ mod tests {
         extern crate std;
         let oracle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../theory/.lake/build/bin/deck-oracle");
-        if !oracle.exists() {
-            return;
-        }
+        assert!(
+            oracle.exists(),
+            "compiled Lean 4 deck-oracle missing at {}; run `cd theory && lake -f tape_isa.toml build`",
+            oracle.display()
+        );
         let out = std::process::Command::new(&oracle)
             .arg("self-test")
             .output()
@@ -451,6 +471,43 @@ mod tests {
             stdout.contains("r0=55") && stdout.contains("sim0=55"),
             "unexpected deck-oracle output: {stdout}"
         );
+        // Differential check 25 randomized PHASE streams directly against Lean 4 `deck-oracle`.
+        let mut rng = Rng(0x1EA4_0DAC_1E00_0001);
+        for case in 0..25usize {
+            let a = (rng.next_u32() % 2000) as i16 - 1000;
+            let b = (rng.next_u32() % 2000) as i16 - 1000;
+            let alu = match case % 5 {
+                0 => op::I32_ADD,
+                1 => op::I32_SUB,
+                2 => op::I32_MUL,
+                3 => op::I32_DIV_S,
+                _ => op::I32_REM_S,
+            };
+            let words = [
+                pack_i(op::CONST_I13, 0, 0, (a as u16) & 0x1FFF),
+                pack_i(op::CONST_I13, 1, 0, (b as u16) & 0x1FFF),
+                pack_r(alu, 0, 0, 1, 0),
+                pack_m(op::ST_32, 0, 2, PhaseRegion::Sim, 0),
+                pack_b_block(op::RETURN, 0),
+            ];
+            let mut ref_mem = PhaseMemory::new(256, 256, 256, &[]);
+            let r_ref = eval_phase_ref(&words, &[], &mut ref_mem, &[], 512).unwrap();
+            let mut sim0 = [0u8; 4];
+            ref_mem.load_bytes(PhaseRegion::Sim, 0, 0, &mut sim0);
+            let csv = words
+                .iter()
+                .map(|w| std::format!("{w:08x}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let res = std::process::Command::new(&oracle)
+                .args(["phase", &csv])
+                .output()
+                .expect("run deck-oracle phase");
+            assert!(res.status.success());
+            let line = std::string::String::from_utf8_lossy(&res.stdout);
+            let expected = std::format!("0x{:08x} 0x{:08x}", r_ref[0] as u32, u32::from_le_bytes(sim0));
+            assert_eq!(line.trim(), expected, "Lean 4 deck-oracle mismatch on case {case}");
+        }
     }
 
     #[test]
@@ -505,8 +562,8 @@ mod tests {
                 let mut env = V5Env::default();
                 env.p = [px[i], py[i], pz[i]];
                 let rv = f32::from_bits(eval_v5_u32(&words, &[], &env, 5));
-                assert!((rv - out8[i]).abs() <= 1e-5, "flux Reg8 mismatch case={case} i={i}");
-                assert!((rv - out16[i]).abs() <= 1e-5, "flux Reg16 mismatch case={case} i={i}");
+                assert_eq!(rv.to_bits(), out8[i].to_bits(), "flux Reg8 bit mismatch case={case} i={i}");
+                assert_eq!(rv.to_bits(), out16[i].to_bits(), "flux Reg16 bit mismatch case={case} i={i}");
                 flux_checks += 1;
             }
             if case % 50 == 0 {
@@ -526,7 +583,7 @@ mod tests {
                     let mut b = [0u8; 4];
                     mem.read(&store, 192 + i * 4, &mut b).unwrap();
                     let jv = f32::from_le_bytes(b);
-                    assert!((jv - out8[i]).abs() <= 1e-5, "flux WASM mismatch case={case} i={i}");
+                    assert_eq!(jv.to_bits(), out8[i].to_bits(), "flux WASM bit mismatch case={case} i={i}");
                 }
             }
         }
@@ -575,7 +632,76 @@ mod tests {
                 };
                 let wasm = compile_phase_to_wasm(&hdr, &words, &[], &layout, PhaseCapBits::CAP_SIM)
                     .expect("phase_jit");
-                assert!(wasmtime::Module::new(&engine, &wasm).is_ok());
+                let module = wasmtime::Module::new(&engine, &wasm).expect("valid phase wasm");
+                struct SoakHost {
+                    layout: RegionLayout,
+                    mem: Option<wasmtime::Memory>,
+                    undo: Vec<(u32, [u8; SIM_LINE_BYTES])>,
+                    marks: Vec<usize>,
+                }
+                let mut store = wasmtime::Store::new(
+                    &engine,
+                    SoakHost { layout, mem: None, undo: Vec::new(), marks: Vec::new() },
+                );
+                let min_pages = layout.total_bytes.div_ceil(65536).max(8);
+                let sm = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(min_pages, None)).unwrap();
+                store.data_mut().mem = Some(sm);
+                let cow = wasmtime::Func::wrap(&mut store, |mut c: wasmtime::Caller<'_, SoakHost>, line: i32| {
+                    let l = line as u32;
+                    let (db, sb, m) = (c.data().layout.dirty_bitmap_base, c.data().layout.sim_base, c.data().mem.unwrap());
+                    let mut b = [0u8; 1];
+                    m.read(&c, db as usize + (l >> 3) as usize, &mut b).unwrap();
+                    b[0] |= 1u8 << (l & 7);
+                    m.write(&mut c, db as usize + (l >> 3) as usize, &b).unwrap();
+                    let mut pre = [0u8; SIM_LINE_BYTES];
+                    m.read(&c, sb as usize + (l as usize) * SIM_LINE_BYTES, &mut pre).unwrap();
+                    c.data_mut().undo.push((l, pre));
+                });
+                let mk = wasmtime::Func::wrap(&mut store, |mut c: wasmtime::Caller<'_, SoakHost>| -> i32 {
+                    let (db, m) = (c.data().layout.dirty_bitmap_base, c.data().mem.unwrap());
+                    let ls: Vec<u32> = c.data().undo.iter().map(|&(l, _)| l).collect();
+                    for l in ls {
+                        let mut b = [0u8; 1];
+                        m.read(&c, db as usize + (l >> 3) as usize, &mut b).unwrap();
+                        b[0] &= !(1u8 << (l & 7));
+                        m.write(&mut c, db as usize + (l >> 3) as usize, &b).unwrap();
+                    }
+                    let d = c.data_mut();
+                    let id = d.marks.len() as i32;
+                    let top = d.undo.len();
+                    d.marks.push(top);
+                    id
+                });
+                let rw = wasmtime::Func::wrap(&mut store, |mut c: wasmtime::Caller<'_, SoakHost>, mid: i32| -> i32 {
+                    let idx = mid as usize;
+                    if idx >= c.data().marks.len() { return 0; }
+                    let top = c.data().marks[idx];
+                    let (db, sb, m) = (c.data().layout.dirty_bitmap_base, c.data().layout.sim_base, c.data().mem.unwrap());
+                    let mut popped = Vec::new();
+                    while c.data().undo.len() > top {
+                        if let Some(e) = c.data_mut().undo.pop() { popped.push(e); }
+                    }
+                    c.data_mut().marks.truncate(idx);
+                    for (l, pre) in popped {
+                        m.write(&mut c, sb as usize + (l as usize) * SIM_LINE_BYTES, &pre).unwrap();
+                        let mut b = [0u8; 1];
+                        m.read(&c, db as usize + (l >> 3) as usize, &mut b).unwrap();
+                        b[0] &= !(1u8 << (l & 7));
+                        m.write(&mut c, db as usize + (l >> 3) as usize, &b).unwrap();
+                    }
+                    1
+                });
+                let hl = wasmtime::Func::wrap(&mut store, || -> i64 { 0 });
+                let cm = wasmtime::Func::wrap(&mut store, || -> i64 { 0 });
+                let inst = wasmtime::Instance::new(
+                    &mut store,
+                    &module,
+                    &[cow.into(), mk.into(), rw.into(), hl.into(), cm.into(), sm.into()],
+                )
+                .expect("instantiate soak phase_jit");
+                let run = inst.get_typed_func::<(), i32>(&mut store, "run").unwrap();
+                let jit_r0 = run.call(&mut store, ()).unwrap() as u32;
+                assert_eq!(jit_r0, r_ref[0] as u32, "soak phase_jit r0 mismatch case={case}");
             }
             phase_checks += 1;
         }
