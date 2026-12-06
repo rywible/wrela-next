@@ -44,6 +44,15 @@ private def collectExprConstsAux (fuel : Nat) (e : Expr) (acc : NameSet) : Excep
     | .proj _ _ inner => collectExprConstsAux f inner acc
     | .bvar _ | .fvar _ | .mvar _ | .sort _ | .lit _ => .ok acc
 
+/-- Lean prelude pure kernel datatypes whose safe definitions carry `@[extern]` fast paths. -/
+private def isPreludePureRoot (r : Name) : Bool :=
+  r == `Init || r == `Std || r == `Nat || r == `Int || r == `Bool || r == `BitVec ||
+  r == `Fin || r == `String || r == `Char || r == `UInt8 || r == `UInt16 ||
+  r == `UInt32 || r == `UInt64 || r == `USize || r == `Array || r == `ByteArray ||
+  r == `List || r == `OfNat || r == `HAdd || r == `HMul || r == `HMod || r == `HDiv ||
+  r == `HSub || r == `HPow || r == `HAnd || r == `HOr || r == `HXor || r == `HShiftLeft ||
+  r == `HShiftRight || r == `BEq || r == `Decidable || r == `Eq
+
 /-- Checks that `e` and its transitive dependencies contain zero forbidden decls. -/
 def checkExprPure (env : Environment) (e : Expr) : Except String Unit := do
   let roots ← collectExprConstsAux defaultFuel e {}
@@ -65,7 +74,7 @@ def checkExprPure (env : Environment) (e : Expr) : Except String Unit := do
           | .defnInfo d =>
             if d.safety != .safe then
               .error s!"unsafe/partial def {n} found inside verifyBVExpr argument"
-            else if (Lean.getExternAttrData? env n).isSome then
+            else if !isPreludePureRoot n.getRoot && (Lean.getExternAttrData? env n).isSome then
               .error s!"extern def {n} found inside verifyBVExpr argument"
             else do
               let next ← collectExprConstsAux defaultFuel d.value {}

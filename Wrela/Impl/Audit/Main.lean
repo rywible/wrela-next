@@ -523,7 +523,19 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
   -- 4. Spec lock & witness_reject checks
   errs := errs ++ (← auditSpecLock env)
   -- 5 & 6. Kernel constant & Verified-SAT audit + zero `Lean`/`Mathlib` roots on exe entries
-  errs := errs ++ (← auditKernelConstants env)
+  let mut satKeyAcc := "kernel-all\n"
+  for m in builtMods do
+    if !m.startsWith "Wrela.Impl.Audit" && !isExeEntryModule m then
+      let olean := ".lake/build/lib/lean/" ++ String.intercalate "/" (m.splitOn ".") ++ ".olean"
+      if ← System.FilePath.pathExists olean then
+        satKeyAcc := satKeyAcc ++ m ++ ":" ++ (← sha256File olean) ++ "\n"
+  let satCacheFile : System.FilePath := ".wrela-cache/nanoda/sat-" ++ sha256String satKeyAcc ++ ".ok"
+  if uncached || !(← satCacheFile.pathExists) then
+    let kErrs ← auditKernelConstants env
+    errs := errs ++ kErrs
+    if kErrs.isEmpty then
+      IO.FS.createDirAll ".wrela-cache/nanoda"
+      IO.FS.writeFile satCacheFile "ok\n"
   for em in exeMods do
     let emOlean := ".lake/build/lib/lean/" ++ String.intercalate "/" (em.splitOn ".") ++ ".olean"
     let emHash ← sha256File emOlean

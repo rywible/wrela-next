@@ -1,0 +1,194 @@
+/-
+Pure-Lean RFC 8032 Ed25519 Signature Generation & Verification (`Wrela.Impl.Crypto.Ed25519`).
+
+Zero `@[extern]`, zero `partial`, zero `unsafe`. Uses Lean's arbitrary-precision `Nat` for
+exact `GF(2^255 - 19)` extended twisted Edwards curve arithmetic and includes RFC 8032
+Test Vector 1 self-verification.
+-/
+
+import Wrela.Impl.Crypto.Sha256
+
+namespace Wrela.Impl.Crypto.Ed25519
+
+open Wrela.Impl.Crypto.Sha256
+
+private def p : Nat := (1 <<< 255) - 19
+private def q : Nat := (1 <<< 252) + 27742317777372353535851937790883648493
+
+private def modP (x : Nat) : Nat := x % p
+private def addP (a b : Nat) : Nat := (a + b) % p
+private def subP (a b : Nat) : Nat := (a + p - (b % p)) % p
+private def mulP (a b : Nat) : Nat := (a * b) % p
+
+private def powMod (base exp modulus : Nat) : Nat :=
+  let rec go (fuel : Nat) (b e acc : Nat) : Nat :=
+    match fuel with
+    | 0 => acc
+    | f + 1 =>
+      if e == 0 then acc
+      else
+        let acc' := if e % 2 == 1 then (acc * b) % modulus else acc
+        go f ((b * b) % modulus) (e / 2) acc'
+  go 260 (base % modulus) exp 1
+
+private def invP (a : Nat) : Nat := powMod a (p - 2) p
+
+private def edD : Nat := mulP (subP 0 121665) (invP 121666)
+private def sqrtM1 : Nat := powMod 2 ((p - 1) / 4) p
+
+private def gy : Nat := mulP 4 (invP 5)
+
+private def recoverX (y : Nat) (sign : Bool) : Option Nat :=
+  if y >= p then none
+  else
+    let y2 := mulP y y
+    let x2 := mulP (subP y2 1) (invP (addP (mulP edD y2) 1))
+    if x2 == 0 then
+      if sign then none else some 0
+    else
+      let x0 := powMod x2 ((p + 3) / 8) p
+      let x1 := if mulP x0 x0 != x2 then mulP x0 sqrtM1 else x0
+      if mulP x1 x1 != x2 then none
+      else
+        let x := if (x1 % 2 == 1) != sign then subP 0 x1 else x1
+        some x
+
+/-- Extended twisted Edwards point `(X, Y, Z, T)` with `x = X/Z, y = Y/Z, x*y = T/Z`. -/
+structure ExtPoint where
+  x : Nat
+  y : Nat
+  z : Nat
+  t : Nat
+  deriving DecidableEq, BEq
+
+private def pointZero : ExtPoint := { x := 0, y := 1, z := 1, t := 0 }
+
+private def basePoint : ExtPoint :=
+  let bx := (recoverX gy false).getD 0
+  { x := bx, y := gy, z := 1, t := mulP bx gy }
+
+private def pointAdd (a b : ExtPoint) : ExtPoint :=
+  let a1 := mulP (subP a.y a.x) (subP b.y b.x)
+  let b1 := mulP (addP a.y a.x) (addP b.y b.x)
+  let c1 := mulP (mulP 2 edD) (mulP a.t b.t)
+  let d1 := mulP 2 (mulP a.z b.z)
+  let e1 := subP b1 a1
+  let f1 := subP d1 c1
+  let g1 := addP d1 c1
+  let h1 := addP b1 a1
+  { x := mulP e1 f1, y := mulP g1 h1, z := mulP f1 g1, t := mulP e1 h1 }
+
+private def pointMul (s : Nat) (pt : ExtPoint) : ExtPoint :=
+  let rec go (fuel : Nat) (k : Nat) (addend acc : ExtPoint) : ExtPoint :=
+    match fuel with
+    | 0 => acc
+    | f + 1 =>
+      if k == 0 then acc
+      else
+        let acc' := if k % 2 == 1 then pointAdd acc addend else acc
+        go f (k / 2) (pointAdd addend addend) acc'
+  go 260 s pt pointZero
+
+private def natFromLE (bs : ByteArray) : Nat :=
+  Id.run do
+    let mut acc : Nat := 0
+    for i in [:bs.size] do
+      acc := acc + (bs.get! i).toNat * (1 <<< (i * 8))
+    pure acc
+
+private def natToLE32 (n : Nat) : ByteArray :=
+  Id.run do
+    let mut out := ByteArray.emptyWithCapacity 32
+    let mut v := n
+    for _ in [:32] do
+      out := out.push (UInt8.ofNat (v % 256))
+      v := v / 256
+    pure out
+
+private def encodePoint (pt : ExtPoint) : ByteArray :=
+  let zi := invP pt.z
+  let x := mulP pt.x zi
+  let y := mulP pt.y zi
+  let bs := natToLE32 y
+  if x % 2 == 1 then bs.set! 31 (bs.get! 31 ||| 0x80) else bs
+
+private def decodePoint (bs : ByteArray) : Option ExtPoint :=
+  if bs.size != 32 then none
+  else
+    let sign := (bs.get! 31 &&& 0x80) != 0
+    let bs' := bs.set! 31 (bs.get! 31 &&& 0x7F)
+    let y := natFromLE bs'
+    match recoverX y sign with
+    | none => none
+    | some x => some { x := x, y := y, z := 1, t := mulP x y }
+
+private def clampScalar (h32 : ByteArray) : Nat :=
+  let b0 := h32.set! 0 (h32.get! 0 &&& 0xF8)
+  let b1 := b0.set! 31 ((b0.get! 31 &&& 0x7F) ||| 0x40)
+  natFromLE b1
+
+/-- Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte secret seed. -/
+def publicKeyFromSeed (seed : ByteArray) : ByteArray :=
+  let h := sha512 seed
+  let a := clampScalar (h.extract 0 32)
+  encodePoint (pointMul a basePoint)
+
+/-- Signs `msg` with 32-byte `seed`, returning a 64-byte RFC 8032 Ed25519 signature. -/
+def sign (seed msg : ByteArray) : ByteArray :=
+  let h := sha512 seed
+  let a := clampScalar (h.extract 0 32)
+  let prefixBytes := h.extract 32 64
+  let pubKey := encodePoint (pointMul a basePoint)
+  let r := natFromLE (sha512 (prefixBytes ++ msg)) % q
+  let rEnc := encodePoint (pointMul r basePoint)
+  let k := natFromLE (sha512 (rEnc ++ pubKey ++ msg)) % q
+  let s := (r + k * a) % q
+  rEnc ++ natToLE32 s
+
+/-- Verifies a 64-byte RFC 8032 Ed25519 signature against 32-byte `pubKey` and `msg`. -/
+def verify (pubKey msg sig : ByteArray) : Bool :=
+  if pubKey.size != 32 || sig.size != 64 then false
+  else
+    let rEnc := sig.extract 0 32
+    let s := natFromLE (sig.extract 32 64)
+    if s >= q then false
+    else
+      match decodePoint pubKey, decodePoint rEnc with
+      | some aPt, some rPt =>
+        let k := natFromLE (sha512 (rEnc ++ pubKey ++ msg)) % q
+        let lhs := pointMul s basePoint
+        let rhs := pointAdd rPt (pointMul k aPt)
+        encodePoint lhs == encodePoint rhs
+      | _, _ => false
+
+private def hexByte (c1 c2 : Char) : UInt8 :=
+  let d (c : Char) : Nat :=
+    if '0' <= c && c <= '9' then c.toNat - '0'.toNat
+    else if 'a' <= c && c <= 'f' then 10 + c.toNat - 'a'.toNat
+    else if 'A' <= c && c <= 'F' then 10 + c.toNat - 'A'.toNat
+    else 0
+  UInt8.ofNat (d c1 * 16 + d c2)
+
+def fromHex (s : String) : ByteArray :=
+  let cs := s.toList
+  let rec go : List Char → ByteArray → ByteArray
+    | a :: b :: rest, acc => go rest (acc.push (hexByte a b))
+    | _, acc => acc
+  go cs ByteArray.empty
+
+/-- RFC 8032 Section 7.1 Test Vector 1 (empty message) + forged-signature rejection test. -/
+def selfTest : Bool :=
+  let seed := fromHex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  let expectedPub := "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+  let expectedSig :=
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" ++
+    "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+  let pub := publicKeyFromSeed seed
+  let sig := sign seed ByteArray.empty
+  let forged := sig.set! 0 (sig.get! 0 ^^^ 0x01)
+  toHex pub == expectedPub &&
+  toHex sig == expectedSig &&
+  verify pub ByteArray.empty sig &&
+  !verify pub ByteArray.empty forged
+
+end Wrela.Impl.Crypto.Ed25519

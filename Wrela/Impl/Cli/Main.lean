@@ -39,6 +39,12 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
     IO.eprintln s!"FAIL wrela-audit:\n{aOut}\n{aErr}"
     return 1
   IO.println aOut.trimAscii.toString
+  -- Stage 0+: 100% (`N/N`) live opcode differential check via `deck-oracle`
+  let (oCode, oOut, oErr) ← runCmd ".lake/build/bin/deck-oracle" #["--diff-100k"]
+  if oCode != 0 then
+    IO.eprintln s!"FAIL deck-oracle:\n{oOut}\n{oErr}"
+    return 1
+  IO.println oOut.trimAscii.toString
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
