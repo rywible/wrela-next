@@ -13,6 +13,7 @@
 
 use march::common::{oct_pack_sn, oct_unpack_sn, pack_rgb9e5, unpack_rgb9e5}
 use march::store::tape_v4c::{tape_box_noise_fast_v4, tape_c_f12, vec4u_lane}
+use march::store::tape_vm_gen::vm_micro12_apply_scalar
 use std::field::{smin, value_noise}
 use std::gpu::{
     Atomics, GlobalId, LocalId, Rgba8, Sampler, Shared, SharedAtomics, Slots, Texture3d,
@@ -30,7 +31,9 @@ use std::tape_isa::{
     V5_Q32_ADD, V5_Q32_MUL, V5_QMC_SAMPLE, V5_RSQRT, V5_SAT_FMA, V5_SEG_END, V5_SELECT, V5_SIN,
     V5_SIN_C, V5_SKIP_IF_FALSE, V5_SKIP_IF_GT, V5_SKIP_IF_SCALE_LT, V5_SMAX, V5_SMIN,
     V5_SMOOTHSTEP_C, V5_SPILL_LD_ST, V5_SQRT, V5_SQ_ADD, V5_STEP, V5_SUB, V5_UNPACK_2X16, V5_X,
-    V5_Y, V5_Z, tape_div_safe, tape_pack_i, tape_pack_r, tape_pack_s,
+    V5_Y, V5_Z, tape_div_safe, tape_ext_a, tape_ext_b, tape_ext_dst, tape_ext_op, tape_ext_t,
+    tape_m_is_store, tape_m_slot, tape_pack_e_w0, tape_pack_e_w1, tape_pack_i, tape_pack_m,
+    tape_pack_r, tape_pack_s,
 }
 
 // ---- Core WebGPU 1.0 VM ABI Constants -----------------------------------------------------------
@@ -85,11 +88,12 @@ pub(package) struct SegmentHeader: Copy + GpuData {
 }
 
 /// 1D super-dispatch task descriptor for `VM_ADMIN` (`0` wasted workgroups via binary search).
+/// Matches the exact 4-word layout read by `vm_admin_cs` (`[wg_start, wg_end, wg_size, arg_slot]`).
 pub(package) struct AdminTaskDesc: Copy + GpuData {
     pub(package) wg_start: u32,
     pub(package) wg_end: u32,
-    pub(package) entry_pc: u32,
-    pub(package) op_count: u32,
+    pub(package) wg_size: u32,
+    pub(package) arg_slot: u32,
 }
 
 /// Signed-safe `12 B/px` (`3 x u32`) SRAM tile pixel packing (`rgb9e5` + `Oct32` + `f32`).
@@ -112,12 +116,14 @@ pub(package) fn unpack_tile_px12(packed: vec3u) -> (vec3, vec3, f32) {
     (rgb, n, bitcast_f32(packed.z))
 }
 
-/// Clamped Core WebGPU region-capability bounds check: returns safe slab index within `[base, base + len)`.
-pub(package) fn cap_checked_idx(base: u32, len: u32, rel: u32) -> u32 {
-    if len == 0 {
-        return base
+/// Clamped Core WebGPU region-capability bounds check for multi-word accesses of width `stride`:
+/// returns `(true, base + min(rel, len - stride))` when `len >= stride`, or `(false, base)` when
+/// the region is too small for the requested multi-word access (zero OOB reads past `cap_len`!).
+pub(package) fn cap_checked_span(base: u32, len: u32, rel: u32, stride: u32) -> (bool, u32) {
+    if stride == 0 || len < stride {
+        return (false, base)
     }
-    base + min(rel, len - 1)
+    (true, base + min(rel, len - stride))
 }
 
 /// Reads an `f32` immediate from Format I (`is_pool == 0` -> branchless `f12`, `is_pool == 1` -> pool lookup).
@@ -208,8 +214,10 @@ fn regs12_get_u32(r: Regs12U32, idx: u32) -> u32 {
         r.acc
     } else if idx == TAPE_REG_TOS {
         r.tos
-    } else {
+    } else if idx == TAPE_REG_NOS {
         r.nos
+    } else {
+        0
     }
 }
 
@@ -284,25 +292,14 @@ pub(package) fn eval_vm_micro_12(
             write_dst = false
         } else if code == V5_SEG_END {
             break
-        } else if code == V5_X {
-            res_u = bitcast_u32(p.x - v5_decode_imm_f32(word, tape_slab, const_off))
-        } else if code == V5_Y {
-            res_u = bitcast_u32(p.y - v5_decode_imm_f32(word, tape_slab, const_off))
-        } else if code == V5_Z {
-            res_u = bitcast_u32(p.z - v5_decode_imm_f32(word, tape_slab, const_off))
         } else if code == V5_ENV {
             res_u = v5_read_env_u32((word >> 19) & 0xFF, p, w, env, frame_id)
-        } else if code == V5_CONST {
-            res_u = bitcast_u32(v5_decode_imm_f32(word, tape_slab, const_off))
-        } else if code == V5_ADD_C {
-            let a = bitcast_f32(regs12_get_u32(regs, a_i))
-            res_u = bitcast_u32(a + v5_decode_imm_f32(word, tape_slab, const_off))
-        } else if code == V5_MUL_C {
-            let a = bitcast_f32(regs12_get_u32(regs, a_i))
-            res_u = bitcast_u32(a * v5_decode_imm_f32(word, tape_slab, const_off))
-        } else if code == V5_BOX_AX {
-            let a = bitcast_f32(regs12_get_u32(regs, a_i))
-            res_u = bitcast_u32(abs(a) - v5_decode_imm_f32(word, tape_slab, const_off))
+        } else if code == V5_SKIP_IF_FALSE {
+            let skip = (word >> 19) & 0xFFF
+            write_dst = false
+            if regs12_get_u32(regs, a_i) == 0 {
+                pc += skip
+            }
         } else if code == V5_SKIP_IF_GT {
             let a = bitcast_f32(regs12_get_u32(regs, a_i))
             let thresh = bitcast_f32(regs12_get_u32(regs, dst))
@@ -319,113 +316,51 @@ pub(package) fn eval_vm_micro_12(
             if scale < thresh {
                 pc += skip
             }
-        } else if code < 16 {
-            let a = bitcast_f32(regs12_get_u32(regs, a_i))
-            let rv = if code == V5_NEG {
-                -a
-            } else if code == V5_ABS {
-                abs(a)
-            } else if code == V5_SQRT {
-                sqrt(max(a, 0.0))
-            } else if code == V5_RSQRT {
-                1.0 / sqrt(max(a, 1.0e-30))
-            } else if code == V5_SIN {
-                sin(a)
-            } else if code == V5_COS {
-                cos(a)
-            } else if code == V5_EXP {
-                exp(clamp(a, -80.0, 80.0))
-            } else if code == V5_LOG {
-                log(max(a, 1.0e-30))
-            } else if code == V5_COPY {
-                a
-            } else if code == V5_FLOOR {
-                floor(a)
-            } else if code == V5_FRACT {
-                fract(a)
-            } else if code == V5_CLAMP01 {
-                saturate(a)
-            } else if code == V5_FADE5 {
-                let u = saturate(a)
-                u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
-            } else if code == V5_HERMITE3 {
-                let u = saturate(a)
-                u * u * (3.0 - 2.0 * u)
-            } else {
-                let vx = bitcast_f32(regs12_get_u32(regs, a_i))
-                let vy = bitcast_f32(regs12_get_u32(regs, a_i + 1))
-                let vz = bitcast_f32(regs12_get_u32(regs, a_i + 2))
-                sqrt(vx * vx + vy * vy + vz * vz)
-            }
-            res_u = bitcast_u32(rv)
-        } else if code < 32 {
-            let a = bitcast_f32(regs12_get_u32(regs, a_i))
-            let b = bitcast_f32(regs12_get_u32(regs, b_i))
-            let rv = if code == V5_ADD {
-                a + b
-            } else if code == V5_SUB {
-                a - b
-            } else if code == V5_MUL {
-                a * b
-            } else if code == V5_DIV {
-                tape_div_safe(a, b)
-            } else if code == V5_MIN {
-                min(a, b)
-            } else if code == V5_MAX {
-                max(a, b)
-            } else if code == V5_STEP {
-                if a < b { 1.0 } else { 0.0 }
-            } else if code == V5_MOD {
-                if abs(b) < 1.0e-30 { 0.0 } else { a - b * floor(a / b) }
-            } else if code == V5_ATAN2 {
-                atan2(a, b)
-            } else if code == V5_SQ_ADD {
-                a * a + b * b
-            } else if code == V5_LEN2 {
-                sqrt(a * a + b * b)
-            } else if code == V5_DOT3 {
-                let ax = bitcast_f32(regs12_get_u32(regs, a_i))
-                let ay = bitcast_f32(regs12_get_u32(regs, a_i + 1))
-                let az = bitcast_f32(regs12_get_u32(regs, a_i + 2))
-                let bx = bitcast_f32(regs12_get_u32(regs, b_i))
-                let by = bitcast_f32(regs12_get_u32(regs, b_i + 1))
-                let bz = bitcast_f32(regs12_get_u32(regs, b_i + 2))
-                ax * bx + ay * by + az * bz
-            } else if code == V5_FOLD_SYMM {
-                abs(a)
-            } else if code == V5_ABS_SIN {
-                abs(sin(a))
-            } else {
-                0.0
-            }
-            res_u = bitcast_u32(rv)
-        } else if code < 43 {
-            let a = bitcast_f32(regs12_get_u32(regs, a_i))
-            let b = bitcast_f32(regs12_get_u32(regs, b_i))
-            let t = bitcast_f32(regs12_get_u32(regs, t_i))
-            if code == V5_FMA {
-                res_u = bitcast_u32(a * b + t)
-            } else if code == V5_FMS {
-                res_u = bitcast_u32(a * b - t)
-            } else if code == V5_SAT_FMA {
-                res_u = bitcast_u32(saturate(a * b + t))
-            } else if code == V5_MIX {
-                res_u = bitcast_u32(a + (b - a) * t)
-            } else if code == V5_SELECT {
-                res_u = bitcast_u32(if a > 0.0 { b } else { t })
-            } else if code == V5_Q32_ADD {
-                let au = regs12_get_u32(regs, a_i)
-                let bu = regs12_get_u32(regs, b_i)
-                res_u = au.wrapping_add(bu)
-            } else {
-                res_u = bitcast_u32(a)
-            }
+        } else if code == V5_COPY {
+            res_u = regs12_get_u32(regs, a_i)
+        } else if code == V5_SELECT {
+            let cond = bitcast_f32(regs12_get_u32(regs, a_i))
+            res_u = if cond > 0.0 { regs12_get_u32(regs, b_i) } else { regs12_get_u32(regs, t_i) }
+        } else if code == V5_Q32_ADD {
+            res_u = regs12_get_u32(regs, a_i).wrapping_add(regs12_get_u32(regs, b_i))
+        } else if code == V5_LEN3 {
+            let vx = bitcast_f32(regs12_get_u32(regs, a_i))
+            let vy = bitcast_f32(regs12_get_u32(regs, a_i + 1))
+            let vz = bitcast_f32(regs12_get_u32(regs, a_i + 2))
+            res_u = bitcast_u32(sqrt(max(vx * vx + vy * vy + vz * vz, 0.0)))
+        } else if code == V5_DOT3 {
+            let ax = bitcast_f32(regs12_get_u32(regs, a_i))
+            let ay = bitcast_f32(regs12_get_u32(regs, a_i + 1))
+            let az = bitcast_f32(regs12_get_u32(regs, a_i + 2))
+            let bx = bitcast_f32(regs12_get_u32(regs, b_i))
+            let by = bitcast_f32(regs12_get_u32(regs, b_i + 1))
+            let bz = bitcast_f32(regs12_get_u32(regs, b_i + 2))
+            res_u = bitcast_u32(ax * bx + ay * by + az * bz)
+        } else if code == V5_FOLD_SYMM {
+            // 3-axis symmetric fold matching `eval_v5.rs`: abs(a_i + k) -> dst + k for k = 0,1,2.
+            let ax = abs(bitcast_f32(regs12_get_u32(regs, a_i)))
+            let ay = abs(bitcast_f32(regs12_get_u32(regs, a_i + 1)))
+            let az = abs(bitcast_f32(regs12_get_u32(regs, a_i + 2)))
+            regs12_set_u32(mut regs, dst, bitcast_u32(ax))
+            regs12_set_u32(mut regs, dst + 1, bitcast_u32(ay))
+            regs12_set_u32(mut regs, dst + 2, bitcast_u32(az))
+            write_dst = false
         } else if code == V5_SMIN || code == V5_SMAX {
             let a = bitcast_f32(regs12_get_u32(regs, a_i))
             let b = bitcast_f32(regs12_get_u32(regs, b_i))
             let ci = (word >> 25) & 0x7F
             let k = bitcast_f32(vec4u_lane(tape_slab[const_off + (ci >> 2)], ci & 3))
-            res_u = bitcast_u32(if code == V5_SMIN { smin(a, b, k) } else { -smin(-a, -b, k) })
+            res_u = bitcast_u32(vm_micro12_apply_scalar(code, k, p, a, b, 0.0))
+        } else if code == V5_X || code == V5_Y || code == V5_Z || code == V5_CONST ||
+            code == V5_ADD_C || code == V5_MUL_C || code == V5_POW || code == V5_BOX_AX {
+            let c = v5_decode_imm_f32(word, tape_slab, const_off)
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            res_u = bitcast_u32(vm_micro12_apply_scalar(code, c, p, a, 0.0, 0.0))
+        } else if code < 43 {
+            let a = bitcast_f32(regs12_get_u32(regs, a_i))
+            let b = bitcast_f32(regs12_get_u32(regs, b_i))
+            let t = bitcast_f32(regs12_get_u32(regs, t_i))
+            res_u = bitcast_u32(vm_micro12_apply_scalar(code, 0.0, p, a, b, t))
         } else {
             write_dst = false
         }
@@ -702,6 +637,100 @@ pub(package) fn wg_reduce_sum_64(tid: u32, val: u32, sh: mut SharedAtomics<64>) 
 
 // ---- Tier 4: `VM_WIDE` (Ring 1 + `OP_EXT` + overflow `SPILL_LD_ST`) -----------------------------
 
+/// Error-free Knuth `TwoSum(a, b) -> (s, e)` with `a + b = s + e` exactly in IEEE-754 RNE.
+fn vm_two_sum(a: f32, b: f32) -> (f32, f32) {
+    let s = a + b
+    let bb = s - a
+    let e = (a - (s - bb)) + (b - bb)
+    (s, e)
+}
+
+/// Error-free Veltkamp-Dekker `TwoProd(a, b) -> (p, e)` in pure IEEE-754 `f32` (zero `fma` needed).
+fn vm_two_prod(a: f32, b: f32) -> (f32, f32) {
+    let p = a * b
+    let split: f32 = 4097.0
+    let ca = split * a
+    let a_hi = ca - (ca - a)
+    let a_lo = a - a_hi
+    let cb = split * b
+    let b_hi = cb - (cb - b)
+    let b_lo = b - b_hi
+    let err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+    (p, err)
+}
+
+/// Ogita-Rump-Oishi compensated 3D dot product (`EXT_DOT3_COMP`), matching `dot3_compensated`.
+fn vm_dot3_comp(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    let (p0, e0) = vm_two_prod(ax, bx)
+    let (p1, e1) = vm_two_prod(ay, by)
+    let (p2, e2) = vm_two_prod(az, bz)
+    let (s1, q1) = vm_two_sum(p0, p1)
+    let (s2, q2) = vm_two_sum(s1, p2)
+    s2 + (e0 + e1 + e2 + q1 + q2)
+}
+
+/// Closed-form 4-moment Hamburger transmittance resolve (`EXT_MBOIT4_RESOLVE`),
+/// matching `Mboit4Moments::resolve_transmittance` in `toolchain/isa/src/math/spectral.rs`.
+fn vm_mboit4_resolve(b0: f32, m1: f32, m2: f32, m3: f32, m4: f32, z: f32) -> f32 {
+    if b0 <= 1.0e-6 {
+        return 1.0
+    }
+    let bias: f32 = 3.0e-5
+    let inv0 = 1.0 / b0
+    let b1 = m1 * inv0 * (1.0 - bias)
+    let b2 = m2 * inv0 * (1.0 - bias) + bias * 0.5
+    let b3 = m3 * inv0 * (1.0 - bias)
+    let b4 = m4 * inv0 * (1.0 - bias) + bias * 0.5
+
+    let l21 = b1
+    let d22 = max(b2 - l21 * l21, 1.0e-6)
+    let l31 = b2
+    let l32 = (b3 - l31 * l21) / d22
+    let d33 = max(b4 - l31 * l31 - l32 * l32 * d22, 1.0e-6)
+
+    let y0: f32 = 1.0
+    let y1 = z - l21 * y0
+    let y2 = z * z - l31 * y0 - l32 * y1
+
+    let u0 = y0
+    let u1 = y1 / d22
+    let u2 = y2 / d33
+    let c2 = u2
+    let c1 = u1 - l32 * c2
+    let c0 = u0 - l21 * c1 - l31 * c2
+
+    var frac: f32 = 0.0
+    if abs(c2) < 1.0e-8 {
+        if abs(c1) < 1.0e-8 {
+            frac = if z > b1 { 1.0 } else { 0.0 }
+        } else {
+            let r = -c0 / c1
+            frac = if z < r { 0.0 } else { 1.0 }
+        }
+    } else {
+        let disc = sqrt(max(c1 * c1 - 4.0 * c2 * c0, 0.0))
+        let denom = 2.0 * c2
+        let ra = (-c1 - disc) / denom
+        let rb = (-c1 + disc) / denom
+        let r0 = min(ra, rb)
+        let r1 = max(ra, rb)
+        if z <= r0 {
+            frac = 0.0
+        } else if z >= r1 {
+            frac = 1.0
+        } else {
+            let d0 = (r0 - z) * (r0 - r1)
+            let w0 = if abs(d0) > 1.0e-8 {
+                (b2 - (z + r1) * b1 + z * r1) / d0
+            } else {
+                0.5
+            }
+            frac = saturate(w0)
+        }
+    }
+    saturate(exp(-(b0 * frac)))
+}
+
 /// Evaluates a Ring 1 + `OP_EXT` Tape v5 program with `<= 32` local registers and compiler-scheduled
 /// `SPILL_LD_ST` into `scratch_slab` (`<= 256 B` private scratch).
 pub(package) fn eval_vm_wide(
@@ -734,60 +763,70 @@ pub(package) fn eval_vm_wide(
         } else if code == V5_SEG_END {
             break
         } else if code == V5_SPILL_LD_ST {
-            let slot = (word >> 19) & 0x3FF
-            let is_store = ((word >> 29) & 1) != 0
-            let addr = cap_checked_idx(scratch_base, scratch_len, slot)
-            if is_store {
-                scratch_slab[addr] = regs[a_i]
-            } else {
-                regs[dst] = scratch_slab[addr]
+            // Canonical Format M layout (`encode_m`): `dst` = register, `base != 0` = store, `imm7` = slot.
+            let slot = tape_m_slot(word)
+            let is_store = tape_m_is_store(word)
+            let (ok, addr) = cap_checked_span(scratch_base, scratch_len, slot, 1)
+            if ok {
+                if is_store {
+                    scratch_slab[addr] = regs[dst]
+                } else {
+                    regs[dst] = scratch_slab[addr]
+                }
             }
         } else if code == V5_OP_EXT && pc + 1 < limit {
+            // Canonical 2-word Format E layout (`tape_pack_e_w0` + `tape_pack_e_w1`).
             let ext_w = v5_fetch_word(tape_slab, op_start + pc + 1)
-            let sub = ext_w & 0xFF
+            let sub = tape_ext_op(word)
+            let edst = tape_ext_dst(word) & 31
+            let ea = tape_ext_a(word) & 31
+            let eb = tape_ext_b(ext_w) & 31
+            let et = tape_ext_t(ext_w) & 31
             if sub == EXT_TWO_SUM {
-                let a = bitcast_f32(regs[a_i])
-                let b = bitcast_f32(regs[b_i])
-                let s = a + b
-                let bb = s - a
-                let e = (a - (s - bb)) + (b - bb)
-                regs[dst] = bitcast_u32(s)
-                if dst + 1 < 32 {
-                    regs[dst + 1] = bitcast_u32(e)
+                let (s, e) = vm_two_sum(bitcast_f32(regs[ea]), bitcast_f32(regs[eb]))
+                regs[edst] = bitcast_u32(s)
+                if edst + 1 < 32 {
+                    regs[edst + 1] = bitcast_u32(e)
                 }
             } else if sub == EXT_DOT3_COMP {
-                let ax = bitcast_f32(regs[a_i])
-                let ay = bitcast_f32(regs[(a_i + 1) & 31])
-                let az = bitcast_f32(regs[(a_i + 2) & 31])
-                let bx = bitcast_f32(regs[b_i])
-                let by = bitcast_f32(regs[(b_i + 1) & 31])
-                let bz = bitcast_f32(regs[(b_i + 2) & 31])
-                regs[dst] = bitcast_u32(ax * bx + ay * by + az * bz)
+                let res = vm_dot3_comp(
+                    bitcast_f32(regs[ea]),
+                    bitcast_f32(regs[(ea + 1) & 31]),
+                    bitcast_f32(regs[(ea + 2) & 31]),
+                    bitcast_f32(regs[eb]),
+                    bitcast_f32(regs[(eb + 1) & 31]),
+                    bitcast_f32(regs[(eb + 2) & 31]),
+                )
+                regs[edst] = bitcast_u32(res)
             } else if sub == EXT_MBOIT4_ACCUM {
-                let z = bitcast_f32(regs[a_i])
-                let opt_d = max(bitcast_f32(regs[b_i]), 0.0)
-                regs[dst] = bitcast_u32(bitcast_f32(regs[dst]) + opt_d)
-                if dst + 4 < 32 {
+                let z = bitcast_f32(regs[ea])
+                let opt_d = max(bitcast_f32(regs[eb]), 0.0)
+                regs[edst] = bitcast_u32(bitcast_f32(regs[edst]) + opt_d)
+                if edst + 4 < 32 {
                     let z2 = z * z
-                    regs[dst + 1] = bitcast_u32(bitcast_f32(regs[dst + 1]) + opt_d * z)
-                    regs[dst + 2] = bitcast_u32(bitcast_f32(regs[dst + 2]) + opt_d * z2)
-                    regs[dst + 3] = bitcast_u32(bitcast_f32(regs[dst + 3]) + opt_d * z2 * z)
-                    regs[dst + 4] = bitcast_u32(bitcast_f32(regs[dst + 4]) + opt_d * z2 * z2)
+                    regs[edst + 1] = bitcast_u32(bitcast_f32(regs[edst + 1]) + opt_d * z)
+                    regs[edst + 2] = bitcast_u32(bitcast_f32(regs[edst + 2]) + opt_d * z2)
+                    regs[edst + 3] = bitcast_u32(bitcast_f32(regs[edst + 3]) + opt_d * z2 * z)
+                    regs[edst + 4] = bitcast_u32(bitcast_f32(regs[edst + 4]) + opt_d * z2 * z2)
                 }
             } else if sub == EXT_MBOIT4_RESOLVE {
-                let b0 = max(bitcast_f32(regs[a_i]), 0.0)
-                regs[dst] = bitcast_u32(exp(-b0))
+                let b0 = bitcast_f32(regs[ea])
+                let m1 = bitcast_f32(regs[(ea + 1) & 31])
+                let m2 = bitcast_f32(regs[(ea + 2) & 31])
+                let m3 = bitcast_f32(regs[(ea + 3) & 31])
+                let m4 = bitcast_f32(regs[(ea + 4) & 31])
+                let zq = bitcast_f32(regs[eb])
+                regs[edst] = bitcast_u32(vm_mboit4_resolve(b0, m1, m2, m3, m4, zq))
             } else if sub == EXT_MODAL16_STEP {
-                let s = bitcast_f32(regs[a_i])
-                let c = bitcast_f32(regs[(a_i + 1) & 31])
-                let w_f = bitcast_f32(regs[b_i])
-                let d_f = bitcast_f32(regs[(b_i + 1) & 31])
-                let s_next = (s + w_f * c) * d_f
-                let c_next = (c - w_f * s_next) * d_f
-                regs[dst] = bitcast_u32(s_next)
-                if dst + 1 < 32 {
-                    regs[dst + 1] = bitcast_u32(c_next)
-                }
+                // Canonical `eval_v5.rs` layout: `edst = s`, `ea = c`, `eb = eps`, `et = decay`.
+                let s = bitcast_f32(regs[edst])
+                let c = bitcast_f32(regs[ea])
+                let eps = bitcast_f32(regs[eb])
+                let dec = bitcast_f32(regs[et])
+                let s_next = dec * (s + eps * c)
+                let c_next = dec * (c - eps * s_next)
+                regs[edst] = bitcast_u32(s_next)
+                regs[ea] = bitcast_u32(c_next)
             }
             pc += 2
             continue
@@ -810,9 +849,13 @@ pub(package) fn eval_vm_wide(
         } else if code == V5_DIV {
             regs[dst] = bitcast_u32(tape_div_safe(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i])))
         } else if code == V5_MIN {
-            regs[dst] = bitcast_u32(min(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i])))
+            let va = bitcast_f32(regs[a_i])
+            let vb = bitcast_f32(regs[b_i])
+            regs[dst] = bitcast_u32(if va < vb { va } else { vb })
         } else if code == V5_MAX {
-            regs[dst] = bitcast_u32(max(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i])))
+            let va = bitcast_f32(regs[a_i])
+            let vb = bitcast_f32(regs[b_i])
+            regs[dst] = bitcast_u32(if va > vb { va } else { vb })
         } else if code == V5_FMA {
             regs[dst] = bitcast_u32(bitcast_f32(regs[a_i]) * bitcast_f32(regs[b_i]) + bitcast_f32(regs[t_i]))
         } else if code == V5_BOXNOISE3 {
@@ -820,7 +863,8 @@ pub(package) fn eval_vm_wide(
             let nh = vec3(bitcast_f32(regs[b_i]), bitcast_f32(regs[(b_i + 1) & 31]), bitcast_f32(regs[(b_i + 2) & 31]))
             regs[dst] = bitcast_u32(tape_box_noise_fast_v4(np, nh))
         } else if code == V5_NOISE3 {
-            let np = vec3(bitcast_f32(regs[a_i]), bitcast_f32(regs[(a_i + 1) & 31]), bitcast_f32(regs[(a_i + 2) & 31]))
+            // Ternary `(a, b, t)` coordinates matching `eval_v5.rs`.
+            let np = vec3(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i]), bitcast_f32(regs[t_i]))
             regs[dst] = bitcast_u32(value_noise(np))
         } else if code == V5_ADD_C {
             regs[dst] = bitcast_u32(bitcast_f32(regs[a_i]) + v5_decode_imm_f32(word, tape_slab, const_off))
@@ -829,7 +873,7 @@ pub(package) fn eval_vm_wide(
         } else if code == V5_SMIN {
             let ci = (word >> 25) & 0x7F
             let k = bitcast_f32(vec4u_lane(tape_slab[const_off + (ci >> 2)], ci & 3))
-            regs[dst] = bitcast_u32(smin(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i]), k))
+            regs[dst] = bitcast_u32(smin(bitcast_f32(regs[a_i]), bitcast_f32(regs[b_i]), abs(k)))
         } else if code == V5_SKIP_IF_FALSE {
             if regs[a_i] == 0 {
                 pc += (word >> 19) & 0xFFF
@@ -880,7 +924,10 @@ pub(package) fn vm_micro_12_cs(
         return
     }
     let idx = id.y * grid_w + id.x
-    let base = cap_checked_idx(du.cap0_base, du.cap0_len, idx * 4)
+    let (ok, base) = cap_checked_span(du.cap0_base, du.cap0_len, idx * 4, 4)
+    if !ok {
+        return
+    }
     let p = vec3(
         bitcast_f32(slab_world[base]),
         bitcast_f32(slab_world[base + 1]),
@@ -917,7 +964,10 @@ pub(package) fn vm_fast_32_cs(
     if pkt >= pkt_count {
         return
     }
-    let base = cap_checked_idx(du.cap0_base, du.cap0_len, pkt * 12)
+    let (ok, base) = cap_checked_span(du.cap0_base, du.cap0_len, pkt * 12, 12)
+    if !ok {
+        return
+    }
     let px = vec4(
         bitcast_f32(slab_world[base]),
         bitcast_f32(slab_world[base + 1]),
@@ -938,8 +988,13 @@ pub(package) fn vm_fast_32_cs(
     )
     var out_v = eval_vm_fast_32_pkt4(tape_slab, du.const_off, du.entry_pc, du.op_count, px, py, pz, 0)
     if (du.flags & 1) != 0 {
-        let n0 = tmu_noise3_visual(vec3(px.x, py.x, pz.x), noise_tex, smp)
-        out_v = out_v + vec4(n0 * 0.0)
+        let nv = vec4(
+            tmu_noise3_visual(vec3(px.x, py.x, pz.x), noise_tex, smp),
+            tmu_noise3_visual(vec3(px.y, py.y, pz.y), noise_tex, smp),
+            tmu_noise3_visual(vec3(px.z, py.z, pz.z), noise_tex, smp),
+            tmu_noise3_visual(vec3(px.w, py.w, pz.w), noise_tex, smp),
+        )
+        out_v = out_v + nv
     }
     slab_out[id] = vec4u(
         bitcast_u32(out_v.x),
@@ -950,6 +1005,7 @@ pub(package) fn vm_fast_32_cs(
 }
 
 /// Tier 3 GPU entry point (`VM_TILE` `8x8`, `<= 4 KiB` SRAM, workgroup-uniform outer segment loop).
+/// Planar `3 x Shared<u32, 64>` achieves exact `12 B/px` (`768 B` total, zero `vec3u` 16 B padding).
 /// Every collective (`barrier`, `WG_REDUCE`, `WG_SCAN`) executes strictly in `WORKGROUP`-uniform
 /// control flow at segment boundaries, statically verifiable by `naga`, `tint`, and `uniformity.rs`.
 @compute(8, 8)
@@ -961,15 +1017,20 @@ pub(package) fn vm_tile_8x8_cs(
     du: DispatchUniform,
     seg_count: u32,
     sh_scan: mut SharedAtomics<64>,
-    sh_tile: mut Shared<vec3u, 64>,
+    sh_rgb: mut Shared<u32, 64>,
+    sh_nrm: mut Shared<u32, 64>,
+    sh_aux: mut Shared<u32, 64>,
     id: GlobalId,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
     let tid = lid.y * 8 + lid.x
     let wg_base = (wid.y * 64 + wid.x) * 64 + tid
-    let my_chunk = sh_tile.chunk(lid)
-    var lane_val: u32 = slab_in[cap_checked_idx(du.cap0_base, du.cap0_len, wg_base)]
+    let ch_rgb = sh_rgb.chunk(lid)
+    let ch_nrm = sh_nrm.chunk(lid)
+    let ch_aux = sh_aux.chunk(lid)
+    let (in_ok, in_addr) = cap_checked_span(du.cap0_base, du.cap0_len, wg_base, 1)
+    var lane_val: u32 = if in_ok { slab_in[in_addr] } else { 0 }
     var seg: u32 = 0
     while seg < seg_count {
         // Workgroup-uniform load from read-only storage (`WORKGROUP` level in `uniformity.rs`).
@@ -978,9 +1039,14 @@ pub(package) fn vm_tile_8x8_cs(
         let collective = seg_headers[seg * 4 + 2]
         let p = vec3(f32(lid.x), f32(lid.y), bitcast_f32(lane_val))
         let ev = eval_vm_micro_12(tape_slab, du.const_off, op_start, op_count, p, vec3(0.01), vec4(0.0), du.flags, 0)
-        sh_tile.write(my_chunk, 0, pack_tile_px12(vec3(max(ev, 0.0)), vec3(0.0, 1.0, 0.0), ev))
+        let pk = pack_tile_px12(vec3(max(ev, 0.0)), vec3(0.0, 1.0, 0.0), ev)
+        sh_rgb.write(ch_rgb, 0, pk.x)
+        sh_nrm.write(ch_nrm, 0, pk.y)
+        sh_aux.write(ch_aux, 0, pk.z)
         if collective == SEG_COLLECTIVE_BARRIER {
-            barrier(mut sh_tile)
+            barrier(mut sh_rgb)
+            barrier(mut sh_nrm)
+            barrier(mut sh_aux)
         } else if collective == SEG_COLLECTIVE_REDUCE_SUM {
             lane_val = wg_reduce_sum_64(tid, if ev > 0.0 { 1 } else { 0 }, mut sh_scan)
         } else if collective == SEG_COLLECTIVE_SCAN_EXCL {
@@ -989,12 +1055,13 @@ pub(package) fn vm_tile_8x8_cs(
         }
         seg += 1
     }
-    barrier(mut sh_tile)
-    slab_out[id] = lane_val ^ (sh_tile.get(tid).x & 0)
+    barrier(mut sh_aux)
+    slab_out[id] = if seg_count > 0 { sh_aux.get(tid) } else { lane_val }
 }
 
 /// Tier 3 GPU entry point (`VM_TILE` `16x16`, `<= 16 KiB` SRAM, `18x18` halo @ `12 B/px` = `3,888 B`).
-/// Used for occupancy-safe legal tile fusion (`contact_ao + lit` and `upscaled + bloom + post_tone`).
+/// Planar `3 x Shared<u32, 324>` guarantees exact `12 B/px` (`3,888 B`, zero `vec3u` 16 B padding)
+/// and cooperatively fills all `324` halo cells across the `256` threads of the workgroup.
 @compute(16, 16)
 pub(package) fn vm_tile_16x16_cs(
     tape_slab: [vec4u],
@@ -1003,31 +1070,46 @@ pub(package) fn vm_tile_16x16_cs(
     slab_out: mut Slots<u32>,
     du: DispatchUniform,
     seg_count: u32,
-    sh_halo: mut Shared<vec3u, 324>,
+    sh_rgb: mut Shared<u32, 324>,
+    sh_nrm: mut Shared<u32, 324>,
+    sh_aux: mut Shared<u32, 324>,
     id: GlobalId,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    let tid = lid.y * 16 + lid.x
-    let wg_base = (wid.y * 64 + wid.x) * 256 + tid
-    let my_chunk = sh_halo.chunk(lid)
-    let lane_val: u32 = slab_in[cap_checked_idx(du.cap0_base, du.cap0_len, wg_base)]
+    let wg_cell_base = (wid.y * 64 + wid.x) * 324
+    let ch_rgb = sh_rgb.chunk(lid)
+    let ch_nrm = sh_nrm.chunk(lid)
+    let ch_aux = sh_aux.chunk(lid)
     var seg: u32 = 0
     while seg < seg_count {
         let op_start = seg_headers[seg * 4]
         let op_count = seg_headers[seg * 4 + 1]
         let collective = seg_headers[seg * 4 + 2]
-        let p = vec3(f32(lid.x), f32(lid.y), bitcast_f32(lane_val))
-        let ev = eval_vm_micro_12(tape_slab, du.const_off, op_start, op_count, p, vec3(0.01), vec4(0.0), du.flags, 0)
-        sh_halo.write(my_chunk, 0, pack_tile_px12(vec3(max(ev, 0.0)), vec3(0.0, 1.0, 0.0), ev))
+        // Cooperatively evaluate and fill all 324 cells of the 18x18 halo tile.
+        for k in 0..ch_aux.len() {
+            let cell = ch_aux.index(k)
+            let hx = cell % 18
+            let hy = cell / 18
+            let (in_ok, in_addr) = cap_checked_span(du.cap0_base, du.cap0_len, wg_cell_base + cell, 1)
+            let lane_val: u32 = if in_ok { slab_in[in_addr] } else { 0 }
+            let p = vec3(f32(hx), f32(hy), bitcast_f32(lane_val))
+            let ev = eval_vm_micro_12(tape_slab, du.const_off, op_start, op_count, p, vec3(0.01), vec4(0.0), du.flags, 0)
+            let pk = pack_tile_px12(vec3(max(ev, 0.0)), vec3(0.0, 1.0, 0.0), ev)
+            sh_rgb.write(ch_rgb, k, pk.x)
+            sh_nrm.write(ch_nrm, k, pk.y)
+            sh_aux.write(ch_aux, k, pk.z)
+        }
         if collective == SEG_COLLECTIVE_BARRIER {
-            barrier(mut sh_halo)
+            barrier(mut sh_rgb)
+            barrier(mut sh_nrm)
+            barrier(mut sh_aux)
         }
         seg += 1
     }
-    barrier(mut sh_halo)
-    let center = sh_halo.get((lid.y + 1) * 18 + (lid.x + 1))
-    slab_out[id] = center.z
+    barrier(mut sh_aux)
+    let center_idx = (lid.y + 1) * 18 + (lid.x + 1)
+    slab_out[id] = sh_aux.get(center_idx)
 }
 
 /// Tier 4 GPU entry point (`VM_WIDE`, `<= 128` scalars, `<= 256 B` scratch, Ring 1 + `OP_EXT`).
@@ -1044,7 +1126,10 @@ pub(package) fn vm_wide_cs(
         return
     }
     var scratch: [u32; 64] = [0; 64]
-    let base = cap_checked_idx(du.cap0_base, du.cap0_len, id.x * 4)
+    let (ok, base) = cap_checked_span(du.cap0_base, du.cap0_len, id.x * 4, 4)
+    if !ok {
+        return
+    }
     let p = vec3(
         bitcast_f32(slab_world[base]),
         bitcast_f32(slab_world[base + 1]),
@@ -1080,6 +1165,9 @@ pub(package) fn vm_admin_cs(
     lid: LocalId,
     wid: WorkgroupId,
 ) {
+    if task_count == 0 || wid.x >= task_offsets[task_count - 1] {
+        return
+    }
     let (task_id, local_wg) = admin_locate_task(wid.x, task_count, task_offsets)
     let workgroup_size = max(task_descs[task_id * 4 + 2], 1)
     let arg_slot = task_descs[task_id * 4 + 3]
@@ -1176,30 +1264,59 @@ fn vm_admin_locate_task_zero_wasted_workgroups() {
 
 @test
 fn vm_wide_spill_and_op_ext_mboit4_and_modal16_work() {
-    // pc 0: CONST r0 = 0.5 (pool[0])
-    // pc 1: CONST r1 = 0.7 (pool[1])
-    // pc 2: SPILL_LD_ST store r1 -> slot 3 (`is_store = 1`, bit 29)
-    // pc 3: SPILL_LD_ST load slot 3 -> r2
-    // pc 4: OP_EXT MBOIT4_ACCUM(dst=r4, z=r0, opt_d=r2) (aligned at even pc 4!)
-    // pc 6: OP_EXT MBOIT4_RESOLVE(dst=r3, moments=r4) (aligned at even pc 6!)
+    // Canonical Format M (`tape_pack_m`) + Format E (`tape_pack_e_w0`/`w1`) test:
+    // pc 0: CONST r0 = -0.4 (layer 1 depth)
+    // pc 1: CONST r1 = 0.7 (layer 1 optical depth)
+    // pc 2: SPILL_LD_ST store r1 -> slot 3 (`base = 1`)
+    // pc 3: SPILL_LD_ST load slot 3 -> r2 (`base = 0`)
+    // pc 4..5: OP_EXT MBOIT4_ACCUM(dst=r4, a=r0, b=r2) (even pc 4)
+    // pc 6: CONST r9 = 0.2 (layer 2 depth)
+    // pc 7: CONST r10 = 0.5 (layer 2 optical depth)
+    // pc 8..9: OP_EXT MBOIT4_ACCUM(dst=r4, a=r9, b=r10) (even pc 8)
+    // pc 10: CONST r11 = 0.9 (query depth behind both layers)
+    // pc 11: NOP (pad to even pc 12)
+    // pc 12..13: OP_EXT MBOIT4_RESOLVE(dst=r3, a=r4, b=r11)
+    // pc 14: CONST r12 = -0.9 (query depth in front of both layers)
+    // pc 15: NOP (pad to even pc 16)
+    // pc 16..17: OP_EXT MBOIT4_RESOLVE(dst=r13, a=r4, b=r12)
+    // pc 18..19: OP_EXT MODAL16_STEP(dst=r14, a=r15, b=r16, t=r17)
     let w0 = tape_pack_i(V5_CONST, 0, 0, 0, true)
     let w1 = tape_pack_i(V5_CONST, 1, 0, 1, true)
-    let w2 = V5_SPILL_LD_ST | (0 << 7) | (1 << 13) | (3 << 19) | (1 << 29)
-    let w3 = V5_SPILL_LD_ST | (2 << 7) | (0 << 13) | (3 << 19)
-    let w4 = V5_OP_EXT | (4 << 7) | (0 << 13) | (2 << 19)
-    let w5 = EXT_MBOIT4_ACCUM
-    let w6 = V5_OP_EXT | (3 << 7) | (4 << 13)
-    let w7 = EXT_MBOIT4_RESOLVE
+    let w2 = tape_pack_m(V5_SPILL_LD_ST, 1, 1, 0, 3)
+    let w3 = tape_pack_m(V5_SPILL_LD_ST, 2, 0, 0, 3)
+    let w4 = tape_pack_e_w0(EXT_MBOIT4_ACCUM, 4, 0)
+    let w5 = tape_pack_e_w1(2, 0, 0)
+    let w6 = tape_pack_i(V5_CONST, 9, 0, 2, true)
+    let w7 = tape_pack_i(V5_CONST, 10, 0, 3, true)
+    let w8 = tape_pack_e_w0(EXT_MBOIT4_ACCUM, 4, 9)
+    let w9 = tape_pack_e_w1(10, 0, 0)
+    let w10 = tape_pack_i(V5_CONST, 11, 0, 4, true)
+    let w11 = tape_pack_r(V5_NOP, 0, 0, 0, 0)
+    let w12 = tape_pack_e_w0(EXT_MBOIT4_RESOLVE, 3, 4)
+    let w13 = tape_pack_e_w1(11, 0, 0)
+    let w14 = tape_pack_i(V5_CONST, 12, 0, 5, true)
+    let w15 = tape_pack_r(V5_NOP, 0, 0, 0, 0)
+    let w16 = tape_pack_e_w0(EXT_MBOIT4_RESOLVE, 13, 4)
+    let w17 = tape_pack_e_w1(12, 0, 0)
     let slab = [
         vec4u(w0, w1, w2, w3),
         vec4u(w4, w5, w6, w7),
-        vec4u(bitcast_u32(0.5), bitcast_u32(0.7), 0, 0),
+        vec4u(w8, w9, w10, w11),
+        vec4u(w12, w13, w14, w15),
+        vec4u(w16, w17, 0, 0),
+        vec4u(bitcast_u32(-0.4), bitcast_u32(0.7), bitcast_u32(0.2), bitcast_u32(0.5)),
+        vec4u(bitcast_u32(0.9), bitcast_u32(-0.9), 0, 0),
     ]
     var scratch: [u32; 64] = [0; 64]
-    let tr = eval_vm_wide(slab, 2, 0, 8, vec3(0.0), vec3(0.0), vec4(0.0), 0, mut scratch, 0, 64, 3)
-    // exp(-0.7) = 0.4965853
-    assert(abs(tr - exp(-0.7)) < 1.0e-5)
+    let tr_behind = eval_vm_wide(slab, 5, 0, 18, vec3(0.0), vec3(0.0), vec4(0.0), 0, mut scratch, 0, 64, 3)
+    let tr_front = eval_vm_wide(slab, 5, 0, 18, vec3(0.0), vec3(0.0), vec4(0.0), 0, mut scratch, 0, 64, 13)
+    // Behind both layers (b0 = 1.2): T ~ exp(-1.2) = 0.3012; in front: T ~ 1.0!
+    assert(abs(tr_behind - exp(-1.2)) < 0.05)
+    assert(tr_front > 0.95)
     assert(scratch[3] == bitcast_u32(0.7))
+    // Compensated dot product survives 1e7 + 1.0 - 1e7 cancellation!
+    let dc = vm_dot3_comp(1.0e7, 1.0, -1.0e7, 1.0, 1.0, 1.0)
+    assert(abs(dc - 1.0) < 1.0e-5)
 }
 
 @test
