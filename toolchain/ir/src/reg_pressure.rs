@@ -10,7 +10,6 @@
 //! 3. Provide cost-guided `should_if_convert` decisions replacing blind static thresholds.
 
 use crate::*;
-use std::collections::{HashMap, HashSet};
 
 /// Statistics returned by [`schedule_register_pressure`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,31 +34,40 @@ pub fn scalar_lanes(types: &Types, ty: TypeId) -> u32 {
     }
 }
 
-/// Computes peak live 32-bit scalar count across a flat SSA block.
+/// Computes peak live 32-bit scalar count across a flat SSA block in O(|b| + |V|) with zero
+/// HashMaps or sorting.
 pub fn peak_live_scalars_in_block(m: &Module, f: &Function, b: &Block) -> u32 {
-    let mut def_at: HashMap<ValueId, (usize, u32)> = HashMap::new();
-    let mut last_use: HashMap<ValueId, usize> = HashMap::new();
+    let n = b.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut last_use = vec![0u32; f.values.len()];
     for (idx, s) in b.iter().enumerate() {
+        let pos = idx as u32;
         s.for_each_value(&mut |u| {
-            last_use.insert(u, idx);
+            if let Some(slot) = last_use.get_mut(u.index()) {
+                *slot = pos;
+            }
         });
+    }
+    let mut born = vec![0i32; n];
+    let mut died = vec![0i32; n];
+    for (start, s) in b.iter().enumerate() {
         if let Stmt::Let(v, _) = s {
-            def_at.insert(*v, (idx, scalar_lanes(&m.types, f.value_ty(*v))));
+            let end = last_use.get(v.index()).copied().unwrap_or(0) as usize;
+            if end > start {
+                let lanes = scalar_lanes(&m.types, f.value_ty(*v)) as i32;
+                born[start] += lanes;
+                died[end] += lanes;
+            }
         }
     }
-    let mut events: Vec<(usize, i32)> = Vec::with_capacity(def_at.len() * 2);
-    for (v, &(start, lanes)) in &def_at {
-        let end = last_use.get(v).copied().unwrap_or(start);
-        if end > start {
-            events.push((start, lanes as i32));
-            events.push((end, -(lanes as i32)));
-        }
-    }
-    events.sort_by_key(|&(p, d)| (p, d));
     let mut cur = 0i32;
     let mut peak = 0i32;
-    for (_, d) in events {
-        cur += d;
+    for i in 0..n {
+        // Values dying at `i` free registers before values born at `i` allocate them.
+        cur -= died[i];
+        cur += born[i];
         if cur > peak {
             peak = cur;
         }
@@ -129,99 +137,103 @@ pub fn schedule_register_pressure_pgo(
         return stats;
     }
 
-    // Collect top-level definitions, use positions, and long-latency statement indices.
-    let mut defs: HashMap<ValueId, (usize, Expr)> = HashMap::new();
-    let mut use_sites: HashMap<ValueId, Vec<usize>> = HashMap::new();
-    let mut latency_indices: Vec<usize> = Vec::new();
-    for (idx, s) in f.body.iter().enumerate() {
-        if is_long_latency_stmt(s) {
-            latency_indices.push(idx);
-        }
-        // Record EVERY use of every value inside `s` (including inside nested `If`/`Loop` regions)
-        // at top-level statement index `idx` so sinking never moves a def past an inner region use!
-        visit::walk(std::slice::from_ref(s), &mut |inner| {
-            inner.for_each_value(&mut |u| {
-                use_sites.entry(u).or_default().push(idx);
-            });
-        });
-        if let Stmt::Let(v, e) = s {
-            defs.insert(*v, (idx, e.clone()));
-        }
-    }
-
+    // Collect long-latency statement indices first so blocks with none exit with zero allocations.
+    let latency_indices: Vec<usize> = f
+        .body
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| is_long_latency_stmt(s).then_some(idx))
+        .collect();
     if latency_indices.is_empty() {
         return stats;
     }
 
+    // Record use count and last use index of every value (including inside nested `If`/`Loop`
+    // regions) at top-level statement index `idx` so sinking never moves a def past an inner use.
+    let n_values = f.values.len();
+    let n_stmts = f.body.len();
+    let mut use_count = vec![0u32; n_values];
+    let mut last_use = vec![0usize; n_values];
+    for (idx, s) in f.body.iter().enumerate() {
+        visit::walk(std::slice::from_ref(s), &mut |inner| {
+            inner.for_each_value(&mut |u| {
+                let ui = u.index();
+                if ui < n_values {
+                    use_count[ui] = use_count[ui].saturating_add(1);
+                    last_use[ui] = idx;
+                }
+            });
+        });
+    }
+
     // Identify single-use cheap expressions defined BEFORE a long-latency op and used AFTER it,
-    // iterating in deterministic statement order so chains never drop a producer.
-    let mut def_order: Vec<(usize, ValueId)> = defs.iter().map(|(&v, &(i, _))| (i, v)).collect();
-    def_order.sort_unstable();
-    let mut sink_plan: HashMap<ValueId, usize> = HashMap::new();
-    let mut moved_set: HashSet<ValueId> = HashSet::new();
-    for (def_idx, v) in def_order {
-        let (_, expr) = &defs[&v];
+    // iterating in deterministic statement order without cloning any expressions.
+    let mut sink_target: Vec<Option<usize>> = vec![None; n_stmts];
+    let mut moved = vec![false; n_values];
+    let mut remat_count = 0usize;
+    for (def_idx, s) in f.body.iter().enumerate() {
+        let Stmt::Let(v, expr) = s else { continue };
         if !is_cheap_remat_expr(expr) {
             continue;
         }
-        let Some(uses) = use_sites.get(&v) else { continue };
-        if uses.len() != 1 {
+        let vi = v.index();
+        if vi >= n_values || use_count[vi] != 1 {
             continue;
         }
-        let use_idx = uses[0];
+        let use_idx = last_use[vi];
         if use_idx <= def_idx + 1 {
             continue;
         }
-        // Check whether a long-latency op separates `def_idx` from `use_idx`.
-        let crosses_latency = latency_indices.iter().any(|&li| li > def_idx && li < use_idx);
-        if !crosses_latency {
+        // Check whether a long-latency op separates `def_idx` from `use_idx` in O(log L).
+        let pos = latency_indices.partition_point(|&li| li <= def_idx);
+        if pos >= latency_indices.len() || latency_indices[pos] >= use_idx {
             continue;
         }
         // Ensure moving `v` to `use_idx` doesn't lengthen any operand's live range past `use_idx`
         // and never depends on another moved value.
-        let v_lanes = scalar_lanes(&m.types, f.value_ty(v));
+        let v_lanes = scalar_lanes(&m.types, f.value_ty(*v));
         let mut op_lanes = 0u32;
         let mut operands_ok = true;
         expr.for_each_value(&mut |op| {
-            if moved_set.contains(&op) {
+            let oi = op.index();
+            if oi < n_values && moved[oi] {
                 operands_ok = false;
             }
-            let op_last = use_sites.get(&op).and_then(|u| u.last()).copied().unwrap_or(0);
+            let op_last = last_use.get(oi).copied().unwrap_or(0);
             if op_last < use_idx {
                 op_lanes = op_lanes.saturating_add(scalar_lanes(&m.types, f.value_ty(op)));
             }
         });
         if operands_ok && op_lanes < v_lanes {
-            sink_plan.insert(v, use_idx);
-            moved_set.insert(v);
+            sink_target[def_idx] = Some(use_idx);
+            moved[vi] = true;
+            remat_count += 1;
         }
     }
 
-    if sink_plan.is_empty() {
+    if remat_count == 0 {
         return stats;
     }
 
-    // Group sunk statements by their target `use_idx`, preserving original definition order.
-    let mut insert_before: HashMap<usize, Vec<(usize, Stmt)>> = HashMap::new();
-    for (&v, &use_idx) in &sink_plan {
-        let (def_idx, expr) = &defs[&v];
-        insert_before.entry(use_idx).or_default().push((*def_idx, Stmt::Let(v, expr.clone())));
-    }
-    for list in insert_before.values_mut() {
-        list.sort_by_key(|(def_idx, _)| *def_idx);
+    // Move sunk statements directly out of `old_body` (preserving original definition order) with
+    // zero `Expr` clones.
+    let mut old_body = std::mem::take(&mut f.body);
+    let mut insert_before: Vec<Vec<Stmt>> = vec![Vec::new(); n_stmts];
+    for def_idx in 0..n_stmts {
+        if let Some(use_idx) = sink_target[def_idx] {
+            let st = std::mem::replace(&mut old_body[def_idx], Stmt::Trap);
+            insert_before[use_idx].push(st);
+        }
     }
 
-    let old_body = std::mem::take(&mut f.body);
-    let mut new_body = Vec::with_capacity(old_body.len());
+    let mut new_body = Vec::with_capacity(n_stmts);
     for (idx, s) in old_body.into_iter().enumerate() {
         // Always emit statements sunk to `idx` BEFORE checking if `s` itself is sunk later,
         // so definitions sunk to a subsequently sunk consumer are never dropped!
-        if let Some(sunk) = insert_before.remove(&idx) {
-            new_body.extend(sunk.into_iter().map(|(_, st)| st));
+        if !insert_before[idx].is_empty() {
+            new_body.extend(std::mem::take(&mut insert_before[idx]));
         }
-        if let Stmt::Let(v, _) = &s
-            && sink_plan.contains_key(v)
-        {
+        if sink_target[idx].is_some() {
             continue;
         }
         new_body.push(s);
@@ -235,7 +247,7 @@ pub fn schedule_register_pressure_pgo(
         invocs,
     );
     stats.peak_live_after = peak_after;
-    stats.rematerialized = sink_plan.len();
+    stats.rematerialized = remat_count;
     stats.occupancy_after_pct = (est_after.min_occupancy * 100.0).round() as u32;
     stats
 }
