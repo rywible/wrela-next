@@ -112,7 +112,7 @@ pub fn grain(log: Log, p: vec3) -> Grain {
                 let idx = floor(u)
                 // Continuous periodic distance to integer plank seams (zero discontinuity at seams
                 // under Algebra 7 scale-space filtering, unlike sawtooth `min(fract, 1-fract)`).
-                let d_edge = (abs(sin(3.14159265 * u)) / 3.14159265) * log.plank
+                let d_edge = abs(sin(3.14159265 * u)) * (0.31830989 * log.plank)
                 seam = max(seam, smoothstep(0.0052, 0.0006, d_edge))
                 let flip = if abs(idx - 2.0 * floor(0.5 * idx)) > 0.5 { 1.0 } else { -1.0 }
                 let h1 = cell01(idx, y: 1.0, seed: log.seed)
@@ -128,13 +128,12 @@ pub fn grain(log: Log, p: vec3) -> Grain {
     }
     let v = p - pith
     let along = dot(v, axis)
-    let across = v - axis * along
-    let rho = max(length(across), 1.0e-6)
     let helper = if abs(axis.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
     let e1 = normalize(cross(axis, helper))
     let e2 = cross(axis, e1)
-    let c1 = dot(across, e1)
-    let c2 = dot(across, e2)
+    let c1 = dot(v, e1)
+    let c2 = dot(v, e2)
+    let rho = max(length(vec2(c1, c2)), 1.0e-6)
     // 2-octave organic grain warp along the timber so rings flow naturally (never geometric ovals).
     let svec = vec3(seed_val * 13.1, seed_val * 7.7, seed_val * 3.3)
     let w1 = value_noise(vec3(c1 * 7.0, c2 * 7.0, along * 2.4) + svec)
@@ -189,14 +188,15 @@ pub fn oak<const N: u32>(
 
 /// Scratches: sparse fine cuts a few cm long from centuries of desk use.
 fn scratched(p: vec3, seed: f32) -> f32 {
-    let q = p / 0.028
+    let q = p * (1.0 / 0.028)
     let c = floor(q)
     let s1 = value_noise(vec3(c.x + 31.0 * c.z, c.y, seed * 7.0 + 0.5))
     let s2 = value_noise(vec3(c.z + 13.0 * c.y, c.x, seed * 11.0 + 2.5))
     let n = normalize(vec3(s1, s2, s1 - s2 + 0.15))
     let centre = (c + vec3(0.5)) * 0.028
-    let across = abs(dot(p - centre, n))
-    let reach = length(p - centre)
+    let delta = p - centre
+    let across = abs(dot(delta, n))
+    let reach = length(delta)
     step(0.36, s1) * smoothstep(0.00014, 0.00004, across) * smoothstep(0.015, 0.006, reach)
 }
 
@@ -217,34 +217,35 @@ impl<const N: u32> Finish for Oak<N> {
         var albedo = mix(self.early, self.late, g.late)
         // Fine fibrous variation + rich board-to-board warm/cool timber & heartwood diversity.
         let piece_shift = cell01(log.seed, y: 0.0, seed: 9.0) - 0.5
-        albedo = albedo *
-            (0.88 + 0.24 * g.fibre) *
-            (1.0 + 0.20 * piece_shift + 0.52 * g.board_tone + 0.44 * g.streak)
-        // Medullary rays catch subtle pale golden chatoyancy; earlywood pores hold dark aged wax.
-        albedo = mix(albedo, albedo * vec3(1.28, 1.20, 1.08), 0.7 * g.ray)
-        albedo = albedo * (1.0 - 0.48 * g.pore)
-        // Plank seams & drawbore end-grain oak dowel pegs darken authentically.
-        albedo = albedo * (1.0 - 0.72 * g.seam) * (1.0 - 0.48 * g.peg)
         // Broad organic macro-patina: uneven centuries of hand oils, sunlight fade, dark tannin stains.
         let macro_var = value_noise(p * 2.6 + vec3(log.seed * 1.3))
         let blotch = g.streak
         let patina = clamp(0.5 + 0.48 * macro_var + 0.34 * blotch, 0.0, 1.0)
-        albedo = albedo * mix(vec3(1.06, 1.00, 0.92), vec3(0.48, 0.38, 0.28), self.age * patina)
         // Floor-proximity grime near y = 0..5 cm (feet & lower mop wear).
         let floor_dust = smoothstep(0.06, 0.0, p.y) * 0.28 * self.grime
-        albedo = albedo * (1.0 - floor_dust)
         // Story-driven wear: rubbed edges & carved crests warm to dry honey-amber; carved grounds
         // and seams hold deep dark dust and old beeswax.
         let rubbed = max(story.exposure, 0.0)
         let recess = max(-story.exposure, 0.0)
-        let deep = clamp(story.depth / 0.005, 0.0, 1.0)
-        albedo = albedo *
+        let deep = clamp(story.depth * 200.0, 0.0, 1.0)
+        // Subtle worn desk scratches.
+        let scratch = self.use_ * scratched(p, log.seed) * (1.0 - recess)
+        // Combine all scalar attenuations before scaling RGB once.
+        let s_oak = (0.88 + 0.24 * g.fibre) *
+            (1.0 + 0.20 * piece_shift + 0.52 * g.board_tone + 0.44 * g.streak) *
+            (1.0 - 0.48 * g.pore) *
+            (1.0 - 0.72 * g.seam) *
+            (1.0 - 0.48 * g.peg) *
+            (1.0 - floor_dust) *
             (1.0 + 0.32 * self.use_ * rubbed) *
             (1.0 - 0.58 * self.grime * recess) *
             (1.0 - 0.28 * self.grime * deep)
-        // Subtle worn desk scratches.
-        let scratch = self.use_ * scratched(p, log.seed) * (1.0 - recess)
-        albedo = mix(albedo, albedo * vec3(1.26, 1.22, 1.14), 0.55 * scratch)
+        // Medullary rays catch subtle pale golden chatoyancy; macro-patina + scratches tint RGB.
+        albedo = albedo *
+            s_oak *
+            (vec3(1.0) + vec3(0.196, 0.140, 0.056) * g.ray) *
+            mix(vec3(1.06, 1.00, 0.92), vec3(0.48, 0.38, 0.28), self.age * patina) *
+            (vec3(1.0) + vec3(0.143, 0.121, 0.077) * scratch)
         // Subtle hand-planed surface ripple across wide boards + gentle organic chisel tool marks
         // inside recessed carving grounds (chisel noise evaluated only inside carved recesses).
         let plane_ripple = g.streak * 0.65 + macro_var * 0.35
