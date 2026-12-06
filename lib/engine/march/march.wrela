@@ -46,7 +46,7 @@ use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, FragCoord, GlobalId,
     GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Targets2, Targets4, Texels, VertexIndex,
     WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
     dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
 }
 use std::hash::StateHash
@@ -58,10 +58,11 @@ pub use march::trace::{
     EYE_OUT, EYE_STEPS, EYE_SUM, FAR, FAR_BINS, FAR_RAYS, FAR_STEPS, HIT, MARCHING, MISSED,
     OVER, PACK_W, SPHERES_MOST, STEP_BINS, SUN_BINS, SUN_HIT, SUN_MISSED, SUN_MOST, SUN_OUT,
     SUN_STEPS, SUN_SUM, SUN_UNASKED, TILE, UNASKED, across, bands, eye_begun, far_bin,
-    footprint, hidden, march_args_cs, march_convex_jet, march_round_cs, marched, min_sun,
-    moving_surface_cs, plain_of, polish_hit, read_tile_live, round_steps, sample_sun_vis_full,
-    screen_tiles_cs, sky_along, snell, state, step_bin, steps_of, sun_carry_cs, sun_seen,
-    tile_prune_cs, what_of,
+    footprint, hidden, march_args_cs, march_convex_jet, march_round_cs, marched,
+    moving_surface_cs, pack_ray_state, pack_sun_state, plain_of, polish_hit, ray_state_is_met,
+    ray_state_least, ray_state_steps, ray_state_what, read_tile_live, round_steps,
+    sample_sun_vis_full, screen_tiles_cs, sky_along, snell, state, step_bin, steps_of,
+    sun_carry_cs, sun_seen, tile_prune_cs, unpack_ray_state, what_of,
 }
 pub use march::shade::{
     MEDIUM_QUAD_SEGS, MED_SUN_SIZE, MED_SUN_STEPS, MedSun, NoOccluder, lit, lit_field, lit_surface,
@@ -137,7 +138,7 @@ pub struct MarchSight {
     beside_met: bool,
     /// Another way's rays toward the sun (`sun_aside`), and whether the light takes the less of
     /// theirs and its own.
-    pub sun_also: Texture<Rgba32Float>,
+    pub sun_also: Texture<Rg32Uint>,
     /// Full-resolution combined static-store + moving-world sun visibility packed 2x2 into Core `Rgba8` (`1 B/full-px`).
     pub sun_half_vis: Texture<Rgba8>,
     sun_ox: u32,
@@ -169,14 +170,14 @@ pub struct MarchSight {
     transmissive: bool,
     bumped: bool,
     /// Each pixel's ray's state, by turns in one and the other, the eye's and then the sun's.
-    state_a: Texture<Rgba32Float>,
-    state_b: Texture<Rgba32Float>,
-    pub sun_a: Texture<Rgba32Float>,
+    state_a: Texture<Rg32Uint>,
+    state_b: Texture<Rg32Uint>,
+    pub sun_a: Texture<Rg32Uint>,
     /// (The second of the sun's rays' two states can be given: `sun_given`.)
-    pub sun_b: Texture<Rgba32Float>,
+    pub sun_b: Texture<Rg32Uint>,
     /// The coarse round's rays' states (a ray a tile: `coarse_round`), by turns.
-    coarse_a: Texture<Rgba32Float>,
-    coarse_b: Texture<Rgba32Float>,
+    coarse_a: Texture<Rg32Uint>,
+    coarse_b: Texture<Rg32Uint>,
     /// The last frame's view and things, and the changed things' spheres (step 6).
     last_view: View,
     last_things: Vec<Thing>,
@@ -184,7 +185,7 @@ pub struct MarchSight {
     spheres: GpuBuffer<vec4>,
     /// The last frame's surfaces and sun rays' states, and the sun's way then (step 6).
     last_place: Texture<Rg32Uint>,
-    last_sun: Texture<Rgba32Float>,
+    last_sun: Texture<Rg32Uint>,
     last_sun_way: vec3,
     /// The tiles still marching after a first round, their compute dispatch arguments, and
     /// active-tile draw arguments for `refract_transmissive`.
@@ -194,7 +195,7 @@ pub struct MarchSight {
     /// 1D compacted buffers for rare carried store sun rays (`sun_carry_cs`).
     pub edge_pixels: GpuBuffer<u32>,
     pub edge_count: GpuBuffer<u32>,
-    carry_out: GpuBuffer<vec4>,
+    carry_out: GpuBuffer<vec2u>,
     pub pack_draw: GpuBuffer<DrawArgs>,
     pack_scatter: GpuBuffer<DispatchArgs>,
     /// Per-`8x8`-tile pruned child bitmasks (4 `u32` words/tile), max store depth, and active light bitmask.
@@ -1309,10 +1310,10 @@ fn banded_eye<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rg32Uint>,
-    prev: Texture<Rgba32Float>,
-    coarse: Texture<Rgba32Float>,
+    prev: Texture<Rg32Uint>,
+    coarse: Texture<Rg32Uint>,
     last: Texture<Rg32Uint>,
-    last_sun: Texture<Rgba32Float>,
+    last_sun: Texture<Rg32Uint>,
     again: u32,
     spheres: GpuSpan<vec4>,
     n_spheres: u32,
@@ -1326,7 +1327,7 @@ fn banded_eye<M: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
-    out: mut Texture<Rgba32Float>,
+    out: mut Texture<Rg32Uint>,
 ) {
     let rows = (height + b - 1) / b
     for k in 0..band_count(b, height) {
@@ -1344,9 +1345,9 @@ fn banded_coarse<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rg32Uint>,
-    prev: Texture<Rgba32Float>,
+    prev: Texture<Rg32Uint>,
     last_place: Texture<Rg32Uint>,
-    last_sun: Texture<Rgba32Float>,
+    last_sun: Texture<Rg32Uint>,
     spheres: GpuSpan<vec4>,
     tile_live: GpuSpan<u32>,
     tile_end: GpuSpan<u32>,
@@ -1358,7 +1359,7 @@ fn banded_coarse<M: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
-    out: mut Texture<Rgba32Float>,
+    out: mut Texture<Rg32Uint>,
 ) {
     let rows = (height + b - 1) / b
     for k in 0..band_count(b, height) {
@@ -1376,10 +1377,10 @@ fn banded_sun<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rg32Uint>,
-    prev: Texture<Rgba32Float>,
-    coarse: Texture<Rgba32Float>,
+    prev: Texture<Rg32Uint>,
+    coarse: Texture<Rg32Uint>,
     last_place: Texture<Rg32Uint>,
-    last_sun: Texture<Rgba32Float>,
+    last_sun: Texture<Rg32Uint>,
     again: u32,
     spheres: GpuSpan<vec4>,
     n_spheres: u32,
@@ -1399,7 +1400,7 @@ fn banded_sun<M: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
-    out: mut Texture<Rgba32Float>,
+    out: mut Texture<Rg32Uint>,
 ) {
     let rows = (height + b - 1) / b
     for k in 0..band_count(b, height) {
@@ -1416,10 +1417,10 @@ fn banded_sun<M: Field<Substance>>(
 fn dispatched_eye<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
-    prev: Texture<Rgba32Float>,
-    coarse: Texture<Rgba32Float>,
+    prev: Texture<Rg32Uint>,
+    coarse: Texture<Rg32Uint>,
     last: Texture<Rg32Uint>,
-    store_sun: Texture<Rgba32Float>,
+    store_sun: Texture<Rg32Uint>,
     again: u32,
     spheres: GpuSpan<vec4>,
     tile_live: GpuSpan<u32>,
@@ -1433,7 +1434,7 @@ fn dispatched_eye<M: Field<Substance>>(
     cw: u32,
     steps: u32,
     use_live: bool,
-    out: mut Texture<Rgba32Float>,
+    out: mut Texture<Rg32Uint>,
 ) {
     for k in 0..slices {
         let first_tile = k * per
@@ -1446,10 +1447,10 @@ fn dispatched_sun<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rg32Uint>,
-    prev: Texture<Rgba32Float>,
-    coarse: Texture<Rgba32Float>,
+    prev: Texture<Rg32Uint>,
+    coarse: Texture<Rg32Uint>,
     last_place: Texture<Rg32Uint>,
-    store_sun: Texture<Rgba32Float>,
+    store_sun: Texture<Rg32Uint>,
     again: u32,
     begun: u32,
     stride: u32,
@@ -1471,7 +1472,7 @@ fn dispatched_sun<M: Field<Substance>>(
     most: f32,
     steps: u32,
     use_live: bool,
-    out: mut Texture<Rgba32Float>,
+    out: mut Texture<Rg32Uint>,
 ) {
     for k in 0..slices {
         let first_tile = k * per
@@ -1487,7 +1488,7 @@ fn draw_lit_pass<M: Field<Substance>>(
     med_depth: Texture<R32Float>,
     v: View,
     place: Texture<Rg32Uint>,
-    sun: Texture<Rgba32Float>,
+    sun: Texture<Rg32Uint>,
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
@@ -1528,7 +1529,7 @@ fn draw_lit_field_pass<M: Field<Substance>>(
     med_depth: Texture<R32Float>,
     v: View,
     place: Texture<Rg32Uint>,
-    sun: Texture<Rgba32Float>,
+    sun: Texture<Rg32Uint>,
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,

@@ -26,7 +26,7 @@ use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, GlobalId,
     GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Texels, TexelsArray, VertexIndex,
     WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_pass, begin_pass2, buffer,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler, Texture, Texture3d, TextureArray, begin_pass, begin_pass2, buffer,
     dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
 }
 use std::hash::StateHash
@@ -41,11 +41,9 @@ pub const SUN_STEPS: u32 = 256
 /// The farthest a ray goes (m), where the world's bound reaches farther.
 pub const FAR: f32 = 10000.0
 
-/// A ray's state between rounds (`Rgba32Float`): `x` how far along it is (m: where it asks
-/// next), `y` its steps times 4 plus what it is (one of these), `z` how far along it the empty
-/// spheres it has asked reach (m: the ray is proven clear of matter up to there), `w` the sun's
-/// ray's least share of the disc it has passed (its penumbra, 1 where nothing came near, under 0
-/// as far into matter as it went, -1 all of the disc hidden).
+/// A ray's state between rounds (stored in Core WebGPU `Rg32Uint`, `8 B/px`):
+/// `.x` holds exact `bitcast_u32(t)` (rolled back to `min(t, reach)` when `MARCHING`),
+/// `.y` packs `what(2) | plain(1) | is_met(1) | steps(12) | penumbra_u16(16)` (`least` in `[-1, 1]`).
 pub const MARCHING: u32 = 0
 pub const HIT: u32 = 1
 pub const MISSED: u32 = 2
@@ -74,6 +72,52 @@ pub fn plain_of(s: vec4) -> bool {
 /// `least`.
 pub fn state(t: f32, steps: u32, what: u32, plain: bool, reach: f32, least: f32) -> vec4 {
     vec4(t, f32(steps * 8 + (if plain { 4 } else { 0 }) + what), reach, least)
+}
+
+/// Packs `(t, what, least)` with zero steps into Core WebGPU `Rg32Uint` (`8 B/px`).
+pub fn pack_sun_state(t: f32, what: u32, least: f32) -> vec2u {
+    let pen = u32(clamp(floor((clamp(least, -1.0, 1.0) * 0.5 + 0.5) * 65535.0 + 0.5), 0.0, 65535.0))
+    vec2u(bitcast_u32(t), (what & 3) | (pen << 16))
+}
+
+/// Packs an in-flight `vec4` ray state into Core WebGPU `Rg32Uint` (`8 B/px`, 2x smaller than `Rgba32Float`).
+pub fn pack_ray_state(s: vec4) -> vec2u {
+    let what = what_of(s)
+    let t_store = if what == MARCHING && s.z >= 0.0 { min(s.x, s.z) } else { s.x }
+    let plain_bit: u32 = if plain_of(s) { 4 } else { 0 }
+    let met_bit: u32 = if s.z < -0.5 { 8 } else { 0 }
+    let steps_q = min(steps_of(s), 4095)
+    let pen = u32(clamp(floor((clamp(s.w, -1.0, 1.0) * 0.5 + 0.5) * 65535.0 + 0.5), 0.0, 65535.0))
+    vec2u(bitcast_u32(t_store), (what & 3) | plain_bit | met_bit | (steps_q << 4) | (pen << 16))
+}
+
+/// Unpacks a Core WebGPU `Rg32Uint` ray state back into the marcher's `vec4` state representation.
+pub fn unpack_ray_state(raw: vec2u) -> vec4 {
+    let t = bitcast_f32(raw.x)
+    let meta = raw.y
+    let what = meta & 3
+    let plain = (meta & 4) != 0
+    let is_met = (meta & 8) != 0
+    let steps = (meta >> 4) & 4095
+    let least = f32(meta >> 16) * (2.0 / 65535.0) - 1.0
+    state(t, steps, what, plain, if is_met { MET } else { t }, least)
+}
+
+/// Fast accessors directly on packed Core WebGPU `Rg32Uint` ray states without unpacking `vec4`.
+pub fn ray_state_what(raw: vec2u) -> u32 {
+    raw.y & 3
+}
+
+pub fn ray_state_steps(raw: vec2u) -> u32 {
+    (raw.y >> 4) & 4095
+}
+
+pub fn ray_state_is_met(raw: vec2u) -> bool {
+    (raw.y & 8) != 0
+}
+
+pub fn ray_state_least(raw: vec2u) -> f32 {
+    f32(raw.y >> 16) * (2.0 / 65535.0) - 1.0
 }
 
 /// How much longer a step is than what matter allows (`marched`): kept only where the sphere
@@ -408,7 +452,7 @@ pub fn tile_prune_cs<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rg32Uint>,
-    store_sun: Texture<Rgba32Float>,
+    store_sun: Texture<Rg32Uint>,
     lights: [Light],
     lights_n: u32,
     way: vec3,
@@ -479,7 +523,7 @@ pub fn tile_prune_cs<M: Field<Substance>>(
         let x = wid.x * TILE + lid.x
         let y = wid.y * TILE + lid.y
         if x < width && y < height {
-            if what_of(store_sun.load(x, y)) == MISSED {
+            if ray_state_what(store_sun.load(x, y)) == MISSED {
                 let px = min(x * stride + ox, full_w - 1)
                 let py = min(y * stride + oy, full_h - 1)
                 let at = load_place(place, px, py)
@@ -631,10 +675,10 @@ pub fn march_round_cs<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rg32Uint>,
-    prev: Texture<Rgba32Float>,
-    coarse: Texture<Rgba32Float>,
+    prev: Texture<Rg32Uint>,
+    coarse: Texture<Rg32Uint>,
     last_place: Texture<Rg32Uint>,
-    last_sun: Texture<Rgba32Float>,
+    last_sun: Texture<Rg32Uint>,
     again: u32,
     spheres: [vec4],
     n_spheres: u32,
@@ -655,7 +699,7 @@ pub fn march_round_cs<M: Field<Substance>>(
     most: f32,
     steps: u32,
     use_live: bool,
-    out: mut Texels<Rgba32Float>,
+    out: mut Texels<Rg32Uint>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
@@ -667,7 +711,7 @@ pub fn march_round_cs<M: Field<Substance>>(
     }
     if by_tile {
         let sp = prev.load(x, y)
-        if what_of(sp) != MARCHING {
+        if ray_state_what(sp) != MARCHING {
             out.store_at(x, y, sp)
             return
         }
@@ -680,7 +724,7 @@ pub fn march_round_cs<M: Field<Substance>>(
             cap = bitcast_f32(tile_end[tid])
             live = read_tile_live(tile_live, tid)
             if !live.any(0, w.m.field.parts()) {
-                out.store_at(x, y, state(cap, 0, MISSED, true, cap, 1.0))
+                out.store_at(x, y, pack_ray_state(state(cap, 0, MISSED, true, cap, 1.0)))
                 return
             }
         }
@@ -689,15 +733,15 @@ pub fn march_round_cs<M: Field<Substance>>(
             let b = eye_begun(w, v.at, d)
             state(b.x, 0, what_of(b), true, b.z, 1.0)
         } else {
-            prev.load(x, y)
+            unpack_ray_state(prev.load(x, y))
         }
         if what_of(s) != MARCHING {
-            out.store_at(x, y, s)
+            out.store_at(x, y, pack_ray_state(s))
             return
         }
         let cone = TILE_REACH * footprint(v)
         let end = min(min(w.span(v.at, d).y, FAR), cap)
-        out.store_at(x, y, marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, max_steps: 256, track: false, tan: 0.0, cone: cone, use_ray: false, live: live, use_live: use_live))
+        out.store_at(x, y, pack_ray_state(marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, max_steps: 256, track: false, tan: 0.0, cone: cone, use_ray: false, live: live, use_live: use_live)))
         return
     }
     if mode == 0 || mode == 3 {
@@ -707,7 +751,7 @@ pub fn march_round_cs<M: Field<Substance>>(
             let tid = (x / TILE) + (y / TILE) * cw
             live = read_tile_live(tile_live, tid)
             if !live.any(0, w.m.field.parts()) {
-                out.store_at(x, y, if met > 0.0 { state(met, 0, HIT, false, MET, 1.0) } else { state(FAR, 0, MISSED, false, FAR, 1.0) })
+                out.store_at(x, y, pack_ray_state(if met > 0.0 { state(met, 0, HIT, false, MET, 1.0) } else { state(FAR, 0, MISSED, false, FAR, 1.0) }))
                 return
             }
         }
@@ -715,7 +759,7 @@ pub fn march_round_cs<M: Field<Substance>>(
         let s = if begun == 0 {
             let b = eye_begun(w, v.at, d)
             if what_of(b) == MARCHING {
-                var t0 = max(b.x, coarse.load(x / TILE, y / TILE).x)
+                var t0 = max(b.x, bitcast_f32(coarse.load(x / TILE, y / TILE).x))
                 if again == 1 {
                     let was = load_place_t(last_place, x, y)
                     var clear = if was > 0.0 { was } else { min(w.span(v.at, d).y, FAR) }
@@ -729,14 +773,14 @@ pub fn march_round_cs<M: Field<Substance>>(
                 b
             }
         } else {
-            prev.load(x, y)
+            unpack_ray_state(prev.load(x, y))
         }
         if what_of(s) == MISSED && met > 0.0 {
-            out.store_at(x, y, state(met, 0, HIT, false, MET, 1.0))
+            out.store_at(x, y, pack_ray_state(state(met, 0, HIT, false, MET, 1.0)))
             return
         }
         if what_of(s) != MARCHING {
-            out.store_at(x, y, s)
+            out.store_at(x, y, pack_ray_state(s))
             return
         }
         let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
@@ -744,7 +788,7 @@ pub fn march_round_cs<M: Field<Substance>>(
         if what_of(r) == MISSED && met > 0.0 {
             r = state(met, 0, HIT, false, MET, 1.0)
         }
-        out.store_at(x, y, r)
+        out.store_at(x, y, pack_ray_state(r))
         return
     }
     let px = min(x * stride + ox, u32(v.size.x) - 1)
@@ -752,25 +796,25 @@ pub fn march_round_cs<M: Field<Substance>>(
     let at_raw = place.load(px, py)
     let at = unpack_place(at_raw)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
-        out.store_at(x, y, state(0.0, 0, UNASKED, false, 0.0, 1.0))
+        out.store_at(x, y, pack_sun_state(0.0, UNASKED, 1.0))
         return
     }
-    if begun == 0 && again == 4 && what_of(if stride > 1 { last_sun.load(x, y) } else { last_sun.load(px, py) }) != MISSED {
-        out.store_at(x, y, state(0.0, 0, UNASKED, false, 0.0, 1.0))
+    if begun == 0 && again == 4 && ray_state_what(if stride > 1 { last_sun.load(x, y) } else { last_sun.load(px, py) }) != MISSED {
+        out.store_at(x, y, pack_sun_state(0.0, UNASKED, 1.0))
         return
     }
     var live = ALL_LIVE
     if use_live {
         live = read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw)
         if !live.any(0, w.m.field.parts()) {
-            out.store_at(x, y, state(FAR + 1.0, 0, MISSED, false, FAR, 1.0))
+            out.store_at(x, y, pack_sun_state(FAR + 1.0, MISSED, 1.0))
             return
         }
     }
     let fp = footprint(v) * at.w
     let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
     var end = min(min(w.span(o, way).y, FAR), most)
-    var s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { prev.load(x, y) }
+    var s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { unpack_ray_state(prev.load(x, y)) }
     if again == 4 {
         var first = 2.0 * FAR
         var last: f32 = 0.0
@@ -795,20 +839,20 @@ pub fn march_round_cs<M: Field<Substance>>(
         end = min(end, last)
         if begun == 0 {
             if first >= 2.0 * FAR || first >= end {
-                out.store_at(x, y, state(end + 1.0, 0, MISSED, false, end, 1.0))
+                out.store_at(x, y, pack_sun_state(end + 1.0, MISSED, 1.0))
                 return
             }
             s = state(first, 0, MARCHING, false, first, 1.0)
         }
     }
     if begun == 0 && again == 3 {
-        s = prev.load(x, y)
+        s = unpack_ray_state(prev.load(x, y))
         if what_of(s) == MISSED {
             s = state(s.x, steps_of(s), MARCHING, false, s.x, s.w)
         }
     }
     if begun == 0 && again != 0 && again != 4 && last_place.load(x, y) == at_raw {
-        let was = last_sun.load(x, y)
+        let was = unpack_ray_state(last_sun.load(x, y))
         var clear = if what_of(was) == MISSED { 2.0 * FAR } else { was.z }
         for k in 0..min(n_spheres, SPHERES_MOST) {
             clear = min(clear, entered(o, way, spheres[k]))
@@ -820,7 +864,7 @@ pub fn march_round_cs<M: Field<Substance>>(
         }
     }
     if what_of(s) != MARCHING {
-        out.store_at(x, y, s)
+        out.store_at(x, y, pack_ray_state(s))
         return
     }
     var r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 256, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
@@ -830,7 +874,7 @@ pub fn march_round_cs<M: Field<Substance>>(
             r = state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
         }
     }
-    out.store_at(x, y, r)
+    out.store_at(x, y, pack_ray_state(r))
 }
 
 /// The most changed things' spheres a frame's start from the last frame's depth takes (step 6):
@@ -866,9 +910,9 @@ const TILE_REACH: f32 = 4.95 * 1.02
 @compute(8, 8)
 pub fn screen_tiles_cs(
     op: u32,
-    state: Texture<Rgba32Float>,
-    tex_b: Texture<Rgba32Float>,
-    tex_c: Texture<Rgba32Float>,
+    state: Texture<Rg32Uint>,
+    tex_b: Texture<Rg32Uint>,
+    tex_c: Texture<Rg32Uint>,
     hdr_in: Texture<Rgba16Float>,
     width: u32,
     height: u32,
@@ -877,12 +921,12 @@ pub fn screen_tiles_cs(
     max_edges: u32,
     first: u32,
     chunk: u32,
-    carry_out: [vec4],
+    carry_out: [vec2u],
     sh: mut SharedAtomics<2>,
     tiles: mut Append<u32>,
     out_count: mut Atomics<u32>,
     out_pixels: mut Atomics<u32>,
-    out_tex: mut Texels<Rgba32Float>,
+    out_tex: mut Texels<Rg32Uint>,
     out_vis: mut Texels<Rgba8>,
     lid: LocalId,
     wid: WorkgroupId,
@@ -898,11 +942,11 @@ pub fn screen_tiles_cs(
         if x < width && y < height {
             var hit = false
             if op == 0 {
-                hit = what_of(state.load(x, y)) == MARCHING
+                hit = ray_state_what(state.load(x, y)) == MARCHING
             } else if op == 1 {
                 let s = state.load(x, y)
-                let ws = what_of(s)
-                hit = ws != MISSED && !(ws == HIT && s.z == MET)
+                let ws = ray_state_what(s)
+                hit = ws != MISSED && !(ws == HIT && ray_state_is_met(s))
             } else {
                 hit = hdr_in.load(x, y).w > 0.01
             }
@@ -922,7 +966,7 @@ pub fn screen_tiles_cs(
         sh.barrier()
         let x = wid.x * TILE + lid.x
         let y = wid.y * TILE + lid.y
-        let active = x < width && y < height && what_of(state.load(x, y)) == MARCHING
+        let active = x < width && y < height && ray_state_what(state.load(x, y)) == MARCHING
         var local_slot: u32 = 0
         if active {
             local_slot = sh.add(0, 1)
@@ -958,10 +1002,10 @@ pub fn screen_tiles_cs(
                 let py = min(id.y * 2 + (s >> 1), full_h - 1)
                 let a = state.load(px, py)
                 var vis: f32 = 0.0
-                if what_of(a) == MISSED {
+                if ray_state_what(a) == MISSED {
                     let b = tex_b.load(px, py)
-                    if what_of(b) == MISSED {
-                        let p_val = clamp(0.5 + 0.5 * min(a.w, b.w), 0.0, 1.0)
+                    if ray_state_what(b) == MISSED {
+                        let p_val = f32(min(a.y >> 16, b.y >> 16)) * (1.0 / 65535.0)
                         vis = p_val * p_val * (3.0 - 2.0 * p_val)
                     }
                 }
@@ -980,25 +1024,25 @@ pub fn screen_tiles_cs(
     } else if id.x < state.width() && id.y < state.height() {
         if id.x % TILE == 0 && id.y % TILE == 0 {
             let _ = out_count.add(i: COARSE_RAYS, value: 1)
-            let _ = out_count.add(i: COARSE_SUM, value: steps_of(tex_c.load(id.x / TILE, id.y / TILE)))
+            let _ = out_count.add(i: COARSE_SUM, value: ray_state_steps(tex_c.load(id.x / TILE, id.y / TILE)))
         }
         let e = state.load(id.x, id.y)
-        let steps = steps_of(e)
-        let ew = what_of(e)
+        let steps = ray_state_steps(e)
+        let ew = ray_state_what(e)
         let what = if ew == MARCHING { EYE_OUT } else if ew == HIT { EYE_HIT } else { EYE_MISSED }
         out_count.add(i: what, value: 1)
         out_count.add(i: EYE_SUM, value: steps)
         out_count.max(i: EYE_MOST, value: steps)
         out_count.add(i: EYE_BINS + step_bin(steps), value: 1)
-        let fb = if ew == MISSED { FAR_BINS } else { far_bin(e.x) }
+        let fb = if ew == MISSED { FAR_BINS } else { far_bin(bitcast_f32(e.x)) }
         out_count.add(i: FAR_RAYS + fb, value: 1)
         out_count.add(i: FAR_STEPS + fb, value: steps)
         let s = tex_b.load(id.x, id.y)
-        let sw0 = what_of(s)
+        let sw0 = ray_state_what(s)
         if sw0 == UNASKED {
             let _ = out_count.add(i: SUN_UNASKED, value: 1)
         } else {
-            let ss = steps_of(s)
+            let ss = ray_state_steps(s)
             let sw = if sw0 == MARCHING { SUN_OUT } else if sw0 == HIT { SUN_HIT } else { SUN_MISSED }
             out_count.add(i: sw, value: 1)
             out_count.add(i: SUN_SUM, value: ss)
@@ -1080,7 +1124,7 @@ pub fn moving_surface_cs<M: Field<Substance>>(
     mode: u32,
     w: Asked<M>,
     v: View,
-    eye: Texture<Rgba32Float>,
+    eye: Texture<Rg32Uint>,
     occ_lo: vec3,
     occ_hi: vec3,
     tile_live: [u32],
@@ -1103,8 +1147,8 @@ pub fn moving_surface_cs<M: Field<Substance>>(
             return
         }
         let s = eye.load(px, py)
-        let ws = what_of(s)
-        if ws == HIT && s.z == MET {
+        let ws = ray_state_what(s)
+        if ws == HIT && ray_state_is_met(s) {
             return
         }
         if ws == MISSED {
@@ -1112,7 +1156,7 @@ pub fn moving_surface_cs<M: Field<Substance>>(
             return
         }
         let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
-        let t0 = max(s.x, 1.0e-6)
+        let t0 = max(bitcast_f32(s.x), 1.0e-6)
         let fp = footprint(v) * t0
         let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
         place_out.store_at(px, py, pack_place(w.facing_over(v.at + d * t, -d, 0.25 * fp), t))
@@ -1127,12 +1171,12 @@ pub fn moving_surface_cs<M: Field<Substance>>(
         return
     }
     let es = eye.load(px, py)
-    let ws = what_of(es)
-    if ws == MISSED || (ws == HIT && es.z == MET) {
+    let ws = ray_state_what(es)
+    if ws == MISSED || (ws == HIT && ray_state_is_met(es)) {
         return
     }
     let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
-    let t0 = max(es.x, 1.0e-6)
+    let t0 = max(bitcast_f32(es.x), 1.0e-6)
     let fp0 = footprint(v) * t0
     let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp0).0 } else { t0 }
     let live = read_tile_live(tile_live, tx + ty * cw)
@@ -1200,7 +1244,7 @@ pub fn sun_carry_cs<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rg32Uint>,
-    prev_tex: Texture<Rgba32Float>,
+    prev_tex: Texture<Rg32Uint>,
     carry_pixels: [u32],
     carry_count: [u32],
     max_edges: u32,
@@ -1213,7 +1257,7 @@ pub fn sun_carry_cs<M: Field<Substance>>(
     tan: f32,
     most: f32,
     steps: u32,
-    carry_out: mut Slots<vec4>,
+    carry_out: mut Slots<vec2u>,
     id: GlobalId,
 ) {
     if id.x >= chunk {
@@ -1226,22 +1270,23 @@ pub fn sun_carry_cs<M: Field<Substance>>(
     let packed = carry_pixels[idx]
     let px = packed & 65535
     let py = packed >> 16
-    let s = prev_tex.load(px, py)
-    if what_of(s) != MARCHING {
-        carry_out[id] = s
+    let raw = prev_tex.load(px, py)
+    if ray_state_what(raw) != MARCHING {
+        carry_out[id] = raw
         return
     }
+    let s = unpack_ray_state(raw)
     let sx = min(px * stride + ox, u32(v.size.x) - 1)
     let sy = min(py * stride + oy, u32(v.size.y) - 1)
     let at = load_place(place, sx, sy)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
-        carry_out[id] = state(0.0, 0, UNASKED, false, 0.0, 1.0)
+        carry_out[id] = pack_sun_state(0.0, UNASKED, 1.0)
         return
     }
     let fp = footprint(v) * at.w
     let o = v.at + v.ray(vec2(f32(sx) + 0.5, f32(sy) + 0.5)) * at.w + at.xyz * (fp * w.steep())
     let end = min(min(w.span(o, way).y, FAR), most)
-    carry_out[id] = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 32, track: true, tan: tan, cone: 0.0, use_ray: true, live: ALL_LIVE, use_live: false)
+    carry_out[id] = pack_ray_state(marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 32, track: true, tan: tan, cone: 0.0, use_ray: true, live: ALL_LIVE, use_live: false))
 }
 
 /// Full-resolution combined sun visibility readout packed 2x2 per Core `Rgba8` texel (`1 B/full-px`,
@@ -1256,30 +1301,18 @@ pub fn sample_sun_vis_full(
     if bit == 0 { q.x } else if bit == 1 { q.y } else if bit == 2 { q.z } else { q.w }
 }
 
-/// The share of the sun's disc a surface sees, from its ray toward the sun (`sun`'s state): none
+/// The share of the sun's disc a surface sees, from its packed `Rg32Uint` ray state (`sun`): none
 /// where it faces away (`n` its facing, `way` the sun's), where the ray met matter or ran out of
 /// steps; where it got out, its penumbra (the least share of the disc it passed, eased).
-pub fn sun_seen(sun: vec4, n: vec3, way: vec3) -> SunVisibility {
+pub fn sun_seen(sun: vec2u, n: vec3, way: vec3) -> SunVisibility {
     match prove_sun_backfacing(dot(n, way)) {
         Some(dark) => dark,
         None => {
-            let out = what_of(sun) == MISSED
-            let s = clamp(0.5 + 0.5 * sun.w, 0.0, 1.0)
+            let out = ray_state_what(sun) == MISSED
+            let s = f32(sun.y >> 16) * (1.0 / 65535.0)
             sun_marched(out, s * s * (3.0 - 2.0 * s))
         },
     }
-}
-
-/// Of two rays toward the sun from one point, the one that let less of the disc through: one that
-/// met matter or ran out of steps, else the less penumbra.
-pub fn min_sun(a: vec4, b: vec4) -> vec4 {
-    if what_of(a) != MISSED {
-        return a
-    }
-    if what_of(b) != MISSED {
-        return b
-    }
-    if a.w <= b.w { a } else { b }
 }
 
 /// The sky's light along `way` (unit), as the sky's cache holds it (`march::skylight::SkyCache`:
