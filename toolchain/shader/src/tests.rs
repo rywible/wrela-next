@@ -930,3 +930,83 @@ fn core_webgpu_pack_extract_fma_switch_and_hoisted_bounds_validate() {
         offline::check(tool, wgsl.as_bytes()).expect("Core WebGPU WGSL must validate");
     }
 }
+
+#[test]
+fn parallel_copy_elides_acyclic_temps_and_self_copies_but_preserves_swaps() {
+    let mut b = Builder::new();
+    let u = b.scalar(Scalar::U32);
+    let bool_t = b.scalar(Scalar::Bool);
+    let out = b.storage("out", 0, u, true);
+    let mut f = ir::Function::new("pc_test", Vec::new(), None);
+    let mut body = Vec::new();
+    let z = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(0)));
+    let one = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(1)));
+    let ten = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(10)));
+    let cond = f.let_(&mut body, bool_t, ir::Expr::Const(ir::Const::Bool(true)));
+    let r0 = f.new_value(u);
+    let r1 = f.new_value(u);
+    body.push(ir::Stmt::If {
+        cond,
+        then: vec![ir::Stmt::Yield(vec![one, ten])],
+        else_: vec![ir::Stmt::Yield(vec![ten, one])],
+        results: vec![r0, r1],
+    });
+    // Loop 1: acyclic parallel update `(i, a, b) -> (i + 1, a, b + 1)` (self-copy on `a`, zero temps).
+    let i1 = f.new_value(u);
+    let a1 = f.new_value(u);
+    let b1 = f.new_value(u);
+    let out1 = f.new_value(u);
+    let mut l1 = Vec::new();
+    let d1 = f.let_(&mut l1, bool_t, ir::Expr::Binary(BinOp::Ge, i1, ten));
+    l1.push(ir::Stmt::If {
+        cond: d1,
+        then: vec![ir::Stmt::Break(vec![b1])],
+        else_: Vec::new(),
+        results: Vec::new(),
+    });
+    let ni1 = f.let_(&mut l1, u, ir::Expr::Binary(BinOp::Add, i1, one));
+    let nb1 = f.let_(&mut l1, u, ir::Expr::Binary(BinOp::Add, b1, one));
+    l1.push(ir::Stmt::Yield(vec![ni1, a1, nb1]));
+    body.push(ir::Stmt::Loop {
+        iter_args: vec![(z, i1), (r0, a1), (r1, b1)],
+        body: l1,
+        continuing: Vec::new(),
+        results: vec![out1],
+    });
+    // Loop 2: true cyclic swap `(x, y) -> (y, x)` must still snapshot into `pc_` temporaries.
+    let i2 = f.new_value(u);
+    let x2 = f.new_value(u);
+    let y2 = f.new_value(u);
+    let out2 = f.new_value(u);
+    let mut l2 = Vec::new();
+    let d2 = f.let_(&mut l2, bool_t, ir::Expr::Binary(BinOp::Ge, i2, ten));
+    l2.push(ir::Stmt::If {
+        cond: d2,
+        then: vec![ir::Stmt::Break(vec![x2])],
+        else_: Vec::new(),
+        results: Vec::new(),
+    });
+    let ni2 = f.let_(&mut l2, u, ir::Expr::Binary(BinOp::Add, i2, one));
+    l2.push(ir::Stmt::Yield(vec![ni2, y2, x2]));
+    body.push(ir::Stmt::Loop {
+        iter_args: vec![(z, i2), (out1, x2), (one, y2)],
+        body: l2,
+        continuing: Vec::new(),
+        results: vec![out2],
+    });
+    body.push(ir::Stmt::Store(Builder::element(out, z), out2));
+    f.body = body;
+    let fid = b.m.add_function(f);
+    b.m.entry_points.push(ir::EntryPoint {
+        name: "pc_test".into(),
+        stage: ir::Stage::Compute { workgroup_size: [1, 1, 1] },
+        function: fid,
+        inputs: Vec::new(),
+    });
+    ir::verify(&b.m).expect("valid IR");
+    let (wgsl, _) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    // Only the 2-element swap `(x2, y2) -> (y2, x2)` should emit `pc_` temporaries (2 total).
+    assert_eq!(wgsl.matches("let pc_").count(), 2, "expected only 2 swap temps:\n{wgsl}");
+    // Self-copy `ia_4 = ia_4;` must be elided.
+    assert!(!wgsl.contains("ia_4 = ia_4;"), "self-copy should be omitted:\n{wgsl}");
+}

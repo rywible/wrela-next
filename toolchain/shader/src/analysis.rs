@@ -545,3 +545,26 @@ pub(crate) fn match_switch<'m>(
     }
     Some(SwitchPlan { scrutinee, scalar, arms, default: tail })
 }
+
+/// True if `ident` appears as a whole WGSL identifier token in `expr`.
+pub(crate) fn expr_mentions_ident(expr: &str, ident: &str) -> bool {
+    let eb = expr.as_bytes();
+    let ib = ident.as_bytes();
+    let ilen = ib.len();
+    if ilen == 0 || eb.len() < ilen {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i + ilen <= eb.len() {
+        if &eb[i..i + ilen] == ib {
+            let before_ok = i == 0 || !is_ident(eb[i - 1]);
+            let after_ok = i + ilen == eb.len() || !is_ident(eb[i + ilen]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}

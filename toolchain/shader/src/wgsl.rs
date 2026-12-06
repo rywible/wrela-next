@@ -1294,30 +1294,62 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         srcs: &[ir::ValueId],
         out: &mut String,
     ) -> R<()> {
-        if dsts.len() <= 1 {
-            if let (Some(dst), Some(&src)) = (dsts.first(), srcs.first()) {
-                let s = self.arg(src)?;
-                if s != *dst {
-                    let _ = writeln!(out, "{dst} = {s};");
-                }
+        let mut pending: Vec<(&str, ir::ValueId, String)> = Vec::with_capacity(dsts.len());
+        for (dst, &src) in dsts.iter().zip(srcs) {
+            let s = self.arg(src)?;
+            if s != *dst {
+                pending.push((dst.as_str(), src, s));
             }
+        }
+        if pending.is_empty() {
             return Ok(());
         }
-        // Snapshot all RHS expressions into temporaries before assigning so simultaneous swaps
-        // (e.g. `(a, b) -> (b, a)`) preserve exact SSA semantics.
-        let mut tmps = Vec::with_capacity(srcs.len());
-        for &src in srcs {
+        if pending.len() == 1 {
+            let (dst, _, s) = &pending[0];
+            let _ = writeln!(out, "{dst} = {s};");
+            return Ok(());
+        }
+        // Emit any assignment whose destination is not referenced by another remaining RHS
+        // directly. This eliminates `pc_` temporaries for `If::results`, `Loop::results`, and
+        // acyclic `Loop::iter_args` while preserving exact simultaneous SSA semantics.
+        loop {
+            let mut progressed = false;
+            let mut i = 0;
+            while i < pending.len() {
+                let dst = pending[i].0;
+                let read_by_other = pending
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (_, _, rhs))| j != i && analysis::expr_mentions_ident(rhs, dst));
+                if !read_by_other {
+                    let (dst, _, s) = pending.remove(i);
+                    let _ = writeln!(out, "{dst} = {s};");
+                    progressed = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !progressed || pending.is_empty() {
+                break;
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // Remaining entries form a true swap cycle (e.g. `(a, b) -> (b, a)`): snapshot their RHS
+        // expressions into temporaries before assigning.
+        let mut tmps = Vec::with_capacity(pending.len());
+        for (_, src, s) in &pending {
             let tname = self.fresh("pc");
-            let s = self.arg(src)?;
             if self.w.minify {
                 let _ = writeln!(out, "let {tname}={s};");
             } else {
-                let ty = self.w.ty(self.f.value_ty(src))?;
+                let ty = self.w.ty(self.f.value_ty(*src))?;
                 let _ = writeln!(out, "let {tname}: {ty} = {s};");
             }
             tmps.push(tname);
         }
-        for (dst, tmp) in dsts.iter().zip(tmps) {
+        for ((dst, _, _), tmp) in pending.iter().zip(tmps) {
             let _ = writeln!(out, "{dst} = {tmp};");
         }
         Ok(())
