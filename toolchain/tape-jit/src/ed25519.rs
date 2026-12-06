@@ -244,6 +244,15 @@ impl Fe {
         }
         acc == 0
     }
+
+    fn cswap(a: &mut Self, b: &mut Self, swap: u8) {
+        let mask = -(swap as i64);
+        for i in 0..16 {
+            let d = (a.0[i] ^ b.0[i]) & mask;
+            a.0[i] ^= d;
+            b.0[i] ^= d;
+        }
+    }
 }
 
 impl Add for Fe {
@@ -330,18 +339,38 @@ impl Point {
         Self { x: e * f, y: g * h, z: f * g, t: e * h }
     }
 
+    fn cswap(a: &mut Self, b: &mut Self, swap: u8) {
+        Fe::cswap(&mut a.x, &mut b.x, swap);
+        Fe::cswap(&mut a.y, &mut b.y, swap);
+        Fe::cswap(&mut a.z, &mut b.z, swap);
+        Fe::cswap(&mut a.t, &mut b.t, swap);
+    }
+
+    /// Constant-time double-and-add scalar multiplication (zero secret-dependent branches).
     fn scalar_mul(self, s: &[u8; 32]) -> Self {
-        let mut q = Self::ID;
-        let mut p = self;
-        for byte in s {
-            for bit in 0..8 {
-                if ((byte >> bit) & 1) != 0 {
-                    q = q.add(p);
-                }
+        let mut p = Self::ID;
+        let mut q = self;
+        for byte in s.iter().rev() {
+            for bit in (0..8).rev() {
+                let b = (byte >> bit) & 1;
+                Self::cswap(&mut p, &mut q, b);
+                q = q.add(p);
                 p = p.add(p);
+                Self::cswap(&mut p, &mut q, b);
             }
         }
-        q
+        p
+    }
+
+    fn is_identity(self) -> bool {
+        self.x.is_zero() && (self.y - self.z).is_zero()
+    }
+
+    fn is_small_order(self) -> bool {
+        let p2 = self.add(self);
+        let p4 = p2.add(p2);
+        let p8 = p4.add(p4);
+        p8.is_identity()
     }
 
     fn pack(self) -> [u8; 32] {
@@ -353,7 +382,31 @@ impl Point {
         r
     }
 
+    /// RFC 8032 §5.1.3 strict canonical point decoding:
+    /// - Rejects non-canonical `y >= 2^255 - 19`.
+    /// - Rejects `x == 0` with sign bit `parity == 1`.
     fn unpack(s: &[u8; 32]) -> Option<Self> {
+        // Canonical check: masked y must be strictly less than p = 2^255 - 19.
+        let mut y_bytes = *s;
+        y_bytes[31] &= 0x7f;
+        let mut lt_p = false;
+        for i in (0..32).rev() {
+            let pi = match i {
+                0 => 0xed,
+                31 => 0x7f,
+                _ => 0xff,
+            };
+            if y_bytes[i] < pi {
+                lt_p = true;
+                break;
+            }
+            if y_bytes[i] > pi {
+                return None;
+            }
+        }
+        if !lt_p {
+            return None;
+        }
         let y = Fe::from_bytes(s);
         let num = y.sq() - Fe::ONE;
         let den = (Fe::D * y.sq()) + Fe::ONE;
@@ -369,7 +422,11 @@ impl Point {
             rx = rx * Fe::SQRT_M1;
         }
         let parity = (s[31] >> 7) & 1;
-        if (rx.to_bytes()[0] & 1) != parity {
+        if rx.is_zero() {
+            if parity == 1 {
+                return None;
+            }
+        } else if (rx.to_bytes()[0] & 1) != parity {
             rx = -rx;
         }
         Some(Self { x: rx, y, z: Fe::ONE, t: rx * y })
@@ -441,6 +498,9 @@ pub fn verify_ed25519(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let Some(a_pt) = Point::unpack(pubkey) else {
         return false;
     };
+    if a_pt.is_small_order() {
+        return false;
+    }
     let Some(r_pt) = Point::unpack(&r_bytes) else {
         return false;
     };
@@ -557,5 +617,27 @@ mod tests {
         let mut bad_sig = sig;
         bad_sig[0] ^= 1;
         assert!(!verify_ed25519(&pk, b"", &bad_sig));
+    }
+
+    #[test]
+    fn rejects_non_canonical_y_negative_zero_x_and_small_order_keys() {
+        // 1. Non-canonical y = p (2^255 - 19)
+        let mut y_eq_p = [0xffu8; 32];
+        y_eq_p[0] = 0xed;
+        y_eq_p[31] = 0x7f;
+        assert!(Point::unpack(&y_eq_p).is_none());
+
+        // 2. y = 1 gives x = 0; parity bit 1 MUST be rejected (RFC 8032 §5.1.3)
+        let mut neg_zero_x = [0u8; 32];
+        neg_zero_x[0] = 1;
+        neg_zero_x[31] = 0x80;
+        assert!(Point::unpack(&neg_zero_x).is_none());
+
+        // 3. Identity point (y = 1, parity = 0) is order 1 (small-order) -> rejected in verify!
+        let mut id_pk = [0u8; 32];
+        id_pk[0] = 1;
+        let mut zero_sig = [0u8; 64];
+        zero_sig[0] = 1; // R = ID, S = 0 -> without small-order check, 0*B == ID + k*ID would pass!
+        assert!(!verify_ed25519(&id_pk, b"forged", &zero_sig));
     }
 }

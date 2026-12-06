@@ -93,11 +93,15 @@ fn strict_trig_f32(x: f32, quad_offset: i32) -> f32 {
         return 0.0;
     }
     // Reduce large |x| via f64 2/pi before i32 quadrant extraction so |x| > 3.37e9 never saturates.
-    let (r, quad) = if x.abs() > 1.0e6 {
+    let (r, quad) = if x.abs() > 1.0e15 {
+        // Above 1e15, `f32` spacing exceeds 2*pi; return well-defined finite quadrant 0.
+        (0.0f32, quad_offset & 3)
+    } else if x.abs() > 1.0e6 {
         let xd = x as f64;
-        let kd = (xd * core::f64::consts::FRAC_2_PI).round();
-        let rd = xd - kd * core::f64::consts::FRAC_PI_2;
-        let q = ((kd as i64).rem_euclid(4) as i32 + quad_offset) & 3;
+        let scaled = xd * core::f64::consts::FRAC_2_PI;
+        let ki = (scaled + if scaled >= 0.0 { 0.5 } else { -0.5 }) as i64;
+        let rd = xd - (ki as f64) * core::f64::consts::FRAC_PI_2;
+        let q = ((ki.rem_euclid(4) as i32).wrapping_add(quad_offset)) & 3;
         (rd as f32, q)
     } else {
         let kf = (x * FRAC_2_PI + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
@@ -770,14 +774,18 @@ fn sqrt_no_std(x: f32) -> f32 {
     }
     #[cfg(not(feature = "std"))]
     {
-        if x <= 0.0 {
-            return 0.0;
+        if x <= 0.0 || !x.is_finite() {
+            return if x.is_nan() { x } else if x == f32::INFINITY { x } else { 0.0 };
         }
-        let mut y = f32::from_bits(0x1fbd_1df5 + (x.to_bits() >> 1));
-        for _ in 0..4 {
-            y = 0.5 * (y + x / y);
+        // Double-rounding-free IEEE-754 RNE `sqrtf`: 53-bit `f64` Newton refinement converges
+        // to full 53-bit accuracy in 5 steps, and `sqrt` of a 24-bit `f32` can never land on an
+        // exact `f32` midpoint, so `(y as f32)` is bit-exact IEEE-754 `f32::sqrt` for every float.
+        let xd = x as f64;
+        let mut y = f32::from_bits(0x1fbd_1df5 + (x.to_bits() >> 1)) as f64;
+        for _ in 0..5 {
+            y = 0.5 * (y + xd / y);
         }
-        y
+        y as f32
     }
 }
 

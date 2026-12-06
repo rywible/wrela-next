@@ -19,6 +19,8 @@ pub const WTZ3_MAGIC: [u8; 4] = *b"WTZ3";
 pub const DEFAULT_DICT_BYTES: usize = 16 * 1024;
 /// Hard ceiling for `boot.wtape` compressed cold-boot payload (`150 KiB`).
 pub const BOOT_WTAPE_MAX_BYTES: usize = 150 * 1024;
+/// Hard ceiling for decompressed `.wtape` payload bytes (`16 MiB`, prevents OOM bombs on untrusted headers).
+pub const MAX_WTAPE_RAW_BYTES: usize = 16 * 1024 * 1024;
 
 /// A coarse Bernstein-3 / bounding surrogate record placed at the front of `boot.wtape` so
 /// Frame 1 renders immediately while fine bricks stream in over frames 2..10.
@@ -60,6 +62,7 @@ pub enum WtapeError {
     InvalidMdt,
     MdtHashMismatch,
     ExpandedOpsExceeded,
+    CertFailed,
 }
 
 /// Computes the 128-bit SHA-256 prefix binding a session's Ring 2 `MacroTable` (MDT).
@@ -215,8 +218,11 @@ pub fn decompress_with_dict(
     dict: &[u8],
     expected_len: usize,
 ) -> Result<Vec<u8>, WtapeError> {
+    if expected_len > MAX_WTAPE_RAW_BYTES {
+        return Err(WtapeError::CorruptStream);
+    }
     let dict_tail = if dict.len() > 32768 { &dict[dict.len() - 32768..] } else { dict };
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(expected_len.min(compressed.len().saturating_mul(8).max(256)));
     let mut i = 0usize;
     while i < compressed.len() {
         let tag = compressed[i];
@@ -336,10 +342,23 @@ pub fn parse_wtape_header(bytes: &[u8]) -> Result<WtapeHeader, WtapeError> {
     let mut content_hash = [0u8; 32];
     content_hash.copy_from_slice(&bytes[32..64]);
     let expected_total = 64usize
-        .saturating_add(coarse_compressed_bytes as usize)
-        .saturating_add(fine_compressed_bytes as usize);
+        .checked_add(coarse_compressed_bytes as usize)
+        .and_then(|v| v.checked_add(fine_compressed_bytes as usize))
+        .ok_or(WtapeError::CorruptStream)?;
     if bytes.len() < expected_total {
         return Err(WtapeError::Truncated);
+    }
+    if bytes.len() != expected_total {
+        return Err(WtapeError::CorruptStream);
+    }
+    let expected_coarse_raw = (coarse_count as usize)
+        .checked_mul(48)
+        .ok_or(WtapeError::CorruptStream)?;
+    if coarse_raw_bytes as usize != expected_coarse_raw
+        || coarse_raw_bytes as usize > MAX_WTAPE_RAW_BYTES
+        || fine_raw_bytes as usize > MAX_WTAPE_RAW_BYTES
+    {
+        return Err(WtapeError::CorruptStream);
     }
     let got_hash = sha256(&bytes[64..expected_total]);
     if got_hash != content_hash {
@@ -473,21 +492,29 @@ pub fn decode_wtape_v2_verified(
 }
 
 /// Verifies a `WTZ3` live spell packet bound to the session `boot.wtape` 128-bit MDT hash,
-/// expands any Ring 2 slots, and enforces `expanded_op_len <= MAX_JIT_OPS`.
+/// expands any Ring 2 slots, enforces `expanded_op_len <= MAX_JIT_OPS`, and runs the single-pass
+/// `UntrustedNet` Tape v5 certifier before returning executable bytecode.
 pub fn verify_and_expand_wtz3(
     packet_mdt_hash: &[u8; 16],
     words: &[u32],
+    consts: &[f32],
+    out_reg: u8,
     session_mdt: &wrela_isa::mdt::MacroTable,
 ) -> Result<Vec<u32>, WtapeError> {
     if *packet_mdt_hash != mdt_hash_128(session_mdt) {
         return Err(WtapeError::MdtHashMismatch);
     }
-    wrela_isa::mdt::expand_ring2_macros(words, session_mdt, crate::MAX_JIT_OPS).map_err(|e| {
-        match e {
+    let expanded = wrela_isa::mdt::expand_ring2_macros(words, session_mdt, crate::MAX_JIT_OPS)
+        .map_err(|e| match e {
             wrela_isa::mdt::MdtError::ExpandedLenExceeded { .. } => WtapeError::ExpandedOpsExceeded,
             _ => WtapeError::InvalidMdt,
-        }
-    })
+        })?;
+    let mut cfg = wrela_isa::certify::CertConfig::default_ring0_point();
+    cfg.trust = wrela_isa::certify::TrustLevel::UntrustedNet;
+    cfg.max_wcet = wrela_isa::certify::UNTRUSTED_MAX_WCET;
+    wrela_isa::certify::certify_v5_program(&expanded, consts, out_reg, &cfg)
+        .map_err(|_| WtapeError::CertFailed)?;
+    Ok(expanded)
 }
 
 #[cfg(test)]
@@ -567,12 +594,39 @@ mod tests {
         tampered[12] ^= 0xFF;
         assert_eq!(decode_wtape_v2_verified(&tampered, &[], &pk), Err(WtapeError::InvalidSignature));
 
-        // WTZ3 Ring 2 spell bound to session MDT hash expands cleanly; mismatched hash rejected.
-        let spell = [pack_r(v5::RING2_BASE, 2, 0, 1, 0)];
-        let expanded = verify_and_expand_wtz3(&verified.mdt_hash, &spell, &verified.mdt).expect("expand wtz3");
-        assert_eq!(expanded, vec![pack_r(v5::ADD, 2, 0, 1, 0)]);
+        // WTZ3 Ring 2 spell bound to session MDT hash expands AND certifies cleanly; mismatched hash rejected.
+        let spell = [
+            wrela_isa::encode::pack_i(v5::X, 0, 0, 0, false),
+            wrela_isa::encode::pack_i(v5::Y, 1, 0, 0, false),
+            pack_r(v5::RING2_BASE, 2, 0, 1, 0),
+        ];
+        let expanded = verify_and_expand_wtz3(&verified.mdt_hash, &spell, &[], 2, &verified.mdt)
+            .expect("expand + certify wtz3");
+        assert_eq!(
+            expanded,
+            vec![
+                wrela_isa::encode::pack_i(v5::X, 0, 0, 0, false),
+                wrela_isa::encode::pack_i(v5::Y, 1, 0, 0, false),
+                pack_r(v5::ADD, 2, 0, 1, 0),
+            ]
+        );
         let mut wrong_hash = verified.mdt_hash;
         wrong_hash[0] ^= 1;
-        assert_eq!(verify_and_expand_wtz3(&wrong_hash, &spell, &verified.mdt), Err(WtapeError::MdtHashMismatch));
+        assert_eq!(
+            verify_and_expand_wtz3(&wrong_hash, &spell, &[], 2, &verified.mdt),
+            Err(WtapeError::MdtHashMismatch)
+        );
+
+        // Uncertified Ring 2 spell (reads uninitialized reg / bad out_reg) MUST fail CertFailed.
+        assert_eq!(
+            verify_and_expand_wtz3(&verified.mdt_hash, &spell, &[], 60, &verified.mdt),
+            Err(WtapeError::CertFailed)
+        );
+
+        // Untrusted OOM bomb (`expected_len > MAX_WTAPE_RAW_BYTES`) MUST fail cleanly without allocating.
+        assert_eq!(
+            decompress_with_dict(&[0, 0], &[], MAX_WTAPE_RAW_BYTES + 1),
+            Err(WtapeError::CorruptStream)
+        );
     }
 }

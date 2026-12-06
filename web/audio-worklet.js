@@ -45,7 +45,7 @@ class WrelaAudioProcessor extends AudioWorkletProcessor {
     const w = this.mW;
     const d = this.mD;
     const g = this.mG;
-    let energy = 0.0;
+    let stateEnergy = 0.0;
     for (let i = 0; i < n; i++) {
       let acc = 0.0;
       for (let m = 0; m < active; m++) {
@@ -59,9 +59,15 @@ class WrelaAudioProcessor extends AudioWorkletProcessor {
       }
       left[i] += acc;
       if (right) right[i] += acc;
-      energy += acc * acc;
     }
-    if (energy < 1e-12) this.modalActive = 0;
+    for (let m = 0; m < active; m++) {
+      stateEnergy += s[m] * s[m] + c[m] * c[m];
+    }
+    if (stateEnergy < 1e-12) {
+      s.fill(0, 0, active);
+      c.fill(0, 0, active);
+      this.modalActive = 0;
+    }
   }
 
   process(_inputs, outputs) {

@@ -1170,17 +1170,18 @@ fn smin_f32(a: f32, b: f32, k: f32) -> f32 {
     a.min(b) - 0.25 * h * h * k
 }
 
-/// Pure `no_std` IEEE-754 square root (Newton-Raphson, exact to 24-bit `f32`).
+/// Pure `no_std` bit-exact IEEE-754 RNE square root (`f64` 5-step Newton, double-rounding-free).
 #[inline]
 fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
-    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y
+    let xd = x as f64;
+    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fbd_1df5) as f64;
+    for _ in 0..5 {
+        y = 0.5 * (y + xd / y);
+    }
+    y as f32
 }
 
 /// Pure `no_std` range-reduced minimax `sin(x)` accurate to `< 2e-6`.

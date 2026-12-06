@@ -39,17 +39,21 @@ const SEC_CODE: u8 = 10;
 const VAL_I32: u8 = 0x7F;
 const VAL_V128: u8 = 0x7B;
 
-// Core WASM control / local / i32 opcodes.
+// Core WASM control / local / i32 / f32 opcodes.
 const OP_BLOCK: u8 = 0x02;
 const OP_LOOP: u8 = 0x03;
 const OP_END: u8 = 0x0B;
 const OP_BR: u8 = 0x0C;
 const OP_BR_IF: u8 = 0x0D;
+const OP_CALL: u8 = 0x10;
 const OP_LOCAL_GET: u8 = 0x20;
 const OP_LOCAL_SET: u8 = 0x21;
+const OP_F32_LOAD: u8 = 0x2A;
+const OP_F32_STORE: u8 = 0x38;
 const OP_I32_CONST: u8 = 0x41;
 const OP_I32_GE_U: u8 = 0x4F;
 const OP_I32_ADD: u8 = 0x6A;
+const OP_I32_AND: u8 = 0x71;
 const OP_I32_SHL: u8 = 0x74;
 const OP_SIMD_PREFIX: u8 = 0xFD;
 
@@ -57,11 +61,13 @@ const OP_SIMD_PREFIX: u8 = 0xFD;
 const SIMD_V128_LOAD: u32 = 0x00;
 const SIMD_V128_STORE: u32 = 0x0B;
 const SIMD_V128_CONST: u32 = 0x0C;
-const SIMD_F32X4_GT: u32 = 0x44;
+const SIMD_F32X4_SPLAT: u32 = 0x13;
+const SIMD_F32X4_EXTRACT_LANE: u32 = 0x1F;
 const SIMD_F32X4_LT: u32 = 0x43;
+const SIMD_F32X4_GT: u32 = 0x44;
 const SIMD_F32X4_GE: u32 = 0x46;
 const SIMD_V128_BITSELECT: u32 = 0x52;
-const SIMD_F32X4_FLOOR: u32 = 0x6A;
+const SIMD_F32X4_FLOOR: u32 = 0x68; // WASM SIMD spec: 0x67=ceil, 0x68=floor, 0x69=trunc, 0x6A=nearest
 const SIMD_F32X4_ABS: u32 = 0xE0;
 const SIMD_F32X4_NEG: u32 = 0xE1;
 const SIMD_F32X4_SQRT: u32 = 0xE3;
@@ -146,33 +152,145 @@ fn decode_imm_f32(word: u32, consts: &[f32]) -> f32 {
     }
 }
 
-/// Scans a Tape v5 module and verifies that zero WASM `relaxed-simd` instructions (`0xFD 0x100..`)
-/// were emitted (required on all `@deterministic` Tapes).
+fn read_uleb(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    while *pos < bytes.len() && shift < 35 {
+        let b = bytes[*pos];
+        *pos += 1;
+        val |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn skip_sleb(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    let mut n = 0;
+    while *pos < bytes.len() && n < 5 {
+        let b = bytes[*pos];
+        *pos += 1;
+        n += 1;
+        if (b & 0x80) == 0 {
+            return Some(());
+        }
+    }
+    None
+}
+
+/// Properly decodes the WebAssembly binary Code section (skipping `v128.const` 16-byte immediates
+/// and LEB128 operands so arbitrary float bit-patterns can never false-positive or false-negative)
+/// and returns `true` iff any `relaxed-simd` opcode (`0xFD 0x100..=0x114`) appears.
 pub fn contains_relaxed_simd(wasm: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 2 < wasm.len() {
-        if wasm[i] == OP_SIMD_PREFIX {
-            // Decode ULEB128 opcode after 0xFD.
-            let b0 = wasm[i + 1];
-            let b1 = wasm[i + 2];
-            if (b0 & 0x80) != 0 {
-                let op = ((b0 & 0x7F) as u32) | (((b1 & 0x7F) as u32) << 7);
-                if (0x100..=0x114).contains(&op) {
-                    return true;
+    if wasm.len() < 8 || &wasm[..8] != b"\0asm\x01\0\0\0" {
+        return false;
+    }
+    let mut pos = 8usize;
+    while pos < wasm.len() {
+        let sec_id = wasm[pos];
+        pos += 1;
+        let Some(sec_len) = read_uleb(wasm, &mut pos) else {
+            return false;
+        };
+        let sec_end = pos.saturating_add(sec_len as usize).min(wasm.len());
+        if sec_id == SEC_CODE {
+            let mut p = pos;
+            let Some(fn_count) = read_uleb(wasm, &mut p) else {
+                return false;
+            };
+            for _ in 0..fn_count {
+                let Some(body_len) = read_uleb(wasm, &mut p) else {
+                    return false;
+                };
+                let body_end = p.saturating_add(body_len as usize).min(sec_end);
+                let Some(local_groups) = read_uleb(wasm, &mut p) else {
+                    return false;
+                };
+                for _ in 0..local_groups {
+                    if read_uleb(wasm, &mut p).is_none() || p >= body_end {
+                        return false;
+                    }
+                    p += 1; // valtype
                 }
+                while p < body_end {
+                    let op = wasm[p];
+                    p += 1;
+                    match op {
+                        OP_BLOCK | OP_LOOP => {
+                            if p < body_end {
+                                p += 1; // blocktype
+                            }
+                        }
+                        OP_BR | OP_BR_IF | OP_CALL | OP_LOCAL_GET | OP_LOCAL_SET => {
+                            let _ = read_uleb(wasm, &mut p);
+                        }
+                        OP_F32_LOAD | OP_F32_STORE => {
+                            let _ = read_uleb(wasm, &mut p); // align
+                            let _ = read_uleb(wasm, &mut p); // offset
+                        }
+                        OP_I32_CONST => {
+                            let _ = skip_sleb(wasm, &mut p);
+                        }
+                        OP_SIMD_PREFIX => {
+                            let Some(sub) = read_uleb(wasm, &mut p) else {
+                                return false;
+                            };
+                            if (0x100..=0x114).contains(&sub) {
+                                return true;
+                            }
+                            match sub {
+                                SIMD_V128_LOAD | SIMD_V128_STORE => {
+                                    let _ = read_uleb(wasm, &mut p);
+                                    let _ = read_uleb(wasm, &mut p);
+                                }
+                                SIMD_V128_CONST => {
+                                    p = p.saturating_add(16).min(body_end);
+                                }
+                                SIMD_F32X4_EXTRACT_LANE => {
+                                    p = p.saturating_add(1).min(body_end);
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                p = body_end;
             }
         }
-        i += 1;
+        pos = sec_end;
     }
     false
+}
+
+/// Emits strict IEEE-754 `if a < b { a } else { b }` matching `eval_v5_u32`'s `V5_MIN`.
+fn emit_strict_min(body: &mut Vec<u8>, a: u32, b: u32) {
+    emit_local_get(body, a);
+    emit_local_get(body, b);
+    emit_local_get(body, a);
+    emit_local_get(body, b);
+    emit_simd(body, SIMD_F32X4_LT);
+    emit_simd(body, SIMD_V128_BITSELECT);
+}
+
+/// Emits strict IEEE-754 `if a > b { a } else { b }` matching `eval_v5_u32`'s `V5_MAX`.
+fn emit_strict_max(body: &mut Vec<u8>, a: u32, b: u32) {
+    emit_local_get(body, a);
+    emit_local_get(body, b);
+    emit_local_get(body, a);
+    emit_local_get(body, b);
+    emit_simd(body, SIMD_F32X4_GT);
+    emit_simd(body, SIMD_V128_BITSELECT);
 }
 
 /// Compiles a certified Tape ISA v5 program into a compact, spec-valid WASM-SIMD128 module
 /// exporting `memory` and `eval_batch(px_ptr, py_ptr, pz_ptr, out_ptr, count)`.
 ///
 /// Constants are partial-evaluated directly into `v128.const` immediates (zero constant-pool
-/// fetches at runtime). When `deterministic == true`, only strict IEEE-754 SIMD128 instructions
-/// are emitted (zero `relaxed-simd`).
+/// fetches at runtime). Processes 4 points per iteration in the vectorized main loop and safely
+/// finishes any `count % 4` remainder via scalar `f32.load`/`f32.store` (zero OOB reads/writes).
 pub fn compile_v5_to_wasm_simd128(
     ops: &[u32],
     consts: &[f32],
@@ -187,94 +305,100 @@ pub fn compile_v5_to_wasm_simd128(
         return Err(WasmJitError::RegOutOfRange(out_reg as u32));
     }
 
-    // Pass 1: find peak GP register used so we declare only live `v128` locals.
+    // Pass 1: validate EVERY operand (`dst`, `a`, `b`, `t`, and multi-reg vec3 spans) and opcode
+    // so zero unchecked registers or out-of-range locals can ever be emitted.
     let mut max_reg = out_reg as u32;
     for &w in ops {
         let code = w & 0x7F;
-        if code == v5::NOP || code == v5::SEG_END {
+        if code == v5::NOP {
             continue;
+        }
+        if code == v5::SEG_END {
+            break;
         }
         let dst = (w >> 7) & 0x3F;
         let a = (w >> 13) & 0x3F;
-        if dst >= 32 || a >= 32 {
-            return Err(WasmJitError::RegOutOfRange(dst.max(a)));
+        let b = (w >> 19) & 0x3F;
+        let t = (w >> 25) & 0x3F;
+        if dst >= 32 {
+            return Err(WasmJitError::RegOutOfRange(dst));
         }
-        max_reg = max_reg.max(dst).max(a);
-        if code == v5::LEN3 || code == v5::DOT3 {
-            let need = a + 2;
-            if need >= 32 {
-                return Err(WasmJitError::RegOutOfRange(need));
+        max_reg = max_reg.max(dst);
+
+        match code {
+            v5::X | v5::Y | v5::Z | v5::CONST => {}
+            v5::ADD_C
+            | v5::MUL_C
+            | v5::BOX_AX
+            | v5::COPY
+            | v5::NEG
+            | v5::ABS
+            | v5::SQRT
+            | v5::RSQRT
+            | v5::FLOOR
+            | v5::FRACT
+            | v5::CLAMP01
+            | v5::HERMITE3
+            | v5::FADE5 => {
+                if a >= 32 {
+                    return Err(WasmJitError::RegOutOfRange(a));
+                }
+                max_reg = max_reg.max(a);
             }
-            max_reg = max_reg.max(need);
-        }
-        if code == v5::DOT3 {
-            let b = (w >> 19) & 0x3F;
-            if b + 2 >= 32 {
-                return Err(WasmJitError::RegOutOfRange(b + 2));
+            v5::LEN3 => {
+                if a + 2 >= 32 {
+                    return Err(WasmJitError::RegOutOfRange(a + 2));
+                }
+                max_reg = max_reg.max(a + 2);
             }
-            max_reg = max_reg.max(b + 2);
+            v5::ADD
+            | v5::SUB
+            | v5::MUL
+            | v5::DIV
+            | v5::MIN
+            | v5::MAX
+            | v5::STEP
+            | v5::SQ_ADD
+            | v5::LEN2
+            | v5::SMIN
+            | v5::SMAX => {
+                if a >= 32 || b >= 32 {
+                    return Err(WasmJitError::RegOutOfRange(a.max(b)));
+                }
+                max_reg = max_reg.max(a).max(b);
+            }
+            v5::DOT3 => {
+                if a + 2 >= 32 || b + 2 >= 32 {
+                    return Err(WasmJitError::RegOutOfRange((a + 2).max(b + 2)));
+                }
+                max_reg = max_reg.max(a + 2).max(b + 2);
+            }
+            v5::FMA | v5::FMS | v5::SAT_FMA | v5::MIX | v5::SELECT => {
+                if a >= 32 || b >= 32 || t >= 32 {
+                    return Err(WasmJitError::RegOutOfRange(a.max(b).max(t)));
+                }
+                max_reg = max_reg.max(a).max(b).max(t);
+            }
+            _ => return Err(WasmJitError::UnsupportedOpcode(code)),
         }
     }
     let reg_count = max_reg + 1;
 
-    // Params: 0=px_ptr, 1=py_ptr, 2=pz_ptr, 3=out_ptr, 4=count
-    // i32 locals: 5=idx, 6=byte_off
-    // v128 locals: 7=vx, 8=vy, 9=vz, 10=vtmp0, 11=vtmp1, 12..(12+reg_count)=r[0..reg_count]
-    const P_PX: u32 = 0;
-    const P_PY: u32 = 1;
-    const P_PZ: u32 = 2;
-    const P_OUT: u32 = 3;
-    const P_COUNT: u32 = 4;
-    const L_IDX: u32 = 5;
-    const L_OFF: u32 = 6;
-    const L_VX: u32 = 7;
-    const L_VY: u32 = 8;
-    const L_VZ: u32 = 9;
-    const L_TMP0: u32 = 10;
-    const L_TMP1: u32 = 11;
-    const L_REG0: u32 = 12;
+    // Function 0: `eval_one(vx: v128, vy: v128, vz: v128) -> v128`
+    // Params: 0=vx, 1=vy, 2=vz
+    // v128 locals: 3=vtmp0, 4=vtmp1, 5..(5+reg_count)=r[0..reg_count]
+    const K_VX: u32 = 0;
+    const K_VY: u32 = 1;
+    const K_VZ: u32 = 2;
+    const K_TMP0: u32 = 3;
+    const K_TMP1: u32 = 4;
+    const K_REG0: u32 = 5;
 
-    let mut body = Vec::with_capacity(ops.len() * 14 + 96);
-    // Local declarations: 2 groups: (2 x i32), (5 + reg_count x v128).
-    push_uleb(&mut body, 2);
-    push_uleb(&mut body, 2);
-    body.push(VAL_I32);
-    push_uleb(&mut body, 5 + reg_count);
-    body.push(VAL_V128);
-
-    // idx = 0
-    body.push(OP_I32_CONST);
-    push_sleb(&mut body, 0);
-    emit_local_set(&mut body, L_IDX);
-
-    // block $exit
-    body.push(OP_BLOCK);
-    body.push(0x40);
-    // loop $next
-    body.push(OP_LOOP);
-    body.push(0x40);
-
-    // if idx >= count: br $exit
-    emit_local_get(&mut body, L_IDX);
-    emit_local_get(&mut body, P_COUNT);
-    body.push(OP_I32_GE_U);
-    body.push(OP_BR_IF);
+    let mut body = Vec::with_capacity(ops.len() * 14 + 32);
+    // Local declarations: 1 group: (2 + reg_count) x v128.
     push_uleb(&mut body, 1);
-
-    // byte_off = idx << 2
-    emit_local_get(&mut body, L_IDX);
-    body.push(OP_I32_CONST);
-    push_sleb(&mut body, 2);
-    body.push(OP_I32_SHL);
-    emit_local_set(&mut body, L_OFF);
-
-    // Load 4-wide (px, py, pz)
-    emit_v128_load(&mut body, P_PX, L_OFF);
-    emit_local_set(&mut body, L_VX);
-    emit_v128_load(&mut body, P_PY, L_OFF);
-    emit_local_set(&mut body, L_VY);
-    emit_v128_load(&mut body, P_PZ, L_OFF);
-    emit_local_set(&mut body, L_VZ);
+    push_uleb(&mut body, 2 + reg_count);
+    body.push(VAL_V128);
 
     // Unroll certified Tape v5 instructions with partial-evaluated v128.const immediates.
     for &w in ops {
@@ -285,14 +409,14 @@ pub fn compile_v5_to_wasm_simd128(
         if code == v5::SEG_END {
             break;
         }
-        let dst = L_REG0 + ((w >> 7) & 0x1F);
-        let a = L_REG0 + ((w >> 13) & 0x1F);
-        let b = L_REG0 + ((w >> 19) & 0x1F);
-        let t = L_REG0 + ((w >> 25) & 0x1F);
+        let dst = K_REG0 + ((w >> 7) & 0x3F);
+        let a = K_REG0 + ((w >> 13) & 0x3F);
+        let b = K_REG0 + ((w >> 19) & 0x3F);
+        let t = K_REG0 + ((w >> 25) & 0x3F);
 
         match code {
             v5::X => {
-                emit_local_get(&mut body, L_VX);
+                emit_local_get(&mut body, K_VX);
                 let c = decode_imm_f32(w, consts);
                 if c != 0.0 {
                     emit_v128_splat_f32(&mut body, c);
@@ -301,7 +425,7 @@ pub fn compile_v5_to_wasm_simd128(
                 emit_local_set(&mut body, dst);
             }
             v5::Y => {
-                emit_local_get(&mut body, L_VY);
+                emit_local_get(&mut body, K_VY);
                 let c = decode_imm_f32(w, consts);
                 if c != 0.0 {
                     emit_v128_splat_f32(&mut body, c);
@@ -310,7 +434,7 @@ pub fn compile_v5_to_wasm_simd128(
                 emit_local_set(&mut body, dst);
             }
             v5::Z => {
-                emit_local_get(&mut body, L_VZ);
+                emit_local_get(&mut body, K_VZ);
                 let c = decode_imm_f32(w, consts);
                 if c != 0.0 {
                     emit_v128_splat_f32(&mut body, c);
@@ -379,15 +503,40 @@ pub fn compile_v5_to_wasm_simd128(
                 emit_simd(&mut body, SIMD_F32X4_MAX);
                 emit_v128_splat_f32(&mut body, 1.0);
                 emit_simd(&mut body, SIMD_F32X4_MIN);
-                emit_local_set(&mut body, L_TMP0);
-                emit_local_get(&mut body, L_TMP0);
-                emit_local_get(&mut body, L_TMP0);
+                emit_local_set(&mut body, K_TMP0);
+                emit_local_get(&mut body, K_TMP0);
+                emit_local_get(&mut body, K_TMP0);
                 emit_simd(&mut body, SIMD_F32X4_MUL);
                 emit_v128_splat_f32(&mut body, 3.0);
                 emit_v128_splat_f32(&mut body, 2.0);
-                emit_local_get(&mut body, L_TMP0);
+                emit_local_get(&mut body, K_TMP0);
                 emit_simd(&mut body, SIMD_F32X4_MUL);
                 emit_simd(&mut body, SIMD_F32X4_SUB);
+                emit_simd(&mut body, SIMD_F32X4_MUL);
+                emit_local_set(&mut body, dst);
+            }
+            v5::FADE5 => {
+                // u = clamp(a, 0, 1); u * u * u * (u * (u * 6 - 15) + 10)
+                emit_local_get(&mut body, a);
+                emit_v128_splat_f32(&mut body, 0.0);
+                emit_simd(&mut body, SIMD_F32X4_MAX);
+                emit_v128_splat_f32(&mut body, 1.0);
+                emit_simd(&mut body, SIMD_F32X4_MIN);
+                emit_local_set(&mut body, K_TMP0);
+                emit_local_get(&mut body, K_TMP0);
+                emit_local_get(&mut body, K_TMP0);
+                emit_simd(&mut body, SIMD_F32X4_MUL);
+                emit_local_get(&mut body, K_TMP0);
+                emit_simd(&mut body, SIMD_F32X4_MUL); // u^3
+                emit_local_get(&mut body, K_TMP0);
+                emit_local_get(&mut body, K_TMP0);
+                emit_v128_splat_f32(&mut body, 6.0);
+                emit_simd(&mut body, SIMD_F32X4_MUL);
+                emit_v128_splat_f32(&mut body, 15.0);
+                emit_simd(&mut body, SIMD_F32X4_SUB);
+                emit_simd(&mut body, SIMD_F32X4_MUL);
+                emit_v128_splat_f32(&mut body, 10.0);
+                emit_simd(&mut body, SIMD_F32X4_ADD);
                 emit_simd(&mut body, SIMD_F32X4_MUL);
                 emit_local_set(&mut body, dst);
             }
@@ -415,29 +564,25 @@ pub fn compile_v5_to_wasm_simd128(
                 emit_simd(&mut body, SIMD_F32X4_ABS);
                 emit_v128_splat_f32(&mut body, wrela_isa::DIV_EPS);
                 emit_simd(&mut body, SIMD_F32X4_GE);
-                emit_local_set(&mut body, L_TMP0); // ok mask
+                emit_local_set(&mut body, K_TMP0); // ok mask
 
                 emit_local_get(&mut body, a);
                 emit_local_get(&mut body, b);
                 emit_v128_splat_f32(&mut body, 1.0);
-                emit_local_get(&mut body, L_TMP0);
+                emit_local_get(&mut body, K_TMP0);
                 emit_simd(&mut body, SIMD_V128_BITSELECT);
                 emit_simd(&mut body, SIMD_F32X4_DIV);
                 emit_v128_splat_f32(&mut body, 0.0);
-                emit_local_get(&mut body, L_TMP0);
+                emit_local_get(&mut body, K_TMP0);
                 emit_simd(&mut body, SIMD_V128_BITSELECT);
                 emit_local_set(&mut body, dst);
             }
             v5::MIN => {
-                emit_local_get(&mut body, a);
-                emit_local_get(&mut body, b);
-                emit_simd(&mut body, SIMD_F32X4_MIN);
+                emit_strict_min(&mut body, a, b);
                 emit_local_set(&mut body, dst);
             }
             v5::MAX => {
-                emit_local_get(&mut body, a);
-                emit_local_get(&mut body, b);
-                emit_simd(&mut body, SIMD_F32X4_MAX);
+                emit_strict_max(&mut body, a, b);
                 emit_local_set(&mut body, dst);
             }
             v5::STEP => {
@@ -570,17 +715,17 @@ pub fn compile_v5_to_wasm_simd128(
             }
             v5::SMIN | v5::SMAX => {
                 let ci = ((w >> 25) & 0x7F) as usize;
-                let k = consts.get(ci).copied().unwrap_or(0.0);
+                let k = consts.get(ci).copied().unwrap_or(0.0).abs();
                 if k <= 1.0e-8 {
-                    emit_local_get(&mut body, a);
-                    emit_local_get(&mut body, b);
-                    emit_simd(
-                        &mut body,
-                        if code == v5::SMIN { SIMD_F32X4_MIN } else { SIMD_F32X4_MAX },
-                    );
+                    if code == v5::SMIN {
+                        emit_strict_min(&mut body, a, b);
+                    } else {
+                        emit_strict_max(&mut body, a, b);
+                    }
                     emit_local_set(&mut body, dst);
                 } else {
-                    // h = max(k - |a - b|, 0) * (1/k); corr = 0.25*k * h * h
+                    // Bit-exact match with `eval_v5::smin_strict`:
+                    // `h = max(k - |a - b|, 0.0) * (1.0 / k)`, `corr = (0.25 * k) * (h * h)`
                     emit_v128_splat_f32(&mut body, k);
                     emit_local_get(&mut body, a);
                     emit_local_get(&mut body, b);
@@ -591,24 +736,22 @@ pub fn compile_v5_to_wasm_simd128(
                     emit_simd(&mut body, SIMD_F32X4_MAX);
                     emit_v128_splat_f32(&mut body, 1.0 / k);
                     emit_simd(&mut body, SIMD_F32X4_MUL);
-                    emit_local_set(&mut body, L_TMP0);
+                    emit_local_set(&mut body, K_TMP0);
 
-                    emit_local_get(&mut body, L_TMP0);
-                    emit_local_get(&mut body, L_TMP0);
-                    emit_simd(&mut body, SIMD_F32X4_MUL);
                     emit_v128_splat_f32(&mut body, 0.25 * k);
+                    emit_local_get(&mut body, K_TMP0);
+                    emit_local_get(&mut body, K_TMP0);
                     emit_simd(&mut body, SIMD_F32X4_MUL);
-                    emit_local_set(&mut body, L_TMP1);
+                    emit_simd(&mut body, SIMD_F32X4_MUL);
+                    emit_local_set(&mut body, K_TMP1);
 
-                    emit_local_get(&mut body, a);
-                    emit_local_get(&mut body, b);
                     if code == v5::SMIN {
-                        emit_simd(&mut body, SIMD_F32X4_MIN);
-                        emit_local_get(&mut body, L_TMP1);
+                        emit_strict_min(&mut body, a, b);
+                        emit_local_get(&mut body, K_TMP1);
                         emit_simd(&mut body, SIMD_F32X4_SUB);
                     } else {
-                        emit_simd(&mut body, SIMD_F32X4_MAX);
-                        emit_local_get(&mut body, L_TMP1);
+                        emit_strict_max(&mut body, a, b);
+                        emit_local_get(&mut body, K_TMP1);
                         emit_simd(&mut body, SIMD_F32X4_ADD);
                     }
                     emit_local_set(&mut body, dst);
@@ -617,44 +760,150 @@ pub fn compile_v5_to_wasm_simd128(
             _ => return Err(WasmJitError::UnsupportedOpcode(code)),
         }
     }
+    emit_local_get(&mut body, K_REG0 + out_reg as u32);
+    body.push(OP_END); // end func 0 (`eval_one`)
 
-    // Store 4-wide result r[out_reg] to out_ptr + byte_off
-    emit_local_get(&mut body, P_OUT);
-    emit_local_get(&mut body, L_OFF);
-    body.push(OP_I32_ADD);
-    emit_local_get(&mut body, L_REG0 + out_reg as u32);
-    emit_simd(&mut body, SIMD_V128_STORE);
-    push_uleb(&mut body, 2);
-    push_uleb(&mut body, 0);
+    // Function 1: `eval_batch(px_ptr, py_ptr, pz_ptr, out_ptr, count)`
+    // Params: 0=px, 1=py, 2=pz, 3=out, 4=count
+    // i32 locals: 5=idx, 6=byte_off, 7=vec_end
+    const P_PX: u32 = 0;
+    const P_PY: u32 = 1;
+    const P_PZ: u32 = 2;
+    const P_OUT: u32 = 3;
+    const P_COUNT: u32 = 4;
+    const L_IDX: u32 = 5;
+    const L_OFF: u32 = 6;
+    const L_VEC_END: u32 = 7;
 
-    // idx += 4; br $next
-    emit_local_get(&mut body, L_IDX);
-    body.push(OP_I32_CONST);
-    push_sleb(&mut body, 4);
-    body.push(OP_I32_ADD);
-    emit_local_set(&mut body, L_IDX);
-    body.push(OP_BR);
-    push_uleb(&mut body, 0);
+    let mut batch = Vec::with_capacity(160);
+    push_uleb(&mut batch, 1);
+    push_uleb(&mut batch, 3);
+    batch.push(VAL_I32);
 
-    body.push(OP_END); // end loop
-    body.push(OP_END); // end block
-    body.push(OP_END); // end func
+    // vec_end = count & !3
+    emit_local_get(&mut batch, P_COUNT);
+    batch.push(OP_I32_CONST);
+    push_sleb(&mut batch, -4);
+    batch.push(OP_I32_AND);
+    emit_local_set(&mut batch, L_VEC_END);
+
+    // idx = 0
+    batch.push(OP_I32_CONST);
+    push_sleb(&mut batch, 0);
+    emit_local_set(&mut batch, L_IDX);
+
+    // Vectorized 4-wide loop: while idx < vec_end
+    batch.push(OP_BLOCK);
+    batch.push(0x40);
+    batch.push(OP_LOOP);
+    batch.push(0x40);
+
+    emit_local_get(&mut batch, L_IDX);
+    emit_local_get(&mut batch, L_VEC_END);
+    batch.push(OP_I32_GE_U);
+    batch.push(OP_BR_IF);
+    push_uleb(&mut batch, 1);
+
+    emit_local_get(&mut batch, L_IDX);
+    batch.push(OP_I32_CONST);
+    push_sleb(&mut batch, 2);
+    batch.push(OP_I32_SHL);
+    emit_local_set(&mut batch, L_OFF);
+
+    // out[idx..idx+4] = eval_one(v128.load(px), v128.load(py), v128.load(pz))
+    emit_local_get(&mut batch, P_OUT);
+    emit_local_get(&mut batch, L_OFF);
+    batch.push(OP_I32_ADD);
+    emit_v128_load(&mut batch, P_PX, L_OFF);
+    emit_v128_load(&mut batch, P_PY, L_OFF);
+    emit_v128_load(&mut batch, P_PZ, L_OFF);
+    batch.push(OP_CALL);
+    push_uleb(&mut batch, 0);
+    emit_simd(&mut batch, SIMD_V128_STORE);
+    push_uleb(&mut batch, 2);
+    push_uleb(&mut batch, 0);
+
+    emit_local_get(&mut batch, L_IDX);
+    batch.push(OP_I32_CONST);
+    push_sleb(&mut batch, 4);
+    batch.push(OP_I32_ADD);
+    emit_local_set(&mut batch, L_IDX);
+    batch.push(OP_BR);
+    push_uleb(&mut batch, 0);
+    batch.push(OP_END); // end loop
+    batch.push(OP_END); // end block
+
+    // Safe scalar tail loop for remaining `count & 3` points (zero OOB read/write!).
+    batch.push(OP_BLOCK);
+    batch.push(0x40);
+    batch.push(OP_LOOP);
+    batch.push(0x40);
+
+    emit_local_get(&mut batch, L_IDX);
+    emit_local_get(&mut batch, P_COUNT);
+    batch.push(OP_I32_GE_U);
+    batch.push(OP_BR_IF);
+    push_uleb(&mut batch, 1);
+
+    emit_local_get(&mut batch, L_IDX);
+    batch.push(OP_I32_CONST);
+    push_sleb(&mut batch, 2);
+    batch.push(OP_I32_SHL);
+    emit_local_set(&mut batch, L_OFF);
+
+    // f32.store(out + byte_off, f32x4.extract_lane 0 (eval_one(splat(px[idx]), splat(py[idx]), splat(pz[idx]))))
+    emit_local_get(&mut batch, P_OUT);
+    emit_local_get(&mut batch, L_OFF);
+    batch.push(OP_I32_ADD);
+    for base in [P_PX, P_PY, P_PZ] {
+        emit_local_get(&mut batch, base);
+        emit_local_get(&mut batch, L_OFF);
+        batch.push(OP_I32_ADD);
+        batch.push(OP_F32_LOAD);
+        push_uleb(&mut batch, 2);
+        push_uleb(&mut batch, 0);
+        emit_simd(&mut batch, SIMD_F32X4_SPLAT);
+    }
+    batch.push(OP_CALL);
+    push_uleb(&mut batch, 0);
+    emit_simd(&mut batch, SIMD_F32X4_EXTRACT_LANE);
+    batch.push(0); // lane 0
+    batch.push(OP_F32_STORE);
+    push_uleb(&mut batch, 2);
+    push_uleb(&mut batch, 0);
+
+    emit_local_get(&mut batch, L_IDX);
+    batch.push(OP_I32_CONST);
+    push_sleb(&mut batch, 1);
+    batch.push(OP_I32_ADD);
+    emit_local_set(&mut batch, L_IDX);
+    batch.push(OP_BR);
+    push_uleb(&mut batch, 0);
+    batch.push(OP_END); // end tail loop
+    batch.push(OP_END); // end tail block
+    batch.push(OP_END); // end func 1 (`eval_batch`)
 
     // Assemble complete WebAssembly binary.
-    let mut wasm = Vec::with_capacity(body.len() + 96);
+    let mut wasm = Vec::with_capacity(body.len() + batch.len() + 128);
     wasm.extend_from_slice(b"\0asm\x01\0\0\0");
 
-    // Type section: 1 func type `(i32, i32, i32, i32, i32) -> ()`.
-    let type_sec = [1, 0x60, 5, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, 0];
+    // Type section:
+    // type 0: (v128, v128, v128) -> (v128)
+    // type 1: (i32, i32, i32, i32, i32) -> ()
+    let type_sec = [
+        2,
+        0x60, 3, VAL_V128, VAL_V128, VAL_V128, 1, VAL_V128,
+        0x60, 5, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, 0,
+    ];
     push_section(&mut wasm, SEC_TYPE, &type_sec);
 
-    // Function section: 1 function of type 0.
-    push_section(&mut wasm, SEC_FUNCTION, &[1, 0]);
+    // Function section: func 0 -> type 0, func 1 -> type 1.
+    push_section(&mut wasm, SEC_FUNCTION, &[2, 0, 1]);
 
     // Memory section: 1 memory, min 4 pages (256 KiB).
     push_section(&mut wasm, SEC_MEMORY, &[1, 0x00, 4]);
 
-    // Export section: "memory" (mem 0), "eval_batch" (func 0).
+    // Export section: "memory" (mem 0), "eval_batch" (func 1).
     let mut exp_sec = Vec::with_capacity(32);
     exp_sec.push(2);
     exp_sec.push(6);
@@ -664,14 +913,16 @@ pub fn compile_v5_to_wasm_simd128(
     exp_sec.push(10);
     exp_sec.extend_from_slice(b"eval_batch");
     exp_sec.push(0x00);
-    exp_sec.push(0);
+    exp_sec.push(1);
     push_section(&mut wasm, SEC_EXPORT, &exp_sec);
 
-    // Code section: 1 function body.
-    let mut code_sec = Vec::with_capacity(body.len() + 8);
-    push_uleb(&mut code_sec, 1);
+    // Code section: 2 function bodies.
+    let mut code_sec = Vec::with_capacity(body.len() + batch.len() + 16);
+    push_uleb(&mut code_sec, 2);
     push_uleb(&mut code_sec, body.len() as u32);
     code_sec.extend_from_slice(&body);
+    push_uleb(&mut code_sec, batch.len() as u32);
+    code_sec.extend_from_slice(&batch);
     push_section(&mut wasm, SEC_CODE, &code_sec);
 
     Ok(wasm)
@@ -754,11 +1005,94 @@ mod tests {
             ]);
             let env = V5Env { p: [px[i], py[i], pz[i]], ..V5Env::default() };
             let expected = f32::from_bits(eval_v5_u32(&ops, &consts, &env, 8));
-            assert!(
-                (got - expected).abs() < 1e-6,
-                "mismatch at i={i}: jit={got} ref={expected}"
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "bit mismatch at i={i}: jit={got} ({:#010x}) ref={expected} ({:#010x})",
+                got.to_bits(),
+                expected.to_bits(),
             );
         }
+    }
+
+    #[test]
+    fn micro_jit_floor_fract_tail_safety_and_operand_reg_checks() {
+        // 1. FLOOR & FRACT bit-exact check (catches 0x6A nearest vs 0x68 floor!).
+        let ops = [
+            pack_i(v5::X, 0, 0, 0, false),
+            pack_r(v5::FLOOR, 1, 0, 0, 0),
+            pack_r(v5::FRACT, 2, 0, 0, 0),
+            pack_r(v5::ADD, 3, 1, 2, 0),
+            pack_i(v5::MUL_C, 4, 1, 0, true), // floor(x) * 10.0 + fract(x)
+            pack_r(v5::ADD, 5, 4, 2, 0),
+        ];
+        let consts = [10.0f32];
+        let wasm = compile_v5_to_wasm_simd128(&ops, &consts, 5, true).unwrap();
+        assert!(!contains_relaxed_simd(&wasm));
+
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &wasm).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let mem = instance.get_memory(&mut store, "memory").unwrap();
+        let eval_batch = instance
+            .get_typed_func::<(i32, i32, i32, i32, i32), ()>(&mut store, "eval_batch")
+            .unwrap();
+
+        // Values near .6, .7, -.2, -.8 where `nearest` != `floor`!
+        let xs = [0.7f32, -0.2, 1.9, -1.3, 2.5, -2.5, 0.0, 3.8, -0.99, 4.6, -4.1, 7.7, -0.51];
+        // Test every non-multiple-of-4 length including 0, 1, 2, 3, 5, 7, 13 with canary guard!
+        for count in [0usize, 1, 2, 3, 4, 5, 7, 13] {
+            let px_ptr = 64usize;
+            let py_ptr = 256usize;
+            let pz_ptr = 512usize;
+            let out_ptr = 768usize;
+            let canary = 0xA5A5_A5A5u32;
+            let data = mem.data_mut(&mut store);
+            data[out_ptr..out_ptr + 64].fill(0xA5);
+            for i in 0..count {
+                data[px_ptr + i * 4..px_ptr + (i + 1) * 4].copy_from_slice(&xs[i].to_le_bytes());
+                data[py_ptr + i * 4..py_ptr + (i + 1) * 4].copy_from_slice(&0.0f32.to_le_bytes());
+                data[pz_ptr + i * 4..pz_ptr + (i + 1) * 4].copy_from_slice(&0.0f32.to_le_bytes());
+            }
+            eval_batch
+                .call(&mut store, (px_ptr as i32, py_ptr as i32, pz_ptr as i32, out_ptr as i32, count as i32))
+                .unwrap();
+            let data = mem.data(&store);
+            for i in 0..count {
+                let got = f32::from_le_bytes([
+                    data[out_ptr + i * 4],
+                    data[out_ptr + i * 4 + 1],
+                    data[out_ptr + i * 4 + 2],
+                    data[out_ptr + i * 4 + 3],
+                ]);
+                let env = V5Env { p: [xs[i], 0.0, 0.0], ..V5Env::default() };
+                let expected = f32::from_bits(eval_v5_u32(&ops, &consts, &env, 5));
+                assert_eq!(got.to_bits(), expected.to_bits(), "count={count} i={i}: got={got} expected={expected}");
+            }
+            // Canary immediately past `out[count]` MUST remain untouched!
+            let guard_off = out_ptr + count * 4;
+            let guard = u32::from_le_bytes([
+                data[guard_off],
+                data[guard_off + 1],
+                data[guard_off + 2],
+                data[guard_off + 3],
+            ]);
+            assert_eq!(guard, canary, "OOB tail overwrite at count={count}!");
+        }
+
+        // 2. High `b` / `t` register indices (>= 32) MUST be rejected with RegOutOfRange!
+        let bad_b = [pack_r(v5::ADD, 0, 1, 35, 0)];
+        assert_eq!(compile_v5_to_wasm_simd128(&bad_b, &[], 0, true), Err(WasmJitError::RegOutOfRange(35)));
+        let bad_t = [pack_r(v5::FMA, 0, 1, 2, 40)];
+        assert_eq!(compile_v5_to_wasm_simd128(&bad_t, &[], 0, true), Err(WasmJitError::RegOutOfRange(40)));
+
+        // 3. `v128.const` containing bytes `0xFD 0x80 0x02` (relaxed-simd byte pattern inside float!)
+        // must NOT trigger false positive in `contains_relaxed_simd`.
+        let tricky = f32::from_le_bytes([0xFD, 0x80, 0x02, 0x3F]);
+        let const_prog = [pack_i(v5::CONST, 0, 0, 0, true)];
+        let wasm_tricky = compile_v5_to_wasm_simd128(&const_prog, &[tricky], 0, true).unwrap();
+        assert!(!contains_relaxed_simd(&wasm_tricky), "v128.const payload must not false-positive");
     }
 
     #[test]

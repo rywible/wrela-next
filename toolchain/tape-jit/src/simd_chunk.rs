@@ -62,6 +62,16 @@ fn decode_imm_f32(word: u32, consts: &[f32]) -> f32 {
     }
 }
 
+#[inline]
+fn floor_no_std_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
+    let i = x as i64;
+    let f = i as f32;
+    if x < f { f - 1.0 } else { f }
+}
+
 /// Compact cold-op fallback helper (`#[inline(never)]` to keep `engine.wasm` `<= 55 KiB`).
 #[inline(never)]
 fn eval_cold_op_lanes<const N: usize>(
@@ -85,6 +95,11 @@ fn eval_cold_op_lanes<const N: usize>(
                 out[i] = wrela_isa::eval_v5::strict_cos_f32(regs[a][i]);
             }
         }
+        v5::ABS_SIN => {
+            for i in 0..N {
+                out[i] = wrela_isa::eval_v5::strict_sin_f32(regs[a][i]).abs();
+            }
+        }
         v5::EXP => {
             for i in 0..N {
                 out[i] = wrela_isa::eval_v5::strict_exp_f32(regs[a][i]);
@@ -93,6 +108,57 @@ fn eval_cold_op_lanes<const N: usize>(
         v5::LOG => {
             for i in 0..N {
                 out[i] = wrela_isa::eval_v5::strict_log_f32(regs[a][i]);
+            }
+        }
+        v5::POW => {
+            let c = decode_imm_f32(word, consts);
+            for i in 0..N {
+                out[i] = wrela_isa::eval_v5::strict_exp_f32(
+                    c * wrela_isa::eval_v5::strict_log_f32(regs[a][i].max(1.0e-30)),
+                );
+            }
+        }
+        v5::RSQRT => {
+            for i in 0..N {
+                out[i] = 1.0 / crate::sqrt_f32(regs[a][i].max(1.0e-30));
+            }
+        }
+        v5::FLOOR => {
+            for i in 0..N {
+                out[i] = floor_no_std_f32(regs[a][i]);
+            }
+        }
+        v5::FRACT => {
+            for i in 0..N {
+                let v = regs[a][i];
+                out[i] = v - floor_no_std_f32(v);
+            }
+        }
+        v5::MOD => {
+            for i in 0..N {
+                let va = regs[a][i];
+                let vb = regs[b][i];
+                out[i] = if vb.abs() < 1.0e-30 {
+                    0.0
+                } else {
+                    va - vb * floor_no_std_f32(va / vb)
+                };
+            }
+        }
+        v5::ATAN2 => {
+            for i in 0..N {
+                out[i] = wrela_isa::eval_v5::strict_atan2_f32(regs[a][i], regs[b][i]);
+            }
+        }
+        v5::DOT3 => {
+            let ay = (a + 1) & 31;
+            let az = (a + 2) & 31;
+            let by = (b + 1) & 31;
+            let bz = (b + 2) & 31;
+            for i in 0..N {
+                out[i] = regs[a][i] * regs[b][i]
+                    + regs[ay][i] * regs[by][i]
+                    + regs[az][i] * regs[bz][i];
             }
         }
         v5::DIV => {
@@ -138,15 +204,15 @@ fn eval_cold_op_lanes<const N: usize>(
             }
         }
         v5::SMAX => {
-            let k = consts.get(((word >> 25) & 0x7F) as usize).copied().unwrap_or(0.0);
+            let k = consts.get(((word >> 25) & 0x7F) as usize).copied().unwrap_or(0.0).abs();
             let inv_k = if k > 1.0e-8 { 1.0 / k } else { 0.0 };
             for i in 0..N {
                 let va = regs[a][i];
                 let vb = regs[b][i];
-                let mx = if va >= vb { va } else { vb };
+                let mx = if va > vb { va } else { vb };
                 if k > 1.0e-8 {
-                    let h = ((k - (va - vb).abs()).max(0.0)) * inv_k;
-                    out[i] = mx + 0.25 * k * h * h;
+                    let h = (k - (va - vb).abs()).max(0.0) * inv_k;
+                    out[i] = mx + (0.25 * k) * (h * h);
                 } else {
                     out[i] = mx;
                 }
@@ -171,8 +237,8 @@ fn eval_cold_op_lanes<const N: usize>(
 }
 
 /// Evaluates one `N`-wide (`8` or `16`) L1-aligned predicated SIMD chunk of Tape v5 instructions.
-/// Supports divergent `SKIP_IF_GT` / `SKIP_IF_FALSE` via an explicit `exec_mask` stack with
-/// fast scalar skip when all lanes in the chunk are inactive.
+/// Tracks exact per-lane `resume_pc[i]` so arbitrary nesting depth AND non-nested overlapping
+/// `SKIP_IF_GT`/`SKIP_IF_FALSE` blocks stay 100% exact, with fast scalar jump when all lanes skip.
 pub fn eval_chunk_predicated<const N: usize>(
     ops: &[u32],
     consts: &[f32],
@@ -182,19 +248,32 @@ pub fn eval_chunk_predicated<const N: usize>(
     out_reg: u8,
 ) -> [f32; N] {
     let mut regs = [[0.0f32; N]; 32];
-    let mut cur_mask = [true; N];
-    let mut all_active = true;
-    // Mask stack frames: `(resume_pc, saved_mask, saved_all_active)`.
-    let mut mask_stack: [(usize, [bool; N], bool); 4] = [(0, [true; N], true); 4];
-    let mut sp = 0usize;
+    // Per-lane resume PC: lane `i` is active at `pc` iff `pc >= resume_pc[i]`.
+    let mut resume_pc = [0usize; N];
+    let mut loop_stack: [(usize, u32); 4] = [(0, 0); 4];
+    let mut loop_sp = 0usize;
 
     let mut pc = 0usize;
     while pc < ops.len() {
-        while sp > 0 && pc >= mask_stack[sp - 1].0 {
-            sp -= 1;
-            cur_mask = mask_stack[sp].1;
-            all_active = mask_stack[sp].2;
+        // Compute active mask & fast scalar jump if all lanes are currently skipped.
+        let mut cur_mask = [false; N];
+        let mut all_active = true;
+        let mut any_active = false;
+        let mut min_resume = ops.len();
+        for i in 0..N {
+            let act = pc >= resume_pc[i];
+            cur_mask[i] = act;
+            any_active |= act;
+            all_active &= act;
+            if !act && resume_pc[i] < min_resume {
+                min_resume = resume_pc[i];
+            }
         }
+        if !any_active {
+            pc = min_resume;
+            continue;
+        }
+
         let w = ops[pc];
         let code = w & 0x7F;
         if code == v5::NOP {
@@ -202,8 +281,61 @@ pub fn eval_chunk_predicated<const N: usize>(
             continue;
         }
         if code == v5::SEG_END {
-            break;
+            if all_active {
+                break;
+            }
+            for i in 0..N {
+                if cur_mask[i] {
+                    resume_pc[i] = ops.len();
+                }
+            }
+            pc += 1;
+            continue;
         }
+        if code == v5::OP_EXT {
+            // 2-word Format E instruction: always advance pc by 2 so W1 is never decoded as opcode.
+            pc = (pc + 2).min(ops.len());
+            continue;
+        }
+        if code == v5::FOR_BOUNDED {
+            let count = ((w >> 19) & 0xFFF).min(256);
+            if count == 0 {
+                // Skip to matching END_FOR.
+                let mut depth = 1usize;
+                let mut scan = pc + 1;
+                while scan < ops.len() && depth > 0 {
+                    let sc = ops[scan] & 0x7F;
+                    if sc == v5::FOR_BOUNDED {
+                        depth += 1;
+                    } else if sc == v5::END_FOR {
+                        depth -= 1;
+                    }
+                    scan += if sc == v5::OP_EXT { 2 } else { 1 };
+                }
+                pc = scan;
+            } else {
+                if loop_sp < 4 {
+                    loop_stack[loop_sp] = (pc + 1, count);
+                    loop_sp += 1;
+                }
+                pc += 1;
+            }
+            continue;
+        }
+        if code == v5::END_FOR {
+            if loop_sp > 0 {
+                let (start_pc, rem) = loop_stack[loop_sp - 1];
+                if rem > 1 {
+                    loop_stack[loop_sp - 1].1 = rem - 1;
+                    pc = start_pc;
+                    continue;
+                }
+                loop_sp -= 1;
+            }
+            pc += 1;
+            continue;
+        }
+
         let dst = ((w >> 7) & 0x1F) as usize;
         let a = ((w >> 13) & 0x1F) as usize;
         let b = ((w >> 19) & 0x1F) as usize;
@@ -211,31 +343,18 @@ pub fn eval_chunk_predicated<const N: usize>(
 
         if code == v5::SKIP_IF_GT || code == v5::SKIP_IF_FALSE {
             let skip_len = ((w >> 19) & 0xFFF) as usize;
-            let resume_pc = (pc + 1 + skip_len).min(ops.len());
-            let mut next_mask = [false; N];
-            let mut any_active = false;
-            let mut next_all = true;
+            let target_pc = (pc + 1 + skip_len).min(ops.len());
             for i in 0..N {
-                let skip_lane = if code == v5::SKIP_IF_GT {
-                    regs[a][i] > regs[dst][i]
-                } else {
-                    regs[a][i].to_bits() == 0
-                };
-                let stay = cur_mask[i] && !skip_lane;
-                next_mask[i] = stay;
-                any_active |= stay;
-                next_all &= stay;
-            }
-            if !any_active {
-                // Fast scalar skip: all lanes in this chunk take the branch!
-                pc = resume_pc;
-                continue;
-            }
-            if !next_all && sp < 4 {
-                mask_stack[sp] = (resume_pc, cur_mask, all_active);
-                sp += 1;
-                cur_mask = next_mask;
-                all_active = false;
+                if cur_mask[i] {
+                    let skip_lane = if code == v5::SKIP_IF_GT {
+                        regs[a][i] > regs[dst][i]
+                    } else {
+                        regs[a][i].to_bits() == 0
+                    };
+                    if skip_lane {
+                        resume_pc[i] = target_pc;
+                    }
+                }
             }
             pc += 1;
             continue;
@@ -285,14 +404,14 @@ pub fn eval_chunk_predicated<const N: usize>(
                 for i in 0..N {
                     let va = regs[a][i];
                     let vb = regs[b][i];
-                    val[i] = if va <= vb { va } else { vb };
+                    val[i] = if va < vb { va } else { vb };
                 }
             }
             v5::MAX => {
                 for i in 0..N {
                     let va = regs[a][i];
                     let vb = regs[b][i];
-                    val[i] = if va >= vb { va } else { vb };
+                    val[i] = if va > vb { va } else { vb };
                 }
             }
             v5::ABS => {
@@ -351,15 +470,15 @@ pub fn eval_chunk_predicated<const N: usize>(
                 }
             }
             v5::SMIN => {
-                let k = consts.get(((w >> 25) & 0x7F) as usize).copied().unwrap_or(0.0);
+                let k = consts.get(((w >> 25) & 0x7F) as usize).copied().unwrap_or(0.0).abs();
                 let inv_k = if k > 1.0e-8 { 1.0 / k } else { 0.0 };
                 for i in 0..N {
                     let va = regs[a][i];
                     let vb = regs[b][i];
-                    let mn = if va <= vb { va } else { vb };
+                    let mn = if va < vb { va } else { vb };
                     if k > 1.0e-8 {
-                        let h = ((k - (va - vb).abs()).max(0.0)) * inv_k;
-                        val[i] = mn - 0.25 * k * h * h;
+                        let h = (k - (va - vb).abs()).max(0.0) * inv_k;
+                        val[i] = mn - (0.25 * k) * (h * h);
                     } else {
                         val[i] = mn;
                     }
@@ -566,7 +685,69 @@ mod tests {
         eval_batch_scalar_ref(&ops, &consts, &px, &py, &pz, &mut out_ref, 14);
         eval_batch_chunked(&ops, &consts, &px, &py, &pz, &mut out_chunk, 14, ChunkProfile::native());
         for i in 0..N {
-            assert!((out_chunk[i] - out_ref[i]).abs() < 1e-5, "mismatch at {i}");
+            assert_eq!(out_chunk[i].to_bits(), out_ref[i].to_bits(), "bit mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn predicated_chunk_vm_handles_deep_nested_and_overlapping_skips_and_ring0_cold_ops() {
+        // 6 nested + overlapping divergent skips + FLOOR/FRACT/MOD/ATAN2/RSQRT/DOT3!
+        let consts = [-2.0f32, -1.0, 0.0, 1.0, 2.0, 3.0, 1.5, 0.5];
+        let ops = [
+            pack_i(v5::X, 0, 0, 0, false),
+            pack_i(v5::Y, 1, 0, 0, false),
+            pack_i(v5::Z, 2, 0, 0, false),
+            pack_i(v5::CONST, 3, 0, 0, true), // -2.0
+            pack_i(v5::CONST, 4, 0, 1, true), // -1.0
+            pack_i(v5::CONST, 5, 0, 2, true), //  0.0
+            pack_i(v5::CONST, 6, 0, 3, true), //  1.0
+            pack_i(v5::CONST, 7, 0, 4, true), //  2.0
+            pack_i(v5::CONST, 8, 0, 5, true), //  3.0
+            pack_i(v5::CONST, 9, 0, 2, true), // acc = 0.0
+            // 6 nested/overlapping skips exceeding old depth-4 stack!
+            pack_i(v5::SKIP_IF_GT, 3, 0, 10, false), // if x > -2 skip 10
+            pack_i(v5::ADD_C, 9, 9, 3, true),
+            pack_i(v5::SKIP_IF_GT, 4, 0, 8, false),  // if x > -1 skip 8 (overlaps/nests)
+            pack_i(v5::ADD_C, 9, 9, 4, true),
+            pack_i(v5::SKIP_IF_GT, 5, 0, 7, false),  // if x > 0 skip 7 (overlaps past prev!)
+            pack_i(v5::ADD_C, 9, 9, 5, true),
+            pack_i(v5::SKIP_IF_GT, 6, 0, 4, false),
+            pack_i(v5::ADD_C, 9, 9, 6, true),
+            pack_i(v5::SKIP_IF_GT, 7, 0, 2, false),
+            pack_i(v5::ADD_C, 9, 9, 7, true),
+            pack_i(v5::SKIP_IF_GT, 8, 0, 1, false),
+            pack_i(v5::ADD_C, 9, 9, 6, true),
+            // Ring 0 cold ops: FLOOR, FRACT, RSQRT, MOD, ATAN2, DOT3
+            pack_r(v5::FLOOR, 10, 0, 0, 0),
+            pack_r(v5::FRACT, 11, 0, 0, 0),
+            pack_r(v5::MOD, 12, 1, 6, 0),
+            pack_r(v5::ATAN2, 13, 1, 0, 0),
+            pack_r(v5::DOT3, 14, 0, 0, 0),
+            pack_r(v5::RSQRT, 15, 14, 0, 0),
+            pack_r(v5::ADD, 9, 9, 10, 0),
+            pack_r(v5::ADD, 9, 9, 11, 0),
+            pack_r(v5::ADD, 9, 9, 12, 0),
+            pack_r(v5::ADD, 9, 9, 13, 0),
+            pack_r(v5::ADD, 9, 9, 15, 0),
+        ];
+        const N: usize = 32;
+        let mut px = [0.0f32; N];
+        let mut py = [0.0f32; N];
+        let mut pz = [0.0f32; N];
+        for i in 0..N {
+            px[i] = (i as f32) * 0.25 - 3.5;
+            py[i] = (i as f32) * 0.17 - 2.0;
+            pz[i] = (i as f32) * 0.11 - 1.2;
+        }
+        let mut out_ref = [0.0f32; N];
+        let mut out_r8 = [0.0f32; N];
+        let mut out_r16 = [0.0f32; N];
+        eval_batch_scalar_ref(&ops, &consts, &px, &py, &pz, &mut out_ref, 9);
+        eval_batch_chunked(&ops, &consts, &px, &py, &pz, &mut out_r8, 9, ChunkProfile::Reg8);
+        eval_batch_chunked(&ops, &consts, &px, &py, &pz, &mut out_r16, 9, ChunkProfile::Reg16);
+        for i in 0..N {
+            assert_eq!(out_r8[i].to_bits(), out_ref[i].to_bits(), "Reg8 mismatch at {i}");
+            assert_eq!(out_r16[i].to_bits(), out_ref[i].to_bits(), "Reg16 mismatch at {i}");
         }
     }
 }
