@@ -9,7 +9,7 @@ import { compileSpell, getSpellTree, inspectBootWtape } from "./engine-bridge.js
 const PANELS = ["wheel", "grimoire", "replay", "shell"];
 const TEXT_DEC = new TextDecoder();
 
-export function mountOverlay({ host, replay, onReplayShare }) {
+export function mountOverlay({ replay, onReplayShare }) {
   let activePanel = replay ? "replay" : "wheel";
   let replayActive = Boolean(replay);
   let currentIncoming = "burn air strike";

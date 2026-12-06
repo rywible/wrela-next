@@ -21,7 +21,6 @@ const SCREEN_HANDLE = 0xffff_fffe;
 const TEX_WRITABLE = 1 << 16;
 const TEX_TRANSIENT = 1 << 17;
 
-const PASS_JOIN = 1;
 const PASS_DEPTH_DONT_CARE = 2;
 const PASS_COLOR_DONT_CARE_SHIFT = 8;
 
@@ -29,8 +28,6 @@ const REQUEST_PENDING = -1;
 const REQUEST_FAILED = -2;
 const REQUEST_MISSING = -3;
 
-const PAR_WAKE = 256;
-const PAR_SHUTDOWN = 260;
 const PAR_HELPERS = 272;
 const PAR_NO_WAIT_MASK = 276;
 const TICK_ORIGIN = 512 + 16;
@@ -50,45 +47,9 @@ const UPLOAD_START = 256 * 1024;
 const UPLOAD_RING_CAP = 8 * 1024 * 1024;
 const UNIFORM_RING_START = 64 * 1024;
 
-const FEATURES: readonly string[] = [
-  "shader-f16",
-  "subgroups",
-  "texture-compression-bc",
-  "texture-compression-etc2",
-  "texture-compression-astc",
-  "float32-filterable",
-  "float32-blendable",
-  "rg11b10ufloat-renderable",
-  "bgra8unorm-storage",
-  "timestamp-query",
-  "chromium-experimental-multi-draw-indirect",
-  "indirect-first-instance",
-  "texture-formats-tier1",
-  "primitive-index",
-];
+const FEATURES = "shader-f16,subgroups,texture-compression-bc,texture-compression-etc2,texture-compression-astc,float32-filterable,float32-blendable,rg11b10ufloat-renderable,bgra8unorm-storage,timestamp-query,chromium-experimental-multi-draw-indirect,indirect-first-instance,texture-formats-tier1,primitive-index".split(",");
 
-const TEXTURE_FORMATS: readonly GPUTextureFormat[] = [
-  "rgba8unorm",       // 0
-  "rgba16float",      // 1
-  "depth32float",     // 2
-  "r16float",         // 3
-  "rg16float",        // 4
-  "r32float",         // 5
-  "r32uint",          // 6
-  "r8unorm",          // 7
-  "rg8unorm",         // 8
-  "rgb10a2unorm",     // 9
-  "rg32float",        // 10
-  "rgba32float",      // 11
-  "rg32uint",         // 12
-  "rg11b10ufloat",    // 13
-  "bc1-rgba-unorm",   // 14
-  "bc4-r-unorm",      // 15
-  "bc5-rg-unorm",     // 16
-  "bc7-rgba-unorm",   // 17
-  "etc2-rgb8unorm",   // 18
-  "astc-4x4-unorm",   // 19
-];
+const TEXTURE_FORMATS = "rgba8unorm,rgba16float,depth32float,r16float,rg16float,r32float,r32uint,r8unorm,rg8unorm,rgb10a2unorm,rg32float,rgba32float,rg32uint,rg11b10ufloat,bc1-rgba-unorm,bc4-r-unorm,bc5-rg-unorm,bc7-rgba-unorm,etc2-rgb8unorm,astc-4x4-unorm".split(",") as GPUTextureFormat[];
 
 const FORMAT_INDEX_MAP = new Map<GPUTextureFormat, number>();
 for (let i = 0; i < TEXTURE_FORMATS.length; i++) FORMAT_INDEX_MAP.set(TEXTURE_FORMATS[i], i);
@@ -176,56 +137,17 @@ function encodeTargetKeyFromFormats(colors: GPUTextureFormat[], hasDepth: boolea
   return key;
 }
 
-// [blockDim, bytesPerBlock] matching wrela_abi::stream::TextureFormat::info().
-const FORMAT_BLOCK: readonly [number, number][] = [
-  [1, 4],   // 0 rgba8unorm
-  [1, 8],   // 1 rgba16float
-  [1, 4],   // 2 depth32float
-  [1, 2],   // 3 r16float
-  [1, 4],   // 4 rg16float
-  [1, 4],   // 5 r32float
-  [1, 4],   // 6 r32uint
-  [1, 1],   // 7 r8unorm
-  [1, 2],   // 8 rg8unorm
-  [1, 4],   // 9 rgb10a2unorm
-  [1, 8],   // 10 rg32float
-  [1, 16],  // 11 rgba32float
-  [1, 8],   // 12 rg32uint
-  [1, 4],   // 13 rg11b10ufloat
-  [4, 8],   // 14 bc1-rgba-unorm
-  [4, 8],   // 15 bc4-r-unorm
-  [4, 16],  // 16 bc5-rg-unorm
-  [4, 16],  // 17 bc7-rgba-unorm
-  [4, 8],   // 18 etc2-rgb8unorm
-  [4, 16],  // 19 astc-4x4-unorm
-];
+// Flat [blockDim, bytesPerBlock] pairs matching wrela_abi::stream::TextureFormat::info().
+const FORMAT_BLOCK = new Uint8Array([
+  1, 4, 1, 8, 1, 4, 1, 2, 1, 4, 1, 4, 1, 4, 1, 1, 1, 2, 1, 4,
+  1, 8, 1, 16, 1, 8, 1, 4, 4, 8, 4, 8, 4, 16, 4, 16, 4, 8, 4, 16,
+]);
 
 const COMPARE_FUNCS: readonly (GPUCompareFunction | undefined)[] = [
-  undefined,
-  "less",
-  "less-equal",
-  "greater",
-  "greater-equal",
-  "equal",
-  "not-equal",
-  "always",
-  "never",
+  undefined, "less", "less-equal", "greater", "greater-equal", "equal", "not-equal", "always", "never",
 ];
 
-const KEYS: readonly string[] = [
-  "Unknown", "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI",
-  "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS",
-  "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ", "Digit0", "Digit1", "Digit2",
-  "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Enter",
-  "Escape", "Backspace", "Tab", "Space", "ArrowLeft", "ArrowRight", "ArrowUp",
-  "ArrowDown", "Home", "End", "PageUp", "PageDown", "Insert", "Delete", "ShiftLeft",
-  "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft",
-  "MetaRight", "CapsLock", "Minus", "Equal", "BracketLeft", "BracketRight",
-  "Backslash", "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash",
-  "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
-  "NumpadEnter", "NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadDivide",
-  "NumpadDecimal",
-];
+const KEYS = "Unknown,KeyA,KeyB,KeyC,KeyD,KeyE,KeyF,KeyG,KeyH,KeyI,KeyJ,KeyK,KeyL,KeyM,KeyN,KeyO,KeyP,KeyQ,KeyR,KeyS,KeyT,KeyU,KeyV,KeyW,KeyX,KeyY,KeyZ,Digit0,Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit9,Enter,Escape,Backspace,Tab,Space,ArrowLeft,ArrowRight,ArrowUp,ArrowDown,Home,End,PageUp,PageDown,Insert,Delete,ShiftLeft,ShiftRight,ControlLeft,ControlRight,AltLeft,AltRight,MetaLeft,MetaRight,CapsLock,Minus,Equal,BracketLeft,BracketRight,Backslash,Semicolon,Quote,Backquote,Comma,Period,Slash,F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12,NumpadEnter,NumpadAdd,NumpadSubtract,NumpadMultiply,NumpadDivide,NumpadDecimal".split(",");
 const KEY_MAP = new Map<string, number>();
 for (let i = 0; i < KEYS.length; i++) KEY_MAP.set(KEYS[i], i);
 
@@ -336,279 +258,25 @@ interface PipeBindCache {
   debugFlagBinding: number;
 }
 
-// ---- Storage: OPFS with IndexedDB fallback ------------------------------------------------------
-
-class WrelaStorage {
-  private rootPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
-  private idbPromise: Promise<IDBDatabase | null> | null = null;
-
-  private async getOpfs(): Promise<FileSystemDirectoryHandle | null> {
-    if (!this.rootPromise) {
-      this.rootPromise = (async () => {
-        try {
-          if (navigator.storage && typeof navigator.storage.getDirectory === "function") {
-            return await navigator.storage.getDirectory();
-          }
-        } catch {
-          // Fall back to IndexedDB when OPFS is unavailable (e.g. private browsing).
-        }
-        return null;
-      })();
-    }
-    return this.rootPromise;
-  }
-
-  private async getIdb(): Promise<IDBDatabase | null> {
-    if (!this.idbPromise) {
-      this.idbPromise = new Promise((resolve) => {
-        try {
-          const req = indexedDB.open("wrela-store-v1", 1);
-          req.onupgradeneeded = () => {
-            if (!req.result.objectStoreNames.contains("files")) {
-              req.result.createObjectStore("files");
-            }
-          };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => resolve(null);
-        } catch {
-          resolve(null);
-        }
-      });
-    }
-    return this.idbPromise;
-  }
-
-  async read(path: string): Promise<Uint8Array | null> {
-    const clean = path.replace(/^\/+/, "");
-    const opfs = await this.getOpfs();
-    if (opfs) {
-      try {
-        const parts = clean.split("/").filter(Boolean);
-        let dir = opfs;
-        for (let i = 0; i < parts.length - 1; i++) {
-          dir = await dir.getDirectoryHandle(parts[i]);
-        }
-        const fh = await dir.getFileHandle(parts[parts.length - 1]);
-        const file = await fh.getFile();
-        return new Uint8Array(await file.arrayBuffer());
-      } catch {
-        return null;
-      }
-    }
-    const db = await this.getIdb();
-    if (!db) return null;
-    return new Promise((resolve) => {
-      const tx = db.transaction("files", "readonly");
-      const req = tx.objectStore("files").get(clean);
-      req.onsuccess = () => resolve(req.result ? new Uint8Array(req.result) : null);
-      req.onerror = () => resolve(null);
-    });
-  }
-
-  async write(path: string, bytes: Uint8Array): Promise<boolean> {
-    const clean = path.replace(/^\/+/, "");
-    const opfs = await this.getOpfs();
-    if (opfs) {
-      try {
-        const parts = clean.split("/").filter(Boolean);
-        let dir = opfs;
-        for (let i = 0; i < parts.length - 1; i++) {
-          dir = await dir.getDirectoryHandle(parts[i], { create: true });
-        }
-        const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-        const w = await fh.createWritable();
-        await w.write(bytes);
-        await w.close();
-        return true;
-      } catch {
-        // Fall through to IDB fallback.
-      }
-    }
-    const db = await this.getIdb();
-    if (!db) return false;
-    return new Promise((resolve) => {
-      const tx = db.transaction("files", "readwrite");
-      tx.objectStore("files").put(bytes.slice(), clean);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-    });
-  }
-}
-
-// ---- Network: Reliable WebTransport bidirectional stream with WebSocket fallback ----------------
-
-class WrelaNet {
-  private nextConn = 1;
-  private conns = new Map<number, { kind: "wt" | "ws"; send: (data: Uint8Array) => boolean; close: () => void }>();
-  private onMessage: (conn: number, bytes: Uint8Array) => void;
-  private onState: (conn: number, open: boolean) => void;
-
-  constructor(
-    onMessage: (conn: number, bytes: Uint8Array) => void,
-    onState: (conn: number, open: boolean) => void,
-  ) {
-    this.onMessage = onMessage;
-    this.onState = onState;
-  }
-
-  async connect(url: string): Promise<number> {
-    const id = this.nextConn++;
-    const hasWt = typeof (globalThis as any).WebTransport === "function" && url.startsWith("https://");
-    if (hasWt) {
-      try {
-        const wt = new (globalThis as any).WebTransport(url);
-        await wt.ready;
-        // Use a reliable ordered bidirectional stream with 4-byte LE length framing so large
-        // messages are never truncated or dropped like ~1.2 KB unreliable datagrams.
-        const stream = await wt.createBidirectionalStream();
-        const writer = stream.writable.getWriter();
-        const reader = stream.readable.getReader();
-        let closed = false;
-        this.conns.set(id, {
-          kind: "wt",
-          send: (d) => {
-            if (closed) return false;
-            const framed = new Uint8Array(4 + d.byteLength);
-            new DataView(framed.buffer).setUint32(0, d.byteLength, true);
-            framed.set(d, 4);
-            writer.write(framed).catch(() => { closed = true; });
-            return true;
-          },
-          close: () => {
-            closed = true;
-            try { writer.close().catch(() => {}); } catch {}
-            try { wt.close(); } catch {}
-          },
-        });
-        this.onState(id, true);
-        (async () => {
-          let buf = new Uint8Array(0);
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              if (value && value.byteLength > 0) {
-                const chunk = new Uint8Array(value);
-                const merged = new Uint8Array(buf.byteLength + chunk.byteLength);
-                merged.set(buf, 0);
-                merged.set(chunk, buf.byteLength);
-                buf = merged;
-                while (buf.byteLength >= 4) {
-                  const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, true);
-                  if (buf.byteLength < 4 + len) break;
-                  const msg = buf.slice(4, 4 + len);
-                  buf = buf.subarray(4 + len);
-                  this.onMessage(id, msg);
-                }
-              }
-            }
-          } finally {
-            closed = true;
-            this.conns.delete(id);
-            this.onState(id, false);
-          }
-        })();
-        return id;
-      } catch {
-        // Fall back automatically to WebSocket.
-      }
-    }
-    const wsUrl = url.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
-    const ws = new WebSocket(wsUrl);
-    ws.binaryType = "arraybuffer";
-    const pending: Uint8Array[] = [];
-    ws.onopen = () => {
-      while (pending.length > 0 && ws.readyState === WebSocket.OPEN) {
-        ws.send(pending.shift()!);
-      }
-      this.onState(id, true);
-    };
-    ws.onmessage = (ev) => {
-      if (ev.data instanceof ArrayBuffer) {
-        this.onMessage(id, new Uint8Array(ev.data));
-      }
-    };
-    ws.onclose = () => {
-      pending.length = 0;
-      this.conns.delete(id);
-      this.onState(id, false);
-    };
-    this.conns.set(id, {
-      kind: "ws",
-      send: (d) => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(d);
-          return true;
-        }
-        if (ws.readyState === WebSocket.CONNECTING) {
-          pending.push(d.slice());
-          return true;
-        }
-        return false;
-      },
-      close: () => {
-        pending.length = 0;
-        ws.close();
-      },
-    });
-    return id;
-  }
-
-  send(conn: number, bytes: Uint8Array): boolean {
-    const c = this.conns.get(conn);
-    if (!c) return false;
-    return c.send(bytes);
-  }
-
-  close(conn: number): void {
-    const c = this.conns.get(conn);
-    if (c) {
-      c.close();
-      this.conns.delete(conn);
-    }
-  }
-}
-
 // ---- Blend & format helpers ---------------------------------------------------------------------
 
+const BLENDS: Record<string, [GPUBlendFactor, GPUBlendFactor, GPUBlendOperation, GPUBlendFactor, GPUBlendFactor, GPUBlendOperation]> = {
+  over: ["src-alpha", "one-minus-src-alpha", "add", "one", "one-minus-src-alpha", "add"],
+  premultiplied: ["one", "one-minus-src-alpha", "add", "one", "one-minus-src-alpha", "add"],
+  add: ["one", "one", "add", "one", "one", "add"],
+  multiply: ["dst", "zero", "add", "dst-alpha", "zero", "add"],
+  min: ["one", "one", "min", "one", "one", "min"],
+  max: ["one", "one", "max", "one", "one", "max"],
+};
+
 function blendState(name: string | undefined): GPUBlendState | undefined {
-  switch (name) {
-    case undefined:
-    case "replace":
-      return undefined;
-    case "over":
-      return {
-        color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-      };
-    case "premultiplied":
-      return {
-        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-      };
-    case "add":
-      return {
-        color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-        alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-      };
-    case "multiply":
-      return {
-        color: { srcFactor: "dst", dstFactor: "zero", operation: "add" },
-        alpha: { srcFactor: "dst-alpha", dstFactor: "zero", operation: "add" },
-      };
-    case "min":
-      return {
-        color: { srcFactor: "one", dstFactor: "one", operation: "min" },
-        alpha: { srcFactor: "one", dstFactor: "one", operation: "min" },
-      };
-    case "max":
-      return {
-        color: { srcFactor: "one", dstFactor: "one", operation: "max" },
-        alpha: { srcFactor: "one", dstFactor: "one", operation: "max" },
-      };
-    default:
-      return undefined;
-  }
+  const b = name ? BLENDS[name] : undefined;
+  return b
+    ? {
+        color: { srcFactor: b[0], dstFactor: b[1], operation: b[2] },
+        alpha: { srcFactor: b[3], dstFactor: b[4], operation: b[5] },
+      }
+    : undefined;
 }
 
 function formatSampleType(fmt: GPUTextureFormat | undefined): GPUTextureSampleType {
@@ -639,7 +307,6 @@ export class WrelaBrowserHost {
   private u8!: Uint8Array;
   private u32!: Uint32Array;
   private f32!: Float32Array;
-  private f64!: Float64Array;
   private dv!: DataView;
 
   private shaderSources = new Map<string, string>();
@@ -776,10 +443,11 @@ export class WrelaBrowserHost {
   private canvasCssH = 1;
   private canvasRectDirty = true;
 
-  // Requests, storage, net, input, audio, workers.
+  // Requests, lazy IO (storage/net), input, audio, workers.
   private requests = new Map<number, RequestSlot>();
-  private storage = new WrelaStorage();
-  private net: WrelaNet;
+  private ioPromise: Promise<any> | null = null;
+  private storage: any = null;
+  private net: any = null;
   private inputRing = new Uint32Array(256 * 6);
   private inputHead = 0;
   private inputCount = 0;
@@ -788,9 +456,6 @@ export class WrelaBrowserHost {
   private prevPadButtons: number[][] = [];
   private prevPadAxes: number[][] = [];
   private workers: Worker[] = [];
-  private compiledModule: WebAssembly.Module | null = null;
-  private audioInstance: WebAssembly.Instance | null = null;
-  private tickInstance: WebAssembly.Instance | null = null;
   private frameFn: ((t: number, w: number, h: number) => void) | null = null;
   private audioFn: ((tid: number, task: number, ctx: number) => void) | null = null;
   private tickFn: ((tid: number, task: number, ctx: number, count: number) => void) | null = null;
@@ -840,10 +505,21 @@ export class WrelaBrowserHost {
   constructor(canvas: HTMLCanvasElement, buildBase = "/build/") {
     this.canvas = canvas;
     this.buildBase = buildBase.endsWith("/") ? buildBase : `${buildBase}/`;
-    this.net = new WrelaNet(
-      (conn, bytes) => this.pushNetMessage(conn, bytes),
-      (conn, open) => this.pushInputEvent(14, 0, conn, open ? 1 : 0, 0, 0),
-    );
+  }
+
+  private async getStorage() {
+    if (this.storage) return this.storage;
+    const { WrelaStorage } = await (this.ioPromise ||= import("./io.js"));
+    return (this.storage ||= new WrelaStorage());
+  }
+
+  private async getNet() {
+    if (this.net) return this.net;
+    const { WrelaNet } = await (this.ioPromise ||= import("./io.js"));
+    return (this.net ||= new WrelaNet(
+      (conn: number, bytes: Uint8Array) => this.pushNetMessage(conn, bytes),
+      (conn: number, open: boolean) => this.pushInputEvent(14, 0, conn, open ? 1 : 0, 0, 0),
+    ));
   }
 
   private refreshViews(): void {
@@ -852,7 +528,6 @@ export class WrelaBrowserHost {
       this.u8 = new Uint8Array(this.cachedBuf);
       this.u32 = new Uint32Array(this.cachedBuf);
       this.f32 = new Float32Array(this.cachedBuf);
-      this.f64 = new Float64Array(this.cachedBuf);
       this.dv = new DataView(this.cachedBuf);
     }
   }
@@ -927,14 +602,11 @@ export class WrelaBrowserHost {
 
     // Mount controller-first HTML/CSS/SVG UI overlay immediately so HUD & loading bar are responsive.
     this.overlay = mountOverlay({
-      host: this,
       replay: this.replayState,
       onReplayShare: async (state: any) => {
         const { encodeReplayUrl } = await import("./ui/replay.js");
         return encodeReplayUrl(state);
       },
-      onInputEvent: (kind: number, mods: number, a: number, b: number, c: number, d: number) =>
-        this.pushInputEvent(kind, mods, a, b, c, d),
     });
 
     this.setLoadProgress(0.15, "Opening WebGPU & loading shaders…");
@@ -1363,7 +1035,9 @@ fn probe_work(id: vec3<u32>) {
       format,
       usage,
     });
-    const [block, bpb] = FORMAT_BLOCK[fmtIdx] || [1, 4];
+    const bi = fmtIdx * 2;
+    const block = FORMAT_BLOCK[bi] || 1;
+    const bpb = FORMAT_BLOCK[bi + 1] || 4;
     const bytes = transient ? 0 : Math.ceil(width / block) * Math.ceil(height / block) * depth * bpb;
     const tag = kind === 1 ? (format === "r16float" ? 0 : format === "rgba8unorm" ? 1 : 3) : 4;
     this.textures.set(handle, { raw, width, height, depth, levels, format, fmtIdx, kind, writable, transient, bytes, tag, defaultView: null, views: new Map() });
@@ -1457,85 +1131,45 @@ fn probe_work(id: vec3<u32>) {
 
   private getOrCreateLayout(p: ManifestPipeline): { bgl: GPUBindGroupLayout; pl: GPUPipelineLayout } {
     const entries: GPUBindGroupLayoutEntry[] = [];
-    const vis =
-      p.kind === "compute"
-        ? GPUShaderStage.COMPUTE
-        : GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const isCompute = p.kind === "compute";
+    const vis = isCompute ? GPUShaderStage.COMPUTE : GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const fragOrComp = isCompute ? GPUShaderStage.COMPUTE : GPUShaderStage.FRAGMENT;
 
     if (p.uniform) {
       entries.push({
         binding: p.uniform.binding,
         visibility: vis,
-        buffer: {
-          type: p.uniform.space === "storage" ? "read-only-storage" : "uniform",
-          hasDynamicOffset: true,
-        },
+        buffer: { type: p.uniform.space === "storage" ? "read-only-storage" : "uniform", hasDynamicOffset: true },
       });
     }
     for (const b of p.bindings) {
-      const bVis =
-        p.kind === "compute"
-          ? GPUShaderStage.COMPUTE
-          : b.stage === "vertex"
-            ? GPUShaderStage.VERTEX
-            : b.stage === "fragment"
-              ? GPUShaderStage.FRAGMENT
-              : GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
-      switch (b.kind) {
-        case "read":
-          entries.push({ binding: b.binding, visibility: bVis, buffer: { type: "read-only-storage" } });
-          break;
-        case "read_write":
-          entries.push({
-            binding: b.binding,
-            visibility: p.kind === "compute" ? GPUShaderStage.COMPUTE : GPUShaderStage.FRAGMENT,
-            buffer: { type: "storage" },
-          });
-          break;
-        case "texture":
-          entries.push({ binding: b.binding, visibility: bVis, texture: { sampleType: formatSampleType(b.format), viewDimension: "2d" } });
-          break;
-        case "texture_3d":
-          entries.push({ binding: b.binding, visibility: bVis, texture: { sampleType: formatSampleType(b.format), viewDimension: "3d" } });
-          break;
-        case "texture_2d_array":
-          entries.push({ binding: b.binding, visibility: bVis, texture: { sampleType: formatSampleType(b.format), viewDimension: "2d-array" } });
-          break;
-        case "texture_cube":
-          entries.push({ binding: b.binding, visibility: bVis, texture: { sampleType: formatSampleType(b.format), viewDimension: "cube" } });
-          break;
-        case "depth_texture":
-          entries.push({ binding: b.binding, visibility: bVis, texture: { sampleType: "depth", viewDimension: "2d" } });
-          break;
-        case "depth_texture_2d_array":
-          entries.push({ binding: b.binding, visibility: bVis, texture: { sampleType: "depth", viewDimension: "2d-array" } });
-          break;
-        case "sampler":
-          entries.push({ binding: b.binding, visibility: bVis, sampler: { type: "filtering" } });
-          break;
-        case "comparison_sampler":
-          entries.push({ binding: b.binding, visibility: bVis, sampler: { type: "comparison" } });
-          break;
-        case "non_filtering_sampler":
-          entries.push({ binding: b.binding, visibility: bVis, sampler: { type: "non-filtering" } });
-          break;
-        case "storage_texture":
-          entries.push({ binding: b.binding, visibility: bVis, storageTexture: { access: "write-only", format: b.format!, viewDimension: "2d" } });
-          break;
-        case "storage_texture_3d":
-          entries.push({ binding: b.binding, visibility: bVis, storageTexture: { access: "write-only", format: b.format!, viewDimension: "3d" } });
-          break;
-        case "storage_texture_2d_array":
-          entries.push({ binding: b.binding, visibility: bVis, storageTexture: { access: "write-only", format: b.format!, viewDimension: "2d-array" } });
-          break;
+      const bVis = isCompute
+        ? GPUShaderStage.COMPUTE
+        : b.stage === "vertex"
+          ? GPUShaderStage.VERTEX
+          : b.stage === "fragment"
+            ? GPUShaderStage.FRAGMENT
+            : vis;
+      const k = b.kind;
+      if (k === "read") {
+        entries.push({ binding: b.binding, visibility: bVis, buffer: { type: "read-only-storage" } });
+      } else if (k === "read_write") {
+        entries.push({ binding: b.binding, visibility: fragOrComp, buffer: { type: "storage" } });
+      } else if (k.includes("sampler")) {
+        const type: GPUSamplerBindingType = k === "comparison_sampler" ? "comparison" : k === "non_filtering_sampler" ? "non-filtering" : "filtering";
+        entries.push({ binding: b.binding, visibility: bVis, sampler: { type } });
+      } else {
+        const viewDimension: GPUTextureViewDimension = k.includes("3d") ? "3d" : k.includes("array") ? "2d-array" : k.includes("cube") ? "cube" : "2d";
+        if (k.startsWith("storage_")) {
+          entries.push({ binding: b.binding, visibility: bVis, storageTexture: { access: "write-only", format: b.format!, viewDimension } });
+        } else {
+          const sampleType: GPUTextureSampleType = k.startsWith("depth_") ? "depth" : formatSampleType(b.format);
+          entries.push({ binding: b.binding, visibility: bVis, texture: { sampleType, viewDimension } });
+        }
       }
     }
     if (p.debug_flag !== undefined) {
-      entries.push({
-        binding: p.debug_flag,
-        visibility: p.kind === "compute" ? GPUShaderStage.COMPUTE : GPUShaderStage.FRAGMENT,
-        buffer: { type: "storage" },
-      });
+      entries.push({ binding: p.debug_flag, visibility: fragOrComp, buffer: { type: "storage" } });
     }
     const key = JSON.stringify(entries);
     let cached = this.bglCache.get(key);
@@ -1766,7 +1400,6 @@ fn probe_work(id: vec3<u32>) {
       },
     });
 
-    this.compiledModule = compiled;
     this.instance = await WebAssembly.instantiate(compiled, baseImports(true));
     this.exports = this.instance.exports as Record<string, any>;
     this.frameFn = typeof this.exports.frame === "function" ? this.exports.frame : null;
@@ -1781,12 +1414,10 @@ fn probe_work(id: vec3<u32>) {
         wantTick ? WebAssembly.instantiate(compiled, baseImports(false)) : null,
       ]);
       if (audioInst) {
-        this.audioInstance = audioInst;
         const fn = (audioInst.exports as Record<string, any>).__audio;
         this.audioFn = typeof fn === "function" ? fn : null;
       }
       if (tickInst) {
-        this.tickInstance = tickInst;
         const fn = (tickInst.exports as Record<string, any>).__tick;
         this.tickFn = typeof fn === "function" ? fn : null;
       }
@@ -2208,21 +1839,6 @@ fn probe_work(id: vec3<u32>) {
       this.pendingDestroyTextures[i].destroy();
     }
     this.pendingDestroyTextures.length = 0;
-  }
-
-  private shrinkUploadRing(): void {
-    if (this.uploadOff === 0 && this.uploadCap > UPLOAD_RING_CAP) {
-      this.trackFree(5, this.uploadCap);
-      this.pendingDestroyBuffers.push(this.uploadBuf);
-      this.uploadCap = UPLOAD_RING_CAP;
-      this.uploadData = new Uint8Array(this.uploadCap);
-      this.uploadBuf = this.device.createBuffer({
-        label: "upload ring",
-        size: this.uploadCap,
-        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this.trackAlloc(5, this.uploadCap);
-    }
   }
 
   private beginComputeDispatch(pipe: number, cp: GPUComputePipeline, res: { bg: GPUBindGroup; dynOff: number }): GPUComputePassEncoder {
@@ -2796,7 +2412,9 @@ fn probe_work(id: vec3<u32>) {
         const tex = this.textures.get(handle);
         if (!tex || len === 0) break;
         const data = this.u8.subarray(p + 32, p + 32 + len);
-        const [block, bpb] = FORMAT_BLOCK[tex.fmtIdx] || [1, 4];
+        const bi = tex.fmtIdx * 2;
+        const block = FORMAT_BLOCK[bi] || 1;
+        const bpb = FORMAT_BLOCK[bi + 1] || 4;
         const bx = Math.max(1, Math.ceil(w / block));
         const by = Math.max(1, Math.ceil(h / block));
         const bytesPerRow = bx * bpb;
@@ -2965,10 +2583,13 @@ fn probe_work(id: vec3<u32>) {
         const pathLen = dv.getUint32(p + 4, true);
         const path = decodeWasmStr(this.u8, p + 8, pathLen);
         this.setRequest(req, REQUEST_PENDING);
-        this.storage.read(path).then((bytes) => {
-          if (bytes) this.setRequest(req, bytes.length, bytes);
-          else this.setRequest(req, REQUEST_MISSING);
-        });
+        this.getStorage()
+          .then((s) => s.read(path))
+          .then((bytes: Uint8Array | null) => {
+            if (bytes) this.setRequest(req, bytes.length, bytes);
+            else this.setRequest(req, REQUEST_MISSING);
+          })
+          .catch(() => this.setRequest(req, REQUEST_FAILED));
         break;
       }
       case 20: { // StorageWrite (OPFS / IndexedDB)
@@ -2979,9 +2600,12 @@ fn probe_work(id: vec3<u32>) {
         const dataAt = p + 12 + alignTo(pathLen, 4);
         const data = new Uint8Array(this.u8.subarray(dataAt, dataAt + dataLen)).slice();
         this.setRequest(req, REQUEST_PENDING);
-        this.storage.write(path, data).then((ok) => {
-          this.setRequest(req, ok ? 0 : REQUEST_FAILED, ok ? EMPTY_U8 : null);
-        });
+        this.getStorage()
+          .then((s) => s.write(path, data))
+          .then((ok: boolean) => {
+            this.setRequest(req, ok ? 0 : REQUEST_FAILED, ok ? EMPTY_U8 : null);
+          })
+          .catch(() => this.setRequest(req, REQUEST_FAILED));
         break;
       }
       case 21: { // Fetch
@@ -3310,19 +2934,22 @@ fn probe_work(id: vec3<u32>) {
     }
     if (service === "net/connect") {
       this.setRequest(req, REQUEST_PENDING);
-      this.net.connect(TEXT_DEC.decode(body)).then(
-        (id) => {
-          const out = new Uint8Array(4);
-          new DataView(out.buffer).setUint32(0, id, true);
-          this.setRequest(req, 4, out);
-        },
-        () => this.setRequest(req, REQUEST_FAILED),
-      );
+      const url = TEXT_DEC.decode(body);
+      this.getNet()
+        .then((n) => n.connect(url))
+        .then(
+          (id: number) => {
+            const out = new Uint8Array(4);
+            new DataView(out.buffer).setUint32(0, id, true);
+            this.setRequest(req, 4, out);
+          },
+          () => this.setRequest(req, REQUEST_FAILED),
+        );
       return;
     }
     if (service === "net/send" && body.length >= 4) {
       const conn = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, true);
-      const ok = this.net.send(conn, body.subarray(4));
+      const ok = this.net ? this.net.send(conn, body.subarray(4)) : false;
       this.setRequest(req, ok ? 0 : REQUEST_FAILED, ok ? EMPTY_U8 : null);
       return;
     }
@@ -3387,7 +3014,6 @@ fn probe_work(id: vec3<u32>) {
         }
         this.flushActivePass();
         this.flush();
-        this.shrinkUploadRing();
 
         this.lastFrameMs = performance.now() - t0;
         this.frameCount++;
