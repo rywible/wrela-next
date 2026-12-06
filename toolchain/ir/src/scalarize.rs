@@ -34,13 +34,52 @@ pub fn scalarize_all_non_f32(m: &mut Module) {
 }
 
 fn scalarize_function(m: &mut Module, i: usize, keep_safe_i32x4: bool) {
+    if !m.functions[i].values.iter().any(|&t| other_vector(m, t).is_some()) {
+        return;
+    }
     let mut f = std::mem::take(&mut m.functions[i]);
     let body = std::mem::take(&mut f.body);
-    let mut env = FlowEnv::new();
     let mut out = Vec::with_capacity(body.len());
-    scalarize_block(m, &mut f, body, &mut env, &mut out, keep_safe_i32x4);
+    if keep_safe_i32x4 {
+        let mut env = FlowEnv::new();
+        scalarize_block(m, &mut f, body, &mut env, &mut out);
+    } else {
+        scalarize_block_plain(m, &mut f, body, &mut out);
+    }
     f.body = out;
     m.functions[i] = f;
+}
+
+/// Scalarizes every non-`f32` vector op unconditionally without maintaining a `FlowEnv`.
+fn scalarize_block_plain(m: &mut Module, f: &mut Function, stmts: Block, out: &mut Block) {
+    for s in stmts {
+        match s {
+            Stmt::Let(v, e) => {
+                if !scalarize_let(m, f, v, &e, out) {
+                    out.push(Stmt::Let(v, e));
+                }
+            }
+            Stmt::If { cond, then, else_, results } => {
+                let mut then_out = Vec::with_capacity(then.len());
+                scalarize_block_plain(m, f, then, &mut then_out);
+                let mut else_out = Vec::with_capacity(else_.len());
+                if !else_.is_empty() {
+                    scalarize_block_plain(m, f, else_, &mut else_out);
+                }
+                out.push(Stmt::If { cond, then: then_out, else_: else_out, results });
+            }
+            Stmt::Loop { iter_args, body, continuing, results } => {
+                let mut body_out = Vec::with_capacity(body.len());
+                scalarize_block_plain(m, f, body, &mut body_out);
+                let mut cont_out = Vec::with_capacity(continuing.len());
+                if !continuing.is_empty() {
+                    scalarize_block_plain(m, f, continuing, &mut cont_out);
+                }
+                out.push(Stmt::Loop { iter_args, body: body_out, continuing: cont_out, results });
+            }
+            other => out.push(other),
+        }
+    }
 }
 
 fn scalarize_block(
@@ -49,12 +88,11 @@ fn scalarize_block(
     stmts: Block,
     env: &mut FlowEnv,
     out: &mut Block,
-    keep_safe_i32x4: bool,
 ) {
     for s in stmts {
         match s {
             Stmt::Let(v, e) => {
-                if keep_safe_i32x4 && can_keep_int_simd(m, f, env, v, &e) {
+                if can_keep_int_simd(m, f, env, v, &e) {
                     env.record_let(&m.types, f, v, &e);
                     out.push(Stmt::Let(v, e));
                 } else {
@@ -79,37 +117,57 @@ fn scalarize_block(
                 let mut then_env = env.clone();
                 then_env.narrow_cond(&m.types, f, cond, true);
                 let mut then_out = Vec::with_capacity(then.len());
-                scalarize_block(m, f, then, &mut then_env, &mut then_out, keep_safe_i32x4);
-
-                let mut else_env = env.clone();
-                else_env.narrow_cond(&m.types, f, cond, false);
-                let mut else_out = Vec::with_capacity(else_.len());
-                scalarize_block(m, f, else_, &mut else_env, &mut else_out, keep_safe_i32x4);
+                scalarize_block(m, f, then, &mut then_env, &mut then_out);
 
                 let then_exits = ranges::always_exits(&then_out);
-                let else_exits = ranges::always_exits(&else_out);
-                if then_exits && !else_exits {
-                    *env = else_env;
-                } else if else_exits && !then_exits {
-                    *env = then_env;
+                if else_.is_empty() {
+                    if then_exits {
+                        env.narrow_cond(&m.types, f, cond, false);
+                    } else {
+                        env.havoc_written(m, &then_out);
+                    }
+                    out.push(Stmt::If { cond, then: then_out, else_, results });
                 } else {
-                    env.havoc_written(m, &then_out);
-                    env.havoc_written(m, &else_out);
+                    let mut else_env = env.clone();
+                    else_env.narrow_cond(&m.types, f, cond, false);
+                    let mut else_out = Vec::with_capacity(else_.len());
+                    scalarize_block(m, f, else_, &mut else_env, &mut else_out);
+
+                    let else_exits = ranges::always_exits(&else_out);
+                    if then_exits && !else_exits {
+                        *env = else_env;
+                    } else if else_exits && !then_exits {
+                        *env = then_env;
+                    } else {
+                        env.havoc_written(m, &then_out);
+                        env.havoc_written(m, &else_out);
+                    }
+                    out.push(Stmt::If { cond, then: then_out, else_: else_out, results });
                 }
-                out.push(Stmt::If { cond, then: then_out, else_: else_out, results });
             }
             Stmt::Loop { iter_args, body, continuing, results } => {
-                let ind = env.detect_loop_induction(&m.types, f, &body, &continuing);
+                let ind = if continuing.is_empty() {
+                    None
+                } else {
+                    env.detect_loop_induction(&m.types, f, &body, &continuing)
+                };
                 env.havoc_written(m, &body);
-                env.havoc_written(m, &continuing);
+                if !continuing.is_empty() {
+                    env.havoc_written(m, &continuing);
+                }
                 let mut body_env = env.clone();
                 if let Some((loc, range, _)) = ind {
                     body_env.set_local_int(loc, range);
                 }
                 let mut body_out = Vec::with_capacity(body.len());
-                scalarize_block(m, f, body, &mut body_env, &mut body_out, keep_safe_i32x4);
-                let mut cont_out = Vec::with_capacity(continuing.len());
-                scalarize_block(m, f, continuing, &mut body_env, &mut cont_out, keep_safe_i32x4);
+                scalarize_block(m, f, body, &mut body_env, &mut body_out);
+                let cont_out = if continuing.is_empty() {
+                    continuing
+                } else {
+                    let mut cont_out = Vec::with_capacity(continuing.len());
+                    scalarize_block(m, f, continuing, &mut body_env, &mut cont_out);
+                    cont_out
+                };
                 out.push(Stmt::Loop { iter_args, body: body_out, continuing: cont_out, results });
             }
             other => out.push(other),
