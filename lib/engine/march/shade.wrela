@@ -6,7 +6,7 @@ use matter::sky::{Sky, Sun}
 use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt, sellmeier_ior, spectral_band_rgb, wos_sss_thickness}
 use matter::thermal::glow
 use march::caustics::{Caustics, caustics}
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, tetra_corner}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, tetra_corner, unpack_ao_depth}
 use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, Reservoir, light_seen_fast, lights, lights_scattered, restir_hash, restir_next_u01, restir_shaded, restir_vol_ris_many}
 use march::post::{Post, post}
 use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_round_packed}
@@ -26,7 +26,7 @@ use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, FragCoord, GlobalId,
     GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Targets2, Targets4, Texels, VertexIndex,
     WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
     dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
 }
 use std::hash::StateHash
@@ -213,7 +213,7 @@ fn lit_shade_core<M: Field<Substance>>(
     smp: Sampler,
     which: Texture<R32Uint>,
     given: bool,
-    sun_vis: Texture<R32Float>,
+    sun_vis: Texture<Rgba8>,
     two: bool,
     lights: [Light],
     light_patches: [LightPatch],
@@ -223,7 +223,7 @@ fn lit_shade_core<M: Field<Substance>>(
     restir_res: [Reservoir],
     fb_w: u32,
     rc_on: u32,
-    raw_ao: Texture<Rgba16Float>,
+    raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
     caustic_tex: Texture<Rgba16Float>,
     has_caustics: u32,
@@ -294,11 +294,12 @@ fn lit_shade_core<M: Field<Substance>>(
         let hx = min(x >> 1, hw - 1)
         let hy = min(y >> 1, hh - 1)
         let a_near = raw_ao.load(hx, hy)
+        let a_near_t = unpack_ao_depth(a_near.y)
         let tol = 0.16 * max(at.w, 0.15)
-        let near_ok = a_near.y > 0.0 && abs(a_near.y - at.w) < tol
+        let near_ok = a_near_t > 0.0 && abs(a_near_t - at.w) < tol
         var near_nd: f32 = 0.0
         if near_ok {
-            let bn = oct_unpack_sn(a_near.zw)
+            let bn = oct_unpack_sn(a_near.zw * 2.0 - vec2(1.0))
             near_nd = dot(bn, n)
             if near_nd > 0.1 {
                 sky_n = normalize(mix(ns, bn, 0.65))
@@ -310,7 +311,8 @@ fn lit_shade_core<M: Field<Substance>>(
         } else {
             let ao_uv = (px_xy + vec2(0.5)) / max(vec2(f32(hw * 2), f32(hh * 2)), vec2(1.0))
             let a_tap = raw_ao.sample_level(smp, ao_uv, 0.0)
-            if near_ok && near_nd > 0.60 && a_tap.y > 0.0 && abs(a_tap.y - at.w) < tol {
+            let a_tap_t = unpack_ao_depth(a_tap.y)
+            if near_ok && near_nd > 0.60 && a_tap_t > 0.0 && abs(a_tap_t - at.w) < tol {
                 ao = a_tap.x
                 rc_packed = raw_rc.sample_level(smp, ao_uv, 0.0)
             } else {
@@ -333,10 +335,11 @@ fn lit_shade_core<M: Field<Substance>>(
                         let sx = u32(clamp(cx + dx, 0, i32(hw) - 1))
                         let sy = u32(clamp(cy + dy, 0, i32(hh) - 1))
                         let at2 = raw_ao.load(sx, sy)
-                        if at2.y > 0.0 {
-                            let dz = abs(at2.y - at.w) * inv_t
+                        let at2_t = unpack_ao_depth(at2.y)
+                        if at2_t > 0.0 {
+                            let dz = abs(at2_t - at.w) * inv_t
                             let rc2 = raw_rc.load(sx, sy)
-                            let nw2 = max(dot(oct_unpack_sn(at2.zw), n), 0.0)
+                            let nw2 = max(dot(oct_unpack_sn(at2.zw * 2.0 - vec2(1.0)), n), 0.0)
                             let score = dz + (1.0 - nw2) * 0.5
                             if score < best_d {
                                 best_d = score
@@ -418,7 +421,7 @@ pub fn lit<M: Field<Substance>>(
     smp: Sampler,
     gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
-    sun_vis: Texture<R32Float>,
+    sun_vis: Texture<Rgba8>,
     two: bool,
     lights: [Light],
     light_patches: [LightPatch],
@@ -428,7 +431,7 @@ pub fn lit<M: Field<Substance>>(
     restir_res: [Reservoir],
     fb_w: u32,
     rc_on: u32,
-    raw_ao: Texture<Rgba16Float>,
+    raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
     caustic_tex: Texture<Rgba16Float>,
     has_caustics: u32,
@@ -530,7 +533,7 @@ pub fn lit_field<M: Field<Substance>>(
     smp: Sampler,
     gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
-    sun_vis: Texture<R32Float>,
+    sun_vis: Texture<Rgba8>,
     two: bool,
     lights: [Light],
     light_patches: [LightPatch],
@@ -540,7 +543,7 @@ pub fn lit_field<M: Field<Substance>>(
     restir_res: [Reservoir],
     fb_w: u32,
     rc_on: u32,
-    raw_ao: Texture<Rgba16Float>,
+    raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
     caustic_tex: Texture<Rgba16Float>,
     has_caustics: u32,

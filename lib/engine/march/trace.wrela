@@ -26,7 +26,7 @@ use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, GlobalId,
     GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Texels, TexelsArray, VertexIndex,
     WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_pass, begin_pass2, buffer,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_pass, begin_pass2, buffer,
     dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
 }
 use std::hash::StateHash
@@ -869,15 +869,11 @@ pub fn screen_tiles_cs(
     state: Texture<Rgba32Float>,
     tex_b: Texture<Rgba32Float>,
     tex_c: Texture<Rgba32Float>,
-    place: Texture<Rg32Uint>,
     hdr_in: Texture<Rgba16Float>,
-    way: vec3,
     width: u32,
     height: u32,
     full_w: u32,
     full_h: u32,
-    ox: u32,
-    oy: u32,
     max_edges: u32,
     first: u32,
     chunk: u32,
@@ -887,7 +883,7 @@ pub fn screen_tiles_cs(
     out_count: mut Atomics<u32>,
     out_pixels: mut Atomics<u32>,
     out_tex: mut Texels<Rgba32Float>,
-    out_vis: mut Texels<R32Float>,
+    out_vis: mut Texels<Rgba8>,
     lid: LocalId,
     wid: WorkgroupId,
     id: GlobalId,
@@ -956,16 +952,30 @@ pub fn screen_tiles_cs(
         }
     } else if op == 5 {
         if id.x < width && id.y < height {
-            let px = min(id.x, full_w - 1)
-            let py = min(id.y, full_h - 1)
-            let at = load_place(place, px, py)
-            if at.w <= 0.0 {
-                out_vis.store_at(id.x, id.y, 0.0)
-            } else {
-                let combined = min_sun(state.load(id.x, id.y), tex_b.load(id.x, id.y))
-                let vis = sun_seen(combined, at.xyz, way).vis()
-                out_vis.store_at(id.x, id.y, vis)
+            var q = vec4(0.0)
+            for s in 0..4 {
+                let px = min(id.x * 2 + (s & 1), full_w - 1)
+                let py = min(id.y * 2 + (s >> 1), full_h - 1)
+                let a = state.load(px, py)
+                var vis: f32 = 0.0
+                if what_of(a) == MISSED {
+                    let b = tex_b.load(px, py)
+                    if what_of(b) == MISSED {
+                        let p_val = clamp(0.5 + 0.5 * min(a.w, b.w), 0.0, 1.0)
+                        vis = p_val * p_val * (3.0 - 2.0 * p_val)
+                    }
+                }
+                if s == 0 {
+                    q.x = vis
+                } else if s == 1 {
+                    q.y = vis
+                } else if s == 2 {
+                    q.z = vis
+                } else {
+                    q.w = vis
+                }
             }
+            out_vis.store_at(id.x, id.y, q)
         }
     } else if id.x < state.width() && id.y < state.height() {
         if id.x % TILE == 0 && id.y % TILE == 0 {
@@ -1234,14 +1244,16 @@ pub fn sun_carry_cs<M: Field<Substance>>(
     carry_out[id] = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 32, track: true, tan: tan, cone: 0.0, use_ray: true, live: ALL_LIVE, use_live: false)
 }
 
-/// Full-resolution combined sun visibility readout (`sun_vis` holds exact `R32Float` visibility
-/// from static store + moving world sun rays, with zero half-res stair-stepping or missed thin geometry).
+/// Full-resolution combined sun visibility readout packed 2x2 per Core `Rgba8` texel (`1 B/full-px`,
+/// 4x smaller than `R32Float` with zero half-res stair-stepping or missed thin geometry).
 pub fn sample_sun_vis_full(
-    sun_vis: Texture<R32Float>,
+    sun_vis: Texture<Rgba8>,
     x: u32,
     y: u32,
 ) -> f32 {
-    sun_vis.load(min(x, sun_vis.width() - 1), min(y, sun_vis.height() - 1))
+    let q = sun_vis.load(min(x >> 1, sun_vis.width() - 1), min(y >> 1, sun_vis.height() - 1))
+    let bit = (x & 1) | ((y & 1) << 1)
+    if bit == 0 { q.x } else if bit == 1 { q.y } else if bit == 2 { q.z } else { q.w }
 }
 
 /// The share of the sun's disc a surface sees, from its ray toward the sun (`sun`'s state): none

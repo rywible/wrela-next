@@ -3,7 +3,7 @@
 // and hybrid glossy reflections (screen-space exponential ray march with binary refinement +
 // coarse SDF & active-emitter off-screen fallback + sub-pixel joint-bilateral upsample).
 
-use march::common::{GBUF_A, GBUF_C, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn}
+use march::common::{GBUF_A, GBUF_C, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, pack_ao_depth, unpack_ao_depth}
 use march::lights::{LIGHTS_MOST, Light}
 use march::radiance_cache::{RadianceField, rc_read, rc_read_fast, rc_specular_packed}
 use march::skylight::{sky_irradiance, sky_specular}
@@ -16,7 +16,7 @@ use picture::eye::View
 use picture::screen::cover
 use std::field::Field
 use std::gpu::{
-    FragCoord, GlobalId, GpuSpan, LocalId, R32Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler,
+    FragCoord, GlobalId, GpuSpan, LocalId, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler,
     Shared, SharedAtomics, Texels, Texture, TextureArray, WorkgroupId, barrier,
     begin_pass, copy_texture, dispatch, draw, kernel_work, label, limits, texture,
     writable_texture,
@@ -32,7 +32,7 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
     occ: O,
     v: View,
     place: Texture<Rg32Uint>,
-    macro_prev: Texture<Rgba16Float>,
+    macro_prev: Texture<Rgba8>,
     same_cam: u32,
     frame: u32,
     fw: u32,
@@ -43,7 +43,7 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
     qh: u32,
     sh: mut SharedAtomics<17>,
     half_out: mut Texels<R32Float>,
-    macro_out: mut Texels<Rgba16Float>,
+    macro_out: mut Texels<Rgba8>,
     id: GlobalId,
     lid: LocalId,
     wid: WorkgroupId,
@@ -63,13 +63,14 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
             let qy = id.y >> 1
             if qx < qw && qy < qh {
                 if at_w <= 0.0 {
-                    macro_out.store_at(qx, qy, vec4(1.0, 0.0, 0.0, 0.0))
+                    macro_out.store_at(qx, qy, vec4(1.0, 0.0, 0.5, 0.5))
                 } else {
                     var reused = false
                     if same_cam != 0 && ((qx + qy + frame) & 1) == 1 {
                         let prev = macro_prev.load(qx, qy)
-                        if prev.y > 0.0 && abs(prev.y - at_w) < 0.08 * max(at_w, 0.25) {
-                            macro_out.store_at(qx, qy, vec4(prev.x, at_w, prev.z, prev.w))
+                        let prev_t = unpack_ao_depth(prev.y)
+                        if prev_t > 0.0 && abs(prev_t - at_w) < 0.08 * max(at_w, 0.25) {
+                            macro_out.store_at(qx, qy, vec4(prev.x, pack_ao_depth(at_w), prev.z, prev.w))
                             reused = true
                         }
                     }
@@ -120,25 +121,25 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
         bent_n = normalize(bent_sum)
         macro_vis = clamp(1.0 - occ_w, 0.0, 1.0)
     }
-    let bn = oct_pack_sn(bent_n)
-    macro_out.store_at(qx, qy, vec4(macro_vis, at.w, bn.x, bn.y))
+    let bn = oct_pack_sn(bent_n) * 0.5 + vec2(0.5)
+    macro_out.store_at(qx, qy, vec4(macro_vis, pack_ao_depth(at.w), bn.x, bn.y))
 }
 
 /// Half-resolution short-range screen-space horizon contact AO (`<= 0.16 m`, reading L2-resident
 /// `half_depth`), depth+normal-aware 2x2 upsample of quarter-res `macro_ao`, and half-res sparse
 /// radiance cache readout (`rc_read`, 4x fewer hash probes than full-res `lit`).
-/// Writes `raw_ao_out` (`ao, hit_t, oct_pack_sn(bent_n)`) and `raw_rc_out` (`world_irr * trust,
-/// mix(1.0, sky_vis, trust)`).
+/// Writes `raw_ao_out` (`Rgba8`: `ao, pack_ao_depth(hit_t), oct_pack_sn(bent_n) * 0.5 + 0.5`) and
+/// `raw_rc_out` (`world_irr * trust, mix(1.0, sky_vis, trust)`).
 @compute(8, 8)
 fn contact_ao_cs(
     v: View,
     place: Texture<Rg32Uint>,
     half_depth: Texture<R32Float>,
-    macro_ao: Texture<Rgba16Float>,
+    macro_ao: Texture<Rgba8>,
     rc: RadianceField,
     hw: u32,
     hh: u32,
-    raw_ao_out: mut Texels<Rgba16Float>,
+    raw_ao_out: mut Texels<Rgba8>,
     raw_rc_out: mut Texels<Rgba16Float>,
     id: GlobalId,
 ) {
@@ -153,7 +154,7 @@ fn contact_ao_cs(
     let y = min(hy * 2, fh - 1)
     let at = load_place(place, x, y)
     if at.w <= 0.0 {
-        raw_ao_out.store_at(hx, hy, vec4(1.0, 0.0, 0.0, 0.0))
+        raw_ao_out.store_at(hx, hy, vec4(1.0, 0.0, 0.5, 0.5))
         raw_rc_out.store_at(hx, hy, vec4(0.0, 0.0, 0.0, 1.0))
         return
     }
@@ -221,10 +222,11 @@ fn contact_ao_cs(
             let sx = u32(clamp(qx0 + dx, 0, qw - 1))
             let sy = u32(clamp(qy0 + dy, 0, qh - 1))
             let mt = macro_ao.load(sx, sy)
-            if mt.y > 0.0 {
-                let dz = abs(mt.y - at.w) * inv_t
+            let mt_t = unpack_ao_depth(mt.y)
+            if mt_t > 0.0 {
+                let dz = abs(mt_t - at.w) * inv_t
                 if dz < 0.25 {
-                    let bn_t = oct_unpack_sn(mt.zw)
+                    let bn_t = oct_unpack_sn(mt.zw * 2.0 - vec2(1.0))
                     let nw = max(dot(bn_t, n), 0.0)
                     if nw > 0.2 {
                         let wt = (wx * wy) * exp2(-dz * 14.0) * (nw * nw)
@@ -239,10 +241,10 @@ fn contact_ao_cs(
     let macro_vis = if w_sum > 1.0e-4 { clamp(m_sum / w_sum, 0.0, 1.0) } else { 1.0 }
     let bent_n = if w_sum > 1.0e-4 && dot(b_sum, b_sum) > 1.0e-8 { normalize(b_sum) } else { n }
     let ao = clamp(ss_ao * mix(0.90, 1.0, macro_vis), 0.70, 1.0)
-    let bn = oct_pack_sn(bent_n)
+    let bn = oct_pack_sn(bent_n) * 0.5 + vec2(0.5)
     let (rc_irr, rc_sky, rc_trust) = rc_read(rc, p, n)
     let packed_rc = vec4(max(rc_irr * rc_trust, vec3(0.0)), clamp(mix(1.0, rc_sky, rc_trust), 0.0, 1.0))
-    raw_ao_out.store_at(hx, hy, vec4(ao, at.w, bn.x, bn.y))
+    raw_ao_out.store_at(hx, hy, vec4(ao, pack_ao_depth(at.w), bn.x, bn.y))
     raw_rc_out.store_at(hx, hy, packed_rc)
 }
 
@@ -657,7 +659,7 @@ fn reflect_composite(
     base: vec4,
     at: vec4,
     raw_refl: Texture<Rgba16Float>,
-    raw_ao: Texture<Rgba16Float>,
+    raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
     s: Substance,
     tilt: vec2,
@@ -687,8 +689,9 @@ fn reflect_composite(
             let hy = clamp(cy + dy, 0, hh - 1)
             let r_tap = raw_refl.load(u32(hx), u32(hy))
             let a_tap = raw_ao.load(u32(hx), u32(hy))
-            let dz = abs(a_tap.y - at.w) * inv_t
-            let dw = exp2(-dz * 18.0) * (if a_tap.y > 0.0 { 1.0 } else { 0.0 })
+            let a_t = unpack_ao_depth(a_tap.y)
+            let dz = abs(a_t - at.w) * inv_t
+            let dw = exp2(-dz * 18.0) * (if a_t > 0.0 { 1.0 } else { 0.0 })
             let wt = (wx * wy) * dw
             r_sum += r_tap * wt
             ao_sum += a_tap.x * wt
@@ -740,7 +743,7 @@ fn reflect_apply_cs(
     v: View,
     hdr_in: Texture<Rgba16Float>,
     raw_refl: Texture<Rgba16Float>,
-    raw_ao: Texture<Rgba16Float>,
+    raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
     place: Texture<Rg32Uint>,
     gbuf: TextureArray<Rgba16Float>,
@@ -788,7 +791,7 @@ fn reflect_apply_field<W: Field<Substance>>(
     v: View,
     hdr_in: Texture<Rgba16Float>,
     raw_refl: Texture<Rgba16Float>,
-    raw_ao: Texture<Rgba16Float>,
+    raw_ao: Texture<Rgba8>,
     raw_rc: Texture<Rgba16Float>,
     place: Texture<Rg32Uint>,
     sky_maps: Texture<Rgba16Float>,
@@ -822,9 +825,9 @@ pub struct ReflectAo {
     raw_refl_prev: Texture<Rgba16Float>,
     pub half_depth: Texture<R32Float>,
     half_depth_prev: Texture<R32Float>,
-    macro_ao: Texture<Rgba16Float>,
-    macro_ao_prev: Texture<Rgba16Float>,
-    pub raw_ao: Texture<Rgba16Float>,
+    macro_ao: Texture<Rgba8>,
+    macro_ao_prev: Texture<Rgba8>,
+    pub raw_ao: Texture<Rgba8>,
     pub raw_rc: Texture<Rgba16Float>,
     prev_v: View,
     frame: u32,
