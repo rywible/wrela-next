@@ -1010,3 +1010,116 @@ fn parallel_copy_elides_acyclic_temps_and_self_copies_but_preserves_swaps() {
     // Self-copy `ia_4 = ia_4;` must be elided.
     assert!(!wgsl.contains("ia_4 = ia_4;"), "self-copy should be omitted:\n{wgsl}");
 }
+
+#[test]
+fn canonical_for_handles_body_const_bounds_and_ssa_results_with_or_without_early_break() {
+    let mut b = Builder::new();
+    let u = b.scalar(Scalar::U32);
+    let bool_t = b.scalar(Scalar::Bool);
+    let out = b.storage("out", 0, u, true);
+    let mut f = ir::Function::new("canon_for", Vec::new(), None);
+    let loc_i = f.new_local("i", u);
+    let mut body = Vec::new();
+    let z = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(0)));
+    let one = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(1)));
+    let three = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(3)));
+
+    // 1. Local loop whose constant bound `4u` is defined inside `body[..guard_idx]`.
+    body.push(ir::Stmt::Store(ir::Place::local(loc_i), z));
+    let mut lb1 = Vec::new();
+    let li = f.let_(&mut lb1, u, ir::Expr::Load(ir::Place::local(loc_i)));
+    let four = f.let_(&mut lb1, u, ir::Expr::Const(ir::Const::U32(4)));
+    let done1 = f.let_(&mut lb1, bool_t, ir::Expr::Binary(BinOp::Ge, li, four));
+    lb1.push(ir::Stmt::If {
+        cond: done1,
+        then: vec![ir::Stmt::Break(Vec::new())],
+        else_: Vec::new(),
+        results: Vec::new(),
+    });
+    lb1.push(ir::Stmt::Store(Builder::element(out, li), li));
+    let mut cont1 = Vec::new();
+    let li_c = f.let_(&mut cont1, u, ir::Expr::Load(ir::Place::local(loc_i)));
+    let li_n = f.let_(&mut cont1, u, ir::Expr::Binary(BinOp::Add, li_c, one));
+    cont1.push(ir::Stmt::Store(ir::Place::local(loc_i), li_n));
+    body.push(ir::Stmt::Loop {
+        iter_args: Vec::new(),
+        body: lb1,
+        continuing: cont1,
+        results: Vec::new(),
+    });
+
+    // 2. SSA loop with `results`, constant bound `8u` defined inside body, NO early break.
+    let i2 = f.new_value(u);
+    let acc2 = f.new_value(u);
+    let res2 = f.new_value(u);
+    let mut lb2 = Vec::new();
+    let eight = f.let_(&mut lb2, u, ir::Expr::Const(ir::Const::U32(8)));
+    let done2 = f.let_(&mut lb2, bool_t, ir::Expr::Binary(BinOp::Ge, i2, eight));
+    lb2.push(ir::Stmt::If {
+        cond: done2,
+        then: vec![ir::Stmt::Break(vec![acc2])],
+        else_: Vec::new(),
+        results: Vec::new(),
+    });
+    let nacc2 = f.let_(&mut lb2, u, ir::Expr::Binary(BinOp::Add, acc2, i2));
+    let ni2 = f.let_(&mut lb2, u, ir::Expr::Binary(BinOp::Add, i2, one));
+    lb2.push(ir::Stmt::Yield(vec![ni2, nacc2]));
+    body.push(ir::Stmt::Loop {
+        iter_args: vec![(z, i2), (z, acc2)],
+        body: lb2,
+        continuing: Vec::new(),
+        results: vec![res2],
+    });
+
+    // 3. SSA loop with `results`, constant bound `16u` defined inside body, AND an early break.
+    let i3 = f.new_value(u);
+    let acc3 = f.new_value(u);
+    let res3 = f.new_value(u);
+    let mut lb3 = Vec::new();
+    let sixteen = f.let_(&mut lb3, u, ir::Expr::Const(ir::Const::U32(16)));
+    let done3 = f.let_(&mut lb3, bool_t, ir::Expr::Binary(BinOp::Ge, i3, sixteen));
+    lb3.push(ir::Stmt::If {
+        cond: done3,
+        then: vec![ir::Stmt::Break(vec![acc3])],
+        else_: Vec::new(),
+        results: Vec::new(),
+    });
+    let early = f.let_(&mut lb3, bool_t, ir::Expr::Binary(BinOp::Eq, i3, three));
+    lb3.push(ir::Stmt::If {
+        cond: early,
+        then: vec![ir::Stmt::Break(vec![res2])],
+        else_: Vec::new(),
+        results: Vec::new(),
+    });
+    let nacc3 = f.let_(&mut lb3, u, ir::Expr::Binary(BinOp::Add, acc3, i3));
+    let ni3 = f.let_(&mut lb3, u, ir::Expr::Binary(BinOp::Add, i3, one));
+    lb3.push(ir::Stmt::Yield(vec![ni3, nacc3]));
+    body.push(ir::Stmt::Loop {
+        iter_args: vec![(z, i3), (res2, acc3)],
+        body: lb3,
+        continuing: Vec::new(),
+        results: vec![res3],
+    });
+
+    body.push(ir::Stmt::Store(Builder::element(out, z), res3));
+    f.body = body;
+    let fid = b.m.add_function(f);
+    b.m.entry_points.push(ir::EntryPoint {
+        name: "canon_for".into(),
+        stage: ir::Stage::Compute { workgroup_size: [1, 1, 1] },
+        function: fid,
+        inputs: Vec::new(),
+    });
+    ir::verify(&b.m).expect("valid IR");
+    let (wgsl, _) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(!wgsl.contains("loop {"), "all 3 loops should be canonical `for`:\n{wgsl}");
+    assert!(wgsl.contains("for (; l0_i < 4u; l0_i += 1u)"), "{wgsl}");
+    assert!(wgsl.contains("for (; ia_1 < 8u; ia_1 += 1u)"), "{wgsl}");
+    assert!(wgsl.contains("for (; ia_3 < 16u; ia_3 += 1u)"), "{wgsl}");
+    // Loop 2 elides `var lr_` (only loop 3 with early break needs one `var lr_`).
+    assert_eq!(wgsl.matches("var lr_").count(), 1, "only early-break loop needs var lr_:\n{wgsl}");
+    assert!(wgsl.contains("if ((ia_3 >= 16u)) {"), "early-break loop needs post-loop guard:\n{wgsl}");
+    for tool in [offline::Tool::Naga, offline::Tool::Tint] {
+        offline::check(tool, wgsl.as_bytes()).expect("canonical for loops must validate");
+    }
+}

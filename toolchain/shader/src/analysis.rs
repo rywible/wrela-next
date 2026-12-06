@@ -355,7 +355,7 @@ pub(crate) struct SwitchPlan<'m> {
     pub(crate) default: &'m [ir::Stmt],
 }
 
-fn contains_unscoped_break(stmts: &[ir::Stmt]) -> bool {
+pub(crate) fn contains_unscoped_break(stmts: &[ir::Stmt]) -> bool {
     for s in stmts {
         match s {
             ir::Stmt::Break(..) => return true,
@@ -567,4 +567,211 @@ pub(crate) fn expr_mentions_ident(expr: &str, ident: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Canonical counted ascending SSA loop plan (`for (; ia < N; ia += 1)`).
+pub(crate) struct CanonicalSsaFor<'b> {
+    pub(crate) iter_idx: usize,
+    pub(crate) bound_lit: String,
+    pub(crate) step_lit: &'static str,
+    pub(crate) guard_idx: usize,
+    pub(crate) guard_breaks: &'b [ir::ValueId],
+    pub(crate) has_early_break: bool,
+}
+
+fn const_bound(
+    types: &ir::Types,
+    f: &ir::Function,
+    consts: &HashMap<ir::ValueId, ir::Const>,
+    flow: &ir::ranges::FlowEnv,
+    b: ir::ValueId,
+) -> Option<i128> {
+    if let Some(k) = const_int(consts, b) {
+        return Some(i128::from(k));
+    }
+    let rb = flow.int_of(types, f, b)?;
+    (rb.lo == rb.hi).then_some(rb.hi)
+}
+
+/// Detects canonical counted ascending loops over Structured SSA `iter_args`
+/// (`for (; ia < N; ia += 1u)`), including loops with `results` whenever the exit guard's break
+/// values are already bound outside the loop (`val_in_scope`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn match_canonical_ssa_for<'b>(
+    types: &ir::Types,
+    f: &ir::Function,
+    consts: &HashMap<ir::ValueId, ir::Const>,
+    flow: &ir::ranges::FlowEnv,
+    iter_args: &[(ir::ValueId, ir::ValueId)],
+    body: &'b [ir::Stmt],
+    results: &[ir::ValueId],
+    ssa_ind: Option<&(usize, ir::ValueId, ir::ranges::IntRange, Option<ir::PlaceRoot>)>,
+    val_in_scope: impl Fn(ir::ValueId) -> bool,
+) -> Option<CanonicalSsaFor<'b>> {
+    let &(iter_idx, param, range, _) = ssa_ind?;
+    if iter_idx >= iter_args.len() || !matches!(body.last(), Some(ir::Stmt::Yield(_))) {
+        return None;
+    }
+    let scalar = types.as_scalar(f.value_ty(param))?;
+    if !matches!(scalar, ir::Scalar::U32 | ir::Scalar::I32) {
+        return None;
+    }
+    let mut cmp_defs: HashMap<ir::ValueId, (ir::BinOp, ir::ValueId, ir::ValueId)> = HashMap::new();
+    let mut not_defs: HashMap<ir::ValueId, ir::ValueId> = HashMap::new();
+    for (idx, s) in body.iter().enumerate() {
+        match s {
+            ir::Stmt::At(_) => {}
+            ir::Stmt::Let(v, e) => match e {
+                ir::Expr::Binary(op, a, b) if op.is_comparison() => {
+                    cmp_defs.insert(*v, (*op, *a, *b));
+                }
+                ir::Expr::Unary(ir::UnOp::Not, x) => {
+                    not_defs.insert(*v, *x);
+                }
+                _ if e.only_computes() => {}
+                _ => return None,
+            },
+            ir::Stmt::If { cond, then, else_, results: if_results }
+                if if_results.is_empty() && else_.is_empty() =>
+            {
+                let mut break_vals = None;
+                for ts in then {
+                    match ts {
+                        ir::Stmt::At(_) => {}
+                        ir::Stmt::Break(vs) if break_vals.is_none() => {
+                            break_vals = Some(vs.as_slice());
+                        }
+                        _ => return None,
+                    }
+                }
+                let break_vals = break_vals?;
+                if break_vals.len() != results.len()
+                    || !break_vals.iter().all(|&bv| val_in_scope(bv))
+                {
+                    return None;
+                }
+                let is_lt_guard = |c: ir::ValueId, negated: bool| -> Option<i128> {
+                    let &(op, a, b) = cmp_defs.get(&c)?;
+                    let expected_op = if negated { ir::BinOp::Lt } else { ir::BinOp::Ge };
+                    if op == expected_op && a == param {
+                        let bound = const_bound(types, f, consts, flow, b)?;
+                        if bound == range.hi {
+                            return Some(bound);
+                        }
+                    }
+                    None
+                };
+                let bound = not_defs
+                    .get(cond)
+                    .and_then(|&inner| is_lt_guard(inner, true))
+                    .or_else(|| is_lt_guard(*cond, false))?;
+                let bound_lit = match scalar {
+                    ir::Scalar::U32 => format!("{}u", u32::try_from(bound).ok()?),
+                    ir::Scalar::I32 => format!("{}i", i32::try_from(bound).ok()?),
+                    _ => return None,
+                };
+                let step_lit = if scalar == ir::Scalar::U32 { "1u" } else { "1i" };
+                let body_end = body.len().saturating_sub(1);
+                let has_early_break = contains_unscoped_break(&body[idx + 1..body_end]);
+                return Some(CanonicalSsaFor {
+                    iter_idx,
+                    bound_lit,
+                    step_lit,
+                    guard_idx: idx,
+                    guard_breaks: break_vals,
+                    has_early_break,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Detects canonical counted ascending loops over a local variable (`for (; l < N; l += 1u)`)
+/// with a constant upper bound proven by [`ir::ranges::FlowEnv`].
+pub(crate) fn match_canonical_for(
+    types: &ir::Types,
+    f: &ir::Function,
+    consts: &HashMap<ir::ValueId, ir::Const>,
+    flow: &ir::ranges::FlowEnv,
+    body: &[ir::Stmt],
+    continuing: &[ir::Stmt],
+    ind: Option<&(ir::LocalId, ir::ranges::IntRange, Option<ir::PlaceRoot>)>,
+) -> Option<(ir::LocalId, String, &'static str, usize)> {
+    let (loc, range, _) = ind?;
+    let scalar = types.as_scalar(f.locals[loc.index()].ty)?;
+    if !matches!(scalar, ir::Scalar::U32 | ir::Scalar::I32) {
+        return None;
+    }
+    let mut stores = 0usize;
+    for s in continuing {
+        match s {
+            ir::Stmt::Let(_, e) if e.only_computes() || matches!(e, ir::Expr::Load(_)) => {}
+            ir::Stmt::Store(ir::Place { root: ir::PlaceRoot::Local(l), path }, _)
+                if *l == *loc && path.is_empty() =>
+            {
+                stores += 1;
+            }
+            ir::Stmt::At(_) => {}
+            _ => return None,
+        }
+    }
+    if stores != 1 {
+        return None;
+    }
+    let mut loaded_loc: HashMap<ir::ValueId, ir::LocalId> = HashMap::new();
+    let mut cmp_defs: HashMap<ir::ValueId, (ir::BinOp, ir::ValueId, ir::ValueId)> = HashMap::new();
+    let mut not_defs: HashMap<ir::ValueId, ir::ValueId> = HashMap::new();
+    for (idx, s) in body.iter().enumerate() {
+        match s {
+            ir::Stmt::At(_) => {}
+            ir::Stmt::Let(v, e) => match e {
+                ir::Expr::Load(ir::Place { root: ir::PlaceRoot::Local(l), path })
+                    if path.is_empty() =>
+                {
+                    loaded_loc.insert(*v, *l);
+                }
+                ir::Expr::Binary(op, a, b) if op.is_comparison() => {
+                    cmp_defs.insert(*v, (*op, *a, *b));
+                }
+                ir::Expr::Unary(ir::UnOp::Not, x) => {
+                    not_defs.insert(*v, *x);
+                }
+                _ if e.only_computes() => {}
+                _ => return None,
+            },
+            ir::Stmt::If { cond, then, else_, results }
+                if results.is_empty()
+                    && then.len() == 1
+                    && matches!(then[0], ir::Stmt::Break(_))
+                    && else_.is_empty() =>
+            {
+                let is_lt_guard = |c: ir::ValueId, negated: bool| -> Option<i128> {
+                    let &(op, a, b) = cmp_defs.get(&c)?;
+                    let expected_op = if negated { ir::BinOp::Lt } else { ir::BinOp::Ge };
+                    if op == expected_op && loaded_loc.get(&a) == Some(loc) {
+                        let bound = const_bound(types, f, consts, flow, b)?;
+                        if bound == range.hi {
+                            return Some(bound);
+                        }
+                    }
+                    None
+                };
+                let bound = not_defs
+                    .get(cond)
+                    .and_then(|&inner| is_lt_guard(inner, true))
+                    .or_else(|| is_lt_guard(*cond, false))?;
+                let bound_lit = match scalar {
+                    ir::Scalar::U32 => format!("{}u", u32::try_from(bound).ok()?),
+                    ir::Scalar::I32 => format!("{}i", i32::try_from(bound).ok()?),
+                    _ => return None,
+                };
+                let step_lit = if scalar == ir::Scalar::U32 { "1u" } else { "1i" };
+                return Some((*loc, bound_lit, step_lit, idx));
+            }
+            _ => return None,
+        }
+    }
+    None
 }

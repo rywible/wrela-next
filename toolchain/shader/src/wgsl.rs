@@ -1098,15 +1098,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     self.vals[param.index()] = Some(atom(iname.clone()));
                     iter_vars.push(iname);
                 }
-                let mut res_vars = Vec::with_capacity(results.len());
-                for &r in results {
-                    let rname = self.fresh("lr");
-                    let ty = self.w.ty(self.f.value_ty(r))?;
-                    let _ = writeln!(out, "var {rname}: {ty};");
-                    res_vars.push(rname);
-                }
                 let has_cont = !continuing.is_empty();
-                self.loop_targets.push((iter_vars.clone(), res_vars.clone(), has_cont));
                 let ind = if iter_args.is_empty() && results.is_empty() {
                     self.flow.detect_loop_induction(&self.w.m.types, self.f, body, continuing)
                 } else {
@@ -1119,12 +1111,41 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     body,
                     continuing,
                 );
-                let canonical = self.try_canonical_for(body, continuing, ind.as_ref());
-                let canonical_ssa = if canonical.is_none() && !has_cont && results.is_empty() {
-                    self.try_canonical_ssa_for(iter_args, body, ssa_ind.as_ref())
+                let canonical = analysis::match_canonical_for(
+                    &self.w.m.types,
+                    self.f,
+                    &self.consts,
+                    &self.flow,
+                    body,
+                    continuing,
+                    ind.as_ref(),
+                );
+                let canonical_ssa = if canonical.is_none() && !has_cont {
+                    analysis::match_canonical_ssa_for(
+                        &self.w.m.types,
+                        self.f,
+                        &self.consts,
+                        &self.flow,
+                        iter_args,
+                        body,
+                        results,
+                        ssa_ind.as_ref(),
+                        |bv| self.vals[bv.index()].is_some(),
+                    )
                 } else {
                     None
                 };
+                let need_res_vars = canonical_ssa.as_ref().is_none_or(|p| p.has_early_break);
+                let mut res_vars = Vec::with_capacity(if need_res_vars { results.len() } else { 0 });
+                if need_res_vars {
+                    for &r in results {
+                        let rname = self.fresh("lr");
+                        let ty = self.w.ty(self.f.value_ty(r))?;
+                        let _ = writeln!(out, "var {rname}: {ty};");
+                        res_vars.push(rname);
+                    }
+                }
+                self.loop_targets.push((iter_vars.clone(), res_vars.clone(), has_cont));
                 self.flow.havoc_written(self.w.m, body);
                 self.flow.havoc_written(self.w.m, continuing);
                 let saved = self.flow.clone();
@@ -1134,71 +1155,28 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 if let Some((_, param, range, _)) = &ssa_ind {
                     self.flow.set_val_int(*param, *range);
                 }
+                let mut assigned_results = false;
                 if let Some((loc, bound_lit, step_lit, guard_idx)) = canonical {
                     let lname = self.locals[loc.index()].clone();
                     let _ = writeln!(out, "for (; {lname} < {bound_lit}; {lname} += {step_lit}) {{");
-                    // Re-emit any pure `Let`s before the exit guard that the body may use,
-                    // skipping the exit comparison/negation if unused below.
-                    for s in &body[..guard_idx] {
-                        if let ir::Stmt::Let(v, e) = s {
-                            self.flow.record_let(&self.w.m.types, self.f, *v, e);
-                            let t = self.f.value_ty(*v);
-                            let text = self.value(*v, e, out)?;
-                            if self.uses[v.index()] > 0 {
-                                if analysis::pure(e)
-                                    && !(self.w.checks.exact
-                                        && is_exact_float_op(e, &self.w.m.types, t))
-                                    && (self.uses[v.index()] <= 1 || written_at_each_use(e))
-                                    && nesting(&text.text) <= MOST_NESTING
-                                {
-                                    self.vals[v.index()] = Some(text);
-                                } else {
-                                    let name = format!("v{}", v.0);
-                                    let ty = self.w.ty(t)?;
-                                    if self.w.minify {
-                                        let _ = writeln!(out, "let {name}={};", text.text);
-                                    } else {
-                                        let _ = writeln!(out, "let {name}: {ty} = {};", text.text);
-                                    }
-                                    self.vals[v.index()] = Some(atom(name));
-                                }
-                            }
-                        }
-                    }
+                    self.emit_guard_lets(&body[..guard_idx], out)?;
                     if let ir::Stmt::If { cond, .. } = &body[guard_idx] {
                         self.flow.narrow_cond(&self.w.m.types, self.f, *cond, false);
                     }
                     self.block(&body[guard_idx + 1..], out)?;
                     out.push_str("}\n");
-                } else if let Some((iter_idx, bound_lit, step_lit, guard_idx)) = canonical_ssa {
+                } else if let Some(analysis::CanonicalSsaFor {
+                    iter_idx,
+                    bound_lit,
+                    step_lit,
+                    guard_idx,
+                    guard_breaks,
+                    has_early_break,
+                }) = canonical_ssa
+                {
                     let iname = iter_vars[iter_idx].clone();
                     let _ = writeln!(out, "for (; {iname} < {bound_lit}; {iname} += {step_lit}) {{");
-                    for s in &body[..guard_idx] {
-                        if let ir::Stmt::Let(v, e) = s {
-                            self.flow.record_let(&self.w.m.types, self.f, *v, e);
-                            let t = self.f.value_ty(*v);
-                            let text = self.value(*v, e, out)?;
-                            if self.uses[v.index()] > 0 {
-                                if analysis::pure(e)
-                                    && !(self.w.checks.exact
-                                        && is_exact_float_op(e, &self.w.m.types, t))
-                                    && (self.uses[v.index()] <= 1 || written_at_each_use(e))
-                                    && nesting(&text.text) <= MOST_NESTING
-                                {
-                                    self.vals[v.index()] = Some(text);
-                                } else {
-                                    let name = format!("v{}", v.0);
-                                    let ty = self.w.ty(t)?;
-                                    if self.w.minify {
-                                        let _ = writeln!(out, "let {name}={};", text.text);
-                                    } else {
-                                        let _ = writeln!(out, "let {name}: {ty} = {};", text.text);
-                                    }
-                                    self.vals[v.index()] = Some(atom(name));
-                                }
-                            }
-                        }
-                    }
+                    self.emit_guard_lets(&body[..guard_idx], out)?;
                     if let ir::Stmt::If { cond, .. } = &body[guard_idx] {
                         self.flow.narrow_cond(&self.w.m.types, self.f, *cond, false);
                     }
@@ -1219,6 +1197,30 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                         self.emit_parallel_copy(&rem_dsts, &rem_srcs, out)?;
                     }
                     out.push_str("}\n");
+                    if !results.is_empty() {
+                        if has_early_break {
+                            let _ = writeln!(out, "if (({iname} >= {bound_lit})) {{");
+                            self.emit_parallel_copy(&res_vars, guard_breaks, out)?;
+                            out.push_str("}\n");
+                        } else {
+                            for (&r, &bv) in results.iter().zip(guard_breaks) {
+                                if let Some(j) = iter_args.iter().position(|&(_, p)| p == bv) {
+                                    self.vals[r.index()] = Some(atom(iter_vars[j].clone()));
+                                } else {
+                                    let rname = self.fresh("lr");
+                                    let val = self.arg(bv)?;
+                                    if self.w.minify {
+                                        let _ = writeln!(out, "let {rname}={val};");
+                                    } else {
+                                        let ty = self.w.ty(self.f.value_ty(r))?;
+                                        let _ = writeln!(out, "let {rname}: {ty} = {val};");
+                                    }
+                                    self.vals[r.index()] = Some(atom(rname));
+                                }
+                            }
+                            assigned_results = true;
+                        }
+                    }
                 } else {
                     let bound = (self.w.checks.loops && !self.w.proofs.ends(body))
                         .then(|| self.fresh("lb"));
@@ -1249,8 +1251,10 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     out.push_str("}\n");
                 }
                 self.loop_targets.pop();
-                for (&r, rname) in results.iter().zip(res_vars) {
-                    self.vals[r.index()] = Some(atom(rname));
+                if !assigned_results {
+                    for (&r, rname) in results.iter().zip(res_vars) {
+                        self.vals[r.index()] = Some(atom(rname));
+                    }
                 }
                 self.flow = saved;
             }
@@ -1457,168 +1461,33 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
 
     // ---- places ----
 
-    /// Detects canonical counted ascending loops over Structured SSA `iter_args`
-    /// (`for (; ia < N; ia += 1u)`), preserving translator-provable bounded loop headers after
-    /// `ssa::promote_to_ssa`.
-    fn try_canonical_ssa_for(
-        &self,
-        iter_args: &[(ir::ValueId, ir::ValueId)],
-        body: &[ir::Stmt],
-        ssa_ind: Option<&(usize, ir::ValueId, wrela_ir::ranges::IntRange, Option<ir::PlaceRoot>)>,
-    ) -> Option<(usize, String, &'static str, usize)> {
-        let &(iter_idx, param, range, _) = ssa_ind?;
-        if iter_idx >= iter_args.len() || !matches!(body.last(), Some(ir::Stmt::Yield(_))) {
-            return None;
-        }
-        let scalar = self.w.m.types.as_scalar(self.f.value_ty(param))?;
-        if !matches!(scalar, ir::Scalar::U32 | ir::Scalar::I32) {
-            return None;
-        }
-        let mut cmp_defs: HashMap<ir::ValueId, (ir::BinOp, ir::ValueId, ir::ValueId)> =
-            HashMap::new();
-        let mut not_defs: HashMap<ir::ValueId, ir::ValueId> = HashMap::new();
-        for (idx, s) in body.iter().enumerate() {
-            match s {
-                ir::Stmt::At(_) => {}
-                ir::Stmt::Let(v, e) => match e {
-                    ir::Expr::Binary(op, a, b) if op.is_comparison() => {
-                        cmp_defs.insert(*v, (*op, *a, *b));
-                    }
-                    ir::Expr::Unary(ir::UnOp::Not, x) => {
-                        not_defs.insert(*v, *x);
-                    }
-                    _ if e.only_computes() => {}
-                    _ => return None,
-                },
-                ir::Stmt::If { cond, then, else_, results }
-                    if results.is_empty()
-                        && then.len() == 1
-                        && matches!(then[0], ir::Stmt::Break(_))
-                        && else_.is_empty() =>
-                {
-                    let is_lt_guard = |c: ir::ValueId, negated: bool| -> Option<i128> {
-                        let &(op, a, b) = cmp_defs.get(&c)?;
-                        let expected_op = if negated { ir::BinOp::Lt } else { ir::BinOp::Ge };
-                        if op == expected_op && a == param {
-                            let rb = self.flow.int_of(&self.w.m.types, self.f, b)?;
-                            if rb.lo == rb.hi && rb.hi == range.hi {
-                                return Some(rb.hi);
-                            }
+    fn emit_guard_lets(&mut self, stmts: &[ir::Stmt], out: &mut String) -> R<()> {
+        for s in stmts {
+            if let ir::Stmt::Let(v, e) = s {
+                self.flow.record_let(&self.w.m.types, self.f, *v, e);
+                let t = self.f.value_ty(*v);
+                let text = self.value(*v, e, out)?;
+                if self.uses[v.index()] > 0 {
+                    if analysis::pure(e)
+                        && !(self.w.checks.exact && is_exact_float_op(e, &self.w.m.types, t))
+                        && (self.uses[v.index()] <= 1 || written_at_each_use(e))
+                        && nesting(&text.text) <= MOST_NESTING
+                    {
+                        self.vals[v.index()] = Some(text);
+                    } else {
+                        let name = format!("v{}", v.0);
+                        let ty = self.w.ty(t)?;
+                        if self.w.minify {
+                            let _ = writeln!(out, "let {name}={};", text.text);
+                        } else {
+                            let _ = writeln!(out, "let {name}: {ty} = {};", text.text);
                         }
-                        None
-                    };
-                    let bound = not_defs
-                        .get(cond)
-                        .and_then(|&inner| is_lt_guard(inner, true))
-                        .or_else(|| is_lt_guard(*cond, false))?;
-                    let bound_lit = match scalar {
-                        ir::Scalar::U32 => format!("{}u", u32::try_from(bound).ok()?),
-                        ir::Scalar::I32 => format!("{}i", i32::try_from(bound).ok()?),
-                        _ => return None,
-                    };
-                    let step_lit = if scalar == ir::Scalar::U32 { "1u" } else { "1i" };
-                    return Some((iter_idx, bound_lit, step_lit, idx));
-                }
-                _ => return None,
-            }
-        }
-        None
-    }
-
-    /// Detects canonical counted ascending loops (`for (; l < N; l += 1u)`) with a constant upper
-    /// bound proven by [`FlowEnv`], allowing WGSL translators (Tint/Naga) to omit infinite-loop
-    /// instrumentation overhead.
-    fn try_canonical_for(
-        &self,
-        body: &[ir::Stmt],
-        continuing: &[ir::Stmt],
-        ind: Option<&(ir::LocalId, wrela_ir::ranges::IntRange, Option<ir::PlaceRoot>)>,
-    ) -> Option<(ir::LocalId, String, &'static str, usize)> {
-        let (loc, range, _) = ind?;
-        // Ensure `range.hi` is a constant upper bound matching the exit guard.
-        let scalar = self.w.m.types.as_scalar(self.f.locals[loc.index()].ty)?;
-        if !matches!(scalar, ir::Scalar::U32 | ir::Scalar::I32) {
-            return None;
-        }
-        // Only rewrite when `continuing` has solely pure `let`s and the single increment store.
-        let mut stores = 0usize;
-        for s in continuing {
-            match s {
-                ir::Stmt::Let(_, e) if e.only_computes() || matches!(e, ir::Expr::Load(_)) => {}
-                ir::Stmt::Store(ir::Place { root: ir::PlaceRoot::Local(l), path }, _)
-                    if *l == *loc && path.is_empty() =>
-                {
-                    stores += 1;
-                }
-                ir::Stmt::At(_) => {}
-                _ => return None,
-            }
-        }
-        if stores != 1 {
-            return None;
-        }
-        // Find the top-of-body exit guard `if cond { break; }` preceded only by pure `let`s.
-        let mut guard_idx = None;
-        let mut loaded_loc: HashMap<ir::ValueId, ir::LocalId> = HashMap::new();
-        let mut cmp_defs: HashMap<ir::ValueId, (ir::BinOp, ir::ValueId, ir::ValueId)> =
-            HashMap::new();
-        let mut not_defs: HashMap<ir::ValueId, ir::ValueId> = HashMap::new();
-        for (idx, s) in body.iter().enumerate() {
-            match s {
-                ir::Stmt::At(_) => {}
-                ir::Stmt::Let(v, e) => {
-                    match e {
-                        ir::Expr::Load(ir::Place { root: ir::PlaceRoot::Local(l), path })
-                            if path.is_empty() =>
-                        {
-                            loaded_loc.insert(*v, *l);
-                        }
-                        ir::Expr::Binary(op, a, b) if op.is_comparison() => {
-                            cmp_defs.insert(*v, (*op, *a, *b));
-                        }
-                        ir::Expr::Unary(ir::UnOp::Not, x) => {
-                            not_defs.insert(*v, *x);
-                        }
-                        _ if e.only_computes() => {}
-                        _ => return None,
+                        self.vals[v.index()] = Some(atom(name));
                     }
                 }
-                ir::Stmt::If { cond, then, else_, results }
-                    if results.is_empty()
-                        && then.len() == 1
-                        && matches!(then[0], ir::Stmt::Break(_))
-                        && else_.is_empty() =>
-                {
-                    // Check that `cond` is `!(loc < N)` or `loc >= N` for constant `N == range.hi`.
-                    let is_lt_guard = |c: ir::ValueId, negated: bool| -> Option<i128> {
-                        let &(op, a, b) = cmp_defs.get(&c)?;
-                        let expected_op = if negated { ir::BinOp::Lt } else { ir::BinOp::Ge };
-                        if op == expected_op && loaded_loc.get(&a) == Some(loc) {
-                            let rb = self.flow.int_of(&self.w.m.types, self.f, b)?;
-                            if rb.lo == rb.hi && rb.hi == range.hi {
-                                return Some(rb.hi);
-                            }
-                        }
-                        None
-                    };
-                    let bound = not_defs
-                        .get(cond)
-                        .and_then(|&inner| is_lt_guard(inner, true))
-                        .or_else(|| is_lt_guard(*cond, false))?;
-                    let bound_lit = match scalar {
-                        ir::Scalar::U32 => format!("{}u", u32::try_from(bound).ok()?),
-                        ir::Scalar::I32 => format!("{}i", i32::try_from(bound).ok()?),
-                        _ => return None,
-                    };
-                    let step_lit = if scalar == ir::Scalar::U32 { "1u" } else { "1i" };
-                    guard_idx = Some((idx, bound_lit, step_lit));
-                    break;
-                }
-                _ => return None,
             }
         }
-        let (idx, bound_lit, step_lit) = guard_idx?;
-        Some((*loc, bound_lit, step_lit, idx))
+        Ok(())
     }
 
     fn index_text(
