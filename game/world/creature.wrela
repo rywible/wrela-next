@@ -257,48 +257,27 @@ pub fn creature(pose: [mat4; 64]) -> Creature {
     let j = |bone: u32, off: vec3| joint(pose, bone, off)
     var parts = [round_cone(vec3(0.0), vec3(0.0), r_top: 0.0, r_bottom: 0.0); 17]
     // Its trunk, and a big head.
-    parts[0] = part(j(PELVIS, vec3(0.0)), 0.17, j(SPINE_3, vec3(0.0)), 0.16)
-    parts[1] = part(j(SPINE_3, vec3(0.0)), 0.16, j(NECK, vec3(0.0)), 0.1)
+    let spine3 = j(SPINE_3, vec3(0.0))
+    parts[0] = part(j(PELVIS, vec3(0.0)), 0.17, spine3, 0.16)
+    parts[1] = part(spine3, 0.16, j(NECK, vec3(0.0)), 0.1)
     parts[2] = part(j(HEAD, vec3(0.0, 0.1, 0.02)), 0.25, j(HEAD, vec3(0.0, 0.16, 0.03)), 0.23)
     // Its limbs and ears: a left one and its right (the next bone).
     var n: u32 = 3
+    var hand_r = vec3(0.0)
     for side in 0..2 {
-        parts[n] = part(
-            j(UPPER_ARM_LEFT + side, vec3(0.0)),
-            0.065,
-            j(FOREARM_LEFT + side, vec3(0.0)),
-            0.058,
-        )
-        parts[n + 1] = part(
-            j(FOREARM_LEFT + side, vec3(0.0)),
-            0.058,
-            j(HAND_LEFT + side, vec3(0.0)),
-            0.05,
-        )
-        parts[n + 2] = part(
-            j(HAND_LEFT + side, vec3(0.0)),
-            0.05,
-            j(FINGERS_LEFT + side, vec3(0.0)),
-            0.045,
-        )
-        parts[n + 3] = part(
-            j(THIGH_LEFT + side, vec3(0.0)),
-            0.09,
-            j(CALF_LEFT + side, vec3(0.0)),
-            0.072,
-        )
-        parts[n + 4] = part(
-            j(CALF_LEFT + side, vec3(0.0)),
-            0.072,
-            j(FOOT_LEFT + side, vec3(0.0)),
-            0.056,
-        )
-        parts[n + 5] = part(
-            j(FOOT_LEFT + side, vec3(0.0)),
-            0.056,
-            j(BALL_LEFT + side, vec3(0.0)),
-            0.046,
-        )
+        let forearm = j(FOREARM_LEFT + side, vec3(0.0))
+        let hand = j(HAND_LEFT + side, vec3(0.0))
+        let calf = j(CALF_LEFT + side, vec3(0.0))
+        let foot = j(FOOT_LEFT + side, vec3(0.0))
+        if side == 1 {
+            hand_r = hand
+        }
+        parts[n] = part(j(UPPER_ARM_LEFT + side, vec3(0.0)), 0.065, forearm, 0.058)
+        parts[n + 1] = part(forearm, 0.058, hand, 0.05)
+        parts[n + 2] = part(hand, 0.05, j(FINGERS_LEFT + side, vec3(0.0)), 0.045)
+        parts[n + 3] = part(j(THIGH_LEFT + side, vec3(0.0)), 0.09, calf, 0.072)
+        parts[n + 4] = part(calf, 0.072, foot, 0.056)
+        parts[n + 5] = part(foot, 0.056, j(BALL_LEFT + side, vec3(0.0)), 0.046)
         // An ear, from the head's side to a tip 1.5 cm through.
         let out = if side == 0 { 1.0 } else { -1.0 }
         parts[n + 6] = part(
@@ -310,7 +289,7 @@ pub fn creature(pose: [mat4; 64]) -> Creature {
         n += 7
     }
     // A wand in its right hand, 1 cm through and 36 cm long.
-    let wand = part(j(HAND_RIGHT, vec3(0.0)), 0.0084, j(HAND_RIGHT, vec3(-0.12, 0.3, 0.5)), 0.0084)
+    let wand = part(hand_r, 0.0084, j(HAND_RIGHT, vec3(-0.12, 0.3, 0.5)), 0.0084)
     CreatureBody {
         inner: parts
             .smooth_union(k: JOIN)
@@ -352,40 +331,60 @@ pub type Limb = Of<With<RoundCone, Substance>>
 /// the two at the most: it is left out).
 pub type Bones = And<Joined<Limb, 17>, One<Translate<Rotate<Limb>>>>
 
-/// Each part of flesh at rest and the bone it rides, in `creature`'s order (its trunk rides the
-/// lower spine: the cone from the pelvis to the chest bends no more as the spine does).
-fn rest_parts() -> ([Limb; 17], [u32; 17]) {
+/// Index of the right-hand limb inside `limbs()` / `limbs_placed()` (shared by the wand).
+pub const HAND_RIGHT_LIMB: u32 = 12
+
+/// The bone each of the 17 rest-pose flesh limbs rides, in `creature`'s order.
+const LIMB_BONES: [u32; 17] = [
+    SPINE_1,
+    SPINE_3,
+    HEAD,
+    UPPER_ARM_LEFT,
+    FOREARM_LEFT,
+    HAND_LEFT,
+    THIGH_LEFT,
+    CALF_LEFT,
+    FOOT_LEFT,
+    HEAD,
+    UPPER_ARM_LEFT + 1,
+    FOREARM_LEFT + 1,
+    HAND_LEFT + 1,
+    THIGH_LEFT + 1,
+    CALF_LEFT + 1,
+    FOOT_LEFT + 1,
+    HEAD,
+]
+
+/// Each part of flesh at rest, built once at compile time.
+fn build_rest_limbs() -> [Limb; 17] {
     let j = |bone: u32, off: vec3| (REST[bone] + off) * SCALE
     let flesh = |a: vec3, ra: f32, b: vec3, rb: f32| part(a, ra, b, rb).with(matte(FUR)).of(FLESH)
     var parts = [flesh(vec3(0.0), 0.0, vec3(0.0), 0.0); 17]
-    var bones = [0; 17]
     parts[0] = flesh(j(PELVIS, vec3(0.0)), 0.17, j(SPINE_3, vec3(0.0)), 0.16)
-    bones[0] = SPINE_1
     parts[1] = flesh(j(SPINE_3, vec3(0.0)), 0.16, j(NECK, vec3(0.0)), 0.1)
-    bones[1] = SPINE_3
     parts[2] = flesh(j(HEAD, vec3(0.0, 0.1, 0.02)), 0.25, j(HEAD, vec3(0.0, 0.16, 0.03)), 0.23)
-    bones[2] = HEAD
     var n: u32 = 3
     for side in 0..2 {
         parts[n] = flesh(j(UPPER_ARM_LEFT + side, vec3(0.0)), 0.065, j(FOREARM_LEFT + side, vec3(0.0)), 0.058)
-        bones[n] = UPPER_ARM_LEFT + side
         parts[n + 1] = flesh(j(FOREARM_LEFT + side, vec3(0.0)), 0.058, j(HAND_LEFT + side, vec3(0.0)), 0.05)
-        bones[n + 1] = FOREARM_LEFT + side
         parts[n + 2] = flesh(j(HAND_LEFT + side, vec3(0.0)), 0.05, j(FINGERS_LEFT + side, vec3(0.0)), 0.045)
-        bones[n + 2] = HAND_LEFT + side
         parts[n + 3] = flesh(j(THIGH_LEFT + side, vec3(0.0)), 0.09, j(CALF_LEFT + side, vec3(0.0)), 0.072)
-        bones[n + 3] = THIGH_LEFT + side
         parts[n + 4] = flesh(j(CALF_LEFT + side, vec3(0.0)), 0.072, j(FOOT_LEFT + side, vec3(0.0)), 0.056)
-        bones[n + 4] = CALF_LEFT + side
         parts[n + 5] = flesh(j(FOOT_LEFT + side, vec3(0.0)), 0.056, j(BALL_LEFT + side, vec3(0.0)), 0.046)
-        bones[n + 5] = FOOT_LEFT + side
         let out = if side == 0 { 1.0 } else { -1.0 }
         parts[n + 6] = flesh(j(HEAD, vec3(0.13 * out, 0.3, 0.02)), 0.05, j(HEAD, vec3(0.2 * out, 0.52, 0.0)), 0.0125)
-        bones[n + 6] = HEAD
         n += 7
     }
-    (parts, bones)
+    parts
 }
+
+fn build_rest_wand() -> Limb {
+    let j = |bone: u32, off: vec3| (REST[bone] + off) * SCALE
+    part(j(HAND_RIGHT, vec3(0.0)), 0.0084, j(HAND_RIGHT, vec3(-0.12, 0.3, 0.5)), 0.0084).with(matte(WOOD)).of(OAK)
+}
+
+const REST_LIMBS: [Limb; 17] = build_rest_limbs()
+const REST_WAND: Limb = build_rest_wand()
 
 /// Where `pose` puts bone `bone`, in the creature's scale, then turned by `turn` and moved by
 /// `at`: a point `x` of a part at rest on the bone is the world's `turn` of the bone's turn of
@@ -396,26 +395,40 @@ fn bone_placed(pose: [mat4; 64], bone: u32, turn: Quat, at: vec3) -> Placement {
     Placement { turn: turn.mul(r), at: turn.rotate(m[3].xyz * SCALE) + at }
 }
 
-/// Its parts of flesh at rest (`rest_parts`): every creature's, wherever its pose places them.
+/// Its parts of flesh at rest (`REST_LIMBS`): every creature's, wherever its pose places them.
 pub fn limbs() -> [Limb; 17] {
-    rest_parts().0
+    REST_LIMBS
 }
 
 /// Where `pose` puts each of its parts of flesh (`limbs`), turned by `turn` and moved by `at`.
 pub fn limbs_placed(pose: [mat4; 64], turn: Quat, at: vec3) -> [Placement; 17] {
-    let (_, bones) = rest_parts()
-    var placed = [Placement::identity(); 17]
-    for i in 0..17 {
-        placed[i] = bone_placed(pose, bones[i], turn, at)
-    }
-    placed
+    // Head and both ears (indices 2, 9, 16) share the `HEAD` bone: compute its placement once.
+    let head = bone_placed(pose, HEAD, turn, at)
+    [
+        bone_placed(pose, LIMB_BONES[0], turn, at),
+        bone_placed(pose, LIMB_BONES[1], turn, at),
+        head,
+        bone_placed(pose, LIMB_BONES[3], turn, at),
+        bone_placed(pose, LIMB_BONES[4], turn, at),
+        bone_placed(pose, LIMB_BONES[5], turn, at),
+        bone_placed(pose, LIMB_BONES[6], turn, at),
+        bone_placed(pose, LIMB_BONES[7], turn, at),
+        bone_placed(pose, LIMB_BONES[8], turn, at),
+        head,
+        bone_placed(pose, LIMB_BONES[10], turn, at),
+        bone_placed(pose, LIMB_BONES[11], turn, at),
+        bone_placed(pose, LIMB_BONES[12], turn, at),
+        bone_placed(pose, LIMB_BONES[13], turn, at),
+        bone_placed(pose, LIMB_BONES[14], turn, at),
+        bone_placed(pose, LIMB_BONES[15], turn, at),
+        head,
+    ]
 }
 
 /// Its wand at rest, in its right hand, and where `pose` puts it, turned by `turn` and moved by
 /// `at`.
 pub fn wand() -> Limb {
-    let j = |bone: u32, off: vec3| (REST[bone] + off) * SCALE
-    part(j(HAND_RIGHT, vec3(0.0)), 0.0084, j(HAND_RIGHT, vec3(-0.12, 0.3, 0.5)), 0.0084).with(matte(WOOD)).of(OAK)
+    REST_WAND
 }
 
 pub fn wand_placed(pose: [mat4; 64], turn: Quat, at: vec3) -> Placement {
@@ -425,6 +438,7 @@ pub fn wand_placed(pose: [mat4; 64], turn: Quat, at: vec3) -> Placement {
 /// The creature as `pose` stands it, turned by `turn` and moved by `at`, as a body: its parts of
 /// flesh each placed by its bone and joined, and its wand.
 pub fn creature_body(pose: [mat4; 64], turn: Quat, at: vec3) -> Bones {
-    let hand = wand_placed(pose, turn, at)
-    joined(limbs(), limbs_placed(pose, turn, at), JOIN).and(one(wand().rotate(hand.turn).translate(hand.at)))
+    let placed = limbs_placed(pose, turn, at)
+    let hand = placed[HAND_RIGHT_LIMB]
+    joined(REST_LIMBS, placed, JOIN).and(one(REST_WAND.rotate(hand.turn).translate(hand.at)))
 }
