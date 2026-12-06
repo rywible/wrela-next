@@ -663,13 +663,13 @@ impl ProgramDigestIndex {
                 u8::from(def.attrs.test_both),
             ]);
             hs.update(def.attrs.standin.map_or(u32::MAX, |(g, _)| g.0).to_le_bytes());
-            feed_str(&mut hs, &format!("{:?}", def.attrs.role.map(|(r, _)| r)));
-            feed_str(&mut hs, &format!("{:?}", def.attrs.effects));
-            feed_str(&mut hs, &format!("{:?}", def.attrs.test_run));
-            feed_str(&mut hs, &format!("{:?}", def.attrs.test_input.as_ref().map(|(i, _)| i)));
-            feed_str(&mut hs, &format!("{:?}", def.attrs.test_tool));
-            feed_str(&mut hs, &format!("{:?}", def.attrs.test_golden));
-            feed_str(&mut hs, &format!("{:?}", def.attrs.test_hold));
+            feed_opt_debug(&mut hs, def.attrs.role.map(|(r, _)| r).as_ref());
+            feed_slice_debug(&mut hs, &def.attrs.effects);
+            feed_opt_debug(&mut hs, def.attrs.test_run.as_ref());
+            feed_opt_debug(&mut hs, def.attrs.test_input.as_ref().map(|(i, _)| i));
+            feed_opt_debug(&mut hs, def.attrs.test_tool.as_ref());
+            feed_opt_debug(&mut hs, def.attrs.test_golden.as_ref());
+            feed_slice_debug(&mut hs, &def.attrs.test_hold);
             let sig_digest: [u8; 32] = hs.finalize().into();
 
             let mut h = Sha256::new();
@@ -1019,7 +1019,7 @@ impl ProgramDigestIndex {
             feed_span_text(&mut h, sources, def.span);
             // Include the post-`--set` initializer AST since `set::apply` mutates `def.value`
             // while keeping `def.span` pointing at the original source text.
-            feed_str(&mut h, &format!("{:?}", def.value));
+            feed_debug(&mut h, &def.value);
             if let Some(val) = data.values.get(&c) {
                 h.update([1u8]);
                 feed_value(&mut h, val);
@@ -1842,7 +1842,7 @@ pub(crate) fn pre_lower_env_digest(
             h.update([0u8]);
         }
         feed_span_text(&mut h, sources, def.span);
-        feed_str(&mut h, &format!("{:?}", def.value));
+        feed_debug(&mut h, &def.value);
     }
     h.finalize().into()
 }
@@ -1892,42 +1892,36 @@ fn feed_ty_full(h: &mut Sha256, types: &Types, ty: TyId) {
         TyKind::Vec(e, n) => h.update([3u8, *e as u8, *n]),
         TyKind::Mat(c, r) => h.update([4u8, *c, *r]),
         TyKind::Tuple(ts) => {
-            let ts = ts.clone();
             h.update([5u8]);
             h.update((ts.len() as u32).to_le_bytes());
-            for t in ts {
+            for &t in ts {
                 feed_ty_full(h, types, t);
             }
         }
         TyKind::Array(el, n) => {
-            let (el, n) = (*el, *n);
             h.update([6u8]);
             h.update(n.to_le_bytes());
-            feed_ty_full(h, types, el);
+            feed_ty_full(h, types, *el);
         }
         TyKind::ArrayN(el, len) => {
-            let (el, len) = (*el, *len);
             h.update([7u8]);
-            feed_ty_full(h, types, el);
-            feed_ty_full(h, types, len);
+            feed_ty_full(h, types, *el);
+            feed_ty_full(h, types, *len);
         }
         TyKind::ConstU32(n) => {
             h.update([8u8]);
             h.update(n.to_le_bytes());
         }
         TyKind::Slice(el) => {
-            let el = *el;
             h.update([9u8]);
-            feed_ty_full(h, types, el);
+            feed_ty_full(h, types, *el);
         }
         TyKind::Str => h.update([10u8]),
         TyKind::Adt(adt, args) => {
-            let adt = *adt;
-            let args = args.clone();
             h.update([11u8]);
             h.update(adt.0.to_le_bytes());
             h.update((args.len() as u32).to_le_bytes());
-            for a in args {
+            for &a in args {
                 feed_ty_full(h, types, a);
             }
         }
@@ -1936,56 +1930,46 @@ fn feed_ty_full(h: &mut Sha256, types: &Types, ty: TyId) {
             h.update(p.0.to_le_bytes());
         }
         TyKind::Projection { self_ty, trait_, trait_args, name } => {
-            let (self_ty, trait_, name) = (*self_ty, *trait_, name.clone());
-            let trait_args = trait_args.clone();
             h.update([13u8]);
             h.update(trait_.0.to_le_bytes());
-            feed_str(h, &name);
-            feed_ty_full(h, types, self_ty);
+            feed_str(h, name);
+            feed_ty_full(h, types, *self_ty);
             h.update((trait_args.len() as u32).to_le_bytes());
-            for a in trait_args {
+            for &a in trait_args {
                 feed_ty_full(h, types, a);
             }
         }
         TyKind::Opaque(f, args) => {
-            let f = *f;
-            let args = args.clone();
             h.update([14u8]);
             h.update(f.0.to_le_bytes());
             h.update((args.len() as u32).to_le_bytes());
-            for a in args {
+            for &a in args {
                 feed_ty_full(h, types, a);
             }
         }
         TyKind::FnPtr(ps, r, flags) => {
-            let ps = ps.clone();
-            let (r, flags) = (*r, *flags);
             h.update([15u8]);
-            feed_str(h, &format!("{flags:?}"));
+            feed_debug(h, flags);
             h.update((ps.len() as u32).to_le_bytes());
-            for pt in ps {
+            for &pt in ps {
                 feed_ty_full(h, types, pt);
             }
-            feed_ty_full(h, types, r);
+            feed_ty_full(h, types, *r);
         }
         TyKind::Closure(c, substs) => {
-            let c = *c;
-            let substs = substs.clone();
             h.update([16u8]);
             h.update(c.owner.map_or(u32::MAX, |f| f.0).to_le_bytes());
             h.update(c.id.0.to_le_bytes());
             h.update((substs.len() as u32).to_le_bytes());
-            for s in substs {
+            for &s in substs {
                 feed_ty_full(h, types, s);
             }
         }
         TyKind::FnDef(f, substs) => {
-            let f = *f;
-            let substs = substs.clone();
             h.update([17u8]);
             h.update(f.0.to_le_bytes());
             h.update((substs.len() as u32).to_le_bytes());
-            for s in substs {
+            for &s in substs {
                 feed_ty_full(h, types, s);
             }
         }
@@ -2002,6 +1986,43 @@ fn feed_span_loc(h: &mut Sha256, span: Span) {
     h.update(span.file.0.to_le_bytes());
     h.update(span.start.to_le_bytes());
     h.update(span.end.to_le_bytes());
+}
+
+struct Sha256Fmt<'a> {
+    h: &'a mut Sha256,
+    len: u64,
+}
+
+impl std::fmt::Write for Sha256Fmt<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.h.update(s.as_bytes());
+        self.len += s.len() as u64;
+        Ok(())
+    }
+}
+
+fn feed_debug<T: std::fmt::Debug>(h: &mut Sha256, value: &T) {
+    let mut w = Sha256Fmt { h, len: 0 };
+    let _ = write!(w, "{value:?}");
+    let len = w.len;
+    h.update(len.to_le_bytes());
+}
+
+fn feed_opt_debug<T: std::fmt::Debug>(h: &mut Sha256, value: Option<&T>) {
+    match value {
+        None => h.update([0u8]),
+        Some(v) => {
+            h.update([1u8]);
+            feed_debug(h, v);
+        }
+    }
+}
+
+fn feed_slice_debug<T: std::fmt::Debug>(h: &mut Sha256, slice: &[T]) {
+    h.update((slice.len() as u32).to_le_bytes());
+    for item in slice {
+        feed_debug(h, item);
+    }
 }
 
 fn collect_ty(

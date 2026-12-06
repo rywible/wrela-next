@@ -1259,7 +1259,13 @@ fn compile_loaded_in(
             if role == wrela_sema::defs::Role::Client {
                 // A build works out which pipelines are reached only under a condition: the
                 // manifest's tiers (§18.9).
-                pipelines = summarize(&checked, &sources, &lowered, mode.conditions || mode.emit);
+                pipelines = summarize(
+                    &checked,
+                    &sources,
+                    &lowered,
+                    mode.conditions || mode.emit,
+                    mode.conditions,
+                );
                 if !mode.emit
                     && let Some(&(_, frame)) =
                         lowered.cpu.exports.iter().find(|(n, _)| n == wrela_abi::EXPORT_FRAME)
@@ -1421,10 +1427,31 @@ fn finish_diagnostics(diags: &mut Vec<Diagnostic>) {
 /// Each dispatch and draw of the functions that hold one of `sites`, by its statement's span,
 /// and whether it runs only under a runtime condition of its function. A site is a span lowering
 /// recorded: a command's statement, or inside it.
+fn index_sites_by_file(sites: &[Span]) -> std::collections::HashMap<wrela_diag::FileId, Vec<Span>> {
+    let mut by_file: std::collections::HashMap<wrela_diag::FileId, Vec<Span>> =
+        std::collections::HashMap::new();
+    for &s in sites {
+        by_file.entry(s.file).or_default().push(s);
+    }
+    by_file
+}
+
+fn file_holds_site(
+    by_file: &std::collections::HashMap<wrela_diag::FileId, Vec<Span>>,
+    command: Span,
+) -> bool {
+    by_file
+        .get(&command.file)
+        .is_some_and(|list| list.iter().any(|s| command.start <= s.start && s.end <= command.end))
+}
+
 fn conditional_commands(
     checked: &wrela_sema::Checked,
     sites: &[Span],
 ) -> std::collections::HashMap<Span, bool> {
+    if sites.is_empty() {
+        return std::collections::HashMap::new();
+    }
     use wrela_sema::mir::{Rvalue, StatementKind};
     let command = |k: &StatementKind| {
         matches!(
@@ -1433,22 +1460,33 @@ fn conditional_commands(
                 | StatementKind::Eval(Rvalue::Dispatch(_) | Rvalue::Draw(_))
         )
     };
-    let holds = |k: Span| sites.iter().any(|s| holds_site(k, s));
+    let by_file = index_sites_by_file(sites);
     let mut out = std::collections::HashMap::new();
     for body in checked.mir.values() {
         for f in &body.fns {
-            // Each command, with its block.
-            let commands: Vec<(usize, Span)> = (f.blocks.iter().enumerate())
-                .flat_map(|(i, b)| {
-                    b.stmts.iter().filter(|s| command(&s.kind)).map(move |s| (i, s.span))
-                })
-                .collect();
-            if !commands.iter().any(|&(_, k)| holds(k)) {
+            // Fast scan without allocating `commands` unless this function holds a tracked site.
+            let mut matched = false;
+            for b in &f.blocks {
+                for s in &b.stmts {
+                    if command(&s.kind) && file_holds_site(&by_file, s.span) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
+            if !matched {
                 continue;
             }
             let under = wrela_sema::mir::control::under_condition(f);
-            for (i, k) in commands {
-                out.insert(k, under[i]);
+            for (i, b) in f.blocks.iter().enumerate() {
+                for s in &b.stmts {
+                    if command(&s.kind) {
+                        out.insert(s.span, under[i]);
+                    }
+                }
             }
         }
     }
@@ -1462,6 +1500,9 @@ fn command_fns(
     checked: &wrela_sema::Checked,
     sites: &[Span],
 ) -> std::collections::HashMap<Span, String> {
+    if sites.is_empty() {
+        return std::collections::HashMap::new();
+    }
     use wrela_sema::mir::{Rvalue, StatementKind};
     let command = |k: &StatementKind| {
         matches!(
@@ -1470,13 +1511,16 @@ fn command_fns(
                 | StatementKind::Eval(Rvalue::Dispatch(_) | Rvalue::Draw(_))
         )
     };
-    let holds = |k: Span| sites.iter().any(|s| holds_site(k, s));
+    let by_file = index_sites_by_file(sites);
     let mut out = std::collections::HashMap::new();
     for (&id, body) in &checked.mir {
-        let name = checked.program.fn_display_name(id);
+        let mut name: Option<String> = None;
         for (i, f) in body.fns.iter().enumerate() {
             for b in &f.blocks {
-                for st in b.stmts.iter().filter(|st| command(&st.kind) && holds(st.span)) {
+                for st in b.stmts.iter().filter(|st| {
+                    command(&st.kind) && file_holds_site(&by_file, st.span)
+                }) {
+                    let name = name.get_or_insert_with(|| checked.program.fn_display_name(id));
                     let at = if i == 0 { name.clone() } else { format!("a closure in {name}") };
                     out.insert(st.span, at);
                 }
@@ -1498,6 +1542,7 @@ fn summarize(
     sources: &SourceMap,
     lowered: &wrela_lower::Lowered,
     conditions: bool,
+    audit_rates: bool,
 ) -> Vec<PipelineSummary> {
     let p = &checked.program;
     // An instantiation: its type arguments, then its `const` parameters' values (§18.1).
@@ -1517,16 +1562,10 @@ fn summarize(
         |key: &wrela_lower::PipelineKey, e: usize| -> Vec<(usize, wrela_sema::thir::ConstArg)> {
             key.consts().iter().filter(|c| c.0 == e).map(|&(_, i, c)| (i, c)).collect()
         };
-    let commands = conditions.then(|| {
-        let sites: Vec<Span> =
-            lowered.pipelines.iter().flat_map(|p| p.sites.iter().copied()).collect();
-        conditional_commands(checked, &sites)
-    });
-    let fns = {
-        let sites: Vec<Span> =
-            lowered.pipelines.iter().flat_map(|p| p.sites.iter().copied()).collect();
-        command_fns(checked, &sites)
-    };
+    let all_sites: Vec<Span> =
+        lowered.pipelines.iter().flat_map(|p| p.sites.iter().copied()).collect();
+    let commands = conditions.then(|| conditional_commands(checked, &all_sites));
+    let fns = command_fns(checked, &all_sites);
     let in_fn = |s: &Span| -> Option<&String> {
         fns.get(s).or_else(|| fns.iter().find(|&(&k, _)| holds_site(k, s)).map(|(_, n)| n))
     };
@@ -1602,7 +1641,9 @@ fn summarize(
                             .collect()
                     })
                     .collect(),
-                rate_audits: if !out.module.functions.is_empty() {
+                rate_audits: if !audit_rates {
+                    Vec::new()
+                } else if !out.module.functions.is_empty() {
                     wrela_ir::rates_opt::audit_module(&out.module)
                 } else if let Some(pre) = &out.pre_emitted
                     && !pre.ir_bytes.is_empty()
@@ -1613,7 +1654,7 @@ fn summarize(
                 } else {
                     Vec::new()
                 },
-                layout_bitpack_savings_bytes: if !out.module.functions.is_empty() {
+                layout_bitpack_savings_bytes: if audit_rates && !out.module.functions.is_empty() {
                     audit_module_bitpack_savings(&out.module)
                 } else {
                     0

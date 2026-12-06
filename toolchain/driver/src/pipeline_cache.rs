@@ -46,6 +46,7 @@ pub struct DiskPipelineCache<'a> {
     target: wrela_abi::Target,
     checks: wrela_shader::Checks,
     digest_index: OnceLock<crate::test_cache::ProgramDigestIndex>,
+    pre_lower_env_cache: OnceLock<[u8; 32]>,
 }
 
 impl<'a> DiskPipelineCache<'a> {
@@ -71,6 +72,7 @@ impl<'a> DiskPipelineCache<'a> {
             target,
             checks,
             digest_index: OnceLock::new(),
+            pre_lower_env_cache: OnceLock::new(),
         })
     }
 }
@@ -455,15 +457,18 @@ impl PipelineCache for DiskPipelineCache<'_> {
         let _ = self.digest_index.get_or_init(|| {
             crate::test_cache::ProgramDigestIndex::build(checked, self.sources, data)
         });
-        Some(crate::test_cache::pre_lower_env_digest(
-            checked,
-            self.sources,
-            data,
-            self.exe_hash,
-            self.std_hash,
-            self.target,
-            self.checks,
-        ))
+        let env = *self.pre_lower_env_cache.get_or_init(|| {
+            crate::test_cache::pre_lower_env_digest(
+                checked,
+                self.sources,
+                data,
+                self.exe_hash,
+                self.std_hash,
+                self.target,
+                self.checks,
+            )
+        });
+        Some(env)
     }
 
     fn pre_lower_key(
@@ -506,15 +511,17 @@ impl PipelineCache for DiskPipelineCache<'_> {
         let idx = self.digest_index.get_or_init(|| {
             crate::test_cache::ProgramDigestIndex::build(checked, self.sources, data)
         });
-        let env = crate::test_cache::pre_lower_env_digest(
-            checked,
-            self.sources,
-            data,
-            self.exe_hash,
-            self.std_hash,
-            self.target,
-            self.checks,
-        );
+        let env = *self.pre_lower_env_cache.get_or_init(|| {
+            crate::test_cache::pre_lower_env_digest(
+                checked,
+                self.sources,
+                data,
+                self.exe_hash,
+                self.std_hash,
+                self.target,
+                self.checks,
+            )
+        });
         Some(idx.cpu_phase_digest(&env, checked, roots))
     }
 
