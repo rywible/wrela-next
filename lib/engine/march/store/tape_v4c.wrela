@@ -12,80 +12,16 @@ use matter::substance::Substance
 use std::field::{hash_u32, lattice, smin}
 use std::gpu::{Half2, Shared}
 use std::stage::{
-    ABS, ABS_SIN, ADD, ADD_C, AFFINE_P, ATAN2, BOXNOISE3, BOX_AX, CALL_SUBTAPE, CLAMP01, CONST,
-    COPY, COS, DIV, DOT3, EXP, FADE5, FLOOR, FMA, FMS, FOLD_SYMM, FRACT, HASH, HERMITE3, LEN2,
-    LEN3, LOG, MAX, MIN, MIX, MIX_C, MOD, MUL, MUL_C, NEG, NOISE3, NORM3, POW, RET_SUBTAPE,
-    SAT_FMA, SELECT, SIN, SIN_C, SMAX, SMIN, SMOOTHSTEP_C, SQRT, SQ_ADD, STEP, SUB, WX, WY, WZ, X,
-    Y, Z,
+    CALL_SUBTAPE, RET_SUBTAPE,
 }
-
-// ---- Compact 32-bit arity-coded 7-bit opcode map (`0..=127`) ------------------------------------
-// `0..=15` (`000_xxxx`): Format R unary (`(code & 0x70) == 0`)
-pub const C_NOP: u32 = 0
-pub const C_NEG: u32 = 1
-pub const C_ABS: u32 = 2
-pub const C_SQRT: u32 = 3
-pub const C_SIN: u32 = 4
-pub const C_COS: u32 = 5
-pub const C_EXP: u32 = 6
-pub const C_LOG: u32 = 7
-pub const C_COPY: u32 = 8
-pub const C_FLOOR: u32 = 9
-pub const C_FRACT: u32 = 10
-pub const C_CLAMP01: u32 = 11
-pub const C_FADE5: u32 = 12
-pub const C_HERMITE3: u32 = 13
-pub const C_ABS_SIN: u32 = 14
-pub const C_LEN3: u32 = 15
-
-// `16..=31` (`001_xxxx`): Format R binary (`(code & 0x30) != 0`)
-pub const C_ADD: u32 = 16
-pub const C_SUB: u32 = 17
-pub const C_MUL: u32 = 18
-pub const C_DIV: u32 = 19
-pub const C_MIN: u32 = 20
-pub const C_MAX: u32 = 21
-pub const C_STEP: u32 = 22
-pub const C_MOD: u32 = 23
-pub const C_ATAN2: u32 = 24
-pub const C_SQ_ADD: u32 = 25
-pub const C_LEN2: u32 = 26
-pub const C_DOT3: u32 = 27
-pub const C_BOXNOISE3: u32 = 28
-pub const C_FOLD_SYMM: u32 = 29
-
-// `32..=63` (`01x_xxxx`): Format R ternary (`(code & 0x60) == 0x20`, `(code & 0x30) != 0`)
-pub const C_FMA: u32 = 32
-pub const C_FMS: u32 = 33
-pub const C_SAT_FMA: u32 = 34
-pub const C_MIX: u32 = 35
-pub const C_SELECT: u32 = 36
-pub const C_NOISE3: u32 = 37
-pub const C_HASH: u32 = 38
-
-// `64..=95` (`10x_xxxx`): Format I scalar-imm (`(code & 0x60) == 0x40`)
-pub const C_X: u32 = 64
-pub const C_Y: u32 = 65
-pub const C_Z: u32 = 66
-pub const C_WX: u32 = 67
-pub const C_WY: u32 = 68
-pub const C_WZ: u32 = 69
-pub const C_CONST: u32 = 70
-pub const C_ADD_C: u32 = 71
-pub const C_MUL_C: u32 = 72
-pub const C_POW: u32 = 73
-pub const C_BOX_AX: u32 = 74
-pub const C_NORM3: u32 = 75
-
-// `96..=127` (`11x_xxxx`): Format I `pool4`, Format S, Format C
-pub const C_AFFINE_P: u32 = 96
-pub const C_SMOOTHSTEP_C: u32 = 97
-pub const C_MIX_C: u32 = 98
-pub const C_SIN_C: u32 = 99
-pub const C_SMIN: u32 = 100
-pub const C_SMAX: u32 = 101
-pub const C_CALL_SUBTAPE: u32 = 102
-pub const C_RET_SUBTAPE: u32 = 103
+pub use std::tape_isa::{
+    C_ABS, C_ABS_SIN, C_ADD, C_ADD_C, C_AFFINE_P, C_ATAN2, C_BOXNOISE3, C_BOX_AX, C_CALL_SUBTAPE,
+    C_CLAMP01, C_CONST, C_COPY, C_COS, C_DIV, C_DOT3, C_EXP, C_FADE5, C_FLOOR, C_FMA, C_FMS,
+    C_FOLD_SYMM, C_FRACT, C_HASH, C_HERMITE3, C_LEN2, C_LEN3, C_LOG, C_MAX, C_MIN, C_MIX, C_MIX_C,
+    C_MOD, C_MUL, C_MUL_C, C_NEG, C_NOISE3, C_NOP, C_NORM3, C_POW, C_RET_SUBTAPE, C_SAT_FMA,
+    C_SELECT, C_SIN, C_SIN_C, C_SMAX, C_SMIN, C_SMOOTHSTEP_C, C_SQRT, C_SQ_ADD, C_STEP, C_SUB,
+    C_TO_V3, C_WX, C_WY, C_WZ, C_X, C_Y, C_Z, tape_atan2_width, tape_div_safe, tape_norm3_width,
+}
 
 const V4C_REG_ACC: u32 = 32
 const V4C_REG_TOS: u32 = 33
@@ -159,25 +95,6 @@ fn c_norm_comp(u: vec3, c: f32) -> f32 {
         0.0
     }
 }
-
-const C_TO_V3: [u32; 128] = [
-    // 0..=15: Format R unary
-    COPY, NEG, ABS, SQRT, SIN, COS, EXP, LOG, COPY, FLOOR, FRACT, CLAMP01, FADE5, HERMITE3, ABS_SIN, LEN3,
-    // 16..=31: Format R binary
-    ADD, SUB, MUL, DIV, MIN, MAX, STEP, MOD, ATAN2, SQ_ADD, LEN2, DOT3, BOXNOISE3, FOLD_SYMM, COPY, COPY,
-    // 32..=47: Format R ternary
-    FMA, FMS, SAT_FMA, MIX, SELECT, NOISE3, HASH, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
-    // 48..=63: reserved Format R ternary
-    COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
-    // 64..=79: Format I scalar-imm
-    X, Y, Z, WX, WY, WZ, CONST, ADD_C, MUL_C, POW, BOX_AX, NORM3, COPY, COPY, COPY, COPY,
-    // 80..=95: reserved Format I
-    COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
-    // 96..=111: Format I pool4, Format S, Format C
-    AFFINE_P, SMOOTHSTEP_C, MIX_C, SIN_C, SMIN, SMAX, CALL_SUBTAPE, RET_SUBTAPE, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
-    // 112..=127: reserved
-    COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY, COPY,
-]
 
 /// Maps a 7-bit compact Tape v4-C opcode to its canonical Tape ISA v3 opcode in O(1).
 pub fn tape_c_to_v3(code: u32) -> u32 {
@@ -314,9 +231,8 @@ fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: ve
             } else if code == C_MUL {
                 vec2(a.x * b.x, abs(a.x) * b.y + abs(b.x) * a.y)
             } else {
-                let ab = abs(b.x)
-                let q = if ab > 1.0e-30 { a.x / b.x } else { 0.0 }
-                vec2(q, (a.y + abs(q) * b.y) / max(ab, 1.0e-6))
+                let q = tape_div_safe(a.x, b.x)
+                vec2(q, (a.y + abs(q) * b.y) / max(abs(b.x), 1.0e-6))
             }
         } else if code < 24 {
             if code < 22 {
@@ -335,7 +251,7 @@ fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: ve
                 vec2(b.x * c_filt_fract(a.x * inv_b, a.y * inv_b), a.y)
             }
         } else if code == C_ATAN2 {
-            vec2(atan2(a.x, b.x), 0.0)
+            vec2(atan2(a.x, b.x), tape_atan2_width(a.x, b.x, a.y, b.y))
         } else if code == C_SQ_ADD {
             vec2(a.x * a.x + b.x * b.x, 2.0 * abs(a.x) * a.y + 2.0 * abs(b.x) * b.y)
         } else {
@@ -540,8 +456,13 @@ pub fn eval_c32_quad_32_sh(
             let lw = if l > 1.0e-6 { dot(abs(u), uw) / l } else { max(uw.x, max(uw.y, uw.z)) }
             vec2(l, lw)
         } else if code == C_NORM3 {
-            let u = vec3(r[a & 31].x, r[(a + 1) & 31].x, r[(a + 2) & 31].x)
-            vec2(c_norm_comp(u, c_read_const_unified(word, use_sh, sh_mem, tapes, const_off)), 0.0)
+            let a0 = r[a & 31]
+            let a1 = r[(a + 1) & 31]
+            let a2 = r[(a + 2) & 31]
+            let u = vec3(a0.x, a1.x, a2.x)
+            let uw = vec3(a0.y, a1.y, a2.y)
+            let cc = c_read_const_unified(word, use_sh, sh_mem, tapes, const_off)
+            vec2(c_norm_comp(u, cc), tape_norm3_width(u, uw, cc))
         } else {
             let need_a = code < 64 || code >= C_ADD_C
             let has_b = ((code & 0x30) != 0 && code < 64) || code >= C_SMIN
@@ -679,8 +600,13 @@ pub fn eval_finish_filtered_c32_32(
                 let lw = if l > 1.0e-6 { dot(abs(u), uw) / l } else { max(uw.x, max(uw.y, uw.z)) }
                 vec2(l, lw)
             } else if code == C_NORM3 {
-                let u = vec3(r[a & 31].x, r[(a + 1) & 31].x, r[(a + 2) & 31].x)
-                vec2(c_norm_comp(u, c_read_const_tapes(word, tapes, const_off)), 0.0)
+                let a0 = r[a & 31]
+                let a1 = r[(a + 1) & 31]
+                let a2 = r[(a + 2) & 31]
+                let u = vec3(a0.x, a1.x, a2.x)
+                let uw = vec3(a0.y, a1.y, a2.y)
+                let cc = c_read_const_tapes(word, tapes, const_off)
+                vec2(c_norm_comp(u, cc), tape_norm3_width(u, uw, cc))
             } else {
                 let need_a = code < 64 || code >= C_ADD_C
                 let has_b = ((code & 0x30) != 0 && code < 64) || code >= C_SMIN
@@ -776,8 +702,13 @@ pub fn eval_c32_quad_64_sh(
                 let lw = if l > 1.0e-6 { dot(abs(u), uw) / l } else { max(uw.x, max(uw.y, uw.z)) }
                 vec2(l, lw)
             } else if code == C_NORM3 {
-                let u = vec3(r[a].x, r[(a + 1) & 63].x, r[(a + 2) & 63].x)
-                vec2(c_norm_comp(u, c_read_const_unified(word, use_sh, sh_mem, tapes, const_off)), 0.0)
+                let a0 = r[a]
+                let a1 = r[(a + 1) & 63]
+                let a2 = r[(a + 2) & 63]
+                let u = vec3(a0.x, a1.x, a2.x)
+                let uw = vec3(a0.y, a1.y, a2.y)
+                let cc = c_read_const_unified(word, use_sh, sh_mem, tapes, const_off)
+                vec2(c_norm_comp(u, cc), tape_norm3_width(u, uw, cc))
             } else {
                 let need_a = code < 64 || code >= C_ADD_C
                 let has_b = ((code & 0x30) != 0 && code < 64) || code >= C_SMIN
@@ -915,8 +846,13 @@ pub fn eval_finish_filtered_c32_64(
                     let lw = if l > 1.0e-6 { dot(abs(u), uw) / l } else { max(uw.x, max(uw.y, uw.z)) }
                     vec2(l, lw)
                 } else if code == C_NORM3 {
-                    let u = vec3(r[a].x, r[(a + 1) & 63].x, r[(a + 2) & 63].x)
-                    vec2(c_norm_comp(u, c_read_const_tapes(word, tapes, const_off)), 0.0)
+                    let a0 = r[a]
+                    let a1 = r[(a + 1) & 63]
+                    let a2 = r[(a + 2) & 63]
+                    let u = vec3(a0.x, a1.x, a2.x)
+                    let uw = vec3(a0.y, a1.y, a2.y)
+                    let cc = c_read_const_tapes(word, tapes, const_off)
+                    vec2(c_norm_comp(u, cc), tape_norm3_width(u, uw, cc))
                 } else {
                     let need_a = code < 64 || code >= C_ADD_C
                     let has_b = ((code & 0x30) != 0 && code < 64) || code >= C_SMIN

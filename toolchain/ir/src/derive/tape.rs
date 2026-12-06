@@ -14,66 +14,9 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-// `std::stage`'s opcodes.
-const X: u32 = 0;
-const CONST: u32 = 3;
-const ADD: u32 = 4;
-const SUB: u32 = 5;
-const MUL: u32 = 6;
-const DIV: u32 = 7;
-const MIN: u32 = 8;
-const MAX: u32 = 9;
-const SMIN: u32 = 10;
-const NEG: u32 = 11;
-const ABS: u32 = 12;
-const SQRT: u32 = 13;
-const SIN: u32 = 14;
-const COS: u32 = 15;
-const EXP: u32 = 16;
-const COPY: u32 = 17;
-const FLOOR: u32 = 18;
-const FRACT: u32 = 19;
-const STEP: u32 = 20;
-const SELECT: u32 = 21;
-const MIX: u32 = 22;
-const CLAMP01: u32 = 23;
-const POW: u32 = 24;
-const LOG: u32 = 25;
-const MOD: u32 = 26;
-const LOAD: u32 = 27;
-const NOISE3: u32 = 29;
-const DOT3: u32 = 32;
-const LEN3: u32 = 33;
-const NORM3: u32 = 34;
-const ATAN2: u32 = 35;
-const IADD: u32 = 36;
-const ISUB: u32 = 37;
-const IMUL: u32 = 38;
-const AND: u32 = 39;
-const OR: u32 = 40;
-const XOR: u32 = 41;
-const SHL: u32 = 42;
-const USHR: u32 = 43;
-const ISHR: u32 = 44;
-const UDIV: u32 = 45;
-const IDIV: u32 = 46;
-const UREM: u32 = 47;
-const IREM: u32 = 48;
-const IMIN: u32 = 49;
-const IMAX: u32 = 50;
-const UMIN: u32 = 51;
-const UMAX: u32 = 52;
-const ULT: u32 = 53;
-const ILT: u32 = 54;
-const IEQ: u32 = 55;
-const I2F: u32 = 56;
-const U2F: u32 = 57;
-const F2I: u32 = 58;
-const F2U: u32 = 59;
-const PCG: u32 = 60;
-const IMAD: u32 = 61;
-const BOXNOISE3: u32 = 62;
-const WX: u32 = 63;
+// Single-source Tape ISA opcodes from `wrela_isa::spec::v3`.
+#[allow(unused_imports)]
+use wrela_isa::spec::v3::*;
 
 /// What a tape is of: a function of its captures (`ncap` of them) and the point, returning an
 /// `f32` (with `with`, an `(f32, T)`), into a tape of type `tape`, built by `fns`.

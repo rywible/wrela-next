@@ -153,6 +153,7 @@ const STD_EMBEDDED: &[(&str, &str)] = &[
     ("std::field::warps", include_str!("../../../lib/std/field/warps.wrela")),
     ("std::field::materials", include_str!("../../../lib/std/field/materials.wrela")),
     ("std::stage", include_str!("../../../lib/std/stage.wrela")),
+    ("std::tape_isa", include_str!("../../../lib/std/tape_isa.wrela")),
     ("std::math", include_str!("../../../lib/std/math.wrela")),
     ("std::quat", include_str!("../../../lib/std/quat.wrela")),
     ("std::transform", include_str!("../../../lib/std/transform.wrela")),

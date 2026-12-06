@@ -15,9 +15,9 @@ use crate::{C_DIV, sin_f32};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm_simd {
     use core::arch::wasm32::{
-        f32x4, f32x4_abs, f32x4_add, f32x4_convert_i32x4, f32x4_div, f32x4_extract_lane, f32x4_gt,
-        f32x4_lt, f32x4_max, f32x4_min, f32x4_mul, f32x4_neg, f32x4_splat, f32x4_sqrt, f32x4_sub,
-        i32x4_trunc_sat_f32x4, v128, v128_bitselect,
+        f32x4, f32x4_abs, f32x4_add, f32x4_convert_i32x4, f32x4_div, f32x4_extract_lane, f32x4_ge,
+        f32x4_gt, f32x4_lt, f32x4_max, f32x4_min, f32x4_mul, f32x4_neg, f32x4_splat, f32x4_sqrt,
+        f32x4_sub, i32x4_trunc_sat_f32x4, v128, v128_bitselect,
     };
 
     use crate::{
@@ -73,7 +73,7 @@ mod wasm_simd {
         pz: [f32; 4],
     ) -> [f32; 4] {
         let zero = f32x4_splat(0.0);
-        let eps = f32x4_splat(1.0e-8);
+        let eps = f32x4_splat(wrela_isa::DIV_EPS);
         let vx = f32x4(px[0], px[1], px[2], px[3]);
         let vy = f32x4(py[0], py[1], py[2], py[3]);
         let vz = f32x4(pz[0], pz[1], pz[2], pz[3]);
@@ -97,7 +97,7 @@ mod wasm_simd {
                 C_MUL => f32x4_mul(ra, r[((word >> 19) & 31) as usize]),
                 C_DIV => {
                     let rb = r[((word >> 19) & 31) as usize];
-                    let ok = f32x4_gt(f32x4_abs(rb), eps);
+                    let ok = f32x4_ge(f32x4_abs(rb), eps);
                     let safe_b = v128_bitselect(rb, f32x4_splat(1.0), ok);
                     v128_bitselect(f32x4_div(ra, safe_b), zero, ok)
                 }
@@ -215,7 +215,7 @@ pub fn eval_packet_4(pkt: &ZkTapePacket, px: [f32; 4], py: [f32; 4], pz: [f32; 4
                     let rb = r[((word >> 19) & 31) as usize];
                     let mut o = [0.0f32; 4];
                     for i in 0..4 {
-                        o[i] = if rb[i].abs() > 1.0e-8 { ra[i] / rb[i] } else { 0.0 };
+                        o[i] = wrela_isa::tape_div(ra[i], rb[i]);
                     }
                     o
                 }

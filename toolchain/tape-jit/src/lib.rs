@@ -40,147 +40,15 @@ pub const ZK_FLAG_EXCLUSION_MASK: u32 = 1 << 0;
 pub const ZK_FLAG_CONSERVING: u32 = 1 << 1;
 pub const ZK_FLAG_COMPACT_32: u32 = 1 << 2;
 
-// Exact arity-coded 7-bit Tape ISA v4-C compact opcodes matching `toolchain/ir/src/tape/v4c.rs`
-// and `lib/engine/march/store/tape_v4c.wrela` bit-for-bit:
-// - `0..=15`  (`000_xxxx`): Format R unary
-// - `16..=31` (`001_xxxx`): Format R binary
-// - `32..=63` (`01x_xxxx`): Format R ternary
-// - `64..=95` (`10x_xxxx`): Format I scalar-imm (`bit31=0`: f12 inline, `bit31=1`: 12b const_idx)
-// - `100..=101`: Format S smooth binary (`dst, a, b, 7b const_idx`)
-pub const C_NOP: u32 = 0;
-pub const C_NEG: u32 = 1;
-pub const C_ABS: u32 = 2;
-pub const C_SQRT: u32 = 3;
-pub const C_SIN: u32 = 4;
-pub const C_COS: u32 = 5;
-pub const C_COPY: u32 = 8;
-pub const C_LEN3: u32 = 15;
-pub const C_ADD: u32 = 16;
-pub const C_SUB: u32 = 17;
-pub const C_MUL: u32 = 18;
-pub const C_DIV: u32 = 19;
-pub const C_MIN: u32 = 20;
-pub const C_MAX: u32 = 21;
-pub const C_LEN2: u32 = 26;
-pub const C_FMA: u32 = 32;
-pub const C_X: u32 = 64;
-pub const C_Y: u32 = 65;
-pub const C_Z: u32 = 66;
-pub const C_CONST: u32 = 70;
-pub const C_ADD_C: u32 = 71;
-pub const C_MUL_C: u32 = 72;
-pub const C_BOX_AX: u32 = 74;
-pub const C_SMIN: u32 = 100;
-pub const C_SMAX: u32 = 101;
-
-/// Decodes IEEE-754 binary16 bits to `f32` (exact, matches WGSL `unpack2x16float`).
-#[inline]
-pub fn f32_from_f16_bits(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let frac = u32::from(bits & 0x03FF);
-    let out = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut e = -14i32;
-            let mut m = frac;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (frac << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
-    };
-    f32::from_bits(out)
-}
-
-/// Encodes `f32` to IEEE-754 binary16 bits (round-to-nearest-even).
-#[inline]
-pub fn f16_bits_from_f32(x: f32) -> u16 {
-    let b = x.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let exp = ((b >> 23) & 0xFF) as i32;
-    let frac = b & 0x007F_FFFF;
-    if exp == 255 {
-        return if frac == 0 { sign | 0x7C00 } else { sign | 0x7E00 | ((frac >> 13) as u16) };
-    }
-    let e = exp - 127 + 15;
-    if e >= 31 {
-        return sign | 0x7C00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        let m = (frac | 0x0080_0000) >> (14 - e);
-        return sign | (((m + 1) >> 1) as u16);
-    }
-    let half_m = frac + 0x0000_0FFF + ((frac >> 13) & 1);
-    if (half_m & 0x0080_0000) != 0 {
-        return sign | (((e + 1) as u16) << 10);
-    }
-    sign | ((e as u16) << 10) | ((half_m >> 13) as u16)
-}
-
-/// Encodes `c` as a 0-ULP bit-exact 12-bit `f12` immediate (`f16` with 4 zero LSBs).
-#[inline]
-pub fn encode_f12(c: f32) -> Option<u32> {
-    if !c.is_finite() {
-        return None;
-    }
-    let h = f16_bits_from_f32(c);
-    if (h & 0x000F) != 0 {
-        return None;
-    }
-    let imm = u32::from(h >> 4);
-    if f32_from_f16_bits((imm << 4) as u16).to_bits() == c.to_bits() {
-        Some(imm)
-    } else {
-        None
-    }
-}
-
-/// Branchless word decode matching WGSL `unpack2x16float((word >> 15u) & 0xFFF0u).x`.
-#[inline]
-pub fn decode_f12_from_word(word: u32) -> f32 {
-    f32_from_f16_bits(((word >> 15) & 0xFFF0) as u16)
-}
-
-/// Format R: `7b code | 6b dst | 6b a | 6b b | 6b t | 1b 0`.
-#[inline]
-pub const fn pack_r(code: u32, dst: u32, a: u32, b: u32, t: u32) -> u32 {
-    (code & 0x7F)
-        | ((dst & 0x3F) << 7)
-        | ((a & 0x3F) << 13)
-        | ((b & 0x3F) << 19)
-        | ((t & 0x3F) << 25)
-}
-
-/// Format I scalar-imm: `7b code | 6b dst | 6b a | 12b imm_or_idx | 1b is_idx`.
-#[inline]
-pub const fn pack_imm(code: u32, dst: u32, a: u32, imm_or_idx: u32, is_idx: bool) -> u32 {
-    (code & 0x7F)
-        | ((dst & 0x3F) << 7)
-        | ((a & 0x3F) << 13)
-        | ((imm_or_idx & 0xFFF) << 19)
-        | (if is_idx { 1u32 << 31 } else { 0 })
-}
-
-/// Format S smooth binary (`C_SMIN`/`C_SMAX`): `7b code | 6b dst | 6b a | 6b b | 7b const_idx`.
-#[inline]
-pub const fn pack_s(code: u32, dst: u32, a: u32, b: u32, const_idx: u32) -> u32 {
-    (code & 0x7F)
-        | ((dst & 0x3F) << 7)
-        | ((a & 0x3F) << 13)
-        | ((b & 0x3F) << 19)
-        | ((const_idx & 0x7F) << 25)
-}
+// Single-source compact 32-bit Tape ISA constants, `f12` codec, and packers from `wrela_isa`.
+pub use wrela_isa::encode::{
+    decode_f12_from_word, encode_f12, f16_bits_from_f32, f32_from_f16_bits,
+    pack_i as pack_imm, pack_r, pack_s,
+};
+pub use wrela_isa::spec::v4c::{
+    C_ABS, C_ADD, C_ADD_C, C_BOX_AX, C_CONST, C_COPY, C_COS, C_DIV, C_FMA, C_LEN2, C_LEN3, C_MAX,
+    C_MIN, C_MUL, C_MUL_C, C_NEG, C_NOP, C_SIN, C_SMAX, C_SMIN, C_SQRT, C_SUB, C_X, C_Y, C_Z,
+};
 
 /// Decodes the scalar immediate for a Format I (`C_X..=C_BOX_AX`) compact 32-bit instruction.
 #[inline]
@@ -1252,11 +1120,7 @@ pub fn eval_packet(pkt: &ZkTapePacket, p: [f32; 3]) -> f32 {
             C_MUL => r[a] * r[((word >> 19) & 31) as usize],
             C_DIV => {
                 let rb = r[((word >> 19) & 31) as usize];
-                if rb.abs() > 1.0e-8 {
-                    r[a] / rb
-                } else {
-                    0.0
-                }
+                wrela_isa::tape_div(r[a], rb)
             }
             C_MIN => r[a].min(r[((word >> 19) & 31) as usize]),
             C_MAX => r[a].max(r[((word >> 19) & 31) as usize]),

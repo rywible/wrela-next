@@ -8,19 +8,13 @@
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-/// Live Tape ISA v3 PGO-synthesized superinstruction opcodes (`76..=84`) and BVH skip (`85`).
-/// Must match `lib/std/stage.wrela`, `toolchain/ir/src/derive/tape_v3.rs`, and
-/// `lib/engine/march/store/tape.wrela`.
-pub const OP_ADD_C: u32 = 76;
-pub const OP_MUL_C: u32 = 77;
-pub const OP_FMS: u32 = 78;
-pub const OP_BOX_AX: u32 = 79;
-pub const OP_SQ_ADD: u32 = 80;
-pub const OP_LEN2: u32 = 81;
-pub const OP_HERMITE3: u32 = 82;
-pub const OP_SAT_FMA: u32 = 83;
-pub const OP_SMAX: u32 = 84;
-pub const OP_SKIP_IF_GT: u32 = 85;
+/// Live Tape ISA v3 PGO-synthesized superinstruction opcodes (`76..=84`) and BVH skip (`85`),
+/// sourced from `wrela_isa::spec::v3`.
+pub use wrela_isa::spec::v3::{
+    ADD_C as OP_ADD_C, BOX_AX as OP_BOX_AX, FMS as OP_FMS, HERMITE3 as OP_HERMITE3,
+    LEN2 as OP_LEN2, MUL_C as OP_MUL_C, SAT_FMA as OP_SAT_FMA, SKIP_IF_GT as OP_SKIP_IF_GT,
+    SMAX as OP_SMAX, SQ_ADD as OP_SQ_ADD,
+};
 
 /// Maximum number of PGO superinstructions synthesized per build (keeping WGSL shader size small).
 pub const MAX_SYNTHESIZED_SUPEROPS: usize = 16;

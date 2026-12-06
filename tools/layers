@@ -56,6 +56,7 @@ Exit status: 0 when every rule holds; 1 when one is broken; 2 for a usage error.
 import json
 import os
 import re
+import subprocess
 import sys
 
 ORDER = ["std", "engine", "kit", "world", "look", "rules", "scenes"]
@@ -733,6 +734,7 @@ def main():
         if not any(seg in fp for seg in excl_segs)
     ]
     check_rule11_size_ratchet(root, faults, file_cache=file_cache, prewalked=rule11_files)
+    check_isa_drift(root, faults)
 
     for f in faults:
         print(f"layers: {f}")
@@ -741,6 +743,46 @@ def main():
         return 1
     print(f"layers: ok ({len(pkgs)} packages, {len(sources)} files; the game's nouns: {', '.join(sorted(nouns))})")
     return 0
+
+
+def check_isa_drift(root, faults):
+    """Single-source Tape ISA drift check: every generated file must match toolchain/isa/src/spec.rs."""
+    isa_dir = os.path.join(root, "toolchain", "isa")
+    if not os.path.isdir(isa_dir):
+        return
+    target_dir = os.environ.get("CARGO_TARGET_DIR") or os.path.join(root, "toolchain", "target")
+    bin_path = os.path.join(target_dir, "release", "wrela-isa-gen")
+    need_build = not os.path.isfile(bin_path)
+    if not need_build:
+        bin_mtime = os.path.getmtime(bin_path)
+        for fp in _scandir_files(os.path.join(isa_dir, "src"), (".rs",), set()):
+            if os.path.getmtime(fp) > bin_mtime:
+                need_build = True
+                break
+    if need_build:
+        r = subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--quiet",
+                "--release",
+                "--manifest-path",
+                os.path.join(root, "toolchain", "Cargo.toml"),
+                "-p",
+                "wrela-isa",
+                "--bin",
+                "wrela-isa-gen",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            faults.append(f"toolchain/isa: failed to build wrela-isa-gen: {r.stderr.strip()}")
+            return
+    r = subprocess.run([bin_path, "--check", root], capture_output=True, text=True)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip().replace("\n", "; ")
+        faults.append(f"toolchain/isa/src/spec.rs: ISA drift detected ({msg})")
 
 
 if __name__ == "__main__":
