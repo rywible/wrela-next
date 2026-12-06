@@ -112,13 +112,13 @@ fn hash_u32_v4(x: vec4u) -> vec4u {
     (w >> vec4u(22)) ^ w
 }
 
-/// Vectorized analytical band-limited 3D box-filtered value noise using 3 `vec4u` SIMD PCG hashes
-/// (100% bit-exact with scalar 14-hash `tape_box_noise_fast`).
-pub fn tape_box_noise_fast_v4(p: vec3, half: vec3) -> f32 {
+/// Vectorized analytical band-limited 3D box-filtered value noise returning `(value, attenuation)`
+/// using 3 `vec4u` SIMD PCG hashes (100% bit-exact with scalar 14-hash `tape_box_noise_fast`).
+fn tape_box_noise_att(p: vec3, half: vec3) -> vec2 {
     let ah = abs(half)
     let atten = saturate(1.0 - ah.x) * saturate(1.0 - ah.y) * saturate(1.0 - ah.z)
     if atten <= 0.0 {
-        return 0.0
+        return vec2(0.0)
     }
     let fl = floor(p)
     let f = p - fl
@@ -134,14 +134,20 @@ pub fn tape_box_noise_fast_v4(p: vec3, half: vec3) -> f32 {
     let vx = ux.wrapping_add(1)
     let s = 2.0 / 4294967295.0
     let h_lo = hash_u32_v4(vec4u(ux, vx, ux, vx).wrapping_add(vec4u(hy.x, hy.x, hy.y, hy.y)))
-    let v_lo = vec4(f32(h_lo.x), f32(h_lo.y), f32(h_lo.z), f32(h_lo.w)) * s - vec4(1.0)
+    let v_lo = vec4(f32(h_lo.x), f32(h_lo.y), f32(h_lo.z), f32(h_lo.w))
     let mx0 = mix(vec2(v_lo.x, v_lo.z), vec2(v_lo.y, v_lo.w), u.x)
     let my0 = mix(mx0.x, mx0.y, u.y)
     let h_hi = hash_u32_v4(vec4u(ux, vx, ux, vx).wrapping_add(vec4u(hy.z, hy.z, hy.w, hy.w)))
-    let v_hi = vec4(f32(h_hi.x), f32(h_hi.y), f32(h_hi.z), f32(h_hi.w)) * s - vec4(1.0)
+    let v_hi = vec4(f32(h_hi.x), f32(h_hi.y), f32(h_hi.z), f32(h_hi.w))
     let mx1 = mix(vec2(v_hi.x, v_hi.z), vec2(v_hi.y, v_hi.w), u.x)
     let my1 = mix(mx1.x, mx1.y, u.y)
-    atten * mix(my0, my1, u.z)
+    vec2(atten * (mix(my0, my1, u.z) * s - 1.0), atten)
+}
+
+/// Vectorized analytical band-limited 3D box-filtered value noise using 3 `vec4u` SIMD PCG hashes
+/// (100% bit-exact with scalar 14-hash `tape_box_noise_fast`).
+pub fn tape_box_noise_fast_v4(p: vec3, half: vec3) -> f32 {
+    tape_box_noise_att(p, half).x
 }
 
 fn c_norm_comp(u: vec3, c: f32) -> f32 {
@@ -220,10 +226,10 @@ pub fn tape_fetch_op(
 // ---- Scale-space filtered helpers (Algebra 5/7) for native compact-32 VM ------------------------
 
 fn c_filt_kink(d: f32, w: f32) -> f32 {
-    if w <= 1.0e-6 {
+    let inside = 0.5 * w - abs(d)
+    if inside <= 0.0 || w <= 1.0e-6 {
         return 0.0
     }
-    let inside = max(0.5 * w - abs(d), 0.0)
     (inside * inside) / w
 }
 
@@ -288,8 +294,10 @@ fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: ve
                 }
             } else if code == C_FADE5 {
                 let u = saturate(a.x)
-                let df = 30.0 * u * u * (u - 1.0) * (u - 1.0)
-                vec2(u * u * u * (u * (u * 6.0 - 15.0) + 10.0), min(df * a.y, 1.0))
+                let u2 = u * u
+                let um1 = u - 1.0
+                let df = 30.0 * u2 * um1 * um1
+                vec2(u2 * u * (u * (u * 6.0 - 15.0) + 10.0), min(df * a.y, 1.0))
             } else if code == C_HERMITE3 {
                 let u = saturate(a.x)
                 let df = 6.0 * u * (1.0 - u)
@@ -306,8 +314,9 @@ fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: ve
             } else if code == C_MUL {
                 vec2(a.x * b.x, abs(a.x) * b.y + abs(b.x) * a.y)
             } else {
-                let q = if abs(b.x) > 1.0e-30 { a.x / b.x } else { 0.0 }
-                vec2(q, (a.y + abs(q) * b.y) / max(abs(b.x), 1.0e-6))
+                let ab = abs(b.x)
+                let q = if ab > 1.0e-30 { a.x / b.x } else { 0.0 }
+                vec2(q, (a.y + abs(q) * b.y) / max(ab, 1.0e-6))
             }
         } else if code < 24 {
             if code < 22 {
@@ -322,8 +331,8 @@ fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: ve
                 let v = if wd <= 1.0e-6 { if a.x < b.x { 1.0 } else { 0.0 } } else { saturate((b.x - a.x) / wd + 0.5) }
                 vec2(v, 0.0)
             } else {
-                let q = a.x / max(abs(b.x), 1.0e-6)
-                vec2(b.x * c_filt_fract(q, a.y / max(abs(b.x), 1.0e-6)), a.y)
+                let inv_b = 1.0 / max(abs(b.x), 1.0e-6)
+                vec2(b.x * c_filt_fract(a.x * inv_b, a.y * inv_b), a.y)
             }
         } else if code == C_ATAN2 {
             vec2(atan2(a.x, b.x), 0.0)
@@ -353,10 +362,8 @@ fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: ve
             let blend = if a.y <= 1.0e-6 { if a.x > 0.0 { 1.0 } else { 0.0 } } else { saturate(a.x / a.y + 0.5) }
             vec2(t.x + (b.x - t.x) * blend, t.y + (b.y - t.y) * blend)
         } else if code == C_NOISE3 {
-            let hw = vec3(a.y, b.y, t.y) * 0.5
-            let nv = tape_box_noise_fast_v4(vec3(a.x, b.x, t.x), hw)
-            let att = saturate(1.0 - hw.x) * saturate(1.0 - hw.y) * saturate(1.0 - hw.z)
-            vec2(nv, min((a.y + b.y + t.y) * att, 1.0))
+            let r_n = tape_box_noise_att(vec3(a.x, b.x, t.x), vec3(a.y, b.y, t.y) * 0.5)
+            vec2(r_n.x, min((a.y + b.y + t.y) * r_n.y, 1.0))
         } else {
             let atten = saturate(1.0 - 0.5 * a.y) * saturate(1.0 - 0.5 * b.y) * saturate(1.0 - 0.5 * t.y)
             vec2(atten * lattice(i32(floor(a.x)), i32(floor(b.x)), i32(floor(t.x))), 0.0)
@@ -385,8 +392,9 @@ fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: ve
         if code < 73 {
             if code == C_ADD_C { vec2(a.x + c, a.y) } else { vec2(a.x * c, abs(c) * a.y) }
         } else if code == C_POW {
-            let v = pow(max(a.x, 1.0e-6), c)
-            vec2(v, abs(c * v / max(a.x, 1.0e-6)) * a.y)
+            let ax = max(a.x, 1.0e-6)
+            let v = pow(ax, c)
+            vec2(v, abs(c * v / ax) * a.y)
         } else {
             let v = abs(a.x) + c_filt_kink(a.x, a.y) - c
             let dw = min(abs(a.x) / max(0.5 * a.y, 1.0e-6), 1.0) * a.y
@@ -394,11 +402,13 @@ fn c_apply_filtered(code: u32, c: f32, p: vec3, w: vec3, a: vec2, b: vec2, t: ve
         }
     } else if code == C_SMIN {
         let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
-        let wa = saturate(0.5 + 0.5 * (b.x - a.x) / k)
+        let inv_k = 1.0 / k
+        let wa = saturate(0.5 + 0.5 * (b.x - a.x) * inv_k)
         vec2(smin(a.x, b.x, k), wa * a.y + (1.0 - wa) * b.y)
     } else {
         let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
-        let wa = saturate(0.5 + 0.5 * (a.x - b.x) / k)
+        let inv_k = 1.0 / k
+        let wa = saturate(0.5 + 0.5 * (a.x - b.x) * inv_k)
         vec2(-smin(-a.x, -b.x, k), wa * a.y + (1.0 - wa) * b.y)
     }
 }

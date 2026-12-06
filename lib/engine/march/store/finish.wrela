@@ -155,7 +155,9 @@ fn finish_prepare_pixel(
         let side = voxel * f32(BRICK)
         let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(idx[il.keys + slot * 2 + 1])) * side
         let inv_dims = vec3(1.0 / f32(ax * TEX), 1.0 / f32(ay * TEX), 1.0 / f32(az * TEX))
-        let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+        let row = slot / ax
+        let sz = row / ay
+        let s0 = vec3(f32(slot - row * ax), f32(row - sz * ay), f32(sz)) * f32(TEX) + vec3(0.5)
         let f0 = slot_dist_at(q, lo, inv_voxel, s0, inv_dims, atlas, smp)
         if abs(f0) < 0.75 * fp {
             let d_loc = pl.way_to_store(d)
@@ -204,17 +206,18 @@ fn finish_write_gbuf(
     gbuf_ac: mut TexelsArray<Rgba8>,
     gbuf_bn: mut TexelsArray<Rgba16Float>,
 ) {
-    let at = load_place(place, x, y)
     let st = if has_strain != 0 { strain.load(x, y).xy } else { vec2(0.0) }
-    let fp = v.pixel() * at.w
-    let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
-    let p_surf = v.at + d * (at.w + pull_t)
-    let m_tilt = if s.micro > 0.01 { pack_tilt(at.xyz, micro_grad(p_surf, s.micro, fp)) } else { vec2(0.0) }
-    let r_filt = if s.micro > 0.01 {
+    let (m_tilt, r_filt) = if s.micro > 0.01 {
+        let at = load_place(place, x, y)
+        let fp = v.pixel() * at.w
+        let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+        let p_surf = v.at + d * (at.w + pull_t)
+        let mt = pack_tilt(at.xyz, micro_grad(p_surf, s.micro, fp))
         let m_var = micro_rough_var(s.micro, fp)
-        if m_var > 1.0e-5 { sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0)) } else { s.roughness }
+        let rf = if m_var > 1.0e-5 { sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0)) } else { s.roughness }
+        (mt, rf)
     } else {
-        s.roughness
+        (vec2(0.0), s.roughness)
     }
     gbuf_ac.store_at(x, y, GBUF_A, pack_gbuf_a(s.albedo, r_filt))
     gbuf_bn.store_at(x, y, GBUF_B, vec4(s.given_off(), s.metallic))
@@ -243,7 +246,7 @@ fn finish_binned_body(
     which: Texture<R32Uint>,
     world: [u32],
     wl: WorldLayout,
-    reuse: u32,
+    fin_flags: u32,
     frame: u32,
     lv: View,
     last_place: Texture<Rg32Uint>,
@@ -261,9 +264,6 @@ fn finish_binned_body(
     smp: Sampler,
     vis_slot: Texture<Rg32Uint>,
     strain: Texture<Rgba16Float>,
-    has_strain: u32,
-    same_view: u32,
-    fresh: u32,
     tier: u32,
     sh: mut SharedAtomics<98>,
     sh_mem: mut Shared<vec4u, 128>,
@@ -292,8 +292,8 @@ fn finish_binned_body(
             if k < KINDS && (patterned & (1 << k)) != 0 {
                 let at = load_place(place, x, y)
                 if at.w > 0.0 {
-                    let st_y = if has_strain != 0 { strain.load(x, y).y } else { 0.0 }
-                    if !try_reuse_finish(x, y, w, at.xyz, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, st_y, same_view, fresh, mut gbuf_ac, mut gbuf_bn) {
+                    let st_y = if (fin_flags & 4) != 0 { strain.load(x, y).y } else { 0.0 }
+                    if !try_reuse_finish(x, y, w, at.xyz, at.w, i, v, world, wl, fin_flags & 1, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, st_y, (fin_flags >> 1) & 1, (fin_flags >> 8) & 255, mut gbuf_ac, mut gbuf_bn) {
                         kind = k
                         let _ = sh.or(0, 1 << k)
                         let _ = sh.add(1, 1)
@@ -345,6 +345,7 @@ fn finish_binned_body(
         swidth = pw
         spull = ppull
     }
+    let ex_ey = (ex & 0xFFFF) | (ey << 16)
     let hdr = if use_sram { single_kind * KIND_TAPE_VECS } else { px_hdr }
     let shdr0 = if use_sram || eval_me { tapes[hdr + 3] } else { vec4u(0) }
     let op_off0 = shdr0.x
@@ -352,10 +353,11 @@ fn finish_binned_body(
     let use_sram_c32 = use_sram && (shdr0.w & FLAG_COMPACT_32) != 0
     let n_quads = if (shdr0.w & FLAG_COMPACT_32) != 0 { (min(shdr0.y & 0xFFFF, MAX_FIN_OPS) + 3) >> 2 } else { 0 }
     let const_v4 = if use_sram_c32 && op_off0 >= const_off0 { min(op_off0 - const_off0, 64) } else { 0 }
+    // Constants occupy `sh_mem[0..64)` while chunk ops occupy `sh_mem[64..128)` (disjoint halves),
+    // so chunk 0's barrier synchronizes both with zero extra workgroup barrier.
     if use_sram_c32 && tid < const_v4 {
         sh_mem.write(sh_mem.chunk(lid), 0, tapes[const_off0 + tid])
     }
-    barrier(mut sh_mem)
 
     if tier == 32 {
         var r = [vec2(0.0); 32]
@@ -363,6 +365,9 @@ fn finish_binned_body(
         var tos = vec2(0.0)
         var nos = vec2(0.0)
         for chunk in 0..4 {
+            if chunk >= ((fin_flags >> 4) & 7) {
+                break
+            }
             let cbase = chunk * 64
             if use_sram_c32 && cbase < n_quads {
                 let lt = lid.y * 8 + lid.x
@@ -390,10 +395,13 @@ fn finish_binned_body(
             eval_finish_filtered_tape_32_v3_into(tapes, shdr.x, shdr.y, shdr.z, sq, swidth, mut r, mut acc, mut tos, mut nos)
         }
         let s = unpack_substance_32h(mut r, shdr.w, shdr.y >> 16, swidth)
-        finish_write_gbuf(ex, ey, s, spull, v, place, strain, has_strain, mut gbuf_ac, mut gbuf_bn)
+        finish_write_gbuf(ex_ey & 0xFFFF, ex_ey >> 16, s, spull, v, place, strain, (fin_flags >> 2) & 1, mut gbuf_ac, mut gbuf_bn)
     } else {
         var r = [vec2(0.0); 64]
         for chunk in 0..4 {
+            if chunk >= ((fin_flags >> 4) & 7) {
+                break
+            }
             let cbase = chunk * 64
             if use_sram_c32 && cbase < n_quads {
                 let lt = lid.y * 8 + lid.x
@@ -421,7 +429,7 @@ fn finish_binned_body(
             eval_finish_filtered_tape_v3_into(tapes, shdr.x, shdr.y, shdr.z, sq, swidth, mut r)
         }
         let s = unpack_substance_64h(mut r, shdr.w, shdr.y >> 16, swidth)
-        finish_write_gbuf(ex, ey, s, spull, v, place, strain, has_strain, mut gbuf_ac, mut gbuf_bn)
+        finish_write_gbuf(ex_ey & 0xFFFF, ex_ey >> 16, s, spull, v, place, strain, (fin_flags >> 2) & 1, mut gbuf_ac, mut gbuf_bn)
     }
 }
 
@@ -438,7 +446,7 @@ pub(package) fn finish_binned_cs(
     which: Texture<R32Uint>,
     world: [u32],
     wl: WorldLayout,
-    reuse: u32,
+    fin_flags: u32,
     frame: u32,
     lv: View,
     last_place: Texture<Rg32Uint>,
@@ -456,9 +464,6 @@ pub(package) fn finish_binned_cs(
     smp: Sampler,
     vis_slot: Texture<Rg32Uint>,
     strain: Texture<Rgba16Float>,
-    has_strain: u32,
-    same_view: u32,
-    fresh: u32,
     sh: mut SharedAtomics<98>,
     sh_mem: mut Shared<vec4u, 128>,
     gbuf_ac: mut TexelsArray<Rgba8>,
@@ -466,7 +471,7 @@ pub(package) fn finish_binned_cs(
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32, mut sh, mut sh_mem, mut gbuf_ac, mut gbuf_bn, lid, wid)
+    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, fin_flags, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, 32, mut sh, mut sh_mem, mut gbuf_ac, mut gbuf_bn, lid, wid)
 }
 
 /// Compact `tape_64` (`[u32; 64]` Half2 = `256 B`, cooperative SRAM) 1-pass warp-binned finish kernel for >32-reg kinds.
@@ -482,7 +487,7 @@ pub(package) fn finish_binned_128_cs(
     which: Texture<R32Uint>,
     world: [u32],
     wl: WorldLayout,
-    reuse: u32,
+    fin_flags: u32,
     frame: u32,
     lv: View,
     last_place: Texture<Rg32Uint>,
@@ -500,9 +505,6 @@ pub(package) fn finish_binned_128_cs(
     smp: Sampler,
     vis_slot: Texture<Rg32Uint>,
     strain: Texture<Rgba16Float>,
-    has_strain: u32,
-    same_view: u32,
-    fresh: u32,
     sh: mut SharedAtomics<98>,
     sh_mem: mut Shared<vec4u, 128>,
     gbuf_ac: mut TexelsArray<Rgba8>,
@@ -510,5 +512,5 @@ pub(package) fn finish_binned_128_cs(
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 128, mut sh, mut sh_mem, mut gbuf_ac, mut gbuf_bn, lid, wid)
+    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, fin_flags, frame, lv, last_place, last_which, last_gbuf_ac, last_gbuf_bn, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, 128, mut sh, mut sh_mem, mut gbuf_ac, mut gbuf_bn, lid, wid)
 }
