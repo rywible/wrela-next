@@ -5,7 +5,7 @@ use march::baked::{
     OUTSIDE, PLACE_WORDS, STUFF_TEX, TEX, WorldLayout, box_of, box_turned, brick_at, cell_node,
     cell_what, curv_want, is_real, joined_of, node_plane_of, oct_curv_err, placing_of, survey_cell,
 }
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_MOTION, GBUF_N, NEAR, clip_of, safe_inv, tetra_corner}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_MOTION, GBUF_N, NEAR, clip_of, load_place_t, pack_place, safe_inv, tetra_corner}
 use march::proof::{
     discard_proven, prove_another_answers, prove_plane_elsewhere, prove_samples_empty,
     prove_surveyed_empty, prove_unjoined,
@@ -216,7 +216,7 @@ fn hiz_pixel_depth(
     wl: WorldLayout,
     which_tex: Texture<R32Uint>,
     vis_slot: Texture<Rg32Uint>,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     world: [u32],
     moves: [vec4],
     moves_n: u32,
@@ -240,12 +240,12 @@ fn hiz_pixel_depth(
             return 0.0
         }
     }
-    let pl = place.load(px, py)
-    if pl.w <= 0.0 {
+    let pl_t = load_place_t(place, px, py)
+    if pl_t <= 0.0 {
         return 0.0
     }
     let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
-    NEAR / max(pl.w * dot(d, v.forward), NEAR)
+    NEAR / max(pl_t * dot(d, v.forward), NEAR)
 }
 
 /// Unified Hi-Z pyramid builder (`@compute(8, 8)`: `op == 0` builds mip 0 and fuses mip 1 when
@@ -262,7 +262,7 @@ pub(package) fn hiz_build_cs(
     wl: WorldLayout,
     which_tex: Texture<R32Uint>,
     vis_slot: Texture<Rg32Uint>,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     world: [u32],
     moves: [vec4],
     moves_n: u32,
@@ -1795,7 +1795,7 @@ pub(package) fn resolve_cs(
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
     patterned: u32,
-    place_out: mut Texels<Rgba32Float>,
+    place_out: mut Texels<Rg32Uint>,
     gbuf_out: mut TexelsArray<Rgba16Float>,
     strain_out: mut Texels<Rgba16Float>,
     id: GlobalId,
@@ -1807,7 +1807,7 @@ pub(package) fn resolve_cs(
     }
     let w = which_tex.load(x, y)
     if w == 0 {
-        place_out.store_at(x, y, vec4(0.0))
+        place_out.store_at(x, y, vec2u(0, 0))
         return
     }
     let inst = w - 1
@@ -1838,7 +1838,7 @@ pub(package) fn resolve_cs(
             let aux = vec2(bitcast_f32(world[b + 19]), bitcast_f32(world[b + 23]))
             analytic_normal(what, p0, aux, pl.to_store(wp), pl.way_to_store(way))
         }
-        place_out.store_at(x, y, vec4(pl.turn.rotate(n), t))
+        place_out.store_at(x, y, pack_place(pl.turn.rotate(n), t))
         if mode == 2 {
             gbuf_out.store_at(x, y, GBUF_MOTION, vec4(0.0))
         }
@@ -1871,7 +1871,7 @@ pub(package) fn resolve_cs(
     let g = brick_slope(s0, q_hit, inv_dims, atlas, smp)
     let n_own = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
     if !is_joined {
-        place_out.store_at(x, y, vec4(n_own, t))
+        place_out.store_at(x, y, pack_place(n_own, t))
         if mode == 2 {
             gbuf_out.store_at(x, y, GBUF_MOTION, vec4(0.0))
         }
@@ -1928,7 +1928,7 @@ pub(package) fn resolve_cs(
     let (fold_bump, sub_boost) = joint_strain(own, min_e, join)
     let n = if dot(g_acc, g_acc) > 1.0e-20 { normalize(g_acc) } else { n_own }
     let prev_wp = pos_acc
-    place_out.store_at(x, y, vec4(n, t))
+    place_out.store_at(x, y, pack_place(n, t))
     gbuf_out.store_at(x, y, GBUF_MOTION, vec4(prev_wp - wp, 1.0))
     if skip_stuff {
         strain_out.store_at(x, y, vec4(fold_bump, sub_boost, 0.0, 0.0))

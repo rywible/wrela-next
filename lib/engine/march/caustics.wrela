@@ -18,7 +18,7 @@
 // Wet-surface porous darkening: J. Lekner & M. C. Dorf, "Why some things are darker when wet",
 // Applied Optics 27(7), 1988.)
 
-use march::common::{GBUF_C, ign}
+use march::common::{GBUF_C, ign, load_place, load_place_t}
 use march::lights::{LIGHTS_MOST, Light}
 use matter::sky::Sun
 use matter::substance::{Substance, ior_to_f0, sellmeier_ior, spectral_band_rgb}
@@ -27,7 +27,7 @@ use picture::eye::View
 use std::derive::caustic_focal_gain
 use std::field::Field
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, GpuSpan, LocalId, Rgba16Float, Rgba32Float, SharedAtomics,
+    Atomics, GlobalId, GpuBuffer, GpuSpan, LocalId, Rg32Uint, Rgba16Float, SharedAtomics,
     Slots, Texels, Texture, TextureArray, WorkgroupId, buffer, dispatch, kernel_work, label, limits,
     writable_texture,
 }
@@ -96,7 +96,7 @@ fn caustic_admin_cs(
     box_lo: vec3,
     box_hi: vec3,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     gbuf: TextureArray<Rgba16Float>,
     tile_off: u32,
     hw: u32,
@@ -220,13 +220,13 @@ fn caustic_admin_cs(
     }
     let px = min(id.x * 2, fw - 1)
     let py = min(id.y * 2, fh - 1)
-    let at = place.load(px, py)
-    if at.w <= 0.0 {
+    let at_w = load_place_t(place, px, py)
+    if at_w <= 0.0 {
         out.store_at(id.x, id.y, vec4(0.0))
         return
     }
-    let inv_t = 1.0 / max(at.w, 0.15)
-    let p_c = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w
+    let inv_t = 1.0 / max(at_w, 0.15)
+    let p_c = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at_w
     let is_solid = sc_c.y < 0.5
 
     var sum_c = vec3(0.0)
@@ -240,10 +240,10 @@ fn caustic_admin_cs(
             let wx = if dx == 0 { 2.0 } else { 1.0 }
             let npx = min(u32(nx) * 2, fw - 1)
             let npy = min(u32(ny) * 2, fh - 1)
-            let nat = place.load(npx, npy)
-            if nat.w > 0.0 {
+            let nat_w = load_place_t(place, npx, npy)
+            if nat_w > 0.0 {
                 if has_c_tile {
-                    let dz = abs(nat.w - at.w) * inv_t
+                    let dz = abs(nat_w - at_w) * inv_t
                     let dw = exp2(-dz * 16.0)
                     let wt = wx * wy * dw
                     let base = (u32(ny) * hw + u32(nx)) * 3
@@ -254,7 +254,7 @@ fn caustic_admin_cs(
                 if has_w_tile && is_solid {
                     let nsc = gbuf.load(npx, npy, GBUF_C)
                     if is_water_stuff(nsc) {
-                        let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat.w
+                        let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat_w
                         min_water_d = min(min_water_d, length(n_p - p_c))
                     }
                 }
@@ -281,7 +281,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     caster: C,
     occ: O,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     cf_buf: [CausticFrame],
     hw: u32,
     hh: u32,
@@ -449,7 +449,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     var n_plane = -r_g
     let sp_g = v.pixel_of(p_g) - v.jitter
     if sp_g.x >= 0.0 && sp_g.y >= 0.0 && sp_g.x < fw && sp_g.y < fh && dot(p_g - v.at, v.forward) > 0.05 {
-        let pl_g = place.load(min(u32(sp_g.x), u32(fw) - 1), min(u32(sp_g.y), u32(fh) - 1))
+        let pl_g = load_place(place, min(u32(sp_g.x), u32(fw) - 1), min(u32(sp_g.y), u32(fh) - 1))
         if pl_g.w > 0.0 && abs(pl_g.w - length(p_g - v.at)) < 0.25 + 0.06 * pl_g.w {
             n_plane = pl_g.xyz
         }
@@ -483,7 +483,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         if sp.x >= 0.0 && sp.y >= 0.0 && sp.x < fw && sp.y < fh && dot(p_recv - v.at, v.forward) > 0.05 {
             let px = min(u32(sp.x), u32(fw) - 1)
             let py = min(u32(sp.y), u32(fh) - 1)
-            let pl = place.load(px, py)
+            let pl = load_place(place, px, py)
             let eye_dist = length(p_recv - v.at)
             if pl.w > 0.0 && abs(pl.w - eye_dist) < 0.14 + 0.04 * pl.w {
                 let n_recv = pl.xyz
@@ -574,7 +574,7 @@ impl Caustics {
         caster: C,
         occ: O,
         v: View,
-        place: Texture<Rgba32Float>,
+        place: Texture<Rg32Uint>,
         gbuf: TextureArray<Rgba16Float>,
         star: Sun,
         lights: GpuSpan<Light>,

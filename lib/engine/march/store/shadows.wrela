@@ -6,6 +6,7 @@ use march::baked::{
     QueueLayout, SURVEY_WORDS, SunLayout, TEX, WorldLayout, box_of, brick_at, cell_node, cell_what,
     joined_box_of, key_word, placing_of,
 }
+use march::common::load_place
 use march::march::{OVER, across, hidden}
 use march::store::boxes::{brick_read, node_word}
 use march::store::cache::{SUB_LEVEL, ask_spare, found_any_key_mut}
@@ -16,7 +17,7 @@ use march::survey::{
 }
 use picture::eye::View
 use std::gpu::{
-    Atomics, LocalId, R16Float, Rgba32Float, Sampler, SharedAtomics, Texels, Texture, Texture3d,
+    Atomics, LocalId, R16Float, Rg32Uint, Rgba32Float, Sampler, SharedAtomics, Texels, Texture, Texture3d,
     WorkgroupId,
 }
 
@@ -160,9 +161,9 @@ fn try_reuse_sun(
     sl: SunLayout,
     world: [u32],
     wl: WorldLayout,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     last_sun: Texture<Rgba32Float>,
-    last_place: Texture<Rgba32Float>,
+    last_place: Texture<Rg32Uint>,
     lv: View,
     reuse: u32,
     same_view: u32,
@@ -175,7 +176,7 @@ fn try_reuse_sun(
     last_ox: u32,
     last_oy: u32,
 ) -> (u32, vec4) {
-    let at = place.load(px, py)
+    let at = load_place(place, px, py)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
         return (0, vec4(0.0, 3.0, 0.0, 1.0))
     }
@@ -184,7 +185,7 @@ fn try_reuse_sun(
     let yi = py / 8
     // Exact same-pixel fast path when camera, jitter, stride, phase, and scene are static.
     if reuse != 0 && same_view != 0 && fresh == 0 && moved == 0 && last_stride <= 1 {
-        let was = last_place.load(px, py)
+        let was = load_place(last_place, px, py)
         let foot = fp * max(v.across, 1.0)
         if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && abs(was.w - at.w) < 2.0 * foot {
             return (0, last_sun.load(px, py))
@@ -216,7 +217,7 @@ fn try_reuse_sun(
             }
             let lpx = if last_stride > 1 { min(lsx * 2 + last_ox, u32(lv.size.x) - 1) } else { lsx }
             let lpy = if last_stride > 1 { min(lsy * 2 + last_oy, u32(lv.size.y) - 1) } else { lsy }
-            let was = last_place.load(lpx, lpy)
+            let was = load_place(last_place, lpx, lpy)
             let diff = lv.at + lv.ray(vec2(f32(lpx) + 0.5, f32(lpy) + 0.5)) * was.w - x
             let dn = dot(diff, at.xyz)
             let foot = fp * max(v.across, 1.0) * f32(max(last_stride, 1))
@@ -286,14 +287,14 @@ fn sun_trace_pixel(
     wl: WorldLayout,
     il: IndexLayout,
     ql: QueueLayout,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     last_frame: u32,
     idx: mut Atomics<u32>,
     queues: mut Atomics<u32>,
     atlas: Texture3d<R16Float>,
     smp: Sampler,
 ) -> vec4 {
-    let at = place.load(px, py)
+    let at = load_place(place, px, py)
     let fp = v.pixel() * at.w
     let rd = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
     let x = v.at + rd * at.w
@@ -640,9 +641,9 @@ pub(package) fn sun_through_wf_cs(
     wl: WorldLayout,
     il: IndexLayout,
     ql: QueueLayout,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     last_sun: Texture<Rgba32Float>,
-    last_place: Texture<Rgba32Float>,
+    last_place: Texture<Rg32Uint>,
     lv: View,
     reuse: u32,
     same_view: u32,

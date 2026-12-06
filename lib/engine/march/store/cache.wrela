@@ -8,6 +8,7 @@ use march::baked::{
     bucket_of, cell_node, cell_what, curv_want, is_real, joined_of, key_word, node_plane_of,
     oct_curv_err, placing_of, survey_cell,
 }
+use march::common::load_place_t
 use march::store::codec::boxes_meet
 use march::store::grids::{SunGrid, first_holder, holders_in, spatial_grid_step}
 use march::store::splice::{TRACE_CELLS, trace_record_cell, trace_step_bucket}
@@ -17,7 +18,7 @@ use picture::eye::View
 use std::derive::Box3
 use std::field::{cuboid, round_cone}
 use std::gpu::{
-    Atomics, DispatchArgs, GlobalId, R16Float, Rgba8, Rgba16Float, Rgba32Float, Slots, Texels3d,
+    Atomics, DispatchArgs, GlobalId, R16Float, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Slots, Texels3d,
     Texture, Texture3d,
 }
 
@@ -340,7 +341,7 @@ pub(package) fn store_ask_cs(
     il: IndexLayout,
     ql: QueueLayout,
     world: [u32],
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     idx: mut Atomics<u32>,
     queues: mut Atomics<u32>,
     id: GlobalId,
@@ -351,15 +352,15 @@ pub(package) fn store_ask_cs(
         if f32(x) >= v.size.x || f32(y) >= v.size.y {
             return
         }
-        let s = place.load(x, y)
-        if s.w <= 0.0 {
+        let sw = load_place_t(place, x, y)
+        if sw <= 0.0 {
             return
         }
-        let t_pix = s.w * pixel
+        let t_pix = sw * pixel
         let l = log2(max(t_pix, 1.0e-9) / fine) + bias
         let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
         let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
-        let p = v.at + d * s.w
+        let p = v.at + d * sw
         let before = p - d * (3.0 * fine * f32(1 << want))
         let reach = 0.5 * t_pix
         var late: u32 = 0
@@ -416,11 +417,11 @@ pub(package) fn store_ask_cs(
     if f32(px) >= v.size.x || f32(py) >= v.size.y {
         return
     }
-    let s = place.load(px, py)
-    if s.w <= 0.0 {
+    let sw = load_place_t(place, px, py)
+    if sw <= 0.0 {
         return
     }
-    let t_pix = s.w * pixel
+    let t_pix = sw * pixel
     let l = log2(max(t_pix, 1.0e-9) / fine) + bias
     let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     let side = fine * f32(BRICK << want)
@@ -428,15 +429,15 @@ pub(package) fn store_ask_cs(
         let nx = if nb == 0 { px + 1 } else if nb == 1 { max(px, 1) - 1 } else { px }
         let ny = if nb == 2 { py + 1 } else if nb == 3 { max(py, 1) - 1 } else { py }
         if f32(nx) < v.size.x && f32(ny) < v.size.y && (nx != px || ny != py) {
-            let o = place.load(nx, ny)
-            if o.w <= 0.0 || o.w > s.w * 1.05 {
+            let ow = load_place_t(place, nx, ny)
+            if ow <= 0.0 || ow > sw * 1.05 {
                 let dn = v.ray(vec2(f32(nx) + 0.5, f32(ny) + 0.5))
-                let i = first_holder(grid, world, wl, v.at + dn * s.w, frame + nb)
+                let i = first_holder(grid, world, wl, v.at + dn * sw, frame + nb)
                 if i != NO_CELL {
                     let pl = placing_of(world, wl, i)
                     for g in 0..GRAZED {
-                        let tn = s.w + f32(g) * side
-                        if o.w <= 0.0 || tn < o.w {
+                        let tn = sw + f32(g) * side
+                        if ow <= 0.0 || tn < ow {
                             let q = pl.to_store(v.at + dn * tn)
                             if pl.holds(q) {
                                 let (has_g, lg) = samples_level(world, wl, pl, q, l, t_pix, fine)

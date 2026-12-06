@@ -4,8 +4,9 @@
 // can change more from frame to frame than the field it is samples of: what the samples' picture
 // changes past the field's is the flicker the samples add.
 
+use march::common::load_place_t
 use picture::screen::encoded
-use std::gpu::{Atomics, GlobalId, GpuBuffer, Rgba16Float, Rgba32Float, Texture, buffer, copy_texture, dispatch, read, texture, write}
+use std::gpu::{Atomics, GlobalId, GpuBuffer, Rg32Uint, Rgba16Float, Texture, buffer, copy_texture, dispatch, read, texture, write}
 use std::io::{Pending, print}
 
 /// The words of a run's counts: the pixels compared; each picture's change summed (in 255ths,
@@ -28,11 +29,11 @@ const F_FRAMES: u32 = 256
 /// Each pixel (`id.xy`, of `w` x `h`): how far its colour as the screen shows it moved since the
 /// last frame in the samples' picture (`now_a`, `last_a`) and the field's (`now_b`, `last_b`).
 @compute(8, 8)
-fn flickered(w: u32, h: u32, now_a: Texture<Rgba16Float>, last_a: Texture<Rgba16Float>, now_b: Texture<Rgba16Float>, last_b: Texture<Rgba16Float>, place_a: Texture<Rgba32Float>, place_b: Texture<Rgba32Float>, frame: u32, counts: mut Atomics<u32>, id: GlobalId) {
+fn flickered(w: u32, h: u32, now_a: Texture<Rgba16Float>, last_a: Texture<Rgba16Float>, now_b: Texture<Rgba16Float>, last_b: Texture<Rgba16Float>, place_a: Texture<Rg32Uint>, place_b: Texture<Rg32Uint>, frame: u32, counts: mut Atomics<u32>, id: GlobalId) {
     if id.x >= w || id.y >= h {
         return
     }
-    if place_b.load(id.x, id.y).w > 0.0 && place_a.load(id.x, id.y).w <= 0.0 {
+    if load_place_t(place_b, id.x, id.y) > 0.0 && load_place_t(place_a, id.x, id.y) <= 0.0 {
         let _ = counts.add(i: F_HOLES, value: 1)
         if frame < F_FRAMES {
             let _ = counts.add(i: F_WORDS + frame, value: 1)
@@ -90,7 +91,7 @@ pub fn flicker() -> Flicker {
 impl Flicker {
     /// A frame's two pictures (`samples`, `field`) counted against the last frame's (none the
     /// first), then kept.
-    pub fn counted(mut self, samples: Texture<Rgba16Float>, field: Texture<Rgba16Float>, samples_place: Texture<Rgba32Float>, field_place: Texture<Rgba32Float>) {
+    pub fn counted(mut self, samples: Texture<Rgba16Float>, field: Texture<Rgba16Float>, samples_place: Texture<Rg32Uint>, field_place: Texture<Rg32Uint>) {
         let w = samples.width()
         let h = samples.height()
         if self.last_a.width() != w || self.last_a.height() != h {

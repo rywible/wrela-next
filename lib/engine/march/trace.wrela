@@ -6,7 +6,7 @@ use matter::sky::{Sky, Sun}
 use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt, sellmeier_ior, spectral_band_rgb, wos_sss_thickness}
 use matter::thermal::glow
 use march::caustics::{Caustics, caustics}
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, pack_place, tetra_corner, unpack_place}
 use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, Reservoir, light_seen_fast, lights, lights_scattered, restir_hash, restir_next_u01, restir_shaded, restir_vol_ris_many}
 use march::post::{Post, post}
 use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_round_packed}
@@ -26,7 +26,7 @@ use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, GlobalId,
     GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Texels, TexelsArray, VertexIndex,
     WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_pass, begin_pass2, buffer,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_pass, begin_pass2, buffer,
     dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
 }
 use std::hash::StateHash
@@ -407,7 +407,7 @@ pub fn tile_prune_cs<M: Field<Substance>>(
     op: u32,
     w: Asked<M>,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     store_sun: Texture<Rgba32Float>,
     lights: [Light],
     lights_n: u32,
@@ -437,7 +437,7 @@ pub fn tile_prune_cs<M: Field<Substance>>(
         let y = wid.y * TILE + lid.y
         var cap: f32 = 0.0
         if x < width && y < height {
-            let met = place.load(x, y).w
+            let met = load_place_t(place, x, y)
             cap = if met > 0.0 { met } else { FAR }
         }
         if cap > 0.0 {
@@ -482,7 +482,7 @@ pub fn tile_prune_cs<M: Field<Substance>>(
             if what_of(store_sun.load(x, y)) == MISSED {
                 let px = min(x * stride + ox, full_w - 1)
                 let py = min(y * stride + oy, full_h - 1)
-                let at = place.load(px, py)
+                let at = load_place(place, px, py)
                 if at.w > 0.0 && dot(at.xyz, way) > 0.0 {
                     let fp = footprint(v) * at.w
                     let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
@@ -538,7 +538,7 @@ pub fn tile_prune_cs<M: Field<Substance>>(
         let x = wid.x * TILE + lid.x
         let y = wid.y * TILE + lid.y
         if x < width && y < height {
-            let at = place.load(x, y)
+            let at = load_place(place, x, y)
             if at.w > 0.0 {
                 let p = v.at + v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5)) * at.w
                 let n = at.xyz
@@ -630,10 +630,10 @@ pub fn march_round_cs<M: Field<Substance>>(
     mode: u32,
     w: Asked<M>,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     prev: Texture<Rgba32Float>,
     coarse: Texture<Rgba32Float>,
-    last_place: Texture<Rgba32Float>,
+    last_place: Texture<Rg32Uint>,
     last_sun: Texture<Rgba32Float>,
     again: u32,
     spheres: [vec4],
@@ -701,7 +701,7 @@ pub fn march_round_cs<M: Field<Substance>>(
         return
     }
     if mode == 0 || mode == 3 {
-        let met = if again == 3 { last_place.load(x, y).w } else { 0.0 }
+        let met = if again == 3 { load_place_t(last_place, x, y) } else { 0.0 }
         var live = ALL_LIVE
         if use_live {
             let tid = (x / TILE) + (y / TILE) * cw
@@ -717,7 +717,7 @@ pub fn march_round_cs<M: Field<Substance>>(
             if what_of(b) == MARCHING {
                 var t0 = max(b.x, coarse.load(x / TILE, y / TILE).x)
                 if again == 1 {
-                    let was = last_place.load(x, y).w
+                    let was = load_place_t(last_place, x, y)
                     var clear = if was > 0.0 { was } else { min(w.span(v.at, d).y, FAR) }
                     for k in 0..min(n_spheres, SPHERES_MOST) {
                         clear = min(clear, entered(v.at, d, spheres[k]))
@@ -749,7 +749,8 @@ pub fn march_round_cs<M: Field<Substance>>(
     }
     let px = min(x * stride + ox, u32(v.size.x) - 1)
     let py = min(y * stride + oy, u32(v.size.y) - 1)
-    let at = place.load(px, py)
+    let at_raw = place.load(px, py)
+    let at = unpack_place(at_raw)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
         out.store_at(x, y, state(0.0, 0, UNASKED, false, 0.0, 1.0))
         return
@@ -806,7 +807,7 @@ pub fn march_round_cs<M: Field<Substance>>(
             s = state(s.x, steps_of(s), MARCHING, false, s.x, s.w)
         }
     }
-    if begun == 0 && again != 0 && again != 4 && last_place.load(x, y) == at {
+    if begun == 0 && again != 0 && again != 4 && last_place.load(x, y) == at_raw {
         let was = last_sun.load(x, y)
         var clear = if what_of(was) == MISSED { 2.0 * FAR } else { was.z }
         for k in 0..min(n_spheres, SPHERES_MOST) {
@@ -868,6 +869,7 @@ pub fn screen_tiles_cs(
     state: Texture<Rgba32Float>,
     tex_b: Texture<Rgba32Float>,
     tex_c: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     hdr_in: Texture<Rgba16Float>,
     way: vec3,
     width: u32,
@@ -956,7 +958,7 @@ pub fn screen_tiles_cs(
         if id.x < width && id.y < height {
             let px = min(id.x, full_w - 1)
             let py = min(id.y, full_h - 1)
-            let at = tex_c.load(px, py)
+            let at = load_place(place, px, py)
             if at.w <= 0.0 {
                 out_vis.store_at(id.x, id.y, 0.0)
             } else {
@@ -1078,7 +1080,7 @@ pub fn moving_surface_cs<M: Field<Substance>>(
     y_off: u32,
     y_end: u32,
     cw: u32,
-    place_out: mut Texels<Rgba32Float>,
+    place_out: mut Texels<Rg32Uint>,
     which_out: mut Texels<R32Uint>,
     gbuf_out: mut TexelsArray<Rgba16Float>,
     lid: LocalId,
@@ -1096,14 +1098,14 @@ pub fn moving_surface_cs<M: Field<Substance>>(
             return
         }
         if ws == MISSED {
-            place_out.store_at(px, py, vec4(0.0))
+            place_out.store_at(px, py, vec2u(0, 0))
             return
         }
         let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
         let t0 = max(s.x, 1.0e-6)
         let fp = footprint(v) * t0
         let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
-        place_out.store_at(px, py, vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t))
+        place_out.store_at(px, py, pack_place(w.facing_over(v.at + d * t, -d, 0.25 * fp), t))
         return
     }
     let tile = tiles[wid.x]
@@ -1126,7 +1128,7 @@ pub fn moving_surface_cs<M: Field<Substance>>(
     let live = read_tile_live(tile_live, tx + ty * cw)
     let p = v.at + d * t
     let n = w.facing_over_live(p, -d, 0.25 * fp0, live)
-    place_out.store_at(px, py, vec4(n, t))
+    place_out.store_at(px, py, pack_place(n, t))
     which_out.store_at(px, py, 0)
     let fp = footprint(v) * max(t, 0.0)
     let nd = max(abs(dot(d, n)), 0.15)
@@ -1187,7 +1189,7 @@ pub const PACK_W: u32 = 512
 pub fn sun_carry_cs<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     prev_tex: Texture<Rgba32Float>,
     carry_pixels: [u32],
     carry_count: [u32],
@@ -1221,7 +1223,7 @@ pub fn sun_carry_cs<M: Field<Substance>>(
     }
     let sx = min(px * stride + ox, u32(v.size.x) - 1)
     let sy = min(py * stride + oy, u32(v.size.y) - 1)
-    let at = place.load(sx, sy)
+    let at = load_place(place, sx, sy)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
         carry_out[id] = state(0.0, 0, UNASKED, false, 0.0, 1.0)
         return

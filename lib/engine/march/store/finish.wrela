@@ -3,7 +3,7 @@
 // and zero-level-set surface pull (`docs/plans/compiler-frontier.md` §8).
 
 use march::baked::{BRICK, IndexLayout, PLACE_WORDS, TEX, WorldLayout, placing_of}
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N, load_place}
 use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
 use march::store::cache::KINDS
 use march::store::tape::{FLAG_COMPACT_32, KIND_TAPE_VECS, MAX_FIN_OPS}
@@ -65,7 +65,7 @@ fn try_reuse_finish(
     reuse: u32,
     frame: u32,
     lv: View,
-    last_place: Texture<Rgba32Float>,
+    last_place: Texture<Rg32Uint>,
     last_which: Texture<R32Uint>,
     last_gbuf: TextureArray<Rgba16Float>,
     strain_y: f32,
@@ -78,7 +78,7 @@ fn try_reuse_finish(
         return false
     }
     if same_view != 0 {
-        let was = last_place.load(x, y)
+        let was = load_place(last_place, x, y)
         if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at_w) < FINISH_SAME * fp && dot(was.xyz, at_n) > 0.992 {
             gbuf.store_at(x, y, GBUF_A, last_gbuf.load(x, y, GBUF_A))
             gbuf.store_at(x, y, GBUF_B, last_gbuf.load(x, y, GBUF_B))
@@ -95,7 +95,7 @@ fn try_reuse_finish(
     if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p0 - lv.at, lv.forward) > 0.0 {
         let lx = u32(lp.x)
         let ly = u32(lp.y)
-        let was = last_place.load(lx, ly)
+        let was = load_place(last_place, lx, ly)
         let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
         let dp = p_prev - p0
         let max_d = 1.6 * rfp
@@ -116,7 +116,7 @@ fn finish_prepare_pixel(
     y: u32,
     tapes: [vec4u],
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     which: Texture<R32Uint>,
     world: [u32],
     wl: WorldLayout,
@@ -132,7 +132,7 @@ fn finish_prepare_pixel(
     vis_slot: Texture<Rg32Uint>,
 ) -> (u32, vec3, vec3, f32) {
     let w = which.load(x, y)
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     let i = if w > 0 { w - 1 } else { 0 }
     let pl = placing_of(world, wl, i)
     let fp = v.pixel() * at.w
@@ -196,12 +196,12 @@ fn finish_write_gbuf(
     s: Substance,
     pull_t: f32,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     strain: Texture<Rgba16Float>,
     has_strain: u32,
     gbuf: mut TexelsArray<Rgba16Float>,
 ) {
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     let st = if has_strain != 0 { strain.load(x, y).xy } else { vec2(0.0) }
     let fp = v.pixel() * at.w
     let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
@@ -236,14 +236,14 @@ fn finish_binned_body(
     height: u32,
     y_off: u32,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     which: Texture<R32Uint>,
     world: [u32],
     wl: WorldLayout,
     reuse: u32,
     frame: u32,
     lv: View,
-    last_place: Texture<Rgba32Float>,
+    last_place: Texture<Rg32Uint>,
     last_which: Texture<R32Uint>,
     last_gbuf: TextureArray<Rgba16Float>,
     origin: vec3,
@@ -285,7 +285,7 @@ fn finish_binned_body(
             let i = w - 1
             let k = world[wl.places + i * PLACE_WORDS + 7]
             if k < KINDS && (patterned & (1 << k)) != 0 {
-                let at = place.load(x, y)
+                let at = load_place(place, x, y)
                 if at.w > 0.0 {
                     let st_y = if has_strain != 0 { strain.load(x, y).y } else { 0.0 }
                     if !try_reuse_finish(x, y, w, at.xyz, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, st_y, same_view, fresh, mut gbuf) {
@@ -429,14 +429,14 @@ pub(package) fn finish_binned_cs(
     height: u32,
     y_off: u32,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     which: Texture<R32Uint>,
     world: [u32],
     wl: WorldLayout,
     reuse: u32,
     frame: u32,
     lv: View,
-    last_place: Texture<Rgba32Float>,
+    last_place: Texture<Rg32Uint>,
     last_which: Texture<R32Uint>,
     last_gbuf: TextureArray<Rgba16Float>,
     origin: vec3,
@@ -471,14 +471,14 @@ pub(package) fn finish_binned_128_cs(
     height: u32,
     y_off: u32,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     which: Texture<R32Uint>,
     world: [u32],
     wl: WorldLayout,
     reuse: u32,
     frame: u32,
     lv: View,
-    last_place: Texture<Rgba32Float>,
+    last_place: Texture<Rg32Uint>,
     last_which: Texture<R32Uint>,
     last_gbuf: TextureArray<Rgba16Float>,
     origin: vec3,

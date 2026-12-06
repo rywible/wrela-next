@@ -6,7 +6,7 @@ use matter::sky::{Sky, Sun}
 use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt, sellmeier_ior, spectral_band_rgb, wos_sss_thickness}
 use matter::thermal::glow
 use march::caustics::{Caustics, caustics}
-use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn, tetra_corner}
 use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, Reservoir, light_seen_fast, lights, lights_scattered, restir_hash, restir_next_u01, restir_shaded, restir_vol_ris_many}
 use march::post::{Post, post}
 use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_round_packed}
@@ -26,7 +26,7 @@ use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, FragCoord, GlobalId,
     GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Targets2, Targets4, Texels, VertexIndex,
     WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
     dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
 }
 use std::hash::StateHash
@@ -411,7 +411,7 @@ pub fn lit<M: Field<Substance>>(
     med_tex: Texture<Rgba16Float>,
     med_depth: Texture<R32Float>,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     sun: Texture<Rgba32Float>,
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
@@ -440,7 +440,7 @@ pub fn lit<M: Field<Substance>>(
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
     let d = v.ray(pixel.position.xy)
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     let p_raw = if at.w > 0.0 { v.at + d * at.w } else { vec3(0.0) }
     let fp = footprint(v) * max(at.w, 0.0)
     let fp_in = fp * max(v.across, 1.0)
@@ -523,7 +523,7 @@ pub fn lit_field<M: Field<Substance>>(
     med_tex: Texture<Rgba16Float>,
     med_depth: Texture<R32Float>,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     sun: Texture<Rgba32Float>,
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
@@ -554,7 +554,7 @@ pub fn lit_field<M: Field<Substance>>(
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
     let d = v.ray(pixel.position.xy)
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     let p_raw = if at.w > 0.0 { v.at + d * at.w } else { vec3(0.0) }
     let fp = footprint(v) * max(at.w, 0.0)
     let fp_in = fp * max(v.across, 1.0)
@@ -692,7 +692,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     med_depth: Texture<R32Float>,
     v: View,
     hdr_in: Texture<Rgba16Float>,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     star: Sun,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
@@ -712,7 +712,7 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
     if base.w <= 0.01 {
         return vec4(base.xyz, 0.0)
     }
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     if at.w <= 0.0 {
         return vec4(base.xyz, 0.0)
     }
@@ -1013,9 +1013,9 @@ pub fn refract_transmissive<M: Field<Substance>, O: Field<Substance>>(
             let sx = u32(sp.x)
             let sy = u32(sp.y)
             let ss_h = hdr_in.load(sx, sy)
-            let ss_p = place.load(sx, sy)
+            let ss_p_w = load_place_t(place, sx, sy)
             let eye_dist = length(p_bg - v.at)
-            if ss_h.w <= 0.01 && ss_p.w > 0.0 && abs(ss_p.w - eye_dist) < 0.25 + 0.08 * eye_dist {
+            if ss_h.w <= 0.01 && ss_p_w > 0.0 && abs(ss_p_w - eye_dist) < 0.25 + 0.08 * eye_dist {
                 if !is_shimmer && ior > 1.15 && t_bg > 0.02 {
                     // 4-band hero-wavelength Sellmeier screen-space prism dispersion (Wilkie et al. 2014).
                     var disp_acc = vec3(0.0)
@@ -1248,7 +1248,7 @@ pub fn med_pass_fs<D: Medium>(
     med_sun: Texture<R32Float>,
     ms: MedSun,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     star: Sun,
     lights: [Light],
     lights_n: u32,
@@ -1264,8 +1264,8 @@ pub fn med_pass_fs<D: Medium>(
     let hy = u32(pixel.position.y)
     let fx = min(hx * 2, full_w - 1)
     let fy = min(hy * 2, full_h - 1)
-    let at = place.load(fx, fy)
-    let far = if at.w > 0.0 { min(at.w, MEDIUM_FAR) } else { MEDIUM_FAR }
+    let at_w = load_place_t(place, fx, fy)
+    let far = if at_w > 0.0 { min(at_w, MEDIUM_FAR) } else { MEDIUM_FAR }
     let d = v.ray(vec2(f32(fx) + 0.5, f32(fy) + 0.5))
     let jitter = ign(pixel.position.xy)
     let salt = (hy * 2048 + hx) ^ frame_salt.wrapping_mul(1664525)

@@ -3,7 +3,7 @@
 // and hybrid glossy reflections (screen-space exponential ray march with binary refinement +
 // coarse SDF & active-emitter off-screen fallback + sub-pixel joint-bilateral upsample).
 
-use march::common::{GBUF_A, GBUF_C, GBUF_N, gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn}
+use march::common::{GBUF_A, GBUF_C, GBUF_N, gbuffer_substance, ign, load_place, load_place_t, oct_pack_sn, oct_unpack_sn}
 use march::lights::{LIGHTS_MOST, Light}
 use march::radiance_cache::{RadianceField, rc_read, rc_read_fast, rc_specular_packed}
 use march::skylight::{sky_irradiance, sky_specular}
@@ -16,7 +16,7 @@ use picture::eye::View
 use picture::screen::cover
 use std::field::Field
 use std::gpu::{
-    FragCoord, GlobalId, GpuSpan, LocalId, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler,
+    FragCoord, GlobalId, GpuSpan, LocalId, R32Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler,
     Shared, SharedAtomics, Texels, Texture, TextureArray, WorkgroupId, barrier,
     begin_pass, copy_texture, dispatch, draw, kernel_work, label, limits, texture,
     writable_texture,
@@ -31,7 +31,7 @@ use std::math::{PI, TAU}
 fn half_depth_macro_ao_cs<O: Field<Substance>>(
     occ: O,
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     macro_prev: Texture<Rgba16Float>,
     same_cam: u32,
     frame: u32,
@@ -56,20 +56,20 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
     if id.x < hw && id.y < hh {
         let x = min(id.x * 2, fw - 1)
         let y = min(id.y * 2, fh - 1)
-        let at = place.load(x, y)
-        half_out.store_at(id.x, id.y, at.w)
+        let at_w = load_place_t(place, x, y)
+        half_out.store_at(id.x, id.y, at_w)
         if (id.x & 1) == 0 && (id.y & 1) == 0 {
             let qx = id.x >> 1
             let qy = id.y >> 1
             if qx < qw && qy < qh {
-                if at.w <= 0.0 {
+                if at_w <= 0.0 {
                     macro_out.store_at(qx, qy, vec4(1.0, 0.0, 0.0, 0.0))
                 } else {
                     var reused = false
                     if same_cam != 0 && ((qx + qy + frame) & 1) == 1 {
                         let prev = macro_prev.load(qx, qy)
-                        if prev.y > 0.0 && abs(prev.y - at.w) < 0.08 * max(at.w, 0.25) {
-                            macro_out.store_at(qx, qy, vec4(prev.x, at.w, prev.z, prev.w))
+                        if prev.y > 0.0 && abs(prev.y - at_w) < 0.08 * max(at_w, 0.25) {
+                            macro_out.store_at(qx, qy, vec4(prev.x, at_w, prev.z, prev.w))
                             reused = true
                         }
                     }
@@ -95,7 +95,7 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
     let qy = hy >> 1
     let x = min(hx * 2, fw - 1)
     let y = min(hy * 2, fh - 1)
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     let n = at.xyz
     var bent_n = n
     var macro_vis = 1.0
@@ -132,7 +132,7 @@ fn half_depth_macro_ao_cs<O: Field<Substance>>(
 @compute(8, 8)
 fn contact_ao_cs(
     v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     half_depth: Texture<R32Float>,
     macro_ao: Texture<Rgba16Float>,
     rc: RadianceField,
@@ -151,7 +151,7 @@ fn contact_ao_cs(
     let fh = u32(v.size.y)
     let x = min(hx * 2, fw - 1)
     let y = min(hy * 2, fh - 1)
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     if at.w <= 0.0 {
         raw_ao_out.store_at(hx, hy, vec4(1.0, 0.0, 0.0, 0.0))
         raw_rc_out.store_at(hx, hy, vec4(0.0, 0.0, 0.0, 1.0))
@@ -481,7 +481,7 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
     occ: O,
     v: View,
     hdr: Texture<Rgba16Float>,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     half_depth: Texture<R32Float>,
     prev_depth: Texture<R32Float>,
     prev_refl: Texture<Rgba16Float>,
@@ -534,7 +534,7 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
             if vc_g.y > 0.5 || (eff_r >= 0.42 && vc_g.w <= 0.08) || hdr.load(x, y).w > 0.5 {
                 refl_out.store_at(hx, hy, vec4(0.0))
             } else {
-                let at = place.load(x, y)
+                let at = load_place(place, x, y)
                 if at.w <= 0.0 {
                     refl_out.store_at(hx, hy, vec4(0.0))
                 } else {
@@ -583,7 +583,7 @@ fn reflect_trace_wf_cs<O: Field<Substance>>(
     let fh = u32(v.size.y)
     let x = min(hx * 2, fw - 1)
     let y = min(hy * 2, fh - 1)
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let n = at.xyz
     let p = v.at + d * at.w
@@ -602,7 +602,7 @@ fn reflect_trace_field<W: Field<Substance>, O: Field<Substance>>(
     occ: O,
     v: View,
     hdr: Texture<Rgba16Float>,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     half_depth: Texture<R32Float>,
     star: Sun,
     lights: [Light],
@@ -625,7 +625,7 @@ fn reflect_trace_field<W: Field<Substance>, O: Field<Substance>>(
     if hdr.load(x, y).w > 0.5 {
         return vec4(0.0)
     }
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     if at.w <= 0.0 {
         return vec4(0.0)
     }
@@ -742,7 +742,7 @@ fn reflect_apply_cs(
     raw_refl: Texture<Rgba16Float>,
     raw_ao: Texture<Rgba16Float>,
     raw_rc: Texture<Rgba16Float>,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     two: bool,
@@ -769,7 +769,7 @@ fn reflect_apply_cs(
         hdr_out.store_at(x, y, base)
         return
     }
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     if at.w <= 0.0 {
         hdr_out.store_at(x, y, base)
         return
@@ -790,7 +790,7 @@ fn reflect_apply_field<W: Field<Substance>>(
     raw_refl: Texture<Rgba16Float>,
     raw_ao: Texture<Rgba16Float>,
     raw_rc: Texture<Rgba16Float>,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
 ) -> vec4 {
@@ -804,7 +804,7 @@ fn reflect_apply_field<W: Field<Substance>>(
     if raw_refl.sample_level(smp, uv, 0.0).w <= 0.005 {
         return base
     }
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     if at.w <= 0.0 {
         return base
     }
@@ -877,7 +877,7 @@ impl ReflectAo {
 
     /// Runs half-res depth downsample, wavefront-compacted quarter-res coarse SDF macro-AO &
     /// bent normals (with temporal checkerboard reuse), and half-res horizon contact AO + RC readout.
-    pub fn trace_ao<O: Field<Substance>>(mut self, occ: O, v: View, place: Texture<Rgba32Float>, rc: RadianceField, fw: u32, fh: u32) {
+    pub fn trace_ao<O: Field<Substance>>(mut self, occ: O, v: View, place: Texture<Rg32Uint>, rc: RadianceField, fw: u32, fh: u32) {
         self.ensure(fw, fh)
         self.frame += 1
         let same_cam_b = self.ao_warm && self.prev_v.at == v.at && self.prev_v.forward == v.forward && self.prev_v.right == v.right && self.prev_v.up == v.up && self.prev_v.focal == v.focal
@@ -902,7 +902,7 @@ impl ReflectAo {
         occ: O,
         v: View,
         hdr_in: Texture<Rgba16Float>,
-        place: Texture<Rgba32Float>,
+        place: Texture<Rg32Uint>,
         gbuf: TextureArray<Rgba16Float>,
         which: Texture<R32Uint>,
         star: Sun,
@@ -952,7 +952,7 @@ impl ReflectAo {
         occ: O,
         v: View,
         hdr_in: Texture<Rgba16Float>,
-        place: Texture<Rgba32Float>,
+        place: Texture<Rg32Uint>,
         star: Sun,
         lights: GpuSpan<Light>,
         lights_n: u32,

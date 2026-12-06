@@ -16,6 +16,7 @@
 // matter it meets; a surface sees a light where the light's rays toward it passed it
 // (`light_seen`).
 
+use march::common::load_place
 use march::store::tape::{DIST_REGS, KIND_TAPE_VECS, SUB_REGS, light_cells_tape}
 use matter::matter::matter
 use matter::medium::dual_hg_phase
@@ -26,7 +27,7 @@ use picture::eye::View
 use std::collections::Vec
 use std::derive::{Box3, specular_aa_roughness, tape_v3_pack, tape_v3_pack_with, tape_v3_subtapes}
 use std::field::{Bound, Field, Live, Physical, Surface}
-use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rgba32Float, SharedAtomics, Slots, Texels3d, Texture, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture, texture3d, write}
+use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rg32Uint, SharedAtomics, Slots, Texels3d, Texture, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The most lights a frame has.
@@ -255,7 +256,7 @@ pub fn restir_di_cs(
     split_mode: u32,
     v: View,
     prev_v: View,
-    place: Texture<Rgba32Float>,
+    place: Texture<Rg32Uint>,
     many: [Light],
     prev_res: [Reservoir],
     moved: [vec4],
@@ -276,7 +277,7 @@ pub fn restir_di_cs(
     }
     let x = id.x % w
     let y = id.x / w
-    let at = place.load(x, y)
+    let at = load_place(place, x, y)
     if at.w <= 0.0 || many_n == 0 {
         out_res[id] = empty_reservoir()
         return
@@ -1668,7 +1669,7 @@ pub struct Lights {
     restir_valid: bool,
     restir_frame: u32,
     restir_prev_v: View,
-    dummy_place: Texture<Rgba32Float>,
+    dummy_place: Texture<Rg32Uint>,
     moving_tape: GpuBuffer<vec4u>,
 }
 
@@ -1758,7 +1759,7 @@ impl Lights {
 
     /// Runs Spatiotemporal ReSTIR DI (8-candidate RIS + temporal reuse + 4-neighbor spatial reuse)
     /// when `many_cpu` is non-empty; zero dispatches and zero VRAM allocation when empty.
-    pub fn run_restir(mut self, place: Texture<Rgba32Float>, v: View, w: u32, h: u32) {
+    pub fn run_restir(mut self, place: Texture<Rg32Uint>, v: View, w: u32, h: u32) {
         let n = min(self.many_cpu.len(), MANY_LIGHTS_CAP)
         self.many_count = n
         if n == 0 {

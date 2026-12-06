@@ -3,7 +3,7 @@
 
 use matter::substance::Substance
 use picture::eye::View
-use std::gpu::{ClipPosition, Rgba16Float, TextureArray}
+use std::gpu::{ClipPosition, Oct32, Rg32Uint, Rgba16Float, Texture, TextureArray}
 
 /// Layer indices in the packed `Rgba16Float` G-buffer `TextureArray` (`March::gbuf`).
 pub(package) const GBUF_A: u32 = 0
@@ -107,4 +107,36 @@ pub(package) fn oct_unpack_sn(e: vec2) -> vec3 {
         n.z = (1.0 - abs(ox)) * (if oz >= 0.0 { 1.0 } else { -1.0 })
     }
     normalize(n)
+}
+
+/// Packs a surface hit `(normal, hit_t)` into Core WebGPU `Rg32Uint` (`8 B/px`):
+/// `.x` holds `Oct32::encode(n).bits` (`16+16`-bit octahedral normal, `< 1.5e-4 rad` error),
+/// `.y` holds exact `bitcast_u32(t)`. Sky / miss (`t <= 0.0`) encodes as `vec2u(0, 0)`.
+pub fn pack_place(n: vec3, t: f32) -> vec2u {
+    if !(t > 0.0) {
+        return vec2u(0, 0)
+    }
+    let l1 = abs(n.x) + abs(n.y) + abs(n.z)
+    let nn = if l1 > 1.0e-12 { n } else { vec3(0.0, 1.0, 0.0) }
+    vec2u(Oct32::encode(nn).bits, bitcast_u32(t))
+}
+
+/// Unpacks a Core WebGPU `Rg32Uint` `place` texel into `(normal.xyz, hit_t)` (`vec4(0.0)` on miss).
+pub fn unpack_place(raw: vec2u) -> vec4 {
+    let t = bitcast_f32(raw.y)
+    if !(t > 0.0) {
+        return vec4(0.0)
+    }
+    vec4(Oct32 { bits: raw.x }.decode(), t)
+}
+
+/// Loads and unpacks `(normal.xyz, hit_t)` at pixel `(x, y)` from a packed `Rg32Uint` `place` texture.
+pub fn load_place(place: Texture<Rg32Uint>, x: u32, y: u32) -> vec4 {
+    unpack_place(place.load(x, y))
+}
+
+/// Loads only the exact `f32` hit distance `t` (`0.0` on miss) from a packed `Rg32Uint` `place` texture,
+/// skipping octahedral normal decoding when only depth is needed.
+pub fn load_place_t(place: Texture<Rg32Uint>, x: u32, y: u32) -> f32 {
+    bitcast_f32(place.load(x, y).y)
 }
