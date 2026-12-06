@@ -61,14 +61,17 @@ fn unit(x: u32) -> f32 {
     f32(hash_u32(x) & 16777215) / 16777216.0
 }
 
+/// Precomputed bolt frame and span length (invariant between the hands).
+const BOLT_LEN: f32 = length(BOLT_TO - BOLT_FROM)
+const BOLT_DIR: vec3 = normalize(BOLT_TO - BOLT_FROM)
+const BOLT_SIDE: vec3 = normalize(cross(BOLT_DIR, vec3(0.0, 1.0, 0.0)))
+const BOLT_UP: vec3 = cross(BOLT_SIDE, BOLT_DIR)
+
 /// The `k`th joint of the bolt's path at `time`: on the line between the hands at its ends, and
 /// between them wandering off it, each joint at its own two rates (17 to 45 a second: a stroke
 /// flickers faster than an eye follows, but it does not jump).
 fn joint(k: u32, time: f32) -> vec3 {
     let s = f32(k) / f32(JOINTS - 1)
-    let along = normalize(BOLT_TO - BOLT_FROM)
-    let side = normalize(cross(along, vec3(0.0, 1.0, 0.0)))
-    let up = cross(side, along)
     let (h1, h2, h3, h4) = (unit(k * 97 + 13), unit(k * 193 + 29), unit(k * 317 + 47), unit(k * 431 + 7))
     let a = sin(time * (23.0 + 9.0 * h1) + 6.2831853 * h2) +
         0.5 * sin(time * (41.0 + 13.0 * h3) + 6.2831853 * h4)
@@ -76,7 +79,7 @@ fn joint(k: u32, time: f32) -> vec3 {
         0.5 * sin(time * (37.0 + 7.0 * h2) + 6.2831853 * h4)
     // Nothing at the hands, the most midway.
     let reach = WANDER * sin(3.1415927 * s) / 1.5
-    mix(BOLT_FROM, BOLT_TO, vec3(s)) + (side * a + up * b) * reach
+    mix(BOLT_FROM, BOLT_TO, vec3(s)) + (BOLT_SIDE * a + BOLT_UP * b) * reach
 }
 
 /// The distance from `p` to the segment from `a` to `b`.
@@ -104,35 +107,42 @@ pub struct Bolt: Copy + GpuData + Eq + StateHash {
 /// width, which no point is inside), reaching `reach` of the way along its path (its leader's
 /// front, square to the line between the hands).
 pub fn bolt(time: f32, struck: f32, reach: f32 = 1.0) -> Bolt {
+    let s = clamp(struck, 0.0, 1.0)
     var joints = [vec4(BOLT_FROM, 0.0); 7]
+    if s <= 0.0 {
+        return Bolt { joints, front: vec4(0.0) }
+    }
+    let rad = BOLT_RADIUS * s
     for k in 0..JOINTS {
-        joints[k] = vec4(joint(k, time), BOLT_RADIUS * clamp(struck, 0.0, 1.0))
+        joints[k] = vec4(joint(k, time), rad)
     }
     // Wholly run, the front stands past the far hand by the most a joint strays.
-    let whole = length(BOLT_TO - BOLT_FROM) + 2.0 * WANDER
+    let whole = BOLT_LEN + 2.0 * WANDER
     Bolt { joints, front: vec4(clamp(reach, 0.0, 1.0) * whole, 0.0, 0.0, 0.0) }
 }
 
 /// How far along its path (0 to 1) the bolt's leader has run at `time` (`LEADER_SPEED` from
 /// `BOLT_THROWN`).
 pub fn leader(time: f32) -> f32 {
-    clamp((time - BOLT_THROWN) * LEADER_SPEED / (length(BOLT_TO - BOLT_FROM) + 2.0 * WANDER), 0.0, 1.0)
+    clamp((time - BOLT_THROWN) * LEADER_SPEED / (BOLT_LEN + 2.0 * WANDER), 0.0, 1.0)
 }
 
 impl Surface for Bolt {
     /// Its evaluation's work, held at build (`tools/layers` rule 7).
     @budget(work: 512)
     fn distance(self, p: vec3) -> f32 {
+        // Before it is thrown and once it has struck, its channel has no width: return >= 1 m
+        // immediately without evaluating 6 capsule segments.
+        if self.joints[0].w <= 0.0 {
+            return 1.0
+        }
         var d = to_segment(p, self.joints[0].xyz, self.joints[1].xyz)
         for k in 1..(JOINTS - 1) {
             d = min(d, to_segment(p, self.joints[k].xyz, self.joints[k + 1].xyz))
         }
         // Past the leader's front (the line between the hands, from the throwing hand), none.
-        let along = dot(p - BOLT_FROM, normalize(BOLT_TO - BOLT_FROM))
-        // (Before it is thrown and once it has struck, its channel has no width: no matter, kept a
-        // metre off so no ray takes it for a surface.)
-        let gone = if self.joints[0].w > 0.0 { 0.0 } else { 1.0 }
-        max(d - self.joints[0].w, along - self.front.x) + gone
+        let along = dot(p - BOLT_FROM, BOLT_DIR)
+        max(d - self.joints[0].w, along - self.front.x)
     }
 
     /// Round the middle of the hands: half the way between them, the most a joint strays (both
@@ -141,7 +151,9 @@ impl Surface for Bolt {
         if self.joints[0].w <= 0.0 {
             return Bound::round(vec3(0.0, -100.0, 0.0), 0.0, 1.0)
         }
-        Bound::round(0.5 * (BOLT_FROM + BOLT_TO), 0.5 * length(BOLT_TO - BOLT_FROM) + 1.5 * WANDER + BOLT_RADIUS, 1.0)
+        let pad = vec3(WANDER + BOLT_RADIUS + 0.05)
+        Bound::round(0.5 * (BOLT_FROM + BOLT_TO), 0.5 * BOLT_LEN + 1.5 * WANDER + BOLT_RADIUS, 1.0)
+            .within(min(BOLT_FROM, BOLT_TO) - pad, max(BOLT_FROM, BOLT_TO) + pad)
     }
 
     /// The least of exact distances to segments, less a radius: exact.
@@ -507,14 +519,23 @@ pub fn glass_branch_at(kelvin: f32, whole: f32) -> GlassBranch {
 pub fn glass_branch_thermal(surface_k: f32, core_k: f32, biot: f32, whole: f32) -> GlassBranch {
     let w = clamp(whole, 0.0, 1.0)
     var joints = [vec4(VEIL_AT, 0.0); 7]
+    var spurs = [vec4(VEIL_AT, 0.0); 4]
+    if w <= 0.0 {
+        return GlassBranch {
+            joints,
+            spurs,
+            heat: vec4(0.0),
+            sand_at: vec4(VEIL_AT, 0.0),
+            sand_reach: vec4(VEIL_REACH, 0.0),
+        }
+    }
     for k in 0..JOINTS {
         joints[k] = vec4(joint(k, PARRY_HIT), bead(k) * w)
     }
     // Two forks, from the joints either side of the middle, out into the sand and thinning.
-    var spurs = [vec4(VEIL_AT, 0.0); 4]
     for s in 0..2 {
         let k = 2 + 2 * s
-        let from = joint(k, PARRY_HIT)
+        let from = joints[k].xyz
         let way = normalize(
             vec3(unit(s * 811 + 5) - 0.5, 0.55 - 1.3 * f32(s) * unit(s * 877 + 9), unit(s * 919 + 1) - 0.5),
         )
@@ -525,8 +546,7 @@ pub fn glass_branch_thermal(surface_k: f32, core_k: f32, biot: f32, whole: f32) 
     GlassBranch {
         joints,
         spurs,
-        // (Gone, no glass glows: a path of no width gives no light.)
-        heat: vec4(if w > 0.0 { surface_k } else { 0.0 }, if w > 0.0 { core_k } else { 0.0 }, if w > 0.0 { biot } else { 0.0 }, w),
+        heat: vec4(surface_k, core_k, biot, w),
         sand_at: vec4(sand.centre, 0.0),
         sand_reach: vec4(sand.reach, 0.0),
     }
@@ -561,7 +581,9 @@ impl Surface for GlassBranch {
             return Bound::round(vec3(0.0, -100.0, 0.0), radius: 0.0, slope: 1.0)
         }
         let r = self.sand_reach.xyz
+        let pad = r + vec3(0.05)
         Bound::round(self.sand_at.xyz, radius: max(r.x, max(r.y, r.z)) + 0.05, slope: 0.4)
+            .within(self.sand_at.xyz - pad, self.sand_at.xyz + pad)
     }
 
     /// Tapered beads (<= 1.03) plus sintered fulgurite nodule gradient (<= 0.13).
@@ -588,13 +610,17 @@ impl Field<Substance> for GlassBranch {
     /// thermal GRIN lensing, and subtle grazing high-Biot stress thin-film tint.
     fn channels(self, p: vec3) -> Substance {
         let veil_d = ellipsoid_below(p, self.sand_at.xyz, self.sand_reach.xyz)
-        let crust = smoothstep(-0.18, -0.01, veil_d)
-        let grain = 0.5 + 0.5 * sin(p.x * 92.0 + p.z * 78.0) * cos(p.y * 85.0 - p.z * 64.0)
-        let sand_mix = crust * (0.55 + 0.45 * grain)
+        let sand_mix = if veil_d > -0.18 {
+            let crust = smoothstep(-0.18, -0.01, veil_d)
+            let grain = 0.5 + 0.5 * sin(p.x * 92.0 + p.z * 78.0) * cos(p.y * 85.0 - p.z * 64.0)
+            crust * (0.55 + 0.45 * grain)
+        } else {
+            0.0
+        }
         let tint = mix(vec3(0.80, 0.93, 0.86), vec3(0.76, 0.65, 0.48), sand_mix * 0.72)
         let rough = mix(0.07, 0.58, sand_mix)
         let trans = mix(0.94, 0.38, sand_mix)
-        let stress_film = 380.0 * clamp(self.heat.z / 14.0, 0.0, 0.45) * (1.0 - sand_mix)
+        let stress_film = 380.0 * clamp(self.heat.z * (1.0 / 14.0), 0.0, 0.45) * (1.0 - sand_mix)
         Substance {
             roughness: rough,
             transmission: trans,
@@ -669,18 +695,27 @@ fn out_way(k: u32) -> vec3 {
 /// until it lies on the ground at its landing (`break_landings`).
 pub fn branch_pieces(since: f32, landings: [f32; PIECES]) -> [BranchPiece; PIECES] {
     let (pieces, _) = BRANCH_PIECES
-    let dt = max(since, 0.0)
-    let c_skin = cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS, 2, FUSED_K, AIR_K, (PARRY_BREAK - PARRY_HIT) + dt)
-    let c_cleave = cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS * 0.45, 2, c_skin.core, AIR_K, dt)
     var dormant = pieces[0]
     dormant.base.heat = vec4(0.0)
     dormant.cleave_k = 0.0
     var out = [dormant.translate(vec3(0.0)).rotate(Quat::identity()).translate(vec3(0.0)); PIECES]
+    if since < 0.0 {
+        for k in 0..PIECES {
+            let seed = pieces[k].cell.seed
+            var shard = pieces[k]
+            shard.base.heat = vec4(0.0, 0.0, 0.0, 1.0)
+            shard.cleave_k = 0.0
+            out[k] = shard.translate(-seed).rotate(Quat::identity()).translate(seed + vec3(0.0, -8.0, 0.0))
+        }
+        return out
+    }
+    let c_skin = cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS, 2, FUSED_K, AIR_K, (PARRY_BREAK - PARRY_HIT) + since)
+    let c_cleave = cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS * 0.45, 2, c_skin.core, AIR_K, since)
     for k in 0..PIECES {
         let seed = pieces[k].cell.seed
         var shard = pieces[k]
         let down = landings[k]
-        if since >= 0.0 && down >= 0.0 {
+        if down >= 0.0 {
             shard.base.heat = vec4(c_skin.surface, c_skin.core, c_skin.biot, 1.0)
             shard.cleave_k = c_cleave.surface
             // It lies where it lands on the court: the first moment of its fall it is within a
@@ -775,18 +810,14 @@ pub fn heat_plume(time: f32, strength: f32) -> HeatPlume {
 impl Surface for HeatPlume {
     @budget(work: 256)
     fn distance(self, p: vec3) -> f32 {
-        let a = self.centre + vec3(0.0, 0.24, 0.0)
-        let b = self.centre + vec3(0.0, 1.16, 0.0)
-        let pa = p - a
-        let ba = b - a
-        let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-6), 0.0, 1.0)
-        let rad = mix(0.24, 0.13, h)
-        let ripple = 0.018 * sin(p.y * 5.6 - self.time * 4.4) * cos(p.x * 4.3 + p.z * 3.8)
-        let d = length(pa - ba * h) - (rad + ripple)
         if self.strength <= 0.0 {
             return 1.0
         }
-        d
+        let pa = p - (self.centre + vec3(0.0, 0.24, 0.0))
+        let h = clamp(pa.y * (1.0 / 0.92), 0.0, 1.0)
+        let rad = mix(0.24, 0.13, h)
+        let ripple = 0.018 * sin(p.y * 5.6 - self.time * 4.4) * cos(p.x * 4.3 + p.z * 3.8)
+        length(pa - vec3(0.0, 0.92 * h, 0.0)) - (rad + ripple)
     }
 
     fn bound(self) -> Bound {
@@ -794,6 +825,7 @@ impl Surface for HeatPlume {
             return Bound::round(vec3(0.0, -100.0, 0.0), radius: 0.0, slope: 1.0)
         }
         Bound::round(self.centre + vec3(0.0, 0.70, 0.0), radius: 0.78, slope: 0.4)
+            .within(self.centre + vec3(-0.30, -0.04, -0.30), self.centre + vec3(0.30, 1.35, 0.30))
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
