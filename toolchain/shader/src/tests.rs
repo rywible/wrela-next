@@ -1123,3 +1123,68 @@ fn canonical_for_handles_body_const_bounds_and_ssa_results_with_or_without_early
         offline::check(tool, wgsl.as_bytes()).expect("canonical for loops must validate");
     }
 }
+
+#[test]
+fn hoisted_tex_queries_bool_select_fold_and_shift_range_elision_validate() {
+    use wrela_abi::manifest::{BindingKind, BindingStage, ResourceBinding};
+    use wrela_abi::stream::TextureFormat;
+    let mut b = Builder::new();
+    let u = b.scalar(Scalar::U32);
+    let fl = b.scalar(Scalar::F32);
+    let v4 = b.vector(Scalar::F32, 4);
+    let bool_t = b.scalar(Scalar::Bool);
+    let tex = b.texture("src", 0, ir::TexDim::D2, TextureFormat::Rgba8, false);
+    let out = b.storage("out", 1, u, true);
+    b.compute("opt_tex_sel", [1, 1, 1], &[], |fb| {
+        let z = fb.u32(0);
+        let one = fb.u32(1);
+        let three = fb.u32(3);
+        let seven = fb.u32(7);
+        // Two textureLoad(tex, ..., 0u) calls -> one hoisted `_tdm0`, zero `textureNumLevels`.
+        let t0 = fb.texel(tex, z, z, z);
+        let t1 = fb.texel(tex, one, one, z);
+        let x0 = fb.extract(fl, t0, 0);
+        let x1 = fb.extract(fl, t1, 0);
+        let c0 = fb.binary(BinOp::Lt, x0, x1);
+        let c1 = fb.binary(BinOp::Gt, x0, x1);
+        let tr = fb.let_(bool_t, ir::Expr::Const(ir::Const::Bool(true)));
+        let fls = fb.let_(bool_t, ir::Expr::Const(ir::Const::Bool(false)));
+        // Boolean select folds:
+        let s_and = fb.select(c0, c1, fls); // select(false, c1, c0) -> (c0 & c1)
+        let s_or = fb.select(c0, tr, c1); // select(c1, true, c0) -> (c0 | c1)
+        let s_id = fb.select(s_and, tr, fls); // select(false, true, s_and) -> s_and
+        let s_not = fb.select(s_or, fls, tr); // select(true, false, s_or) -> !(s_or)
+        let comb = fb.select(s_id, s_not, fls);
+        let bit = fb.select(comb, one, z);
+        // Shift amount masked into [0, 7] via `& 7u` -> flow proves [0, 31], elides `& 31u`.
+        let raw = fb.load(u, Builder::element(out, z));
+        let sh = fb.binary(BinOp::BitAnd, raw, seven);
+        let shifted = fb.binary(BinOp::Shl, bit, sh);
+        let _ = fb.let_(v4, ir::Expr::Zero(v4));
+        fb.store(Builder::element(out, three), shifted);
+    });
+    let pipe = compute_pipeline(
+        vec![
+            ResourceBinding {
+                binding: 0,
+                kind: BindingKind::Texture,
+                stage: BindingStage::Both,
+                format: Some(TextureFormat::Rgba8),
+            },
+            rw(1),
+        ],
+        None,
+    );
+    let (wgsl, _) = written(&b.m, &pipe, Checks::CHECKED);
+    assert!(!wgsl.contains("textureNumLevels("), "const-0 lod should omit textureNumLevels:\n{wgsl}");
+    assert_eq!(wgsl.matches("textureDimensions(").count(), 1, "textureDimensions should be hoisted once:\n{wgsl}");
+    assert!(wgsl.contains("let _tdm0:"), "{wgsl}");
+    assert!(!wgsl.contains("select(false,"), "bool select(false, ...) should fold:\n{wgsl}");
+    assert!(!wgsl.contains(", true,"), "bool select(..., true, ...) should fold:\n{wgsl}");
+    assert!(wgsl.contains("bool(") && wgsl.contains(" & ") && wgsl.contains(" | "), "scalar bool select must fold to branchless bool(&/|):\n{wgsl}");
+    assert!(!wgsl.contains("& 31u"), "flow-proven [0, 7] shift should elide & 31u:\n{wgsl}");
+    assert!(!wgsl.contains("min(u32("), "u32 index should elide redundant u32() cast:\n{wgsl}");
+    for tool in [offline::Tool::Naga, offline::Tool::Tint] {
+        offline::check(tool, wgsl.as_bytes()).expect("optimized WGSL must validate");
+    }
+}

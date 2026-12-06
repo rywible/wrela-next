@@ -687,6 +687,11 @@ struct FunctionWriter<'a, 'm> {
     loop_targets: Vec<(Vec<String>, Vec<String>, bool)>,
     defs: Vec<Option<&'m ir::Expr>>,
     hoisted_len_limits: BTreeSet<usize>,
+    /// Hoisted loop-invariant texture queries emitted at function entry: `(kind, resource_idx, dim_n)`.
+    /// `kind`: 0=`_tdm` (`textureDimensions(t, 0u) - 1u`), 1=`_td` (`textureDimensions(t)`),
+    /// 2=`_tlm` (`textureNumLayers(t) - 1u`), 3=`_tl` (`textureNumLayers(t)`),
+    /// 4=`_tqm` (`textureNumLevels(t) - 1u`).
+    hoisted_tex_queries: BTreeSet<(u8, usize, u8)>,
     in_top_block: bool,
     dirty_locals: Vec<bool>,
 }
@@ -737,6 +742,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             loop_targets: Vec::new(),
             defs: analysis::value_defs(f),
             hoisted_len_limits: BTreeSet::new(),
+            hoisted_tex_queries: BTreeSet::new(),
             in_top_block: true,
             dirty_locals: vec![false; f.locals.len()],
         })
@@ -766,6 +772,31 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         let mut out = header;
         for &r in &self.hoisted_len_limits {
             let _ = writeln!(out, "let _bl{r}: u32 = arrayLength(&{}) - 1u;", self.w.resource_names[r]);
+        }
+        for &(kind, r, n) in &self.hoisted_tex_queries {
+            let image = &self.w.resource_names[r];
+            match kind {
+                0 => {
+                    let vn = vector_name_opt(ir::Scalar::U32, n, self.w.minify)?;
+                    let _ = writeln!(
+                        out,
+                        "let _tdm{r}: {vn} = textureDimensions({image}, 0u) - {vn}(1u);"
+                    );
+                }
+                1 => {
+                    let _ = writeln!(out, "let _td{r} = textureDimensions({image});");
+                }
+                2 => {
+                    let _ = writeln!(out, "let _tlm{r}: u32 = textureNumLayers({image}) - 1u;");
+                }
+                3 => {
+                    let _ = writeln!(out, "let _tl{r}: u32 = textureNumLayers({image});");
+                }
+                4 => {
+                    let _ = writeln!(out, "let _tqm{r}: u32 = textureNumLevels({image}) - 1u;");
+                }
+                _ => {}
+            }
         }
         out.push_str(&text);
         out.push_str("}\n");
@@ -1505,14 +1536,16 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         {
             return Ok(text);
         }
+        let is_u32 = self.scalar_of(i) == Some(ir::Scalar::U32);
         if let Some(n) = len {
             let proven = self.w.proofs.in_range(self.f, i, n)
                 || self.flow.in_const_bounds(&self.w.m.types, self.f, i, n);
             if proven {
-                // For power-of-two arrays, emit `u32(i) & (N - 1)u` so browser WGSL translators
+                // For power-of-two arrays, emit `(i & (N - 1)u)` so browser WGSL translators
                 // (Tint/Naga) statically prove in-bounds without inserting a `min()` clamp.
                 if n.is_power_of_two() && n > 1 {
-                    return Ok(format!("(u32({text}) & {}u)", n - 1));
+                    let lhs = if is_u32 { self.operand(i)? } else { format!("u32({text})") };
+                    return Ok(format!("({lhs} & {}u)", n - 1));
                 }
                 return Ok(text);
             }
@@ -1535,7 +1568,11 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             }
             (None, None) => return Err("internal: an index with no length".into()),
         };
-        Ok(format!("min(u32({text}), {limit})"))
+        if is_u32 {
+            Ok(format!("min({text}, {limit})"))
+        } else {
+            Ok(format!("min(u32({text}), {limit})"))
+        }
     }
 
     fn place(&mut self, p: &ir::Place) -> R<(String, bool, bool)> {
@@ -1825,6 +1862,40 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 atom(format!("bitcast<{to}>({})", self.arg(*x)?))
             }
             ir::Expr::Select { cond, if_true, if_false } => {
+                if if_true == if_false {
+                    return Ok(self.val(*if_true)?.clone());
+                }
+                // Fold scalar boolean selects into branchless `bool(a & b)` / `bool(a | b)` / `!c`:
+                // unlike `&&`/`||` (which Naga lowers to `if/else` locals), `&`/`|` stay branchless,
+                // and wrapping in `bool(...)` emits `static_cast<bool>` in MSL (avoiding C++
+                // `int`-to-`bool` narrowing errors in struct initializers).
+                if m.types.as_scalar(t) == Some(ir::Scalar::Bool)
+                    && m.types.as_scalar(self.ty_of(*cond)) == Some(ir::Scalar::Bool)
+                {
+                    match (self.consts.get(if_true), self.consts.get(if_false)) {
+                        (Some(ir::Const::Bool(true)), Some(ir::Const::Bool(false))) => {
+                            return Ok(self.val(*cond)?.clone());
+                        }
+                        (Some(ir::Const::Bool(false)), Some(ir::Const::Bool(true))) => {
+                            return Ok(compound(format!("!({})", self.arg(*cond)?)));
+                        }
+                        (Some(ir::Const::Bool(true)), _) => {
+                            return Ok(atom(format!(
+                                "bool({} | {})",
+                                self.operand(*cond)?,
+                                self.operand(*if_false)?
+                            )));
+                        }
+                        (_, Some(ir::Const::Bool(false))) => {
+                            return Ok(atom(format!(
+                                "bool({} & {})",
+                                self.operand(*cond)?,
+                                self.operand(*if_true)?
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
                 // WGSL `select(false_val, true_val, cond)` only supports scalars and vectors.
                 let is_sv = matches!(
                     m.types.get(t),
@@ -1952,15 +2023,29 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         if matches!(op, B::Shl | B::Shr) {
             // WGSL shift amount must be u32 (or vecN<u32> matching LHS) and < 32.
             let rhs_raw = self.arg(b)?;
+            let in_shift_range = analysis::const_int(&self.consts, b)
+                .is_some_and(|k| (0..32).contains(&k))
+                || self
+                    .flow
+                    .int_of(&m.types, self.f, b)
+                    .is_some_and(|r| r.lo >= 0 && r.hi < 32);
             let rhs_u = match (m.types.get(ta), m.types.get(self.ty_of(b))) {
                 (ir::TypeDef::Vector(_, n), ir::TypeDef::Scalar(_)) => {
-                    format!("vec{n}<u32>(u32({rhs_raw}) & 31u)")
+                    if in_shift_range {
+                        format!("vec{n}<u32>(u32({rhs_raw}))")
+                    } else {
+                        format!("vec{n}<u32>(u32({rhs_raw}) & 31u)")
+                    }
                 }
                 (ir::TypeDef::Vector(_, n), ir::TypeDef::Vector(..)) => {
-                    format!("(vec{n}<u32>({rhs_raw}) & vec{n}<u32>(31u))")
+                    if in_shift_range {
+                        format!("vec{n}<u32>({rhs_raw})")
+                    } else {
+                        format!("(vec{n}<u32>({rhs_raw}) & vec{n}<u32>(31u))")
+                    }
                 }
                 _ => {
-                    if analysis::const_int(&self.consts, b).is_some_and(|k| (0..32).contains(&k)) {
+                    if in_shift_range {
                         format!("u32({rhs_raw})")
                     } else {
                         format!("(u32({rhs_raw}) & 31u)")
@@ -2276,8 +2361,9 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             T::Load => {
                 let n = dim.texel();
                 let coords = (0..n).map(|i| arg(self, i)).collect::<R<Vec<_>>>()?;
-                let level = arg(self, rest)?;
-                let uvec = format!("vec{n}<u32>({})", coords.join(", "));
+                let level_id = *args.get(rest).ok_or("internal: a texture read without its arguments")?;
+                let level = self.arg(level_id)?;
+                let uvec = format!("{}({})", vector_name_opt(ir::Scalar::U32, n as u8, self.w.minify)?, coords.join(", "));
                 if !self.w.checks.bounds {
                     let mut parts = vec![image, uvec];
                     if let Some(l) = &layer {
@@ -2286,23 +2372,52 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     parts.push(level);
                     return Ok(atom(format!("textureLoad({})", parts.join(", "))));
                 }
-                let lod = self.fresh("_lod");
-                let _ = writeln!(
-                    out,
-                    "let {lod}: u32 = min(u32({level}), textureNumLevels({image}) - 1u);"
-                );
-                let c_clamped = format!("min({uvec}, textureDimensions({image}, {lod}) - vec{n}<u32>(1u))");
-                let mut parts = vec![image.clone(), c_clamped];
+                let r = tex.index();
+                let (c_clamped, lod_arg) = if self.const_int(level_id) == Some(0) {
+                    self.hoisted_tex_queries.insert((0, r, n as u8));
+                    (format!("min({uvec}, _tdm{r})"), "0u".to_string())
+                } else {
+                    self.hoisted_tex_queries.insert((4, r, 0));
+                    let lod = self.fresh("_lod");
+                    let lvl_u = if self.scalar_of(level_id) == Some(ir::Scalar::U32) {
+                        level
+                    } else {
+                        format!("u32({level})")
+                    };
+                    let _ = writeln!(out, "let {lod}: u32 = min({lvl_u}, _tqm{r});");
+                    let vn = vector_name_opt(ir::Scalar::U32, n as u8, self.w.minify)?;
+                    (format!("min({uvec}, textureDimensions({image}, {lod}) - {vn}(1u))"), lod)
+                };
+                let mut parts = vec![image, c_clamped];
                 if let Some(l) = &layer {
-                    parts.push(format!("min(u32({l}), textureNumLayers({image}) - 1u)"));
+                    self.hoisted_tex_queries.insert((2, r, 0));
+                    let layer_id = args[layer_at];
+                    let lu = if self.scalar_of(layer_id) == Some(ir::Scalar::U32) {
+                        l.clone()
+                    } else {
+                        format!("u32({l})")
+                    };
+                    parts.push(format!("min({lu}, _tlm{r})"));
                 }
-                parts.push(lod);
+                parts.push(lod_arg);
                 atom(format!("textureLoad({})", parts.join(", ")))
             }
-            T::Width => atom(format!("textureDimensions({image}).x")),
-            T::Height => atom(format!("textureDimensions({image}).y")),
-            T::Depth => atom(format!("textureDimensions({image}).z")),
-            T::Layers => atom(format!("textureNumLayers({image})")),
+            T::Width => {
+                self.hoisted_tex_queries.insert((1, tex.index(), 0));
+                atom(format!("_td{}.x", tex.index()))
+            }
+            T::Height => {
+                self.hoisted_tex_queries.insert((1, tex.index(), 0));
+                atom(format!("_td{}.y", tex.index()))
+            }
+            T::Depth => {
+                self.hoisted_tex_queries.insert((1, tex.index(), 0));
+                atom(format!("_td{}.z", tex.index()))
+            }
+            T::Layers => {
+                self.hoisted_tex_queries.insert((3, tex.index(), 0));
+                atom(format!("_tl{}", tex.index()))
+            }
             T::Levels => atom(format!("textureNumLevels({image})")),
         })
     }
@@ -2322,34 +2437,43 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             m.resources[tex.index()].kind,
             ir::ResourceKind::StorageTexture { dim, .. } if dim.arrayed()
         );
-        let (xs, layer) = match (arrayed, xs.split_last()) {
-            (true, Some((&l, xs))) => (xs, Some(self.arg(l)?)),
+        let (xs, layer_arg) = match (arrayed, xs.split_last()) {
+            (true, Some((&l, xs))) => (xs, Some((l, self.arg(l)?))),
             _ => (xs, None),
         };
         let n = xs.len();
         let coords = xs.iter().map(|x| self.arg(*x)).collect::<R<Vec<_>>>()?;
-        let c_expr = format!("vec{n}<u32>({})", coords.join(", "));
+        let vn = vector_name_opt(ir::Scalar::U32, n as u8, self.w.minify)?;
+        let c_expr = format!("{vn}({})", coords.join(", "));
         let val = self.arg(value)?;
-        let mut parts = vec![image.clone(), c_expr.clone()];
-        if let Some(l) = &layer {
-            parts.push(l.clone());
-        }
-        parts.push(val);
         if self.w.checks.bounds {
+            let r = tex.index();
+            self.hoisted_tex_queries.insert((1, r, 0));
             let c_var = self.fresh("_tc");
-            let _ = writeln!(out, "let {c_var}: vec{n}<u32> = {c_expr};");
-            let mut guarded_parts = vec![image.clone(), c_var.clone()];
-            let cond = if let Some(l) = &layer {
+            let _ = writeln!(out, "let {c_var}: {vn} = {c_expr};");
+            let mut guarded_parts = vec![image, c_var.clone()];
+            let cond = if let Some((l_id, l)) = &layer_arg {
+                self.hoisted_tex_queries.insert((3, r, 0));
                 let l_var = self.fresh("_tl");
-                let _ = writeln!(out, "let {l_var}: u32 = u32({l});");
+                let lu = if self.scalar_of(*l_id) == Some(ir::Scalar::U32) {
+                    l.clone()
+                } else {
+                    format!("u32({l})")
+                };
+                let _ = writeln!(out, "let {l_var}: u32 = {lu};");
                 guarded_parts.push(l_var.clone());
-                format!("all({c_var} < textureDimensions({image})) && ({l_var} < textureNumLayers({image}))")
+                format!("all({c_var} < _td{r}) && ({l_var} < _tl{r})")
             } else {
-                format!("all({c_var} < textureDimensions({image}))")
+                format!("all({c_var} < _td{r})")
             };
-            guarded_parts.push(self.arg(value)?);
+            guarded_parts.push(val);
             let _ = writeln!(out, "if ({cond}) {{ textureStore({}); }}", guarded_parts.join(", "));
         } else {
+            let mut parts = vec![image, c_expr];
+            if let Some((_, l)) = &layer_arg {
+                parts.push(l.clone());
+            }
+            parts.push(val);
             let _ = writeln!(out, "textureStore({});", parts.join(", "));
         }
         Ok(())
