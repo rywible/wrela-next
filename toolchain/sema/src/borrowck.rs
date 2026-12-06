@@ -24,8 +24,8 @@ use crate::defs::{Lang, Mode, RetMode};
 use crate::mir::*;
 use crate::program::Program;
 use crate::thir;
-use crate::ty::{ClosureId, Subst, TyId, TyKind};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::ty::{ClosureId, FxHashMap, FxHashSet, Subst, TyId, TyKind};
+use std::collections::BTreeSet;
 use wrela_diag::{Diagnostic, Span, codes};
 
 /// Whether a borrow struct has a `mut` field, in it or in a borrow struct inside it.
@@ -93,7 +93,7 @@ fn run_bodies(
                 || p.types.is_run(d.ty)
         })
         .collect();
-    let mut captured = Captured::new();
+    let mut captured = Captured::default();
     for (i, f) in body.fns.iter().enumerate() {
         let closure = (i > 0).then(|| ClosureId(i as u32 - 1));
         let mut c = FnCheck::new(p, body, f, closure, &holders, &captured);
@@ -160,7 +160,7 @@ pub fn state_at(
 /// For a closure and a projection it captures: what the projection aliases where the closure
 /// is made. The loans that say so are the enclosing body's, so a closure's body would otherwise
 /// see accesses through a captured projection reach nothing.
-type Captured = HashMap<(ClosureId, Local), Vec<Target>>;
+type Captured = FxHashMap<(ClosureId, Local), Vec<Target>>;
 
 /// A target of a projection a new closure captures, for [`Captured`].
 type CapturedTarget = ((ClosureId, Local), Target);
@@ -186,14 +186,27 @@ impl Set {
     fn contains(&self, i: usize) -> bool {
         self.0.binary_search(&(i as u32)).is_ok()
     }
-    /// `self |= other`; whether anything changed.
+    /// `self |= other`; whether anything changed (O(|self| + |other|) sorted merge).
     fn union(&mut self, other: &Set) -> bool {
-        if other.0.iter().all(|i| self.0.binary_search(i).is_ok()) {
-            return false;
+        if other.0.is_empty() { return false; }
+        if self.0.is_empty() { self.0.extend_from_slice(&other.0); return true; }
+        let (a, b, mut i, mut j) = (&self.0, &other.0, 0, 0);
+        while j < b.len() {
+            while i < a.len() && a[i] < b[j] { i += 1; }
+            if i == a.len() || a[i] > b[j] { break; }
+            i += 1; j += 1;
         }
-        self.0.extend_from_slice(&other.0);
-        self.0.sort_unstable();
-        self.0.dedup();
+        if j == b.len() { return false; }
+        let mut merged = Vec::with_capacity(a.len() + b.len() - j);
+        merged.extend_from_slice(&a[..i]);
+        while i < a.len() && j < b.len() {
+            if a[i] < b[j] { merged.push(a[i]); i += 1; }
+            else if a[i] > b[j] { merged.push(b[j]); j += 1; }
+            else { merged.push(a[i]); i += 1; j += 1; }
+        }
+        merged.extend_from_slice(&a[i..]);
+        merged.extend_from_slice(&b[j..]);
+        self.0 = merged;
         true
     }
     fn retain(&mut self, mut f: impl FnMut(usize) -> bool) {
@@ -402,32 +415,29 @@ impl State {
     fn join(&mut self, other: &State) -> bool {
         let mut changed = self.loans.union(&other.loans);
         changed |= self.uninit.union(&other.uninit);
-        // Each side's first move of each place.
-        let mut theirs: HashMap<&Place, &Moved> = HashMap::new();
-        for n in &other.moves {
-            theirs.entry(&n.place).or_insert(n);
+        if self.moves.is_empty() && other.moves.is_empty() { return changed; }
+        if other.moves.is_empty() {
+            for m in &mut self.moves { if !m.maybe { m.maybe = true; changed = true; } }
+            return changed;
         }
-        let ours: HashSet<&Place> = self.moves.iter().map(|m| &m.place).collect();
-        let mut out: Vec<Moved> = Vec::new();
+        if self.moves.is_empty() {
+            self.moves.extend(other.moves.iter().map(|n| Moved { maybe: true, ..n.clone() }));
+            return true;
+        }
+        let mut theirs: FxHashMap<&Place, &Moved> = FxHashMap::default();
+        for n in &other.moves { theirs.entry(&n.place).or_insert(n); }
+        let ours: FxHashSet<&Place> = self.moves.iter().map(|m| &m.place).collect();
+        let mut out: Vec<Moved> = Vec::with_capacity(self.moves.len() + other.moves.len());
         for m in &self.moves {
             match theirs.get(&m.place) {
-                Some(n) => out.push(Moved {
-                    maybe: m.maybe || n.maybe,
-                    back: m.back && n.back,
-                    ..m.clone()
-                }),
+                Some(n) => out.push(Moved { maybe: m.maybe || n.maybe, back: m.back && n.back, ..m.clone() }),
                 None => out.push(Moved { maybe: true, ..m.clone() }),
             }
         }
         for n in &other.moves {
-            if !ours.contains(&n.place) {
-                out.push(Moved { maybe: true, ..n.clone() });
-            }
+            if !ours.contains(&n.place) { out.push(Moved { maybe: true, ..n.clone() }); }
         }
-        if out != self.moves {
-            changed = true;
-            self.moves = out;
-        }
+        if out != self.moves { changed = true; self.moves = out; }
         changed
     }
 }
@@ -517,7 +527,7 @@ struct FnCheck<'a> {
     dying: Vec<Vec<(u32, Local)>>,
     loans: Vec<Loan>,
     /// Loans by where they're made and what they're on, so a block revisited makes the same.
-    loan_ids: HashMap<LoanKey, usize>,
+    loan_ids: FxHashMap<LoanKey, usize>,
     diags: Vec<Diagnostic>,
     emit: bool,
     /// Loans already reported in a conflict: one error per loan, at its first conflict (later
@@ -546,23 +556,11 @@ impl<'a> FnCheck<'a> {
         captured: &'a Captured,
     ) -> Self {
         FnCheck {
-            p,
-            body,
-            f,
-            closure,
-            holders,
-            live_in: Vec::new(),
-            dying: Vec::new(),
-            loans: Vec::new(),
-            loan_ids: HashMap::new(),
-            diags: Vec::new(),
-            emit: false,
-            reported: Vec::new(),
-            reported_at: Vec::new(),
-            captured,
-            made: Vec::new(),
-            asked: None,
-            probed: None,
+            p, body, f, closure, holders, captured,
+            live_in: Vec::new(), dying: Vec::new(), loans: Vec::new(),
+            loan_ids: FxHashMap::default(), diags: Vec::new(), emit: false,
+            reported: Vec::new(), reported_at: Vec::new(), made: Vec::new(),
+            asked: None, probed: None,
         }
     }
 
@@ -2172,8 +2170,8 @@ impl<'a> FnCheck<'a> {
 /// The places of each local the closure `id`'s body uses (its captures among them), each with
 /// whether it's written through: one written and read is written. A closure in it uses all of
 /// what it captures.
-fn captured_places(body: &Body, id: ClosureId) -> HashMap<Local, Vec<(Place, bool)>> {
-    let mut out: HashMap<Local, Vec<(Place, bool)>> = HashMap::new();
+fn captured_places(body: &Body, id: ClosureId) -> FxHashMap<Local, Vec<(Place, bool)>> {
+    let mut out: FxHashMap<Local, Vec<(Place, bool)>> = FxHashMap::default();
     let mut add = |p: &Place, written: bool| {
         let ps = out.entry(p.local).or_default();
         match ps.iter_mut().find(|(q, _)| q == p) {
@@ -2379,7 +2377,7 @@ fn read_only_clones(p: &Program, body: &Body, effects: &LocalEffects) -> Vec<Dia
     // What each projection local aliases (`Bind`), to find a clone's source by its own local.
     let mut alias = Aliases::default();
     // A temporary that holds a clone: the place cloned, and the call's and the place's spans.
-    let mut clone_of: HashMap<Local, (Place, Span, Span)> = HashMap::new();
+    let mut clone_of: FxHashMap<Local, (Place, Span, Span)> = FxHashMap::default();
     // The candidates: a `let` local given a clone, with its source, call span and place span.
     let mut copies: Vec<(Local, Place, Span, Span)> = Vec::new();
     // Locals that something changes (as W0006 has it), moves, captures or returns.
@@ -2393,7 +2391,7 @@ fn read_only_clones(p: &Program, body: &Body, effects: &LocalEffects) -> Vec<Dia
     for f in &body.fns {
         for b in &f.blocks {
             // The locals whose scope this block has ended (dropped or dead), so far.
-            let mut ended: HashSet<Local> = HashSet::new();
+            let mut ended: FxHashSet<Local> = FxHashSet::default();
             for s in &b.stmts {
                 match &s.kind {
                     StatementKind::Bind { local, place, .. } => alias.bind(*local, place),
