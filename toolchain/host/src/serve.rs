@@ -20,8 +20,8 @@ use crate::{Host, Options, Timing, frame_spans, frame_time};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -31,6 +31,8 @@ const KEPT_LIMIT: u32 = 8_192;
 const DEFAULT_IDLE_SECS: u64 = 15 * 60;
 const DEFAULT_REQ_TIMEOUT_SECS: u64 = 120;
 const MAX_REQ_TIMEOUT_SECS: u64 = 600;
+const RSS_CACHE_TTL: Duration = Duration::from_secs(5);
+const EVICT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 struct ServerConfig {
     token: String,
@@ -61,6 +63,8 @@ struct WarmState {
     evictions: u64,
     requests: u64,
     started: Instant,
+    /// Cached `process_rss_mb()` sample (`footprint` on macOS takes ~50 ms per spawn).
+    cached_rss: Option<(Instant, Option<u64>)>,
 }
 
 impl WarmState {
@@ -106,7 +110,23 @@ impl WarmState {
             evictions: 0,
             requests: 0,
             started: Instant::now(),
+            cached_rss: None,
         }
+    }
+
+    fn rss_mb_cached(&mut self) -> Option<u64> {
+        if let Some((at, val)) = self.cached_rss
+            && at.elapsed() < RSS_CACHE_TTL
+        {
+            return val;
+        }
+        let val = crate::process_rss_mb();
+        self.cached_rss = Some((Instant::now(), val));
+        val
+    }
+
+    fn invalidate_rss_cache(&mut self) {
+        self.cached_rss = None;
     }
 
     /// Reclaims idle or memory-pressured `WarmSlot`s while keeping `shared_pool` (compiled
@@ -122,8 +142,9 @@ impl WarmState {
             evicted += 1;
         }
         // 2. Under memory pressure (host RSS over budget or low system MemAvailable), drop
-        //    non-MRU slots immediately.
-        let rss = crate::process_rss_mb().unwrap_or(0);
+        //    non-MRU slots immediately. Only sample RSS when a multi-slot or pooled cache exists.
+        let need_rss = self.slots.len() > 1 || self.shared_pool.is_some();
+        let rss = if need_rss { self.rss_mb_cached().unwrap_or(0) } else { 0 };
         let avail = crate::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
         if self.slots.len() > 1 && (rss > self.soft_rss_mb || avail < 2_560) {
             while self.slots.len() > 1 {
@@ -133,11 +154,12 @@ impl WarmState {
         }
         // Release pooled pipeline copies whenever host RSS exceeds soft budget or the pool grows
         // past its cap; active slots retain their own compiled pipeline handles.
+        let mut cleared_pool = false;
         if let Some(pool) = &self.shared_pool
             && (rss > self.soft_rss_mb || pool.cached_pipelines() > 80)
         {
             let keep = std::collections::HashSet::new();
-            pool.clear_unused(&keep);
+            cleared_pool = pool.clear_unused(&keep) > 0;
         }
         // 3. Even the last slot releases its WASM memory + VRAM when completely idle for 2x
         //    `slot_idle_limit`, or when system MemAvailable is critically low (< 1.5 GiB) and
@@ -150,6 +172,9 @@ impl WarmState {
                 self.slots.clear();
                 evicted += 1;
             }
+        }
+        if evicted > 0 || cleared_pool {
+            self.invalidate_rss_cache();
         }
         self.evictions += evicted as u64;
         evicted
@@ -171,6 +196,7 @@ impl WarmState {
             let keep = std::collections::HashSet::new();
             pool.clear_unused(&keep);
         }
+        self.invalidate_rss_cache();
         let evicted = before.saturating_sub(self.slots.len());
         self.evictions += evicted as u64;
         evicted
@@ -188,6 +214,7 @@ fn build_dir_stamp(dir: &Path) -> [u8; 32] {
             if name == "manifest.json"
                 || name == "game.wasm"
                 || name == "game.relaxed.wasm"
+                || name.ends_with(".wgsl")
                 || name.ends_with(".spv")
                 || name.ends_with(".metal")
             {
@@ -225,7 +252,8 @@ fn build_dir_stamp(dir: &Path) -> [u8; 32] {
 pub fn serve(addr: &str) -> crate::Result<()> {
     let listener = TcpListener::bind(addr)
         .map_err(|e| crate::Error::Gpu(format!("wrela-host --serve bind {addr}: {e}")))?;
-    let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let local_addr = listener.local_addr().ok();
+    let local_port = local_addr.map(|a| a.port()).unwrap_or(0);
     let token = load_or_create_token(local_port)?;
     let allowed_roots = default_allowed_roots();
     let default_idle = if crate::low_ram_machine() { 20 * 60 } else { DEFAULT_IDLE_SECS };
@@ -235,16 +263,45 @@ pub fn serve(addr: &str) -> crate::Result<()> {
         .filter(|&n| n > 0)
         .unwrap_or(default_idle);
     let cfg = ServerConfig { token, allowed_roots, idle_limit: Duration::from_secs(idle_secs) };
-    let _ = listener.set_nonblocking(true);
     eprintln!("wrela-host --serve listening on http://{addr} (idle exit {idle_secs}s)");
+
+    // Dedicated blocking acceptor thread removes the 25 ms polling delay and idle CPU wakeups.
+    let stop_accept = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_accept);
+    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let accept_thread = std::thread::Builder::new()
+        .name("serve-accept".into())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(stream) = incoming
+                    && tx.send(stream).is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| crate::Error::Gpu(format!("spawn serve-accept: {e}")))?;
 
     let mut state = WarmState::new();
     let mut last_activity = Instant::now();
     let mut last_evict_check = Instant::now();
     loop {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
+        let idle_rem = cfg.idle_limit.saturating_sub(last_activity.elapsed());
+        if idle_rem.is_zero() {
+            eprintln!("wrela-host --serve idle timeout reached; exiting cleanly");
+            break;
+        }
+        let wait = if state.slots.is_empty() {
+            idle_rem
+        } else {
+            idle_rem.min(EVICT_CHECK_INTERVAL.saturating_sub(last_evict_check.elapsed()).max(Duration::from_millis(50)))
+        };
+        match rx.recv_timeout(wait) {
+            Ok(mut stream) => {
+                let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                 last_activity = Instant::now();
@@ -252,24 +309,30 @@ pub fn serve(addr: &str) -> crate::Result<()> {
                 if shutdown {
                     break;
                 }
-                state.evict_idle_and_pressured();
+                if last_evict_check.elapsed() >= EVICT_CHECK_INTERVAL {
+                    last_evict_check = Instant::now();
+                    state.evict_idle_and_pressured();
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 if last_activity.elapsed() >= cfg.idle_limit {
                     eprintln!("wrela-host --serve idle timeout reached; exiting cleanly");
                     break;
                 }
-                if last_evict_check.elapsed() >= Duration::from_secs(5) {
+                if last_evict_check.elapsed() >= EVICT_CHECK_INTERVAL {
                     last_evict_check = Instant::now();
                     state.evict_idle_and_pressured();
                 }
-                std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    stop_accept.store(true, Ordering::Release);
+    drop(rx);
+    if let Some(a) = local_addr {
+        let _ = TcpStream::connect_timeout(&a, Duration::from_millis(200));
+    }
+    let _ = accept_thread.join();
     Ok(())
 }
 
@@ -476,75 +539,93 @@ fn check_kept_guard(build_dir: &Path) -> Result<(), String> {
 }
 
 fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig) -> bool {
-    let mut reader = match stream.try_clone() {
-        Ok(s) => BufReader::new(s),
-        Err(_) => return false,
-    };
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).is_err() || req_line.trim().is_empty() {
-        return false;
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        write_json(stream, 400, &serde_json::json!({"ok": false, "error": "bad request"}));
-        return false;
-    }
-    let (method, path) = (parts[0], parts[1]);
     let mut content_len: usize = 0;
     let mut auth_header: Option<String> = None;
     let mut content_type: Option<String> = None;
-    let mut header_count = 0usize;
-    loop {
-        let mut h = String::new();
-        if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty() {
-            break;
-        }
-        header_count += 1;
-        if header_count > 128 {
-            write_json(stream, 400, &serde_json::json!({"ok": false, "error": "too many headers"}));
+    let mut body: Vec<u8> = Vec::new();
+    let (method, path) = {
+        let mut reader = BufReader::new(&mut *stream);
+        if reader.read_line(&mut req_line).is_err() || req_line.trim().is_empty() {
             return false;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            let k = k.trim();
-            let v = v.trim();
-            if k.eq_ignore_ascii_case("content-length") {
-                match v.parse::<usize>() {
-                    Ok(n) => content_len = n,
-                    Err(_) => {
-                        write_json(
-                            stream,
-                            400,
-                            &serde_json::json!({"ok": false, "error": "invalid content-length"}),
-                        );
-                        return false;
+        let mut parts = req_line.split_whitespace();
+        let (Some(m), Some(p)) = (parts.next(), parts.next()) else {
+            drop(reader);
+            write_json(stream, 400, &serde_json::json!({"ok": false, "error": "bad request"}));
+            return false;
+        };
+        let mut header_count = 0usize;
+        let mut h = String::new();
+        loop {
+            h.clear();
+            if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty() {
+                break;
+            }
+            header_count += 1;
+            if header_count > 128 {
+                drop(reader);
+                write_json(
+                    stream,
+                    400,
+                    &serde_json::json!({"ok": false, "error": "too many headers"}),
+                );
+                return false;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("content-length") {
+                    match v.parse::<usize>() {
+                        Ok(n) => content_len = n,
+                        Err(_) => {
+                            drop(reader);
+                            write_json(
+                                stream,
+                                400,
+                                &serde_json::json!({"ok": false, "error": "invalid content-length"}),
+                            );
+                            return false;
+                        }
                     }
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    auth_header = Some(v.to_string());
+                } else if k.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(v.to_string());
                 }
-            } else if k.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(v.to_string());
-            } else if k.eq_ignore_ascii_case("content-type") {
-                content_type = Some(v.to_string());
             }
         }
-    }
-    if !check_auth(auth_header.as_deref(), &cfg.token) {
-        write_json(stream, 401, &serde_json::json!({"ok": false, "error": "unauthorized"}));
-        return false;
-    }
-    if content_len > MAX_BODY_BYTES {
-        write_json(
-            stream,
-            413,
-            &serde_json::json!({"ok": false, "error": format!("body exceeds {} bytes", MAX_BODY_BYTES)}),
-        );
-        return false;
-    }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
-        write_json(stream, 400, &serde_json::json!({"ok": false, "error": "truncated body"}));
-        return false;
-    }
+        if !check_auth(auth_header.as_deref(), &cfg.token) {
+            drop(reader);
+            write_json(stream, 401, &serde_json::json!({"ok": false, "error": "unauthorized"}));
+            return false;
+        }
+        if content_len > MAX_BODY_BYTES {
+            drop(reader);
+            write_json(
+                stream,
+                413,
+                &serde_json::json!({"ok": false, "error": format!("body exceeds {} bytes", MAX_BODY_BYTES)}),
+            );
+            return false;
+        }
+        if content_len > 0 {
+            body.resize(content_len, 0);
+            if reader.read_exact(&mut body).is_err() {
+                drop(reader);
+                write_json(
+                    stream,
+                    400,
+                    &serde_json::json!({"ok": false, "error": "truncated body"}),
+                );
+                return false;
+            }
+        }
+        (m, p)
+    };
 
     if method == "GET" && path == "/health" {
+        let rss_mb = state.rss_mb_cached();
         let slots_info: Vec<_> = state
             .slots
             .iter()
@@ -557,7 +638,6 @@ fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig
             })
             .collect();
         let last = state.slots.last();
-        let rss_mb = crate::process_rss_mb();
         let (mem_total_mb, mem_avail_mb) =
             crate::system_memory_mb().map_or((None, None), |(t, a)| (Some(t), Some(a)));
         write_json(
@@ -684,39 +764,62 @@ fn write_json(stream: &mut TcpStream, status: u16, value: &serde_json::Value) {
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(payload.as_bytes());
+    let mut buf = Vec::with_capacity(header.len() + payload.len());
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(payload.as_bytes());
+    let _ = stream.write_all(&buf);
     let _ = stream.flush();
 }
 
 struct WatchdogGuard {
-    done: Arc<AtomicBool>,
+    state: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WatchdogGuard {
     fn start(hard_limit: Duration) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&done);
-        let _ = std::thread::Builder::new().name("serve-watchdog".into()).spawn(move || {
-            let start = Instant::now();
-            while !flag.load(Ordering::Acquire) {
-                if start.elapsed() >= hard_limit {
-                    eprintln!(
-                        "wrela-host --serve: GPU request exceeded hard watchdog ({:.0}s); exiting",
-                        hard_limit.as_secs_f64()
-                    );
-                    std::process::exit(124);
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let shared = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .name("serve-watchdog".into())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + hard_limit;
+                while !*done {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        eprintln!(
+                            "wrela-host --serve: GPU request exceeded hard watchdog ({:.0}s); exiting",
+                            hard_limit.as_secs_f64()
+                        );
+                        std::process::exit(124);
+                    }
+                    let (guard, res) =
+                        cvar.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner());
+                    done = guard;
+                    if res.timed_out() && !*done {
+                        eprintln!(
+                            "wrela-host --serve: GPU request exceeded hard watchdog ({:.0}s); exiting",
+                            hard_limit.as_secs_f64()
+                        );
+                        std::process::exit(124);
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        });
-        Self { done }
+            })
+            .ok();
+        Self { state, thread }
     }
 }
 
 impl Drop for WatchdogGuard {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -1287,28 +1390,28 @@ fn handle_rpc(
     let mut png_written: Option<String> = None;
     if want_png_b64 || png_out.is_some() {
         match slot.host.read_screen() {
-            Ok(rgba) => {
-                if let Some(p) = &png_out {
-                    if let Err(e) = crate::image::write_png(p, width, height, &rgba) {
-                        return (
-                            500,
-                            serde_json::json!({"ok": false, "error": format!("write_png: {e}")}),
-                        );
-                    }
-                    png_written = Some(p.to_string_lossy().into_owned());
-                }
-                if want_png_b64 {
-                    match encode_png_bytes(width, height, &rgba) {
-                        Ok(bytes) => png_b64_out = Some(b64_encode(&bytes)),
-                        Err(e) => {
+            Ok(rgba) => match encode_png_bytes(width, height, &rgba) {
+                Ok(bytes) => {
+                    if let Some(p) = &png_out {
+                        if let Err(e) = std::fs::write(p, &bytes) {
                             return (
                                 500,
-                                serde_json::json!({"ok": false, "error": format!("encode_png: {e}")}),
+                                serde_json::json!({"ok": false, "error": format!("write_png: {}: {e}", p.display())}),
                             );
                         }
+                        png_written = Some(p.to_string_lossy().into_owned());
+                    }
+                    if want_png_b64 {
+                        png_b64_out = Some(b64_encode(&bytes));
                     }
                 }
-            }
+                Err(e) => {
+                    return (
+                        500,
+                        serde_json::json!({"ok": false, "error": format!("encode_png: {e}")}),
+                    );
+                }
+            },
             Err(e) => {
                 return (
                     500,
@@ -1407,14 +1510,15 @@ fn default_storage_dir(scene_key: &str) -> PathBuf {
 }
 
 fn encode_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::new();
+    let est = (width as usize).saturating_mul(height as usize).min(2 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(est);
     let mut encoder = png::Encoder::new(&mut buf, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(rgba).map_err(|e| e.to_string())?;
-    drop(writer);
+    writer.finish().map_err(|e| e.to_string())?;
     Ok(buf)
 }
 
@@ -1542,5 +1646,29 @@ mod tests {
         let err = check_kept_guard(&dir).expect_err("must reject > 8192 kept");
         assert!(err.contains("9000"), "unexpected error: {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_dir_stamp_detects_wgsl_edits_and_watchdog_drops_immediately() {
+        let dir = std::env::temp_dir().join(format!("wrela-serve-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), "{}").unwrap();
+        std::fs::write(dir.join("core_compute.wgsl"), "fn a() {}").unwrap();
+        let s1 = build_dir_stamp(&dir);
+        std::fs::write(dir.join("core_compute.wgsl"), "fn a() { let x = 1u; }").unwrap();
+        let s2 = build_dir_stamp(&dir);
+        assert_ne!(s1, s2, "build_dir_stamp must reflect .wgsl changes");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let t0 = Instant::now();
+        {
+            let _wd = WatchdogGuard::start(Duration::from_secs(30));
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "Condvar watchdog must exit immediately on drop, took {:?}",
+            t0.elapsed()
+        );
     }
 }
