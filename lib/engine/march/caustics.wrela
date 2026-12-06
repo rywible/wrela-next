@@ -59,27 +59,16 @@ struct CausticFrame: Copy + GpuData {
 }
 
 /// Snell refraction helper returning `(dir, ok)` (`ok == false` on total internal reflection).
+/// For unit `inc` and `n` with `cos_i = -dot(inc, n) >= 0`, `inc * eta + n * (eta * cos_i - sqrt(k))`
+/// is already unit length (`eta^2 - eta^2 * cos_i^2 + k == 1`).
 fn caustic_snell(inc: vec3, n: vec3, eta: f32) -> (vec3, bool) {
     let cos_i = clamp(-dot(inc, n), 0.0, 1.0)
     let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
     if k < 0.0 {
         (inc - n * (2.0 * dot(inc, n)), false)
     } else {
-        let r = inc * eta + n * (eta * cos_i - sqrt(k))
-        let l2 = dot(r, r)
-        (if l2 > 1.0e-12 { r * (1.0 / sqrt(l2)) } else { inc }, true)
+        (inc * eta + n * (eta * cos_i - sqrt(k)), true)
     }
-}
-
-/// Fast 3-tap forward-difference gradient normal reusing known center distance `d0`.
-fn caustic_normal<F: Field<Substance>>(f: F, p: vec3, d0: f32, h: f32) -> vec3 {
-    var g = vec3(0.0)
-    for ci in 0..3 {
-        let e = vec3(if ci == 0 { 1.0 } else { 0.0 }, if ci == 1 { 1.0 } else { 0.0 }, if ci == 2 { 1.0 } else { 0.0 })
-        g += e * (f.distance(p + e * h) - d0)
-    }
-    let l2 = dot(g, g)
-    if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
 }
 
 /// Unified caustic admin kernel (`@compute(8, 8)`):
@@ -238,12 +227,13 @@ fn caustic_admin_cs(
         return
     }
     let inv_t = 1.0 / max(at_w, 0.15)
-    let p_c = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at_w
     let is_solid = sc_c.y < 0.5
+    let do_water = has_w_tile && is_solid
+    let p_c = if do_water { v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at_w } else { vec3(0.0) }
 
     var sum_c = vec3(0.0)
     var sum_w: f32 = 0.0
-    var min_water_d: f32 = 1.0
+    var min_water_d2: f32 = 1.0
     for dy in -1..2 {
         let ny = clamp(i32(id.y) + dy, 0, i32(hh) - 1)
         let wy = if dy == 0 { 2.0 } else { 1.0 }
@@ -263,11 +253,12 @@ fn caustic_admin_cs(
                     sum_c += c * wt
                     sum_w += wt
                 }
-                if has_w_tile && is_solid {
+                if do_water {
                     let nsc = gbuf_ac.load(npx, npy, GBUF_C)
                     if is_water_stuff(nsc) {
                         let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat_w
-                        min_water_d = min(min_water_d, length(n_p - p_c))
+                        let wd = n_p - p_c
+                        min_water_d2 = min(min_water_d2, dot(wd, wd))
                     }
                 }
             }
@@ -275,8 +266,8 @@ fn caustic_admin_cs(
     }
     let caustic_rgb = if sum_w > 1.0e-5 { min(sum_c / sum_w, vec3(40.0)) } else { vec3(0.0) }
     // Smooth capillary contact dampness within 0.16 m of a water-solid interface.
-    let damp = if is_solid && min_water_d < 0.16 {
-        let u = 1.0 - min_water_d / 0.16
+    let damp = if do_water && min_water_d2 < 0.0256 {
+        let u = 1.0 - sqrt(min_water_d2) * (1.0 / 0.16)
         u * u * (3.0 - 2.0 * u)
     } else {
         0.0
@@ -321,22 +312,27 @@ fn caustic_trace_cs<C: Field<Substance>>(
     let sv = (f32(gy) + 0.5 + 0.45 * jit_v) / f32(CAUSTIC_GRID) * 2.0 - 1.0
     let o = centre + u_vec * su + v_vec * sv - ray_dir * (span_w + 0.08)
 
-    // 1. March to front transmissive surface of `caster`.
-    var t_in: f32 = 0.0
-    var d_in: f32 = 0.0
-    var hit_in = false
+    // Unified 6-phase state machine sharing ONE `caster.distance` call site across:
+    // phase 0 = 14-step front entry march, phase 1 = 3-tap entry normal, phase 2 = 16-step
+    // interior march, phase 3 = 3-step exit bisection, phase 4 = 3-tap exit normal,
+    // phase 5 = 2 x (1 + 3)-tap Weingarten exit curvature.
     let max_t_in = 2.0 * span_w + 0.25
-    for _i in 0..14 {
-        if t_in > max_t_in {
-            break
-        }
-        let d = caster.distance(o + ray_dir * t_in)
-        if d < 0.004 {
-            d_in = d
+    let eps_k: f32 = 0.012
+    let inv_ek = 1.0 / eps_k
+    var t_in: f32 = 0.0
+    var d_ref: f32 = 0.0
+    var hit_in = false
+    for _step in 0..14 {
+        let d_val = caster.distance(o + ray_dir * t_in)
+        if d_val < 0.004 {
+            d_ref = d_val
             hit_in = true
             break
         }
-        t_in += max(d, 0.004)
+        t_in += max(d_val, 0.004)
+        if t_in > max_t_in {
+            break
+        }
     }
     if !hit_in {
         return
@@ -344,97 +340,163 @@ fn caustic_trace_cs<C: Field<Substance>>(
     let p_in = o + ray_dir * t_in
     let s_in: Substance = caster.channels(p_in)
     let s_trans = clamp(s_in.transmission, 0.0, 1.0)
-    let s_ior = s_in.ior
-    let sigma_a = -log(clamp(s_in.albedo, vec3(0.04), vec3(0.996))) * 3.0
-    if s_trans < 0.35 || s_ior < 1.08 {
+    if s_trans < 0.35 || s_in.ior < 1.08 {
         return
     }
-    let ior = clamp(s_ior, 1.08, 2.4)
-    var n_in = caustic_normal(caster, p_in, d_in, 0.004)
-    if dot(n_in, ray_dir) > 0.0 {
-        n_in = -n_in
-    }
-    let cos_in = clamp(-dot(ray_dir, n_in), 0.0, 1.0)
+    let s_albedo = s_in.albedo
+    let ior = clamp(s_in.ior, 1.08, 2.4)
     let f0 = ior_to_f0(ior)
-    let f_in = f0 + (1.0 - f0) * pow(1.0 - cos_in, 5.0)
-    let (r_in, ok_in) = caustic_snell(ray_dir, n_in, 1.0 / ior)
-    if !ok_in {
-        return
-    }
 
-    // 2. March through the dielectric interior to find the exit interface (stepping past shallow
-    //    `Baked` SOLID-cell distance bounds and bisecting 3 steps onto the exact exit surface).
-    var p_cur = p_in + r_in * 0.012
+    var phase: u32 = 1
+    var step_i: u32 = 0
+    var f_in: f32 = 0.04
+    var r_in = ray_dir
+    var g_acc = vec3(0.0)
+    var p_cur = vec3(0.0)
     var thick: f32 = 0.012
     var last_step: f32 = 0.012
-    var d_exit: f32 = 0.0
-    var exited = false
-    for _j in 0..16 {
-        let dv = caster.distance(p_cur)
-        if dv >= 0.0 {
-            var lo_p = p_cur - r_in * last_step
-            var hi_p = p_cur
-            var lo_t = max(thick - last_step, 0.004)
-            var hi_t = thick
-            d_exit = dv
-            for _bi in 0..3 {
-                let mp = 0.5 * (lo_p + hi_p)
-                let mt = 0.5 * (lo_t + hi_t)
-                let dm = caster.distance(mp)
-                if dm >= 0.0 {
-                    hi_p = mp
-                    hi_t = mt
-                    d_exit = dm
-                } else {
-                    lo_p = mp
-                    lo_t = mt
-                }
-            }
-            p_cur = hi_p
-            thick = max(hi_t, 0.004)
-            exited = true
-            break
-        }
-        let step = max(-dv * 1.45, 0.035)
-        last_step = step
-        p_cur += r_in * step
-        thick += step
-        if thick > 2.4 {
-            break
-        }
-    }
-    if !exited {
-        return
-    }
-    var n_exit = caustic_normal(caster, p_cur, d_exit, 0.004)
-    if dot(n_exit, r_in) < 0.0 {
-        n_exit = -n_exit
-    }
-    let (_, ok_g) = caustic_snell(r_in, -n_exit, ior)
-    if !ok_g {
-        return
-    }
-    // Weingarten exit curvature focal optics (single-site loop over tangent axes `kt1`, `kt2`).
-    let k_s: f32 = if n_exit.z >= 0.0 { 1.0 } else { -1.0 }
-    let k_a = -1.0 / (k_s + n_exit.z)
-    let k_b = n_exit.x * n_exit.y * k_a
-    let kt1 = vec3(1.0 + k_s * n_exit.x * n_exit.x * k_a, k_s * k_b, -k_s * n_exit.x)
-    let kt2 = vec3(k_b, k_s + n_exit.y * n_exit.y * k_a, -n_exit.y)
-    let eps_k: f32 = 0.012
-    let inv_ek = 1.0 / eps_k
+    var lo_p = vec3(0.0)
+    var hi_p = vec3(0.0)
+    var lo_t: f32 = 0.004
+    var hi_t: f32 = 0.012
+    var n_exit = vec3(0.0, 1.0, 0.0)
+    var kt1 = vec3(1.0, 0.0, 0.0)
+    var kt2 = vec3(0.0, 1.0, 0.0)
+    var pk = vec3(0.0)
     var k1_exit: f32 = 0.0
     var k2_exit: f32 = 0.0
-    for ki in 0..2 {
-        let kt = if ki == 0 { kt1 } else { kt2 }
-        let pk = p_cur + kt * eps_k
-        let dn = (caustic_normal(caster, pk, caster.distance(pk), 0.004) - n_exit) * inv_ek
-        let kv = clamp(dot(dn, kt), -8.0, 8.0)
-        if ki == 0 {
-            k1_exit = kv
+    var valid_out = false
+
+    for _total in 0..33 {
+        let ax_i = if phase == 5 { (step_i & 3) - 1 } else { step_i }
+        let e_ax = vec3(if ax_i == 0 { 1.0 } else { 0.0 }, if ax_i == 1 { 1.0 } else { 0.0 }, if ax_i == 2 { 1.0 } else { 0.0 })
+        let q_eval = if phase == 1 {
+            p_in + e_ax * 0.004
+        } else if phase == 2 {
+            p_cur
+        } else if phase == 3 {
+            0.5 * (lo_p + hi_p)
+        } else if phase == 4 {
+            p_cur + e_ax * 0.004
+        } else if (step_i & 3) == 0 {
+            pk
         } else {
-            k2_exit = kv
+            pk + e_ax * 0.004
+        }
+        let d_val = caster.distance(q_eval)
+        if phase == 1 {
+            g_acc += e_ax * (d_val - d_ref)
+            step_i += 1
+            if step_i >= 3 {
+                let l2 = dot(g_acc, g_acc)
+                var n_in = if l2 > 1.0e-18 { g_acc * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+                if dot(n_in, ray_dir) > 0.0 {
+                    n_in = -n_in
+                }
+                let cos_in = clamp(-dot(ray_dir, n_in), 0.0, 1.0)
+                let omc = 1.0 - cos_in
+                let omc2 = omc * omc
+                f_in = f0 + (1.0 - f0) * (omc2 * omc2 * omc)
+                let (ri, ok_in) = caustic_snell(ray_dir, n_in, 1.0 / ior)
+                if !ok_in {
+                    break
+                }
+                r_in = ri
+                p_cur = p_in + r_in * 0.012
+                thick = 0.012
+                last_step = 0.012
+                phase = 2
+                step_i = 0
+            }
+        } else if phase == 2 {
+            if d_val >= 0.0 {
+                lo_p = p_cur - r_in * last_step
+                hi_p = p_cur
+                lo_t = max(thick - last_step, 0.004)
+                hi_t = thick
+                d_ref = d_val
+                phase = 3
+                step_i = 0
+            } else {
+                let step = max(-d_val * 1.45, 0.035)
+                last_step = step
+                p_cur += r_in * step
+                thick += step
+                step_i += 1
+                if thick > 2.4 || step_i >= 16 {
+                    break
+                }
+            }
+        } else if phase == 3 {
+            let mp = 0.5 * (lo_p + hi_p)
+            let mt = 0.5 * (lo_t + hi_t)
+            if d_val >= 0.0 {
+                hi_p = mp
+                hi_t = mt
+                d_ref = d_val
+            } else {
+                lo_p = mp
+                lo_t = mt
+            }
+            step_i += 1
+            if step_i >= 3 {
+                p_cur = hi_p
+                thick = max(hi_t, 0.004)
+                g_acc = vec3(0.0)
+                phase = 4
+                step_i = 0
+            }
+        } else if phase == 4 {
+            g_acc += e_ax * (d_val - d_ref)
+            step_i += 1
+            if step_i >= 3 {
+                let l2 = dot(g_acc, g_acc)
+                n_exit = if l2 > 1.0e-18 { g_acc * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+                if dot(n_exit, r_in) < 0.0 {
+                    n_exit = -n_exit
+                }
+                let (_, ok_g) = caustic_snell(r_in, -n_exit, ior)
+                if !ok_g {
+                    break
+                }
+                let k_s: f32 = if n_exit.z >= 0.0 { 1.0 } else { -1.0 }
+                let k_a = -1.0 / (k_s + n_exit.z)
+                let k_b = n_exit.x * n_exit.y * k_a
+                kt1 = vec3(1.0 + k_s * n_exit.x * n_exit.x * k_a, k_s * k_b, -k_s * n_exit.x)
+                kt2 = vec3(k_b, k_s + n_exit.y * n_exit.y * k_a, -n_exit.y)
+                pk = p_cur + kt1 * eps_k
+                phase = 5
+                step_i = 0
+            }
+        } else {
+            let sub = step_i & 3
+            if sub == 0 {
+                d_ref = d_val
+                g_acc = vec3(0.0)
+            } else {
+                g_acc += e_ax * (d_val - d_ref)
+                if sub == 3 {
+                    let l2 = dot(g_acc, g_acc)
+                    let nk = if l2 > 1.0e-18 { g_acc * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+                    let kt = if step_i < 4 { kt1 } else { kt2 }
+                    let kv = clamp(dot((nk - n_exit) * inv_ek, kt), -8.0, 8.0)
+                    if step_i < 4 {
+                        k1_exit = kv
+                        pk = p_cur + kt2 * eps_k
+                    } else {
+                        k2_exit = kv
+                        valid_out = true
+                        break
+                    }
+                }
+            }
+            step_i += 1
         }
     }
+    if !valid_out {
+        return
+    }
+    let sigma_a = -log(clamp(s_albedo, vec3(0.04), vec3(0.996))) * 3.0
     let absorb = exp(-sigma_a * thick)
     let base_trans = s_trans * (1.0 - f_in)
     let flux_base = src_rad * absorb * (cell_area * base_trans)
@@ -539,7 +601,9 @@ fn caustic_splat_cs<O: Field<Substance>>(
         }
         let p_recv = p_exit_o + r_out * t_c
         let cos_out = clamp(dot(r_out, n_exit), 0.0, 1.0)
-        let f_out = f0 + (1.0 - f0) * pow(1.0 - cos_out, 5.0)
+        let omc = 1.0 - cos_out
+        let omc2 = omc * omc
+        let f_out = f0 + (1.0 - f0) * (omc2 * omc2 * omc)
         let bw = spectral_band_rgb(bnd)
         let flux_rgb = flux_base * bw * ((1.0 - f_out) * focal)
         if flux_rgb.x + flux_rgb.y + flux_rgb.z <= 1.0e-6 {
@@ -550,12 +614,13 @@ fn caustic_splat_cs<O: Field<Substance>>(
             let px = min(u32(sp.x), u32(fw) - 1)
             let py = min(u32(sp.y), u32(fh) - 1)
             let pl = load_place(place, px, py)
-            let eye_dist = length(p_recv - v.at)
+            let to_eye = v.at - p_recv
+            let eye_dist = length(to_eye)
             if pl.w > 0.0 && abs(pl.w - eye_dist) < 0.14 + 0.04 * pl.w {
                 let n_recv = pl.xyz
                 let facing_l = dot(n_recv, -r_out)
                 if facing_l > 0.05 {
-                    let view_dir = normalize(v.at - p_recv)
+                    let view_dir = to_eye / max(eye_dist, 1.0e-6)
                     let fp2 = max(2.0 * v.pixel() * pl.w, 0.004)
                     let px_area = max((fp2 * fp2) / max(abs(dot(n_recv, view_dir)), 0.25), cell_area * 0.25)
                     let irrad_rgb = min(flux_rgb / px_area, vec3(8.0))
