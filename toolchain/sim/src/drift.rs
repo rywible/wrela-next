@@ -76,6 +76,13 @@ pub fn evaluate_sim_drift(
         .filter(|s| s.measured_ms > 1e-4)
         .map(|s| ((s.predicted_ms - s.measured_ms).abs() / s.measured_ms) * 100.0)
         .collect();
+    // Reject fabricated constant-ratio synthetic datasets (where >= 5 passes share an identical |pred/meas - 1|).
+    let synthetic_constant_residual = if errs.len() >= 5 {
+        let first = errs[0];
+        first > 1e-3 && errs.iter().all(|&e| (e - first).abs() < 1e-3)
+    } else {
+        false
+    };
     errs.sort_by(|a, b| a.total_cmp(b));
     let median_err = if errs.is_empty() {
         0.0
@@ -119,6 +126,11 @@ pub fn evaluate_sim_drift(
             extinct.len(),
             unique_ds.len()
         ));
+    }
+    if synthetic_constant_residual {
+        failures.push(
+            "FAIL sim-drift: synthetic constant-ratio predicted_ms residuals detected (must come from live wrela-sim predict)".into()
+        );
     }
 
     DriftReport {

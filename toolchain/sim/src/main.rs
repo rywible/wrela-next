@@ -13,7 +13,7 @@ use wrela_sim::machine;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  wrela-sim diff <old-manifest.json> <new-manifest.json> [--json]\n  wrela-sim predict --manifest <manifest.json> --tallies <tallies.json> --machines <dir> [--cal <cal.json>] [--baseline <prev.json>] [--vendor-stats <stats.json>] [--json]\n  wrela-sim calibrate --manifest <manifest.json> --dataset <dataset.json> --machines <dir> [--write-cal <cal.json>] [--check-targets] [--json]\n  wrela-sim bench-micro [--machines <dir>] [--json]\n  wrela-sim check-drift --dataset <dataset.json> --budget <cost-budget.json> [--json]\n  wrela-sim cpu [--items N] [--ops M] [--json]"
+        "usage:\n  wrela-sim diff <old-manifest.json> <new-manifest.json> [--json]\n  wrela-sim predict --manifest <manifest.json> --tallies <tallies.json> --machines <dir> [--cal <cal.json>] [--baseline <prev.json>] [--vendor-stats <stats.json>] [--json]\n  wrela-sim calibrate --manifest <manifest.json> --dataset <dataset.json> --machines <dir> [--write-cal <cal.json>] [--check-targets] [--json]\n  wrela-sim bench-micro [--machines <dir>] [--dump-wgsl <dir>] [--json]\n  wrela-sim check-drift --dataset <dataset.json> --budget <cost-budget.json> [--manifest <manifest.json> --machines <dir> --cal <cal.json>] [--json]\n  wrela-sim cpu [--items N] [--ops M] [--json]"
     );
     ExitCode::from(2)
 }
@@ -449,6 +449,7 @@ fn cmd_calibrate_browser(args: &[String]) -> ExitCode {
 
 fn cmd_bench_micro(args: &[String]) -> ExitCode {
     let mut machines_p = PathBuf::from("tools/machines");
+    let mut dump_dir: Option<PathBuf> = None;
     let mut json = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -458,8 +459,26 @@ fn cmd_bench_micro(args: &[String]) -> ExitCode {
                     machines_p = PathBuf::from(p);
                 }
             }
+            "--dump-wgsl" => {
+                if let Some(p) = it.next() {
+                    dump_dir = Some(PathBuf::from(p));
+                }
+            }
             "--json" => json = true,
             _ => return usage(),
+        }
+    }
+    if let Some(dir) = &dump_dir {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("error: create {}: {e}", dir.display());
+            return ExitCode::from(2);
+        }
+        for bench in wrela_sim::microbench::ALL_MICROBENCHES {
+            let p = dir.join(format!("{}.wgsl", bench.name()));
+            if let Err(e) = std::fs::write(&p, bench.wgsl_source()) {
+                eprintln!("error: write {}: {e}", p.display());
+                return ExitCode::from(2);
+            }
         }
     }
     let machines = match machine::load_machines(&machines_p) {
@@ -471,22 +490,27 @@ fn cmd_bench_micro(args: &[String]) -> ExitCode {
     };
     let params: Vec<_> = machines
         .iter()
-        .map(|m| wrela_sim::microbench::MicrobenchParams::from_profile(m, "2026-12-06"))
+        .map(|m| wrela_sim::microbench::MicrobenchParams::from_profile(m, "profile-baseline"))
         .collect();
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
+                "source": "profile_baseline",
+                "dumped_wgsl_dir": dump_dir.as_ref().map(|d| d.display().to_string()),
                 "microbenchmarks": wrela_sim::microbench::ALL_MICROBENCHES.iter().map(|b| b.name()).collect::<Vec<_>>(),
-                "profiles": params,
+                "profile_baselines": params,
             }))
             .unwrap_or_default()
         );
     } else {
-        println!("wrela-sim v2: {} Core WebGPU 1.0 silicon microbenchmarks ready", wrela_sim::microbench::ALL_MICROBENCHES.len());
+        println!(
+            "wrela-sim v2: {} Core WebGPU 1.0 silicon microbenchmark WGSL kernels (profile baselines; pass --dump-wgsl <dir> to emit runnable shaders)",
+            wrela_sim::microbench::ALL_MICROBENCHES.len()
+        );
         for p in &params {
             println!(
-                "  {:<20} f32={:>7.1} GF/s  l2={:>6.0} GB/s  dram={:>5.0} GB/s  launch={:>4.1}us  l1_scratch_hit={:.2}",
+                "  {:<20} [profile] f32={:>7.1} GF/s  l2={:>6.0} GB/s  dram={:>5.0} GB/s  launch={:>4.1}us  l1_scratch_hit={:.2}",
                 p.machine,
                 p.measured_f32_gflops,
                 p.measured_l2_gbps,
@@ -502,6 +526,9 @@ fn cmd_bench_micro(args: &[String]) -> ExitCode {
 fn cmd_check_drift(args: &[String]) -> ExitCode {
     let mut dataset_p = PathBuf::from("tools/machines/calibration/dataset.json");
     let mut budget_p = PathBuf::from("tools/cost-budget.json");
+    let mut manifest_p: Option<PathBuf> = None;
+    let mut machines_p = PathBuf::from("tools/machines");
+    let mut cal_p = PathBuf::from("tools/machines/calibration/global_cal.json");
     let mut json = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -514,6 +541,21 @@ fn cmd_check_drift(args: &[String]) -> ExitCode {
             "--budget" => {
                 if let Some(p) = it.next() {
                     budget_p = PathBuf::from(p);
+                }
+            }
+            "--manifest" => {
+                if let Some(p) = it.next() {
+                    manifest_p = Some(PathBuf::from(p));
+                }
+            }
+            "--machines" => {
+                if let Some(p) = it.next() {
+                    machines_p = PathBuf::from(p);
+                }
+            }
+            "--cal" => {
+                if let Some(p) = it.next() {
+                    cal_p = PathBuf::from(p);
                 }
             }
             "--json" => json = true,
@@ -554,24 +596,82 @@ fn cmd_check_drift(args: &[String]) -> ExitCode {
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
 
+    // Load & bounds-check `global_cal.json` scales in [0.7, 1.4].
+    let cal: GlobalCalibration = match std::fs::read_to_string(&cal_p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    {
+        Some(c) => c,
+        None => GlobalCalibration::default(),
+    };
+    let mut cal_failures = Vec::new();
+    for (k, v) in [
+        ("alu_scale", cal.alu_scale),
+        ("sfu_scale", cal.sfu_scale),
+        ("tex_scale", cal.tex_scale),
+        ("mem_scale", cal.mem_scale),
+        ("latency_scale", cal.latency_scale),
+        ("launch_scale", cal.launch_scale),
+    ] {
+        if !(wrela_sim::drift::MIN_GLOBAL_SCALE..=wrela_sim::drift::MAX_GLOBAL_SCALE).contains(&v) {
+            cal_failures.push(format!(
+                "FAIL sim-drift: {k}={v:.4} outside [{:.1}, {:.1}]",
+                wrela_sim::drift::MIN_GLOBAL_SCALE,
+                wrela_sim::drift::MAX_GLOBAL_SCALE
+            ));
+        }
+    }
+
+    // Optional live simulator recomputation when `--manifest` is supplied!
+    let live_manifest = manifest_p.as_ref().and_then(|p| read_manifest(p).ok());
+    let live_machines: HashMap<String, wrela_sim::machine::MachineProfile> =
+        if live_manifest.is_some() {
+            machine::load_machines(&machines_p)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| (m.name.clone(), m))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
     let mut ds_pipes = Vec::new();
     let mut pass_samples = Vec::new();
     if let Some(rows) = ds_val.as_array() {
         for r in rows {
-            if let Some(tallies) = r.get("tallies").and_then(|v| v.as_array()) {
-                for t in tallies {
-                    if let Some(p) = t.get("pipeline").and_then(|v| v.as_str()) {
-                        ds_pipes.push(p.to_string());
-                    }
-                }
+            let machine_name = r.get("machine").and_then(|v| v.as_str()).unwrap_or("");
+            let parsed_tallies: Vec<PassTally> = r
+                .get("tallies")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            for t in &parsed_tallies {
+                ds_pipes.push(t.pipeline.clone());
             }
+            // If `--manifest` was provided and the row's machine profile exists, re-run
+            // `wrela_sim::dag::simulate_frame` LIVE to obtain fresh per-pass predictions!
+            let live_pred_by_pass: Option<HashMap<String, f64>> =
+                if let (Some(man), Some(prof)) = (&live_manifest, live_machines.get(machine_name)) {
+                    let fp = dag::simulate_frame(prof, &man.pipelines, &parsed_tallies, None, cal);
+                    let mut map = HashMap::new();
+                    for p in fp.passes {
+                        *map.entry(p.pipeline).or_insert(0.0) += p.predicted_us / 1000.0;
+                    }
+                    Some(map)
+                } else {
+                    None
+                };
+
             if let Some(samples) = r.get("per_pass_ms").and_then(|v| v.as_array()) {
                 for s in samples {
-                    if let (Some(p), Some(m), Some(pr)) = (
+                    if let (Some(p), Some(m)) = (
                         s.get("pipeline").and_then(|v| v.as_str()),
                         s.get("measured_ms").and_then(|v| v.as_f64()),
-                        s.get("predicted_ms").and_then(|v| v.as_f64()),
                     ) {
+                        let pr = live_pred_by_pass
+                            .as_ref()
+                            .and_then(|map| map.get(p).copied())
+                            .or_else(|| s.get("predicted_ms").and_then(|v| v.as_f64()))
+                            .unwrap_or(0.0);
                         pass_samples.push(wrela_sim::drift::PassTimingSample {
                             pipeline: p.to_string(),
                             measured_ms: m,
@@ -583,12 +683,17 @@ fn cmd_check_drift(args: &[String]) -> ExitCode {
         }
     }
 
-    let report = wrela_sim::drift::evaluate_sim_drift(&ds_pipes, &active, &pass_samples);
+    let mut report = wrela_sim::drift::evaluate_sim_drift(&ds_pipes, &active, &pass_samples);
+    if !cal_failures.is_empty() {
+        report.pass = false;
+        report.failures.extend(cal_failures);
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     } else if report.pass {
+        let mode = if live_manifest.is_some() { "live-sim" } else { "cached" };
         println!(
-            "PASS sim-drift (median_err={:.1}% <= 20%, direction={:.1}% >= 90%, extinct={:.1}% <= 10%)",
+            "PASS sim-drift [{mode}] (median_err={:.1}% <= 20%, direction={:.1}% >= 90%, extinct={:.1}% <= 10%)",
             report.median_pass_err_pct, report.direction_match_pct, report.extinct_pipeline_pct
         );
     } else {
