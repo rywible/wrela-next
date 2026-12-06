@@ -70,8 +70,9 @@ pub fn ocean_wave_state(
         1.0
     }
     // Direct SDF shoreline shoaling: swells steepen gently near `4..10 m`, then damp into surf.
-    let shoal = clamp(0.28 + 0.72 * clamp(shore_dist / 16.0, 0.0, 1.0), 0.25, 1.0)
-    let break_bump = 1.0 + 0.22 * exp(-((shore_dist - 5.0) * (shore_dist - 5.0)) * 0.08)
+    let shoal = clamp(0.28 + 0.72 * clamp(shore_dist * (1.0 / 16.0), 0.0, 1.0), 0.25, 1.0)
+    let sd5 = shore_dist - 5.0
+    let break_bump = if shore_dist < 18.0 { 1.0 + 0.22 * exp(-(sd5 * sd5) * 0.08) } else { 1.0 }
     let amp_s = calm_k * shoal * break_bump
 
     // 6 crossed directional wave trains: `(kx, kz, omega, amp)`.
@@ -96,17 +97,23 @@ pub fn ocean_wave_state(
     let s4 = sin(p4); let c4 = cos(p4)
     let s5 = sin(p5); let c5 = cos(p5)
 
-    // Steepened trochoidal crests (`sin + 0.14 * sin(2p)` shapes realistic pointed peaks & broad troughs).
-    let y = w0.w * (s0 + 0.14 * sin(2.0 * p0)) +
-        w1.w * (s1 + 0.12 * sin(2.0 * p1)) +
+    // Steepened trochoidal crests (`sin + 0.14 * sin(2p)` via exact double-angle identities).
+    let sin2p0 = 2.0 * s0 * c0
+    let cos2p0 = c0 * c0 - s0 * s0
+    let sin2p1 = 2.0 * s1 * c1
+    let cos2p1 = c1 * c1 - s1 * s1
+    let y = w0.w * (s0 + 0.14 * sin2p0) +
+        w1.w * (s1 + 0.12 * sin2p1) +
         w2.w * s2 + w3.w * s3 + w4.w * s4 + w5.w * s5
 
-    let dx = w0.w * w0.x * (c0 + 0.28 * cos(2.0 * p0)) +
-        w1.w * w1.x * (c1 + 0.24 * cos(2.0 * p1)) +
-        w2.w * w2.x * c2 + w3.w * w3.x * c3 + w4.w * w4.x * c4 + w5.w * w5.x * c5
-    let dz = w0.w * w0.y * (c0 + 0.28 * cos(2.0 * p0)) +
-        w1.w * w1.y * (c1 + 0.24 * cos(2.0 * p1)) +
-        w2.w * w2.y * c2 + w3.w * w3.y * c3 + w4.w * w4.y * c4 + w5.w * w5.y * c5
+    let d0 = w0.w * (c0 + 0.28 * cos2p0)
+    let d1 = w1.w * (c1 + 0.24 * cos2p1)
+    let d2 = w2.w * c2
+    let d3 = w3.w * c3
+    let d4 = w4.w * c4
+    let d5 = w5.w * c5
+    let dx = d0 * w0.x + d1 * w1.x + d2 * w2.x + d3 * w3.x + d4 * w4.x + d5 * w5.x
+    let dz = d0 * w0.y + d1 * w1.y + d2 * w2.y + d3 * w3.y + d4 * w4.y + d5 * w5.y
 
     // Organic domain-warped multi-directional capillary & gravity wind-wavelet normals (6 crossed
     // azimuths so ZERO straight-line striping appears; Nyquist-filtered in `HeightField`).
@@ -114,15 +121,15 @@ pub fn ocean_wave_state(
     let w_z = 0.65 * cos(xz.x * 0.52 - t * 0.8) + 0.35 * sin(xz.y * 0.44 + t * 0.6)
     let qx = xz.x + w_x
     let qz = xz.y + w_z
-    let rp0 = qx * 1.12 + qz * 0.42 + t * 2.6
-    let rp1 = -qx * 0.78 + qz * 1.54 - t * 3.1
-    let rp2 = qx * 2.15 - qz * 1.48 + t * 3.9
-    let rp3 = -qx * 3.10 - qz * 2.45 - t * 4.8
-    let rp4 = qx * 4.95 + qz * 3.85 + t * 5.7
-    let rp5 = -qx * 7.20 + qz * 6.40 - t * 6.8
+    let cr0 = cos(qx * 1.12 + qz * 0.42 + t * 2.6)
+    let cr1 = cos(-qx * 0.78 + qz * 1.54 - t * 3.1)
+    let cr2 = cos(qx * 2.15 - qz * 1.48 + t * 3.9)
+    let cr3 = cos(-qx * 3.10 - qz * 2.45 - t * 4.8)
+    let cr4 = cos(qx * 4.95 + qz * 3.85 + t * 5.7)
+    let cr5 = cos(-qx * 7.20 + qz * 6.40 - t * 6.8)
     let chop_s = 0.032 * calm_k
-    let rdx = chop_s * (1.05 * cos(rp0) - 0.72 * cos(rp1) + 0.80 * cos(rp2) - 0.55 * cos(rp3) + 0.30 * cos(rp4) - 0.18 * cos(rp5))
-    let rdz = chop_s * (0.42 * cos(rp0) + 1.10 * cos(rp1) - 0.60 * cos(rp2) - 0.45 * cos(rp3) + 0.24 * cos(rp4) + 0.16 * cos(rp5))
+    let rdx = chop_s * (1.05 * cr0 - 0.72 * cr1 + 0.80 * cr2 - 0.55 * cr3 + 0.30 * cr4 - 0.18 * cr5)
+    let rdz = chop_s * (0.42 * cr0 + 1.10 * cr1 - 0.60 * cr2 - 0.45 * cr3 + 0.24 * cr4 + 0.16 * cr5)
 
     // Exact Weingarten mean crest curvature `H ~ -0.5 * (h_xx + h_zz) > 0` at sharp breaking peaks.
     let k0 = w0.x * w0.x + w0.y * w0.y
@@ -138,10 +145,33 @@ pub fn ocean_wave_state(
     (y, normalize(vec3(-(dx + rdx), 1.0, -(dz + rdz))), curv, vy)
 }
 
-/// Fast height-only query matching `ocean_wave_state` for ray stepping & 4-point skiff buoyancy.
+/// Fast height-only query matching `ocean_wave_state` for ray stepping & 4-point skiff buoyancy:
+/// evaluates only the 6 primary wave trains (8 trig calls vs 32 in `ocean_wave_state`).
 pub fn ocean_height_at(xz: vec2, t: f32, shore_dist: f32, calm_center: vec2, calm_radius: f32) -> f32 {
-    let (y, _, _, _) = ocean_wave_state(xz, t, shore_dist, calm_center, calm_radius)
-    y
+    let calm_k = if calm_radius > 0.1 {
+        mix(0.14, 1.0, smoothstep(0.0, calm_radius, length(xz - calm_center)))
+    } else {
+        1.0
+    }
+    let shoal = clamp(0.28 + 0.72 * clamp(shore_dist * (1.0 / 16.0), 0.0, 1.0), 0.25, 1.0)
+    let sd5 = shore_dist - 5.0
+    let break_bump = if shore_dist < 18.0 { 1.0 + 0.22 * exp(-(sd5 * sd5) * 0.08) } else { 1.0 }
+    let amp_s = calm_k * shoal * break_bump
+
+    let p0 = xz.x * 0.115 + xz.y * 0.068 + t * 1.15
+    let p1 = xz.x * -0.085 + xz.y * 0.145 + t * 1.28
+    let p2 = xz.x * 0.195 - xz.y * 0.115 + t * 1.49
+    let p3 = xz.x * -0.240 - xz.y * 0.180 + t * 1.72
+    let p4 = xz.x * 0.380 + xz.y * 0.270 + t * 2.14
+    let p5 = xz.x * -0.520 + xz.y * 0.410 + t * 2.55
+
+    let s0 = sin(p0); let c0 = cos(p0)
+    let s1 = sin(p1); let c1 = cos(p1)
+    amp_s * (
+        0.42 * (s0 + 0.28 * s0 * c0) +
+        0.28 * (s1 + 0.24 * s1 * c1) +
+        0.18 * sin(p2) + 0.11 * sin(p3) + 0.065 * sin(p4) + 0.038 * sin(p5)
+    )
 }
 
 /// Wet-rock / wet-sand shoreline coupling `[0, 1]`: islands within `0..1.35 m` above local sea
@@ -203,43 +233,67 @@ impl Height for ArchipelagoSea {
         let shallow_tint = vec3(0.16, 0.76, 0.72)
         let tint = mix(deep_tint, shallow_tint, shallow)
 
-        // Concentric lacy SDF shoreline surf rings + Weingarten whitecaps + V-shaped skiff wake!
-        let lace0 = 0.5 + 0.5 * sin(xz.x * 1.7 + sin(xz.y * 1.3)) * cos(xz.y * 1.6 - sin(xz.x * 1.1))
-        let lace1 = 0.5 + 0.5 * sin(xz.x * 4.3 - xz.y * 3.7 + self.t * 1.2)
-        let lace = 0.65 * lace0 + 0.35 * lace1
-        let shore_wave = 0.5 + 0.5 * sin(sd * 2.4 - self.t * 2.3 + 0.85 * sin(xz.x * 0.42 + xz.y * 0.36))
-        let shore_ring = (1.0 - smoothstep(0.0, 3.6, sd)) * smoothstep(0.36, 0.80, shore_wave * 0.65 + lace * 0.35)
-        let shore_hug = (1.0 - smoothstep(0.0, 0.95, sd)) * (0.55 + 0.45 * lace)
-        let crest_foam = smoothstep(0.044, 0.092, curv) * (0.45 + 0.55 * lace)
-        // Kelvin V-shaped boat foam wake when `calm_xz_r.w > 0.5` (`calm_xz_r.xy` = skiff stern,
-        // `calm_xz_r.w` = wake strength).
-        var wake_foam: f32 = 0.0
+        // Concentric lacy SDF shoreline surf rings + Weingarten whitecaps + V-shaped skiff wake:
+        // gate the 5 foam/lace trig calls to pixels near a shore, breaking crest, or skiff wake.
+        let need_shore = sd < 3.6
+        let need_crest = curv > 0.044
+        var wake_arm_fade: f32 = 0.0
         if self.calm_xz_r.w > 0.5 {
             let rel_w = xz - self.calm_xz_r.xy
             let aft = rel_w.y
             if aft > 0.0 && aft < 16.0 {
                 let arm_x = abs(rel_w.x) - (0.55 + aft * 0.26)
-                let arm = exp(-arm_x * arm_x * (1.8 / (1.0 + aft * 0.14)))
-                let fade = (1.0 - smoothstep(0.0, 16.0, aft)) * smoothstep(0.0, 0.8, aft)
-                wake_foam = arm * fade * (0.45 + 0.55 * lace) * 0.82
+                let arm_arg = arm_x * arm_x * (1.8 / (1.0 + aft * 0.14))
+                if arm_arg < 12.0 {
+                    let fade = (1.0 - smoothstep(0.0, 16.0, aft)) * smoothstep(0.0, 0.8, aft)
+                    wake_arm_fade = exp(-arm_arg) * fade * 0.82
+                }
             }
         }
-        let foam = clamp(max(max(shore_ring, shore_hug), max(crest_foam * 0.85, wake_foam)), 0.0, 1.0)
+        var foam: f32 = 0.0
+        if need_shore || need_crest || wake_arm_fade > 0.0 {
+            let lace0 = 0.5 + 0.5 * sin(xz.x * 1.7 + sin(xz.y * 1.3)) * cos(xz.y * 1.6 - sin(xz.x * 1.1))
+            let lace1 = 0.5 + 0.5 * sin(xz.x * 4.3 - xz.y * 3.7 + self.t * 1.2)
+            let lace = 0.65 * lace0 + 0.35 * lace1
+            let shore_ring = if need_shore {
+                let shore_wave = 0.5 + 0.5 * sin(sd * 2.4 - self.t * 2.3 + 0.85 * sin(xz.x * 0.42 + xz.y * 0.36))
+                (1.0 - smoothstep(0.0, 3.6, sd)) * smoothstep(0.36, 0.80, shore_wave * 0.65 + lace * 0.35)
+            } else {
+                0.0
+            }
+            let shore_hug = if sd < 0.95 {
+                (1.0 - smoothstep(0.0, 0.95, sd)) * (0.55 + 0.45 * lace)
+            } else {
+                0.0
+            }
+            let crest_foam = if need_crest {
+                smoothstep(0.044, 0.092, curv) * (0.45 + 0.55 * lace)
+            } else {
+                0.0
+            }
+            let wake_foam = wake_arm_fade * (0.45 + 0.55 * lace)
+            foam = clamp(max(max(shore_ring, shore_hug), max(crest_foam * 0.85, wake_foam)), 0.0, 1.0)
+        }
 
         let base_w = water(tint: tint, roughness: mix(0.058, 0.11, shallow * 0.35))
         let backlit_sss = clamp(0.16 + 0.48 * smoothstep(0.015, 0.075, curv) + 0.22 * shallow, 0.0, 0.78)
         let w_sub = Substance { subsurface: backlit_sss, ..base_w }
-        let foam_sub = Substance {
-            albedo: vec3(0.93, 0.96, 0.98),
-            roughness: 0.76,
-            ior: 1.33,
-            subsurface: 0.28,
-            ..lambert(vec3(0.93, 0.96, 0.98))
+        let sub = if foam > 0.0 {
+            let foam_sub = Substance {
+                albedo: vec3(0.93, 0.96, 0.98),
+                roughness: 0.76,
+                ior: 1.33,
+                subsurface: 0.28,
+                ..lambert(vec3(0.93, 0.96, 0.98))
+            }
+            w_sub.blend(foam_sub, foam)
+        } else {
+            w_sub
         }
         HeightSample {
             y: self.level + hy,
             normal: n,
-            sub: w_sub.blend(foam_sub, foam),
+            sub,
         }
     }
 }
@@ -264,4 +318,14 @@ fn physical_4d_ocean_shoals_at_shoreline_foams_at_crests_and_obeys_calm_ward() {
     let s_shore = sea.height_at(vec2(0.0, -17.0))
     assert(s_shore.sub.albedo.y > s_deep.sub.albedo.y + 0.15, "shoreline shallows must brighten green/turquoise channel")
     assert(shoreline_wetness(0.1, 0.0) > 0.85 && shoreline_wetness(2.5, 0.0) == 0.0)
+
+    // 3. Dedicated height-only `ocean_height_at` matches `ocean_wave_state().0` across regimes.
+    for i in 0..32 {
+        let p = vec2(f32(i) * 2.3 - 35.0, f32(i % 9) * 3.7 - 15.0)
+        let sd = if i % 3 == 0 { 2.5 } else if i % 3 == 1 { 12.0 } else { 45.0 }
+        let cr = if i % 4 == 0 { 10.0 } else { 0.0 }
+        let h_fast = ocean_height_at(p, 2.4, sd, vec2(0.0), cr)
+        let (h_full, _, _, _) = ocean_wave_state(p, 2.4, sd, vec2(0.0), cr)
+        assert(abs(h_fast - h_full) < 1.0e-5, f"ocean_height_at drift: fast={h_fast} full={h_full}")
+    }
 }
