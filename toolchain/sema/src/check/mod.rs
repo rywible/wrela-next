@@ -1210,11 +1210,7 @@ impl<'p> Checker<'p> {
         let modes: Vec<Mode> =
             params.iter().map(|p| param_mode(self.locals[p.index()].kind)).collect();
         let r = self.infer.resolve(&self.p.types, ret);
-        self.p
-            .closure_sigs
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(ClosureRef { owner: self.fn_id, id }, (sig, r, modes));
+        self.p.closure_sigs.insert(ClosureRef { owner: self.fn_id, id }, (sig, r, modes));
         self.closures[id.0 as usize] =
             Some(ClosureDef { params, ret, body, captures: frame.captures, span });
         id

@@ -267,9 +267,7 @@ pub fn fits_fn_bound(p: &Program, ty: TyId, bound: TyId) -> bool {
             (ps, p.types.subst(def.ret, &subst), modes, true)
         }
         TyKind::Closure(c, env) => {
-            let Some((ps, r, modes)) =
-                p.closure_sigs.read().unwrap_or_else(|e| e.into_inner()).get(c).cloned()
-            else {
+            let Some((ps, r, modes)) = p.closure_sigs.get_cloned(c) else {
                 return true;
             };
             let generics = c.owner.map(|f| p.fn_all_generics(f)).unwrap_or_default();
@@ -545,7 +543,7 @@ pub fn implements(p: &Program, ty: TyId, r: &TraitRef) -> bool {
 /// result to the rest). A type that holds itself has it if the rest of its fields do.
 pub fn implements_fieldwise(p: &Program, ty: TyId, r: &TraitRef) -> bool {
     let key = (ty, r.clone());
-    if let Some(&known) = p.fieldwise_impls.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(known) = p.fieldwise_impls.get_copied(&key) {
         return known;
     }
     let already_active = SOLVER_TLS.with(|tls| {
@@ -578,7 +576,7 @@ pub fn implements_fieldwise(p: &Program, ty: TyId, r: &TraitRef) -> bool {
         s.active_fieldwise.is_empty() && s.solving.0.is_empty()
     });
     if can_cache {
-        p.fieldwise_impls.write().unwrap_or_else(|e| e.into_inner()).insert(key, ok);
+        p.fieldwise_impls.insert(key, ok);
     }
     ok
 }
@@ -596,8 +594,36 @@ fn builds_self(p: &Program, t: TraitId) -> bool {
 
 /// Whether `ty` has the structural trait `lang` ([`Lang::is_structural`]).
 pub fn implements_builtin(p: &Program, ty: TyId, lang: Lang) -> bool {
-    if let Some(&known) = p.builtin_impls.read().unwrap_or_else(|e| e.into_inner()).get(&(ty, lang))
-    {
+    // Lock-free fast path for leaf/primitive types (avoids touching the shared cache or TLS).
+    if matches!(lang, Lang::Packed | Lang::Fieldless) {
+        match p.types.kind(ty) {
+            TyKind::Error | TyKind::Never => return true,
+            TyKind::Adt(..) | TyKind::Param(_) | TyKind::Opaque(..) | TyKind::Projection { .. } => {
+            }
+            _ => return false,
+        }
+    } else {
+        match p.types.kind(ty) {
+            TyKind::Error
+            | TyKind::Never
+            | TyKind::Bool
+            | TyKind::Mat(..)
+            | TyKind::Closure(..)
+            | TyKind::FnDef(..) => return true,
+            TyKind::Int(i) => return lang != Lang::GpuData || i.on_gpu(),
+            TyKind::Float(f) => return lang != Lang::GpuData || *f == FloatTy::F32,
+            TyKind::Vec(e, _) => return lang != Lang::GpuData || e.on_gpu(),
+            TyKind::Tuple(ts) if ts.is_empty() => return true,
+            TyKind::Slice(_)
+            | TyKind::Str
+            | TyKind::ConstU32(_)
+            | TyKind::FnPtr(..)
+            | TyKind::Var(_) => return false,
+            TyKind::Adt(a, _) if p.adt(*a).borrow => return lang != Lang::GpuData,
+            _ => {}
+        }
+    }
+    if let Some(known) = p.builtin_impls.get_copied(&(ty, lang)) {
         return known;
     }
     // Assumed while it's found: a type that holds itself (E0318, reported) doesn't send this
@@ -613,7 +639,7 @@ pub fn implements_builtin(p: &Program, ty: TyId, lang: Lang) -> bool {
         s.active_builtin.is_empty() && s.solving.0.is_empty()
     });
     if can_cache {
-        p.builtin_impls.write().unwrap_or_else(|e| e.into_inner()).insert((ty, lang), r);
+        p.builtin_impls.insert((ty, lang), r);
     }
     r
 }
@@ -736,7 +762,17 @@ pub fn explicit_drop(p: &Program, a: AdtId) -> Option<ImplId> {
 /// destructor (`Vec`, `Box`), or a type that's not known yet (a generic parameter), which may.
 /// Lowering asks again of concrete types.
 pub fn may_need_drop(p: &Program, ty: TyId) -> bool {
-    if let Some(&known) = p.drop_cache.read().unwrap_or_else(|e| e.into_inner()).get(&ty) {
+    // Lock-free fast path for leaf/primitive types (avoids touching the shared cache or TLS).
+    match p.types.kind(ty) {
+        TyKind::Tuple(ts) if !ts.is_empty() => {}
+        TyKind::Array(_, n) if *n > 0 => {}
+        TyKind::ArrayN(..) | TyKind::Param(_) | TyKind::Opaque(..) | TyKind::Projection { .. } => {}
+        TyKind::Adt(a, _) if p.adt(*a).borrow => return false,
+        TyKind::Adt(a, _) if p.is_lang_adt(*a, Lang::Job) => return true,
+        TyKind::Adt(..) => {}
+        _ => return false,
+    }
+    if let Some(known) = p.drop_cache.get_copied(&ty) {
         return known;
     }
     // Assumed false while it's found: a type that holds itself (E0318) doesn't loop.
@@ -771,7 +807,7 @@ pub fn may_need_drop(p: &Program, ty: TyId) -> bool {
         s.active_drop.is_empty()
     });
     if can_cache {
-        p.drop_cache.write().unwrap_or_else(|e| e.into_inner()).insert(ty, r);
+        p.drop_cache.insert(ty, r);
     }
     r
 }

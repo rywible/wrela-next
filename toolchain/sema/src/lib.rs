@@ -327,8 +327,8 @@ fn check(
     }
     // What the trait solver decided about a job's value before it knew the job's locals.
     if !program.job_held.is_empty() {
-        program.builtin_impls.write().unwrap_or_else(|e| e.into_inner()).clear();
-        program.fieldwise_impls.write().unwrap_or_else(|e| e.into_inner()).clear();
+        program.builtin_impls.clear();
+        program.fieldwise_impls.clear();
     }
     // A type's declared traits, each a job's value's among them.
     diags.extend(check::check_declared_types(&program));

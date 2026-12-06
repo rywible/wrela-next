@@ -533,16 +533,15 @@ pub(crate) fn capture_entry(
     if let Some(body) = mir_body
         && !body.closures.is_empty()
     {
-        let guard = p.closure_sigs.read().unwrap_or_else(|e| e.into_inner());
         for cid in 0..body.closures.len() {
             let cref = ClosureRef { owner: Some(f), id: ClosureId(cid as u32) };
-            if let Some((ps, ret, modes)) = guard.get(&cref) {
+            if let Some((ps, ret, modes)) = p.closure_sigs.get_cloned(&cref) {
                 let mut cps = Vec::with_capacity(ps.len());
-                for &pt in ps {
+                for pt in ps {
                     cps.push(capture_ty(&p.types, pt, &mut tys, &mut seen)?);
                 }
-                let cret = capture_ty(&p.types, *ret, &mut tys, &mut seen)?;
-                closure_sigs.push((cref, cps, cret, modes.clone()));
+                let cret = capture_ty(&p.types, ret, &mut tys, &mut seen)?;
+                closure_sigs.push((cref, cps, cret, modes));
             }
         }
     }
@@ -580,11 +579,10 @@ pub(crate) fn restore_entry(
     });
 
     if !entry.closure_sigs.is_empty() {
-        let mut guard = p.closure_sigs.write().unwrap_or_else(|e| e.into_inner());
         for (cref, ps, ret, modes) in &entry.closure_sigs {
             let rps: Vec<TyId> = ps.iter().map(|&i| remap(i)).collect();
             let rret = remap(*ret);
-            guard.insert(*cref, (rps, rret, modes.clone()));
+            p.closure_sigs.insert(*cref, (rps, rret, modes.clone()));
         }
     }
     for &c in &entry.used_consts {

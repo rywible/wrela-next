@@ -3,9 +3,8 @@
 
 use crate::defs::*;
 use crate::ty::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::RwLock;
 
 /// A checked closure's parameter types, result and parameter modes, in its owner's generic
 /// terms. Trait solving uses it to decide whether the closure meets a function-type bound.
@@ -46,19 +45,19 @@ pub struct Program {
     pub packed: HashMap<AdtId, Vec<PackedField>>,
     /// The constants code names, where the name resolves: a literal one is folded before the
     /// memory IR, which so doesn't show its uses (W0008).
-    pub(crate) used_consts: RwLock<HashSet<ConstId>>,
+    pub(crate) used_consts: ShardedSet<ConstId>,
     /// Whether dropping a type may do something: worked out once per type.
-    pub(crate) drop_cache: RwLock<HashMap<TyId, bool>>,
+    pub(crate) drop_cache: ShardedMap<TyId, bool>,
     /// Each closure's parameter and return types, in its owner's generic terms, for whether
     /// it fits a function-type bound (`impl<F: fn(vec3) -> f32> Tr for F`). Recorded when the
     /// closure is checked, and again when its body's types are final.
-    pub(crate) closure_sigs: RwLock<HashMap<ClosureRef, ClosureSignature>>,
+    pub(crate) closure_sigs: ShardedMap<ClosureRef, ClosureSignature>,
     /// Whether a type implements a structural trait (`Copy`, `Clone`, `GpuData`): worked out
     /// once per type, since struct types share their fields' types.
-    pub(crate) builtin_impls: RwLock<HashMap<(TyId, Lang), bool>>,
+    pub(crate) builtin_impls: ShardedMap<(TyId, Lang), bool>,
     /// Whether a type that declares a `@fieldwise` trait has it: its fields all do. Worked out
     /// once per type and trait.
-    pub(crate) fieldwise_impls: RwLock<HashMap<(TyId, TraitRef), bool>>,
+    pub(crate) fieldwise_impls: ShardedMap<(TyId, TraitRef), bool>,
     /// Where the source's syntax errors are.
     pub syntax_errors: Vec<wrela_diag::Span>,
     /// The unit suffixes: `std::units`' constants by name (§5).
@@ -219,14 +218,12 @@ impl Program {
     /// Notes that code names constant `c` (W0008).
     pub(crate) fn note_const_use(&self, c: ConstId) {
         crate::fn_cache::record_const_use(c);
-        if !self.used_consts.read().unwrap_or_else(|p| p.into_inner()).contains(&c) {
-            self.used_consts.write().unwrap_or_else(|p| p.into_inner()).insert(c);
-        }
+        self.used_consts.insert_if_absent(c);
     }
 
     /// Whether code names constant `c`.
     pub(crate) fn const_used(&self, c: ConstId) -> bool {
-        self.used_consts.read().unwrap_or_else(|p| p.into_inner()).contains(&c)
+        self.used_consts.contains(&c)
     }
 
     /// A type as diagnostics show it; a long one is cut short.

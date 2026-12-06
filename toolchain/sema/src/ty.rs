@@ -1,10 +1,10 @@
 //! Types, interned. A [`TyId`] is cheap to copy and compare; equal types have equal ids.
 
-use elsa::sync::FrozenVec;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::RwLock;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// Fast, deterministic, zero-`unsafe` 64-bit FxHash hasher for internal type/inference maps.
 #[derive(Default)]
@@ -69,6 +69,91 @@ impl Hasher for FxHasher {
 
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
+const SHARDS: usize = 16;
+
+#[derive(Debug)]
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+#[inline]
+fn fx_shard<K: Hash + ?Sized>(key: &K) -> usize {
+    let mut h = FxHasher::default();
+    key.hash(&mut h);
+    let bits = h.finish();
+    // Mix high bits down so sequential u32 IDs spread evenly across shards.
+    ((bits ^ (bits >> 32)) as usize) & (SHARDS - 1)
+}
+
+/// 16-way cache-line-padded sharded concurrent map using `FxHashMap`, eliminating global
+/// `RwLock` contention across parallel sema worker threads.
+#[derive(Debug)]
+pub(crate) struct ShardedMap<K, V> {
+    shards: [CachePadded<RwLock<FxHashMap<K, V>>>; SHARDS],
+}
+
+impl<K, V> Default for ShardedMap<K, V> {
+    fn default() -> Self {
+        Self { shards: std::array::from_fn(|_| CachePadded(RwLock::new(FxHashMap::default()))) }
+    }
+}
+
+impl<K: Eq + Hash, V> ShardedMap<K, V> {
+    #[inline]
+    pub(crate) fn get_copied(&self, key: &K) -> Option<V>
+    where
+        V: Copy,
+    {
+        self.shards[fx_shard(key)].0.read().unwrap_or_else(|e| e.into_inner()).get(key).copied()
+    }
+
+    #[inline]
+    pub(crate) fn get_cloned(&self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.shards[fx_shard(key)].0.read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    #[inline]
+    pub(crate) fn insert(&self, key: K, val: V) {
+        let s = fx_shard(&key);
+        self.shards[s].0.write().unwrap_or_else(|e| e.into_inner()).insert(key, val);
+    }
+
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            shard.0.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+/// 16-way cache-line-padded sharded concurrent set using `FxHashSet`.
+#[derive(Debug)]
+pub(crate) struct ShardedSet<K> {
+    shards: [CachePadded<RwLock<FxHashSet<K>>>; SHARDS],
+}
+
+impl<K> Default for ShardedSet<K> {
+    fn default() -> Self {
+        Self { shards: std::array::from_fn(|_| CachePadded(RwLock::new(FxHashSet::default()))) }
+    }
+}
+
+impl<K: Eq + Hash> ShardedSet<K> {
+    #[inline]
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        self.shards[fx_shard(key)].0.read().unwrap_or_else(|e| e.into_inner()).contains(key)
+    }
+
+    #[inline]
+    pub(crate) fn insert_if_absent(&self, key: K) {
+        let s = fx_shard(&key);
+        if !self.shards[s].0.read().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            self.shards[s].0.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
+    }
+}
 
 macro_rules! id_type {
     ($($(#[$m:meta])* $name:ident;)*) => {$(
@@ -359,15 +444,32 @@ pub enum TyKind {
 /// Interning takes `&self`: the table only grows, and a [`TyKind`] never moves once it's in
 /// (each is boxed), so the program's definitions can be shared read-only by everything after
 /// collection while types are still being made.
+const PRE_VARS: usize = 256;
+const PRE_PARAMS: usize = 64;
+
+/// Lock-free append-only type entry table using lazily allocated 1,024-slot `OnceLock` chunks
+/// (capacity 1,048,576 interned types, zero `unsafe`, zero locks on `entry()`/`kind()`/`size()`).
+const CHUNK_SHIFT: usize = 10;
+const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_SIZE - 1;
+const MAX_CHUNKS: usize = 1024;
+
+type TyEntry = (TyKind, (u32, u8));
+
 pub struct Types {
-    /// Each interned type alongside its `(size, flags)` facts: lock-free reads once interned.
-    kinds: FrozenVec<Box<(TyKind, (u32, u8))>>,
-    map: RwLock<FxHashMap<TyKind, TyId>>,
+    /// Each interned type alongside its `(size, flags)` facts: truly lock-free `Acquire` reads
+    /// once interned (replaces `elsa::sync::FrozenVec`'s global `RwLock` read on every lookup).
+    chunks: Box<[OnceLock<Box<[OnceLock<TyEntry>]>>; MAX_CHUNKS]>,
+    kinds_len: Mutex<usize>,
+    len_atomic: AtomicUsize,
+    shards: [CachePadded<RwLock<FxHashMap<TyKind, TyId>>>; SHARDS],
     ints: [TyId; 8],
     floats: [TyId; 3],
     str_: TyId,
     vecs: [[TyId; 3]; 5],
     mats: [[TyId; 3]; 3],
+    vars: [TyId; PRE_VARS],
+    params: [TyId; PRE_PARAMS],
     pub bool: TyId,
     pub i32: TyId,
     pub u32: TyId,
@@ -423,14 +525,22 @@ impl Default for Types {
 
 impl Types {
     pub fn new() -> Types {
+        let chunks: Vec<OnceLock<Box<[OnceLock<TyEntry>]>>> =
+            (0..MAX_CHUNKS).map(|_| OnceLock::new()).collect();
+        let chunks: Box<[OnceLock<Box<[OnceLock<TyEntry>]>>; MAX_CHUNKS]> =
+            chunks.into_boxed_slice().try_into().expect("MAX_CHUNKS length");
         let mut t = Types {
-            kinds: FrozenVec::new(),
-            map: RwLock::new(FxHashMap::default()),
+            chunks,
+            kinds_len: Mutex::new(0),
+            len_atomic: AtomicUsize::new(0),
+            shards: std::array::from_fn(|_| CachePadded(RwLock::new(FxHashMap::default()))),
             ints: [TyId(0); 8],
             floats: [TyId(0); 3],
             str_: TyId(0),
             vecs: [[TyId(0); 3]; 5],
             mats: [[TyId(0); 3]; 3],
+            vars: [TyId(0); PRE_VARS],
+            params: [TyId(0); PRE_PARAMS],
             bool: TyId(0),
             i32: TyId(0),
             u32: TyId(0),
@@ -480,6 +590,12 @@ impl Types {
                 t.mats[(c - 2) as usize][(r - 2) as usize] = t.intern_slow(TyKind::Mat(c, r));
             }
         }
+        for i in 0..PRE_VARS {
+            t.vars[i] = t.intern_slow(TyKind::Var(VarId(i as u32)));
+        }
+        for i in 0..PRE_PARAMS {
+            t.params[i] = t.intern_slow(TyKind::Param(ParamId(i as u32)));
+        }
         t
     }
 
@@ -498,6 +614,8 @@ impl Types {
             TyKind::Mat(c, r) if (2..=4).contains(c) && (2..=4).contains(r) => {
                 return self.mats[(*c - 2) as usize][(*r - 2) as usize];
             }
+            TyKind::Var(v) if (v.0 as usize) < PRE_VARS => return self.vars[v.0 as usize],
+            TyKind::Param(p) if (p.0 as usize) < PRE_PARAMS => return self.params[p.0 as usize],
             _ => {}
         }
         self.intern_slow(kind)
@@ -512,15 +630,15 @@ impl Types {
             },
             k => k,
         };
-        if let Some(&id) = self.map.read().unwrap_or_else(|p| p.into_inner()).get(&kind) {
+        let shard = &self.shards[fx_shard(&kind)].0;
+        if let Some(&id) = shard.read().unwrap_or_else(|p| p.into_inner()).get(&kind) {
             return id;
         }
-        let mut map = self.map.write().unwrap_or_else(|p| p.into_inner());
+        let mut map = shard.write().unwrap_or_else(|p| p.into_inner());
         let new = match map.entry(kind) {
             Entry::Occupied(e) => return *e.get(),
             Entry::Vacant(e) => e,
         };
-        let id = TyId(self.kinds.len() as u32);
         let mut size = 1u32;
         let mut flags = match new.key() {
             TyKind::Var(_) => HAS_VARS,
@@ -534,16 +652,32 @@ impl Types {
             size = size.saturating_add(child_size);
             flags |= child_flags;
         });
-        self.kinds.push(Box::new((new.key().clone(), (size, flags))));
+        let entry = (new.key().clone(), (size, flags));
+        let id = {
+            let mut len = self.kinds_len.lock().unwrap_or_else(|p| p.into_inner());
+            let idx = *len;
+            let chunk_idx = idx >> CHUNK_SHIFT;
+            assert!(chunk_idx < MAX_CHUNKS, "interned type table exceeded capacity");
+            let chunk = self.chunks[chunk_idx].get_or_init(|| {
+                (0..CHUNK_SIZE).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice()
+            });
+            let _ = chunk[idx & CHUNK_MASK].set(entry);
+            *len = idx + 1;
+            self.len_atomic.store(idx + 1, Ordering::Release);
+            TyId(idx as u32)
+        };
         new.insert(id);
         id
     }
 
     #[inline]
-    fn entry(&self, t: TyId) -> &(TyKind, (u32, u8)) {
-        self.kinds.get(t.index()).expect("valid TyId")
+    fn entry(&self, t: TyId) -> &TyEntry {
+        let idx = t.index();
+        let chunk = self.chunks[idx >> CHUNK_SHIFT].get().expect("valid TyId");
+        chunk[idx & CHUNK_MASK].get().expect("valid TyId")
     }
 
+    #[inline]
     pub fn kind(&self, t: TyId) -> &TyKind {
         &self.entry(t).0
     }
@@ -556,17 +690,18 @@ impl Types {
     /// The nodes of the type's tree, counting a shared part each time it appears (saturating):
     /// what a walk over it that doesn't remember where it's been would visit. See
     /// [`MAX_TYPE_SIZE`].
+    #[inline]
     pub fn size(&self, t: TyId) -> u32 {
         self.entry(t).1.0
     }
 
     /// How many types there are.
     pub fn len(&self) -> usize {
-        self.kinds.len()
+        self.len_atomic.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kinds.len() == 0
+        self.len() == 0
     }
 
     /// An f32 vector.

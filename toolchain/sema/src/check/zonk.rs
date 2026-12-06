@@ -693,10 +693,7 @@ pub(super) fn finish(
         let sig = cl.params.iter().map(|p| locals[p.index()].ty).collect();
         let modes = cl.params.iter().map(|p| super::param_mode(locals[p.index()].kind)).collect();
         let id = ClosureRef { owner: c.fn_id, id: ClosureId(k as u32) };
-        c.p.closure_sigs
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (sig, cl.ret, modes));
+        c.p.closure_sigs.insert(id, (sig, cl.ret, modes));
         closures.push(cl);
     }
     let hidden_ret = hidden.map(|h| infer.resolve(types, h));
