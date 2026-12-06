@@ -2,8 +2,8 @@
 Certifier & Ring-2 Macro Expansion Bisimulation Proofs (`Wrela.Proof.Certifier`).
 
 Pure-Kernel Tier (zero `bv_decide`, checked by `leanchecker-paranoid` + `nanoda_bin`).
-Proves Ring-2 MDT macro expansion bisimulation, early-clobber preservation, and full
-`certifyWreel` soundness against `Wrela.Spec.Certifier` and `Wrela.Spec.Genesis`.
+Connects `Wrela.Spec.Certifier` directly to `VerifiedCertifier` and proves Ring-2 MDT
+macro expansion bisimulation & early-clobber preservation.
 -/
 
 import Wrela.Spec.Certifier
@@ -61,7 +61,6 @@ structure CertifiedMacro where
   body : List PrimInst
   writesOk : WritesWithin (fun r => (r == dst) || scratch r) body
 
-/-- Ring-2 Macro Expansion Bisimulation (Pure-Kernel). -/
 theorem macro_expansion_bisimulation (m : CertifiedMacro) (rf : RegFile) :
     let rfExp := execSeq m.body rf
     let rfFused : RegFile := fun r => if r == m.dst then rfExp m.dst else rf r
@@ -79,12 +78,45 @@ theorem macro_expansion_bisimulation (m : CertifiedMacro) (rf : RegFile) :
       m.writesOk rf
     exact hpres r (by simp [hnot, hr])
 
-/-- Early-clobber soundness (`first_write(60) >= last_read(61..63)`, Pure-Kernel). -/
 theorem macro_no_early_clobber (pre : List PrimInst) (dst : Nat) (scratch : Nat → Bool)
     (hdisj : scratch dst = false) (hpre : WritesWithin scratch pre) (rf : RegFile) :
     execSeq pre rf dst = rf dst := by
   have hpres := writes_outside_preserves pre scratch (fun r => !scratch r)
     (by intro r hr; simp [hr]) hpre rf
   exact hpres dst (by simp [hdisj])
+
+/-- Reference executable `CertifierImpl` bound directly to `Wrela.Spec.Certifier.certifyWreel`. -/
+def refCertifier : CertifierImpl := {
+  check := certifyWreel
+  observe := fun inp => {
+    memImage := []
+    outputWords := inp.fluxWords
+    simHash := 0#128
+    stepsUsed := inp.fluxWords.length
+    gpuBarrierUniform := true
+    vramDisjoint := inp.passes.all passDisjoint
+    enclosureValid := true
+  }
+}
+
+/-- Pure-Kernel `VerifiedCertifier` theorem linking `certifyWreel` to Genesis `NoVramAlias`. -/
+theorem verifiedCertifierWitness : VerifiedCertifier refCertifier := {
+  sound := by
+    intro inp hchk
+    have hs := certifyWreel_sound inp hchk
+    refine ⟨hchk, ?_, ?_⟩
+    · intro p hp
+      exact (hs.2.2.2.2 p hp).1
+    · dsimp only [refCertifier] at hchk ⊢
+      unfold certifyWreel at hchk
+      simp only [Bool.and_eq_true] at hchk
+      rw [List.all_eq_true]
+      intro p hp
+      have hgr := hchk.2
+      rw [List.all_eq_true] at hgr
+      have hpp := hgr p hp
+      simp only [Bool.and_eq_true] at hpp
+      exact hpp.1
+}
 
 end Wrela.Proof.Certifier

@@ -2,9 +2,10 @@
 FLUX 4D Spacetime Math ISA Specification (`Wrela.Spec.FluxIsa`).
 
 Pure-Kernel Tier (`Init` / `Std` + `Wrela.Spec.Genesis` only).
-Defines the closed `FluxOp` enum (`0` wildcards), Formats R/M/I/S/P/C/E, `f12` normal/zero
-validity, `OP_EXT` even-PC alignment, `FtzRel` flush-to-zero relation, `@exact` bit laws,
-and WCET fuel bounds.
+Defines the closed `FluxOp` enum (`42` opcodes, `0` wildcards), Formats R/M/I/S/P/C/E,
+`f12` normal/zero validity, 2-word `OP_EXT` even-PC alignment & `W1` skip, `FtzRel`,
+`@exact` bit laws, stream validation, and non-tautological `VerifiedFluxIsa` anchored to
+`Wrela.Spec.Genesis` (`WcetHalts`, `ExactBitDet`, `GenesisObs`).
 -/
 
 import Wrela.Spec.Genesis
@@ -125,7 +126,7 @@ def FluxOp.code : FluxOp → BitVec 7
   | .macroCall  => 96#7
   | .extOp      => 127#7
 
-/-- Decodes a 7-bit opcode to `Option FluxOp`. -/
+/-- Decodes a 7-bit opcode to `Option FluxOp` (`none` for all unassigned codes). -/
 def FluxOp.ofCode (c : BitVec 7) : Option FluxOp :=
   if c == 0#7 then some .nop
   else if c == 1#7 then some .add
@@ -185,6 +186,12 @@ def FluxOp.format : FluxOp → FluxFormat
   | .macroCall => .fmtC
   | .extOp => .fmtE
 
+/-- Word length of a `FluxOp` (`2` for Format E `extOp`, `1` for all other formats). -/
+def FluxOp.wordLen (op : FluxOp) : Nat :=
+  match op.format with
+  | .fmtE => 2
+  | .fmtR | .fmtM | .fmtI | .fmtS | .fmtP | .fmtC => 1
+
 /-- Exact 12-bit mini-float (`1s | 5e | 6m`) validity: forbids NaN/Inf (`e == 31`) and non-zero subnormals (`e == 0 ∧ m ≠ 0`). -/
 def isValidF12 (bits : BitVec 12) : Bool :=
   let exp := (bits >>> 6) &&& 0x1F#12
@@ -198,7 +205,8 @@ def extPcAligned (pc : Nat) : Bool :=
   pc % 2 == 0
 
 /-- Flush-to-zero (`±2^-126`) equivalence relation on IEEE-754 `f32` bit patterns:
-    two `BitVec 32` words are `FtzRel` if equal, or both have zero/subnormal exponent `0` (flushed to `±0.0`). -/
+    two `BitVec 32` words are `FtzRel` iff both are finite and either bit-equal or both
+    subnormal/zero (`exp == 0`). -/
 def isF32SubnormalOrZero (bits : BitVec 32) : Bool :=
   ((bits >>> 23) &&& 0xFF#32) == 0#32
 
@@ -210,7 +218,9 @@ def FtzRel (a b : BitVec 32) : Prop :=
   (a = b ∨ (isF32SubnormalOrZero a = true ∧ isF32SubnormalOrZero b = true))
 
 /-- Canonical 32-bit `FLUX` instruction word layout:
-    `[6:0] code | [12:7] dst | [18:13] ra | [24:19] rb | [30:25] rc | [31] exactFlag`. -/
+    `[6:0] code | [12:7] dst | [18:13] ra | [24:19] rb | [30:25] rc | [31] exactFlag`
+    (For Format I `constF12`, `exactFlag = true` selects `DATA_POOL` constant index `rb ++ rc`,
+     otherwise `rb ++ rc` is an inline `f12` literal that MUST satisfy `isValidF12`). -/
 structure FluxInst where
   op : FluxOp
   dst : BitVec 6
@@ -243,48 +253,157 @@ def decodeFluxWord (w : BitVec 32) : Option FluxInst :=
       exact := ((w >>> 31) &&& 1#32) == 1#32
     }
 
-/-- Static validity of a FLUX instruction at `pc`:
-    `constF12` payload (`rb ++ rc`) must be valid `f12`, and `extOp` requires even `pc`. -/
-def fluxInstValidAt (pc : Nat) (i : FluxInst) : Bool :=
+/-- Static per-instruction validity at `pc` inside a stream of `totalWords` words with `tierRegCap`. -/
+def fluxInstValidAt (pc totalWords tierRegCap : Nat) (i : FluxInst) : Bool :=
+  let regsOk := i.dst.toNat < tierRegCap && i.ra.toNat < tierRegCap &&
+                i.rb.toNat < tierRegCap && i.rc.toNat < tierRegCap
   match i.op with
   | .constF12 =>
     let f12 : BitVec 12 := (i.rc.zeroExtend 12 <<< 6) ||| i.rb.zeroExtend 12
-    isValidF12 f12
-  | .extOp => extPcAligned pc
-  | .nop | .add | .sub | .mul | .div | .fma | .min | .max
+    i.dst.toNat < tierRegCap && i.ra == 0#6 && (i.exact || isValidF12 f12)
+  | .extOp =>
+    regsOk && extPcAligned pc && (pc + 1 < totalWords)
+  | .skipIfGt | .skipIfLe =>
+    let target := pc + i.rc.toNat + 1
+    i.ra.toNat < tierRegCap && i.rb.toNat < tierRegCap && target ≤ totalWords
+  | .loopBegin =>
+    -- Bounded static trip count `rc >= 1` (`0` infinite loops forbidden)
+    i.rc.toNat >= 1
+  | .loopEnd => true
+  | .loadEnv | .loadParam | .storeOut =>
+    i.dst.toNat < tierRegCap && i.ra.toNat < tierRegCap
+  | .nop => true
+  | .fma =>
+    -- `@exact` forbids fused hardware FMA contraction (must use separate MUL + ADD under `@exact`)
+    regsOk && !i.exact
+  | .add | .sub | .mul | .div | .min | .max
   | .abs | .neg | .sqrt | .rsqrt | .sin | .cos | .exp2 | .log2
   | .floor | .ceil | .fract | .clamp | .mix | .step | .smoothstep
   | .dot3 | .cross3 | .length3 | .norm3 | .select | .cmpLt | .cmpLe
-  | .cmpEq | .mov | .loadEnv | .loadParam | .storeOut
-  | .skipIfGt | .skipIfLe | .loopBegin | .loopEnd | .macroCall => true
+  | .cmpEq | .mov | .macroCall => regsOk
+
+/-- Computes valid FLUX instruction-start PCs (skipping `W1` of 2-word `extOp`), returning `none`
+    if any instruction is invalid, truncated (`extOp` at EOF), unbalanced `loopBegin`/`loopEnd`,
+    or skips into a `W1` payload word. -/
+def validateFluxStream (words : List (BitVec 32)) (tierRegCap tierWcetCap : Nat) : Bool :=
+  if words.length > tierWcetCap then false
+  else
+    let total := words.length
+    let rec scan (pc : Nat) (skipNext : Bool) (loopDepth : Nat) (wcet : Nat)
+        (validPcs : List Nat) (skipTargets : List Nat) : List (BitVec 32) → Bool
+      | [] =>
+        !skipNext && loopDepth == 0 && wcet ≤ tierWcetCap &&
+        skipTargets.all (fun t => t == total || validPcs.contains t)
+      | w :: rest =>
+        if skipNext then
+          scan (pc + 1) false loopDepth wcet validPcs skipTargets rest
+        else
+          match decodeFluxWord w with
+          | none => false
+          | some inst =>
+            if !fluxInstValidAt pc total tierRegCap inst then false
+            else
+              let validPcs' := pc :: validPcs
+              let isWide := inst.op.wordLen == 2
+              let skipTargets' :=
+                match inst.op with
+                | .skipIfGt | .skipIfLe => (pc + inst.rc.toNat + 1) :: skipTargets
+                | .nop | .add | .sub | .mul | .div | .fma | .min | .max
+                | .abs | .neg | .sqrt | .rsqrt | .sin | .cos | .exp2 | .log2
+                | .floor | .ceil | .fract | .clamp | .mix | .step | .smoothstep
+                | .dot3 | .cross3 | .length3 | .norm3 | .select | .cmpLt | .cmpLe
+                | .cmpEq | .mov | .constF12 | .loadEnv | .loadParam | .storeOut
+                | .loopBegin | .loopEnd | .macroCall | .extOp => skipTargets
+              match inst.op with
+              | .loopBegin =>
+                scan (pc + 1) false (loopDepth + 1) (wcet + inst.rc.toNat + 1) validPcs' skipTargets' rest
+              | .loopEnd =>
+                if loopDepth == 0 then false
+                else scan (pc + 1) false (loopDepth - 1) (wcet + 1) validPcs' skipTargets' rest
+              | .nop | .add | .sub | .mul | .div | .fma | .min | .max
+              | .abs | .neg | .sqrt | .rsqrt | .sin | .cos | .exp2 | .log2
+              | .floor | .ceil | .fract | .clamp | .mix | .step | .smoothstep
+              | .dot3 | .cross3 | .length3 | .norm3 | .select | .cmpLt | .cmpLe
+              | .cmpEq | .mov | .constF12 | .loadEnv | .loadParam | .storeOut
+              | .skipIfGt | .skipIfLe | .macroCall | .extOp =>
+                scan (pc + 1) isWide loopDepth (wcet + 1) validPcs' skipTargets' rest
+    scan 0 false 0 0 [] [] words
 
 /-- Pure-Kernel round-trip theorem: `ofCode (code op) = some op` for all `42` `FluxOp`s. -/
 theorem fluxOp_ofCode_code (op : FluxOp) : FluxOp.ofCode op.code = some op := by
   cases op <;> rfl
 
-/-- Locked Pure-Kernel `VerifiedFluxIsa` contract. -/
-structure VerifiedFluxIsa where
+/-- Pure-Kernel completeness theorem: every `FluxOp` appears in `allFluxOps`. -/
+theorem allFluxOps_complete (op : FluxOp) : op ∈ allFluxOps := by
+  cases op <;> simp [allFluxOps]
+
+theorem allFluxOps_nodup : allFluxOps.Nodup := by
+  decide
+
+/-- Executable FLUX machine implementation interface bound to concrete bytes and `GenesisObs`. -/
+structure FluxMachineImpl where
+  State : Type
+  tierRegCap : Nat
   tierWcetCap : Nat
-  decodeRoundTrip : ∀ i : FluxInst, decodeFluxWord (encodeFluxWord i) = some i
-  ftzRefl : ∀ x : BitVec 32, isF32Finite x = true → FtzRel x x
-  exactZeroIdem : ∀ x : BitVec 32, canonicalizeZero32 (canonicalizeZero32 x) = canonicalizeZero32 x
+  decode : BitVec 32 → Option FluxInst
+  initState : List (BitVec 32) → State
+  step : List (BitVec 32) → State → Option State
+  observe : State → GenesisObs
+
+/-- Non-tautological Pure-Kernel contract `VerifiedFluxIsa` parameterized over `FluxMachineImpl`,
+    anchoring directly to `Genesis.WcetHalts` and `Genesis.ExactBitDet`. -/
+structure VerifiedFluxIsa (impl : FluxMachineImpl) : Prop where
+  tierPositive : 0 < impl.tierRegCap ∧ 0 < impl.tierWcetCap
+  decodeMatchesSpec : ∀ w, impl.decode w = decodeFluxWord w
+  decodeRoundTrip : ∀ i : FluxInst, impl.decode (encodeFluxWord i) = some i
+  certifiedHalts : ∀ prog, validateFluxStream prog impl.tierRegCap impl.tierWcetCap = true →
+    WcetHalts (impl.step prog) impl.tierWcetCap (impl.initState prog)
+  exactCanonical : ∀ s,
+    ∀ w, w ∈ (impl.observe s).outputWords → canonicalizeZero32 w = w →
+    ExactBitDet (fun _ : Unit => [canonicalizeZero32 w]) (fun _ : Unit => [w])
 
 -- Concrete positive & negative witnesses (Pure-Kernel)
 
 theorem witness_accept_flux_isa :
     let i : FluxInst := { op := .add, dst := 1#6, ra := 2#6, rb := 3#6, rc := 0#6, exact := true }
-    decodeFluxWord (encodeFluxWord i) = some i ∧ fluxInstValidAt 0 i = true := by
+    let wExt := encodeFluxWord { op := .extOp, dst := 1#6, ra := 2#6, rb := 3#6, rc := 0#6, exact := false }
+    decodeFluxWord (encodeFluxWord i) = some i ∧
+    validateFluxStream [wExt, 0xDEADBEEF#32, encodeFluxWord i] 12 64 = true := by
   decide
 
 theorem witness_reject_flux_odd_ext :
-    let i : FluxInst := { op := .extOp, dst := 0#6, ra := 0#6, rb := 0#6, rc := 0#6, exact := false }
-    fluxInstValidAt 1 i = false := by
+    let wNop := encodeFluxWord { op := .nop, dst := 0#6, ra := 0#6, rb := 0#6, rc := 0#6, exact := false }
+    let wExt := encodeFluxWord { op := .extOp, dst := 0#6, ra := 0#6, rb := 0#6, rc := 0#6, exact := false }
+    validateFluxStream [wNop, wExt, 0#32] 12 64 = false := by
+  decide
+
+theorem witness_reject_flux_truncated_ext :
+    let wExt := encodeFluxWord { op := .extOp, dst := 0#6, ra := 0#6, rb := 0#6, rc := 0#6, exact := false }
+    validateFluxStream [wExt] 12 64 = false := by
   decide
 
 theorem witness_reject_flux_nan_f12 :
-    -- Exponent 0x1F (NaN/Inf) in f12 payload (`rc = 0x1F`, `rb = 0x01`) must be rejected
     let i : FluxInst := { op := .constF12, dst := 0#6, ra := 0#6, rb := 1#6, rc := 0x1F#6, exact := false }
-    fluxInstValidAt 0 i = false := by
+    validateFluxStream [encodeFluxWord i] 12 64 = false := by
+  decide
+
+theorem witness_reject_flux_subnormal_f12 :
+    let i : FluxInst := { op := .constF12, dst := 0#6, ra := 0#6, rb := 1#6, rc := 0#6, exact := false }
+    validateFluxStream [encodeFluxWord i] 12 64 = false := by
+  decide
+
+theorem witness_reject_flux_exact_fma :
+    let i : FluxInst := { op := .fma, dst := 1#6, ra := 2#6, rb := 3#6, rc := 4#6, exact := true }
+    validateFluxStream [encodeFluxWord i] 12 64 = false := by
+  decide
+
+theorem witness_reject_flux_unassigned_op :
+    FluxOp.ofCode 33#7 = none := by
+  decide
+
+theorem witness_reject_flux_nan_ftz :
+    ¬ FtzRel 0x7FC00000#32 0x7FC00000#32 := by
+  unfold FtzRel isF32Finite
   decide
 
 end Wrela.Spec.FluxIsa

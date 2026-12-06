@@ -183,7 +183,7 @@ def stepFluxInst (inst : FluxInst) (s : FluxState) : FluxState :=
   | .loopBegin  => { s with pc := s.pc + 1, fuel := s.fuel - 1 }
   | .loopEnd    => { s with pc := s.pc + 1, fuel := s.fuel - 1 }
   | .macroCall  => next (va + vb) -- atomic Ring 2 reference behavior
-  | .extOp      => next (f32Bits ((fa * fb) + fc).toFloat32)
+  | .extOp      => { s with pc := s.pc + 2, fuel := s.fuel - 1, regs := arrSet32 s.regs rd (f32Bits ((fa * fb) + fc).toFloat32) }
 
 def runFlux (prog : Array (BitVec 32)) : Nat → FluxState → FluxState
   | 0, s => { s with halted := true }
@@ -402,12 +402,16 @@ def stepPhaseOp (op : PhaseOp) (w : BitVec 32) (s : PhaseVmState) : PhaseVmState
     set32 (readRegionWord s region a)
   | .st8        =>
     let a := (sandboxAddr va.toBitVec uoff.toBitVec s.regionMask.toBitVec 0xFFFFFFFF#32).toNat
-    let v := arrGet32 s.regs32 rd &&& 0xFF
+    let shift : UInt32 := ((a % 4) * 8).toUInt32
+    let oldW := readRegionWord s region (a / 4)
+    let v := (oldW &&& (~~~(0xFF <<< shift))) ||| ((arrGet32 s.regs32 rd &&& 0xFF) <<< shift)
     let s' := writeRegionWord s region (a / 4) v
     { s' with pc := s.pc + 1, fuel := s.fuel - 1 }
   | .st16       =>
     let a := (sandboxAddr va.toBitVec (uoff * 2).toBitVec s.regionMask.toBitVec 0xFFFFFFFE#32).toNat
-    let v := arrGet32 s.regs32 rd &&& 0xFFFF
+    let shift : UInt32 := (((a / 2) % 2) * 16).toUInt32
+    let oldW := readRegionWord s region (a / 4)
+    let v := (oldW &&& (~~~(0xFFFF <<< shift))) ||| ((arrGet32 s.regs32 rd &&& 0xFFFF) <<< shift)
     let s' := writeRegionWord s region (a / 4) v
     { s' with pc := s.pc + 1, fuel := s.fuel - 1 }
   | .st32       =>
@@ -425,11 +429,15 @@ def stepPhaseOp (op : PhaseOp) (w : BitVec 32) (s : PhaseVmState) : PhaseVmState
     let s' := writeRegionWord s region a (arrGet32 s.regs32 rd)
     { s' with pc := s.pc + 1, fuel := s.fuel - 1 }
   | .ldIdx      =>
-    let a := (sandboxAddr va.toBitVec (vb * (4 : UInt32)).toBitVec s.regionMask.toBitVec 0xFFFFFFFC#32).toNat / 4
-    set32 (readRegionWord s region a)
+    let mIdxRegion := PhaseRegion.ofCode ((w >>> 25).truncate 2)
+    let scale := ((wu >>> 27) &&& 3)
+    let a := (sandboxAddr va.toBitVec (vb <<< scale).toBitVec s.regionMask.toBitVec 0xFFFFFFFC#32).toNat / 4
+    set32 (readRegionWord s mIdxRegion a)
   | .stIdx      =>
-    let a := (sandboxAddr va.toBitVec (vb * (4 : UInt32)).toBitVec s.regionMask.toBitVec 0xFFFFFFFC#32).toNat / 4
-    let s' := writeRegionWord s region a (arrGet32 s.regs32 rd)
+    let mIdxRegion := PhaseRegion.ofCode ((w >>> 25).truncate 2)
+    let scale := ((wu >>> 27) &&& 3)
+    let a := (sandboxAddr va.toBitVec (vb <<< scale).toBitVec s.regionMask.toBitVec 0xFFFFFFFC#32).toNat / 4
+    let s' := writeRegionWord s mIdxRegion a (arrGet32 s.regs32 rd)
     { s' with pc := s.pc + 1, fuel := s.fuel - 1 }
   | .block      => adv1
   | .loop       => adv1

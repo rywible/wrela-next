@@ -1,13 +1,13 @@
 /-
-Pure-Kernel Algebraic `BitVec` Proofs for `SIM` Rollback & `φ_norm` XOR-128 `SIM_HASH`
-(`Wrela.Proof.SimRollback`).
+Pure-Kernel Algebraic `BitVec` & `TransactionalSim` Proofs (`Wrela.Proof.SimRollback`).
 
 Pure-Kernel Tier (zero `bv_decide`, checked by `leanchecker-paranoid` + `nanoda_bin`).
 Proves:
-1. `SIM_REWIND` restores the exact pre-mark `SimMem` image (`RewindExact` Genesis Law).
+1. Exact `SIM_REWIND` image restoration (`Genesis.RewindExact`) on `rewindUndo` AND on
+   snapshot-fallback `TransactionalSim` marks (`simRewind_snapshot_exact`).
 2. `phiNorm_zero`, `xor128_delta_exact`, `xor128_write_order_invariant`, `foldHash_writeLine`,
-   and `foldHash_cold_zero` via pure algebraic `BitVec` lemmas.
-3. `(lo64, hi64)` split/join round-trip (`joinHash128 (splitHash128 h) = h`).
+   `foldHash_cold_zero`, and `joinHash128 (splitHash128 h) = h`.
+3. `simDeltaDecSim` updates `mem` cleanly for in-bounds writes.
 -/
 
 import Wrela.Spec.SimRollback
@@ -44,7 +44,6 @@ theorem sim_rewind_restores_exact_image {Val : Type} (ws : List (Nat × Val))
     rw [ih (writeLine mem idx v) (⟨idx, mem idx⟩ :: undo)]
     simp only [rewindUndo, write_then_rewind_exact]
 
-/-- Bridges `SIM_REWIND` directly to Genesis Law 3 (`RewindExact`). -/
 theorem sim_rewind_satisfies_genesis {Val : Type} (f : Nat → Val → BitVec 128) (n : Nat)
     (ws : List (Nat × Val)) (m0 : SimMem Val) :
     RewindExact (fun m => foldHash f m n)
@@ -55,6 +54,39 @@ theorem sim_rewind_satisfies_genesis {Val : Type} (f : Nat → Val → BitVec 12
   have h := sim_rewind_restores_exact_image ws m0 []
   simp only [rewindUndo] at h
   exact ⟨h, congrArg (fun m => foldHash f m n) h⟩
+
+/-- Helper: `simWriteLine` preserves `markFrames` (never drops or mutates the active mark stack). -/
+theorem simWriteLine_preserves_marks {Val : Type} (s : TransactionalSim Val) (idx : Nat) (v : Val) :
+    (simWriteLine s idx v).markFrames = s.markFrames := by
+  unfold simWriteLine
+  split
+  · rfl
+  · split <;> rfl
+
+theorem simDeltaDecSim_preserves_marks {Val : Type} (ws : List (Nat × Val)) (s : TransactionalSim Val) :
+    (simDeltaDecSim ws s).markFrames = s.markFrames := by
+  induction ws generalizing s with
+  | nil => rfl
+  | cons w ws ih =>
+    change (simDeltaDecSim ws (simWriteLine s w.1 w.2)).markFrames = s.markFrames
+    rw [ih (simWriteLine s w.1 w.2), simWriteLine_preserves_marks]
+
+/-- Exact snapshot-fallback rewind on `TransactionalSim`: whenever `undoStack.length + nLines > undoCap`,
+    `simRewind` after any arbitrary sequence of `simDeltaDecSim` writes restores the EXACT pre-mark
+    `s0.mem` (satisfying `Genesis.RewindExact` at arbitrary mark nesting depth!). -/
+theorem simRewind_snapshot_exact {Val : Type} (f : Nat → Val → BitVec 128)
+    (ws : List (Nat × Val)) (s0 : TransactionalSim Val)
+    (hover : ¬(s0.undoStack.length + s0.nLines ≤ s0.undoCap)) :
+    (simRewind (simDeltaDecSim ws (simMark s0))).mem = s0.mem ∧
+    foldHash f (simRewind (simDeltaDecSim ws (simMark s0))).mem s0.nLines = foldHash f s0.mem s0.nLines := by
+  have hmarks : (simDeltaDecSim ws (simMark s0)).markFrames =
+      { undoBase := s0.undoStack.length, preMarkSnapshot := some s0.mem } :: s0.markFrames := by
+    rw [simDeltaDecSim_preserves_marks]
+    simp [simMark, hover]
+  have hmem : (simRewind (simDeltaDecSim ws (simMark s0))).mem = s0.mem := by
+    unfold simRewind
+    rw [hmarks]
+  exact ⟨hmem, congrArg (fun m => foldHash f m s0.nLines) hmem⟩
 
 theorem phiNorm_zero {Val : Type} (phi : Nat → Val → BitVec 128) (zeroVal : Val) (i : Nat) :
     phiNorm phi zeroVal i zeroVal = 0#128 := by
