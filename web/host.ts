@@ -868,9 +868,12 @@ export class WrelaBrowserHost {
     this.vramByTag[tag] = Math.max(0, this.vramByTag[tag] - bytes);
   }
 
+  private loadBarEl: HTMLElement | null = null;
+  private loadTextEl: HTMLElement | null = null;
+
   private setLoadProgress(pct: number, label: string): void {
-    const bar = document.getElementById("load-bar");
-    const txt = document.getElementById("load-text");
+    const bar = (this.loadBarEl ||= document.getElementById("load-bar"));
+    const txt = (this.loadTextEl ||= document.getElementById("load-text"));
     if (bar) bar.style.transform = `scaleX(${Math.max(0, Math.min(1, pct))})`;
     if (txt) txt.textContent = label;
   }
@@ -878,6 +881,41 @@ export class WrelaBrowserHost {
   async boot(): Promise<void> {
     const params = new URLSearchParams(location.search);
     this.calibrateMode = params.get("calibrate") === "1";
+
+    // Start manifest + WGSL + streaming WASM pipeline immediately in parallel with WebGPU
+    // adapter/device opening and Startup Device Calibration.
+    const assetsPromise = (async () => {
+      const manifestResp = await fetch(`${this.buildBase}manifest.json`);
+      if (!manifestResp.ok) {
+        throw new Error(`failed to fetch manifest.json: HTTP ${manifestResp.status}`);
+      }
+      const manifest: Manifest = await manifestResp.json();
+      if (manifest.manifest_version !== MANIFEST_VERSION || manifest.stream_version !== WRCS_VERSION) {
+        throw new Error(
+          `ABI mismatch: manifest=${manifest.manifest_version}/${manifest.stream_version} expected=${MANIFEST_VERSION}/${WRCS_VERSION}`,
+        );
+      }
+      const uniqueShaders = [...new Set(manifest.pipelines.map((p) => p.shader))];
+      const wasmPromise = (async (): Promise<WebAssembly.Module> => {
+        const wasmUrl = `${this.buildBase}${manifest.wasm}`;
+        const r = await fetch(wasmUrl);
+        if (!r.ok) throw new Error(`failed to fetch ${manifest.wasm}: HTTP ${r.status}`);
+        const ct = r.headers.get("content-type") || "";
+        if (typeof WebAssembly.compileStreaming === "function" && ct.includes("application/wasm")) {
+          return WebAssembly.compileStreaming(r);
+        }
+        return WebAssembly.compile(await r.arrayBuffer());
+      })();
+      const shaderTexts = await Promise.all(
+        uniqueShaders.map(async (name) => {
+          const r = await fetch(`${this.buildBase}${name}`);
+          if (!r.ok) throw new Error(`failed to fetch ${name}: HTTP ${r.status}`);
+          return [name, await r.text()] as const;
+        }),
+      );
+      return { manifest, shaderTexts, wasmPromise };
+    })();
+    assetsPromise.catch(() => {});
 
     // Lazy-load replay codec only when URL contains a replay payload (#replay=... or ?replay=...).
     if (location.href.includes("replay=")) {
@@ -899,46 +937,19 @@ export class WrelaBrowserHost {
         this.pushInputEvent(kind, mods, a, b, c, d),
     });
 
-    this.setLoadProgress(0.08, "Opening WebGPU adapter…");
-    await this.openDevice();
-
-    this.setLoadProgress(0.2, "Loading manifest & shaders…");
-    const manifestResp = await fetch(`${this.buildBase}manifest.json`);
-    if (!manifestResp.ok) {
-      throw new Error(`failed to fetch manifest.json: HTTP ${manifestResp.status}`);
-    }
-    this.manifest = await manifestResp.json();
-    if (this.manifest.manifest_version !== MANIFEST_VERSION || this.manifest.stream_version !== WRCS_VERSION) {
-      throw new Error(
-        `ABI mismatch: manifest=${this.manifest.manifest_version}/${this.manifest.stream_version} expected=${MANIFEST_VERSION}/${WRCS_VERSION}`,
-      );
-    }
+    this.setLoadProgress(0.15, "Opening WebGPU & loading shaders…");
+    const [, assets] = await Promise.all([this.openDevice(), assetsPromise]);
+    this.manifest = assets.manifest;
     this.ensureDebugFlagBuf();
+    for (const [name, src] of assets.shaderTexts) this.shaderSources.set(name, src);
 
-    // Fetch unique WGSL modules in parallel (at most 6 modules).
-    const uniqueShaders = [...new Set(this.manifest.pipelines.map((p) => p.shader))];
-    const wasmPromise = fetch(`${this.buildBase}${this.manifest.wasm}`).then((r) => {
-      if (!r.ok) throw new Error(`failed to fetch ${this.manifest.wasm}: HTTP ${r.status}`);
-      return r.arrayBuffer();
-    });
-
-    const shaderTexts = await Promise.all(
-      uniqueShaders.map(async (name) => {
-        const r = await fetch(`${this.buildBase}${name}`);
-        if (!r.ok) throw new Error(`failed to fetch ${name}: HTTP ${r.status}`);
-        return [name, await r.text()] as const;
-      }),
-    );
-    for (const [name, src] of shaderTexts) this.shaderSources.set(name, src);
-
-    this.setLoadProgress(0.45, `Compiling ${uniqueShaders.length} WGSL modules & pipelines…`);
+    this.setLoadProgress(0.55, `Compiling ${assets.shaderTexts.length} WGSL modules & pipelines…`);
     const tCompile0 = performance.now();
-    await this.compileAllPipelines();
+    const [, compiledWasm] = await Promise.all([this.compileAllPipelines(), assets.wasmPromise]);
     this.coldCompileMs = performance.now() - tCompile0;
 
     this.setLoadProgress(0.85, "Instantiating WASM engine…");
-    const wasmBytes = await wasmPromise;
-    await this.instantiateWasm(wasmBytes);
+    await this.instantiateWasm(compiledWasm);
 
     this.installInputListeners();
     this.setLoadProgress(1.0, "Ready");
@@ -1161,42 +1172,49 @@ export class WrelaBrowserHost {
     let workgroupShape: "8x8" | "16x4" = "8x8";
     let initialScale = tier === "low_ram" ? 0.75 : tier === "balanced" ? 0.85 : 1.0;
     try {
+      // Compile both 8x8 and 16x4 probe entry points from a single WGSL module & shared layout
+      // in parallel to cut startup calibration compile overhead roughly in half.
       const probeBuf = this.device.createBuffer({
         size: 64 * 64 * 4,
         usage: GPUBufferUsage.STORAGE,
       });
-      const mkShader = (wx: number, wy: number) =>
-        `@group(0) @binding(0) var<storage, read_write> out: array<f32>;
-         @compute @workgroup_size(${wx}, ${wy}, 1)
-         fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-           if (id.x >= 64u || id.y >= 64u) { return; }
-           var x = f32(id.x) * 0.015625; var y = f32(id.y) * 0.015625;
-           for (var i = 0u; i < 24u; i = i + 1u) { x = sin(x + y) * 0.5 + x; y = cos(y - x) * 0.5 + y; }
-           out[id.y * 64u + id.x] = x + y;
-         }`;
-      const runProbe = async (wx: number, wy: number): Promise<number> => {
-        const mod = this.device.createShaderModule({ code: mkShader(wx, wy) });
-        const pipe = await this.device.createComputePipelineAsync({
-          layout: "auto",
-          compute: { module: mod, entryPoint: "main" },
-        });
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [{ binding: 0, resource: { buffer: probeBuf } }],
-        });
+      const bgl = this.device.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }],
+      });
+      const pl = this.device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+      const bg = this.device.createBindGroup({
+        layout: bgl,
+        entries: [{ binding: 0, resource: { buffer: probeBuf } }],
+      });
+      const mod = this.device.createShaderModule({
+        code: `@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+fn probe_work(id: vec3<u32>) {
+  if (id.x >= 64u || id.y >= 64u) { return; }
+  var x = f32(id.x) * 0.015625; var y = f32(id.y) * 0.015625;
+  for (var i = 0u; i < 24u; i = i + 1u) { x = sin(x + y) * 0.5 + x; y = cos(y - x) * 0.5 + y; }
+  out[id.y * 64u + id.x] = x + y;
+}
+@compute @workgroup_size(8, 8, 1) fn p8(@builtin(global_invocation_id) id: vec3<u32>) { probe_work(id); }
+@compute @workgroup_size(16, 4, 1) fn p16(@builtin(global_invocation_id) id: vec3<u32>) { probe_work(id); }`,
+      });
+      const [pipe8, pipe16] = await Promise.all([
+        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "p8" } }),
+        this.device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: "p16" } }),
+      ]);
+      const dispatchProbe = async (pipe: GPUComputePipeline, gx: number, gy: number): Promise<number> => {
         const tp0 = performance.now();
         const enc = this.device.createCommandEncoder();
         const pass = enc.beginComputePass();
         pass.setPipeline(pipe);
         pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(64 / wx, 64 / wy, 1);
+        pass.dispatchWorkgroups(gx, gy, 1);
         pass.end();
         this.device.queue.submit([enc.finish()]);
         await this.device.queue.onSubmittedWorkDone();
         return performance.now() - tp0;
       };
-      const ms8x8 = await runProbe(8, 8);
-      const ms16x4 = performance.now() - t0 < 35 ? await runProbe(16, 4) : ms8x8 + 1.0;
+      const ms8x8 = await dispatchProbe(pipe8, 8, 8);
+      const ms16x4 = performance.now() - t0 < 35 ? await dispatchProbe(pipe16, 4, 16) : ms8x8 + 1.0;
       probeBuf.destroy();
       workgroupShape = ms16x4 < ms8x8 ? "16x4" : "8x8";
       const bestMs = Math.min(ms8x8, ms16x4);
@@ -1681,7 +1699,7 @@ export class WrelaBrowserHost {
     return cp;
   }
 
-  private async instantiateWasm(wasmBytes: ArrayBuffer): Promise<void> {
+  private async instantiateWasm(compiled: WebAssembly.Module): Promise<void> {
     const memSpec = this.manifest.wasm_abi?.memory || { initial: 256, maximum: 16384, shared: true };
     const wantShared = Boolean(memSpec.shared);
     const canShare = Boolean(typeof SharedArrayBuffer !== "undefined" && self.crossOriginIsolated);
@@ -1748,23 +1766,30 @@ export class WrelaBrowserHost {
       },
     });
 
-    const compiled = await WebAssembly.compile(wasmBytes);
     this.compiledModule = compiled;
     this.instance = await WebAssembly.instantiate(compiled, baseImports(true));
     this.exports = this.instance.exports as Record<string, any>;
     this.frameFn = typeof this.exports.frame === "function" ? this.exports.frame : null;
 
     // Dedicated WASM instances for THREAD_AUDIO (2) and THREAD_TICK (1) sharing linear memory so
-    // their shadow stacks & globals never collide with THREAD_MAIN (0).
-    if (typeof this.exports.__audio === "function") {
-      this.audioInstance = await WebAssembly.instantiate(compiled, baseImports(false));
-      const fn = (this.audioInstance.exports as Record<string, any>).__audio;
-      this.audioFn = typeof fn === "function" ? fn : null;
-    }
-    if (typeof this.exports.__tick === "function") {
-      this.tickInstance = await WebAssembly.instantiate(compiled, baseImports(false));
-      const fn = (this.tickInstance.exports as Record<string, any>).__tick;
-      this.tickFn = typeof fn === "function" ? fn : null;
+    // their shadow stacks & globals never collide with THREAD_MAIN (0); instantiate in parallel.
+    const wantAudio = typeof this.exports.__audio === "function";
+    const wantTick = typeof this.exports.__tick === "function";
+    if (wantAudio || wantTick) {
+      const [audioInst, tickInst] = await Promise.all([
+        wantAudio ? WebAssembly.instantiate(compiled, baseImports(false)) : null,
+        wantTick ? WebAssembly.instantiate(compiled, baseImports(false)) : null,
+      ]);
+      if (audioInst) {
+        this.audioInstance = audioInst;
+        const fn = (audioInst.exports as Record<string, any>).__audio;
+        this.audioFn = typeof fn === "function" ? fn : null;
+      }
+      if (tickInst) {
+        this.tickInstance = tickInst;
+        const fn = (tickInst.exports as Record<string, any>).__tick;
+        this.tickFn = typeof fn === "function" ? fn : null;
+      }
     }
 
     // Spawn Web Worker pool for `std::par` when shared memory + `__worker` export exist.

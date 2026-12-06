@@ -5,29 +5,45 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 let enginePromise = null;
+let cachedSpellTree = null;
 
 async function loadEngine() {
   if (!enginePromise) {
     enginePromise = (async () => {
       const resp = await fetch("/engine.wasm");
       if (!resp.ok) throw new Error(`failed to fetch /engine.wasm: HTTP ${resp.status}`);
-      const bytes = await resp.arrayBuffer();
-      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const ct = resp.headers.get("content-type") || "";
+      const { instance } =
+        typeof WebAssembly.instantiateStreaming === "function" && ct.includes("application/wasm")
+          ? await WebAssembly.instantiateStreaming(resp, {})
+          : await WebAssembly.instantiate(await resp.arrayBuffer(), {});
       const ex = instance.exports;
+      let cachedBuf = ex.memory.buffer;
+      let u8 = new Uint8Array(cachedBuf);
+      const memU8 = () => {
+        if (cachedBuf !== ex.memory.buffer) {
+          cachedBuf = ex.memory.buffer;
+          u8 = new Uint8Array(cachedBuf);
+        }
+        return u8;
+      };
       const readOut = (len) => {
         const ptr = ex.wrela_out_ptr();
-        return dec.decode(new Uint8Array(ex.memory.buffer, ptr, len));
+        return dec.decode(memU8().subarray(ptr, ptr + len));
       };
       const writeStr = (s) => {
         const b = enc.encode(s);
         const ptr = ex.wrela_alloc(b.length);
-        new Uint8Array(ex.memory.buffer, ptr, b.length).set(b);
+        memU8().set(b, ptr);
         return [ptr, b.length];
       };
       return {
         getSpellTree() {
-          const len = ex.wrela_spell_tree_json();
-          return JSON.parse(readOut(len));
+          if (!cachedSpellTree) {
+            const len = ex.wrela_spell_tree_json();
+            cachedSpellTree = JSON.parse(readOut(len));
+          }
+          return structuredClone(cachedSpellTree);
         },
         compileSpell(utterance, incoming = "burn air strike") {
           const [up, ul] = writeStr(String(utterance || ""));
@@ -36,10 +52,10 @@ async function loadEngine() {
           return JSON.parse(readOut(len));
         },
         inspectWtape(buf) {
-          const u8 = new Uint8Array(buf);
-          const ptr = ex.wrela_alloc(u8.length);
-          new Uint8Array(ex.memory.buffer, ptr, u8.length).set(u8);
-          const len = ex.wrela_wtape_inspect_json(ptr, u8.length);
+          const src = new Uint8Array(buf);
+          const ptr = ex.wrela_alloc(src.length);
+          memU8().set(src, ptr);
+          const len = ex.wrela_wtape_inspect_json(ptr, src.length);
           return JSON.parse(readOut(len));
         },
       };
@@ -60,9 +76,10 @@ export async function compileSpell(utterance, incoming = "burn air strike") {
 }
 
 export async function inspectBootWtape(url = "/build/boot.wtape") {
-  const r = await fetch(url);
-  if (!r.ok) return { ok: false, error: `HTTP ${r.status}` };
-  const buf = await r.arrayBuffer();
-  const eng = await loadEngine();
+  const [buf, eng] = await Promise.all([
+    fetch(url).then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`)))),
+    loadEngine(),
+  ]).catch((err) => [null, err]);
+  if (!buf) return { ok: false, error: eng?.message || String(eng) };
   return { ...eng.inspectWtape(buf), bytes: buf.byteLength };
 }
