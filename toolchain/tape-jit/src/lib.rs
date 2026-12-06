@@ -22,7 +22,6 @@ pub mod wasm_abi;
 pub mod workbench;
 pub mod wtape;
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// Fuel caps protecting the `<= 200 us` live WASM JIT budget.
@@ -183,20 +182,32 @@ pub const fn pack_s(code: u32, dst: u32, a: u32, b: u32, const_idx: u32) -> u32 
         | ((const_idx & 0x7F) << 25)
 }
 
+/// Decodes the scalar immediate for a Format I (`C_X..=C_BOX_AX`) compact 32-bit instruction.
+#[inline]
+pub(crate) fn decode_fmt_i(word: u32, consts: &[f32]) -> f32 {
+    if (word >> 31) != 0 {
+        let idx = ((word >> 19) & 0xFFF) as usize;
+        consts.get(idx).copied().unwrap_or(0.0)
+    } else {
+        decode_f12_from_word(word)
+    }
+}
+
+/// Decodes the scalar immediate for a Format S (`C_SMIN`/`C_SMAX`) compact 32-bit instruction.
+#[inline]
+pub(crate) fn decode_fmt_s(word: u32, consts: &[f32]) -> f32 {
+    let idx = ((word >> 25) & 0x7F) as usize;
+    consts.get(idx).copied().unwrap_or(0.0)
+}
+
 /// Decodes the scalar immediate for a Format I or Format S compact 32-bit instruction.
 #[inline]
 pub fn decode_imm(word: u32, consts: &[f32]) -> f32 {
     let code = word & 0x7F;
     if (code & 0x60) == 0x40 {
-        if (word >> 31) != 0 {
-            let idx = ((word >> 19) & 0xFFF) as usize;
-            consts.get(idx).copied().unwrap_or(0.0)
-        } else {
-            decode_f12_from_word(word)
-        }
+        decode_fmt_i(word, consts)
     } else if code >= C_SMIN {
-        let idx = ((word >> 25) & 0x7F) as usize;
-        consts.get(idx).copied().unwrap_or(0.0)
+        decode_fmt_s(word, consts)
     } else {
         0.0
     }
@@ -303,9 +314,44 @@ fn canon_f32_bits(x: f32) -> u32 {
     v.to_bits()
 }
 
+const HASHCONS_SIZE: usize = 1024;
+const HASHCONS_MASK: usize = HASHCONS_SIZE - 1;
+
+impl ENode {
+    #[inline]
+    fn hash_slot(self) -> usize {
+        let (tag, p0, p1): (u64, u64, u64) = match self {
+            ENode::X(c) => (1, u64::from(c), 0),
+            ENode::Y(c) => (2, u64::from(c), 0),
+            ENode::Z(c) => (3, u64::from(c), 0),
+            ENode::Const(c) => (4, u64::from(c), 0),
+            ENode::Add(a, b) => (5, u64::from(a), u64::from(b)),
+            ENode::Sub(a, b) => (6, u64::from(a), u64::from(b)),
+            ENode::Mul(a, b) => (7, u64::from(a), u64::from(b)),
+            ENode::Min(a, b) => (8, u64::from(a), u64::from(b)),
+            ENode::Max(a, b) => (9, u64::from(a), u64::from(b)),
+            ENode::Smin(a, b, k) => (10, (u64::from(a) << 16) | u64::from(b), u64::from(k)),
+            ENode::Smax(a, b, k) => (11, (u64::from(a) << 16) | u64::from(b), u64::from(k)),
+            ENode::Neg(a) => (12, u64::from(a), 0),
+            ENode::Abs(a) => (13, u64::from(a), 0),
+            ENode::Sin(a) => (14, u64::from(a), 0),
+            ENode::AddC(a, c) => (15, u64::from(a), u64::from(c)),
+            ENode::MulC(a, c) => (16, u64::from(a), u64::from(c)),
+            ENode::BoxAx(a, c) => (17, u64::from(a), u64::from(c)),
+            ENode::Len2(a, b) => (18, u64::from(a), u64::from(b)),
+            ENode::Len3(a, b, c) => (19, (u64::from(a) << 16) | u64::from(b), u64::from(c)),
+        };
+        let mut h = tag.wrapping_mul(0x517cc1b727220a95);
+        h = (h.rotate_left(5) ^ p0).wrapping_mul(0x517cc1b727220a95);
+        h = (h.rotate_left(5) ^ p1).wrapping_mul(0x517cc1b727220a95);
+        ((h >> 32) as usize) & HASHCONS_MASK
+    }
+}
+
 struct MiniEGraph {
     nodes: Vec<ENode>,
     lipschitz: Vec<f32>,
+    table: [u16; HASHCONS_SIZE],
 }
 
 impl MiniEGraph {
@@ -313,6 +359,7 @@ impl MiniEGraph {
         Self {
             nodes: Vec::with_capacity(128),
             lipschitz: Vec::with_capacity(128),
+            table: [u16::MAX; HASHCONS_SIZE],
         }
     }
 
@@ -466,17 +513,24 @@ impl MiniEGraph {
             other => other,
         };
 
-        // Hashcons deduplication within fuel cap `MAX_ENODES`.
-        for (idx, existing) in self.nodes.iter().enumerate() {
-            if *existing == node {
-                return idx as u16;
+        // O(1) open-addressed hashcons deduplication within fuel cap `MAX_ENODES`.
+        let mut slot = node.hash_slot();
+        loop {
+            let entry = self.table[slot];
+            if entry == u16::MAX {
+                break;
             }
+            if self.nodes[entry as usize] == node {
+                return entry;
+            }
+            slot = (slot + 1) & HASHCONS_MASK;
         }
         let lip = self.compute_lipschitz(node);
         let id = self.nodes.len() as u16;
         if self.nodes.len() < MAX_ENODES {
             self.nodes.push(node);
             self.lipschitz.push(lip);
+            self.table[slot] = id;
         }
         id.min((self.nodes.len() - 1) as u16)
     }
@@ -642,18 +696,28 @@ impl MiniEGraph {
             root = self.add(ENode::MulC(root, canon_f32_bits(inv)));
             lip = MAX_LIPSCHITZ;
         }
-        // Mark reachable nodes from `root` (`MAX_ITERS` bounded pass).
+        // Mark reachable nodes from `root` on the stack (`n <= MAX_ENODES = 512`).
+        // Marking `reach[ci] = true` on push guarantees each node is pushed at most once,
+        // so `sp <= n <= MAX_ENODES` without ever dropping a live child on shared-node DAGs.
         let n = self.nodes.len();
-        let mut reach = vec![false; n];
-        let mut stack = vec![root];
-        let mut _iters = 0usize;
-        while let Some(id) = stack.pop() {
-            let idx = id as usize;
-            if idx >= n || reach[idx] {
-                continue;
+        let mut reach = [false; MAX_ENODES];
+        let mut stack = [0u16; MAX_ENODES];
+        let mut sp = 0usize;
+        let push_node = |id: u16,
+                         reach: &mut [bool; MAX_ENODES],
+                         stack: &mut [u16; MAX_ENODES],
+                         sp: &mut usize| {
+            let ci = id as usize;
+            if ci < n && !reach[ci] {
+                reach[ci] = true;
+                stack[*sp] = id;
+                *sp += 1;
             }
-            reach[idx] = true;
-            _iters += 1;
+        };
+        push_node(root, &mut reach, &mut stack, &mut sp);
+        while sp > 0 {
+            sp -= 1;
+            let idx = stack[sp] as usize;
             match self.nodes[idx] {
                 ENode::X(_) | ENode::Y(_) | ENode::Z(_) | ENode::Const(_) => {}
                 ENode::Neg(a)
@@ -661,7 +725,9 @@ impl MiniEGraph {
                 | ENode::Sin(a)
                 | ENode::AddC(a, _)
                 | ENode::MulC(a, _)
-                | ENode::BoxAx(a, _) => stack.push(a),
+                | ENode::BoxAx(a, _) => {
+                    push_node(a, &mut reach, &mut stack, &mut sp);
+                }
                 ENode::Add(a, b)
                 | ENode::Sub(a, b)
                 | ENode::Mul(a, b)
@@ -670,30 +736,31 @@ impl MiniEGraph {
                 | ENode::Smin(a, b, _)
                 | ENode::Smax(a, b, _)
                 | ENode::Len2(a, b) => {
-                    stack.push(a);
-                    stack.push(b);
+                    push_node(a, &mut reach, &mut stack, &mut sp);
+                    push_node(b, &mut reach, &mut stack, &mut sp);
                 }
                 ENode::Len3(a, b, c) => {
-                    stack.push(a);
-                    stack.push(b);
-                    stack.push(c);
+                    push_node(a, &mut reach, &mut stack, &mut sp);
+                    push_node(b, &mut reach, &mut stack, &mut sp);
+                    push_node(c, &mut reach, &mut stack, &mut sp);
                 }
             }
         }
 
         // Compute last-use position for each reachable node for tight linear-scan register reuse.
-        let mut last_use = vec![0usize; n];
-        for (i, &is_live) in reach.iter().enumerate() {
+        let mut last_use = [0u16; MAX_ENODES];
+        for (i, &is_live) in reach[..n].iter().enumerate() {
             if !is_live {
                 continue;
             }
+            let iu = i as u16;
             match self.nodes[i] {
                 ENode::Neg(a)
                 | ENode::Abs(a)
                 | ENode::Sin(a)
                 | ENode::AddC(a, _)
                 | ENode::MulC(a, _)
-                | ENode::BoxAx(a, _) => last_use[a as usize] = last_use[a as usize].max(i),
+                | ENode::BoxAx(a, _) => last_use[a as usize] = last_use[a as usize].max(iu),
                 ENode::Add(a, b)
                 | ENode::Sub(a, b)
                 | ENode::Mul(a, b)
@@ -702,21 +769,21 @@ impl MiniEGraph {
                 | ENode::Smin(a, b, _)
                 | ENode::Smax(a, b, _)
                 | ENode::Len2(a, b) => {
-                    last_use[a as usize] = last_use[a as usize].max(i);
-                    last_use[b as usize] = last_use[b as usize].max(i);
+                    last_use[a as usize] = last_use[a as usize].max(iu);
+                    last_use[b as usize] = last_use[b as usize].max(iu);
                 }
                 ENode::Len3(a, b, c) => {
-                    last_use[a as usize] = last_use[a as usize].max(i);
-                    last_use[b as usize] = last_use[b as usize].max(i);
-                    last_use[c as usize] = last_use[c as usize].max(i);
+                    last_use[a as usize] = last_use[a as usize].max(iu);
+                    last_use[b as usize] = last_use[b as usize].max(iu);
+                    last_use[c as usize] = last_use[c as usize].max(iu);
                 }
                 _ => {}
             }
         }
-        last_use[root as usize] = n;
+        last_use[root as usize] = n as u16;
 
-        let mut reg_of = vec![u32::MAX; n];
-        let mut reg_in_use = [false; 32];
+        let mut reg_of = [u8::MAX; MAX_ENODES];
+        let mut reg_in_use_mask: u32 = 0;
         let mut peak_regs: u32 = 0;
         let mut ops: Vec<u32> = Vec::with_capacity(64);
         let mut consts: Vec<f32> = Vec::with_capacity(16);
@@ -759,16 +826,17 @@ impl MiniEGraph {
             Ok(())
         };
 
-        // Helper: allocate 1 free reg in `0..29` (reserve `29, 30, 31` for contiguous `LEN3` vecs).
-        let alloc_reg = |in_use: &mut [bool; 32], peak: &mut u32| -> Result<u32, JitError> {
-            for r in 0..29u32 {
-                if !in_use[r as usize] {
-                    in_use[r as usize] = true;
-                    *peak = (*peak).max(r + 1);
-                    return Ok(r);
-                }
+        // Helper: O(1) bitmask allocation of 1 free reg in `0..29` (regs `29..32` reserved for `LEN3`).
+        const ALLOC_MASK: u32 = (1u32 << 29) - 1;
+        let alloc_reg = |mask: &mut u32, peak: &mut u32| -> Result<u32, JitError> {
+            let free = (!*mask) & ALLOC_MASK;
+            if free == 0 {
+                return Err(JitError::RegisterBudgetExceeded);
             }
-            Err(JitError::RegisterBudgetExceeded)
+            let r = free.trailing_zeros();
+            *mask |= 1u32 << r;
+            *peak = (*peak).max(r + 1);
+            Ok(r)
         };
 
         for i in 0..n {
@@ -776,37 +844,37 @@ impl MiniEGraph {
                 continue;
             }
             let node = self.nodes[i];
-            let dst = alloc_reg(&mut reg_in_use, &mut peak_regs)?;
+            let dst = alloc_reg(&mut reg_in_use_mask, &mut peak_regs)?;
             match node {
                 ENode::X(cb) => emit_imm(&mut ops, &mut consts, C_X, dst, 0, cb)?,
                 ENode::Y(cb) => emit_imm(&mut ops, &mut consts, C_Y, dst, 0, cb)?,
                 ENode::Z(cb) => emit_imm(&mut ops, &mut consts, C_Z, dst, 0, cb)?,
                 ENode::Const(cb) => emit_imm(&mut ops, &mut consts, C_CONST, dst, 0, cb)?,
-                ENode::Add(a, b) => ops.push(pack_r(C_ADD, dst, reg_of[a as usize], reg_of[b as usize], 0)),
-                ENode::Sub(a, b) => ops.push(pack_r(C_SUB, dst, reg_of[a as usize], reg_of[b as usize], 0)),
-                ENode::Mul(a, b) => ops.push(pack_r(C_MUL, dst, reg_of[a as usize], reg_of[b as usize], 0)),
-                ENode::Min(a, b) => ops.push(pack_r(C_MIN, dst, reg_of[a as usize], reg_of[b as usize], 0)),
-                ENode::Max(a, b) => ops.push(pack_r(C_MAX, dst, reg_of[a as usize], reg_of[b as usize], 0)),
+                ENode::Add(a, b) => ops.push(pack_r(C_ADD, dst, u32::from(reg_of[a as usize]), u32::from(reg_of[b as usize]), 0)),
+                ENode::Sub(a, b) => ops.push(pack_r(C_SUB, dst, u32::from(reg_of[a as usize]), u32::from(reg_of[b as usize]), 0)),
+                ENode::Mul(a, b) => ops.push(pack_r(C_MUL, dst, u32::from(reg_of[a as usize]), u32::from(reg_of[b as usize]), 0)),
+                ENode::Min(a, b) => ops.push(pack_r(C_MIN, dst, u32::from(reg_of[a as usize]), u32::from(reg_of[b as usize]), 0)),
+                ENode::Max(a, b) => ops.push(pack_r(C_MAX, dst, u32::from(reg_of[a as usize]), u32::from(reg_of[b as usize]), 0)),
                 ENode::Smin(a, b, kb) => {
                     let ci = intern_const(&mut consts, kb)?;
-                    ops.push(pack_s(C_SMIN, dst, reg_of[a as usize], reg_of[b as usize], ci));
+                    ops.push(pack_s(C_SMIN, dst, u32::from(reg_of[a as usize]), u32::from(reg_of[b as usize]), ci));
                 }
                 ENode::Smax(a, b, kb) => {
                     let ci = intern_const(&mut consts, kb)?;
-                    ops.push(pack_s(C_SMAX, dst, reg_of[a as usize], reg_of[b as usize], ci));
+                    ops.push(pack_s(C_SMAX, dst, u32::from(reg_of[a as usize]), u32::from(reg_of[b as usize]), ci));
                 }
-                ENode::Neg(a) => ops.push(pack_r(C_NEG, dst, reg_of[a as usize], 0, 0)),
-                ENode::Abs(a) => ops.push(pack_r(C_ABS, dst, reg_of[a as usize], 0, 0)),
-                ENode::Sin(a) => ops.push(pack_r(C_SIN, dst, reg_of[a as usize], 0, 0)),
-                ENode::AddC(a, cb) => emit_imm(&mut ops, &mut consts, C_ADD_C, dst, reg_of[a as usize], cb)?,
-                ENode::MulC(a, cb) => emit_imm(&mut ops, &mut consts, C_MUL_C, dst, reg_of[a as usize], cb)?,
-                ENode::BoxAx(a, cb) => emit_imm(&mut ops, &mut consts, C_BOX_AX, dst, reg_of[a as usize], cb)?,
-                ENode::Len2(a, b) => ops.push(pack_r(C_LEN2, dst, reg_of[a as usize], reg_of[b as usize], 0)),
+                ENode::Neg(a) => ops.push(pack_r(C_NEG, dst, u32::from(reg_of[a as usize]), 0, 0)),
+                ENode::Abs(a) => ops.push(pack_r(C_ABS, dst, u32::from(reg_of[a as usize]), 0, 0)),
+                ENode::Sin(a) => ops.push(pack_r(C_SIN, dst, u32::from(reg_of[a as usize]), 0, 0)),
+                ENode::AddC(a, cb) => emit_imm(&mut ops, &mut consts, C_ADD_C, dst, u32::from(reg_of[a as usize]), cb)?,
+                ENode::MulC(a, cb) => emit_imm(&mut ops, &mut consts, C_MUL_C, dst, u32::from(reg_of[a as usize]), cb)?,
+                ENode::BoxAx(a, cb) => emit_imm(&mut ops, &mut consts, C_BOX_AX, dst, u32::from(reg_of[a as usize]), cb)?,
+                ENode::Len2(a, b) => ops.push(pack_r(C_LEN2, dst, u32::from(reg_of[a as usize]), u32::from(reg_of[b as usize]), 0)),
                 ENode::Len3(a, b, c) => {
                     // Stage contiguous triple into reserved regs `29, 30, 31` if not already contiguous.
-                    let ra = reg_of[a as usize];
-                    let rb = reg_of[b as usize];
-                    let rc = reg_of[c as usize];
+                    let ra = u32::from(reg_of[a as usize]);
+                    let rb = u32::from(reg_of[b as usize]);
+                    let rc = u32::from(reg_of[c as usize]);
                     if rb == ra + 1 && rc == ra + 2 {
                         ops.push(pack_r(C_LEN3, dst, ra, 0, 0));
                     } else {
@@ -818,7 +886,7 @@ impl MiniEGraph {
                     }
                 }
             }
-            reg_of[i] = dst;
+            reg_of[i] = dst as u8;
 
             // Free any operand whose last use was `i`.
             let (deps, dep_n): ([u16; 3], usize) = match node {
@@ -839,11 +907,12 @@ impl MiniEGraph {
                 ENode::Len3(a, b, c) => ([a, b, c], 3),
                 _ => ([0, 0, 0], 0),
             };
+            let iu = i as u16;
             for &dep in &deps[..dep_n] {
-                if last_use[dep as usize] <= i {
-                    let r = reg_of[dep as usize];
+                if last_use[dep as usize] <= iu {
+                    let r = u32::from(reg_of[dep as usize]);
                     if r < 29 {
-                        reg_in_use[r as usize] = false;
+                        reg_in_use_mask &= !(1u32 << r);
                     }
                 }
             }
@@ -852,7 +921,7 @@ impl MiniEGraph {
             }
         }
 
-        let out_reg = reg_of[root as usize];
+        let out_reg = u32::from(reg_of[root as usize]);
         let work_cost = ops.len() as u32;
         Ok(CompiledTape {
             ops,
@@ -910,20 +979,42 @@ fn packet_hash_body(
     ops: &[u32],
     consts: &[f32],
 ) -> [u8; 32] {
-    let mut body = Vec::with_capacity(20 + (ops.len() + consts.len()) * 4);
-    body.extend_from_slice(&pair_id.to_le_bytes());
-    body.extend_from_slice(&out_reg.to_le_bytes());
-    body.extend_from_slice(&peak_regs.to_le_bytes());
-    body.extend_from_slice(&lipschitz.to_bits().to_le_bytes());
+    let mut h = Sha256::new();
+    let mut hdr = [0u8; 20];
+    hdr[0..4].copy_from_slice(&pair_id.to_le_bytes());
+    hdr[4..8].copy_from_slice(&out_reg.to_le_bytes());
+    hdr[8..12].copy_from_slice(&peak_regs.to_le_bytes());
+    hdr[12..16].copy_from_slice(&lipschitz.to_bits().to_le_bytes());
     let counts = (ops.len() as u32) | ((consts.len() as u32) << 16);
-    body.extend_from_slice(&counts.to_le_bytes());
+    hdr[16..20].copy_from_slice(&counts.to_le_bytes());
+    h.update(&hdr);
     for &w in ops {
-        body.extend_from_slice(&w.to_le_bytes());
+        h.update(&w.to_le_bytes());
     }
     for &c in consts {
-        body.extend_from_slice(&c.to_bits().to_le_bytes());
+        h.update(&c.to_bits().to_le_bytes());
     }
-    sha256(&body)
+    h.finalize()
+}
+
+fn packet_hash_wire_payload(
+    pair_id: u32,
+    out_reg: u32,
+    peak_regs: u32,
+    lipschitz_bits: u32,
+    counts: u32,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    let mut hdr = [0u8; 20];
+    hdr[0..4].copy_from_slice(&pair_id.to_le_bytes());
+    hdr[4..8].copy_from_slice(&out_reg.to_le_bytes());
+    hdr[8..12].copy_from_slice(&peak_regs.to_le_bytes());
+    hdr[12..16].copy_from_slice(&lipschitz_bits.to_le_bytes());
+    hdr[16..20].copy_from_slice(&counts.to_le_bytes());
+    h.update(&hdr);
+    h.update(payload);
+    h.finalize()
 }
 
 /// Compiles a live spell / parry AST with optional server secret seed (folded away completely)
@@ -1115,7 +1206,15 @@ pub fn verify_zk_packet(bytes: &[u8]) -> Result<ZkTapePacket, JitError> {
         ops.push(word);
     }
 
-    if packet_hash_body(pair_id, out_reg, peak_regs, lipschitz, &ops, &consts) != hash {
+    if packet_hash_wire_payload(
+        pair_id,
+        out_reg,
+        peak_regs,
+        lipschitz.to_bits(),
+        counts,
+        &bytes[64..],
+    ) != hash
+    {
         return Err(JitError::HashMismatch);
     }
     Ok(ZkTapePacket {
@@ -1135,6 +1234,7 @@ pub fn verify_zk_packet(bytes: &[u8]) -> Result<ZkTapePacket, JitError> {
 /// `eval_dist_tape`).
 pub fn eval_packet(pkt: &ZkTapePacket, p: [f32; 3]) -> f32 {
     let mut r = [0.0f32; 32];
+    let consts = pkt.consts.as_slice();
     for &word in &pkt.ops {
         let code = word & 0x7F;
         if code == C_NOP {
@@ -1142,37 +1242,40 @@ pub fn eval_packet(pkt: &ZkTapePacket, p: [f32; 3]) -> f32 {
         }
         let dst = ((word >> 7) & 31) as usize;
         let a = ((word >> 13) & 31) as usize;
-        let b = ((word >> 19) & 31) as usize;
-        let c = decode_imm(word, &pkt.consts);
         let val = match code {
-            C_X => p[0] - c,
-            C_Y => p[1] - c,
-            C_Z => p[2] - c,
-            C_CONST => c,
-            C_ADD => r[a] + r[b],
-            C_SUB => r[a] - r[b],
-            C_MUL => r[a] * r[b],
+            C_X => p[0] - decode_fmt_i(word, consts),
+            C_Y => p[1] - decode_fmt_i(word, consts),
+            C_Z => p[2] - decode_fmt_i(word, consts),
+            C_CONST => decode_fmt_i(word, consts),
+            C_ADD => r[a] + r[((word >> 19) & 31) as usize],
+            C_SUB => r[a] - r[((word >> 19) & 31) as usize],
+            C_MUL => r[a] * r[((word >> 19) & 31) as usize],
             C_DIV => {
-                if r[b].abs() > 1.0e-8 {
-                    r[a] / r[b]
+                let rb = r[((word >> 19) & 31) as usize];
+                if rb.abs() > 1.0e-8 {
+                    r[a] / rb
                 } else {
                     0.0
                 }
             }
-            C_MIN => r[a].min(r[b]),
-            C_MAX => r[a].max(r[b]),
-            C_SMIN => smin_f32(r[a], r[b], c),
-            C_SMAX => -smin_f32(-r[a], -r[b], c),
+            C_MIN => r[a].min(r[((word >> 19) & 31) as usize]),
+            C_MAX => r[a].max(r[((word >> 19) & 31) as usize]),
+            C_SMIN => smin_f32(r[a], r[((word >> 19) & 31) as usize], decode_fmt_s(word, consts)),
+            C_SMAX => -smin_f32(-r[a], -r[((word >> 19) & 31) as usize], decode_fmt_s(word, consts)),
             C_NEG => -r[a],
             C_ABS => r[a].abs(),
             C_SQRT => sqrt_f32(r[a].max(0.0)),
             C_SIN => sin_f32(r[a]),
             C_COS => sin_f32(r[a] + core::f32::consts::FRAC_PI_2),
             C_COPY => r[a],
-            C_ADD_C => r[a] + c,
-            C_MUL_C => r[a] * c,
-            C_BOX_AX => r[a].abs() - c,
-            C_LEN2 => sqrt_f32(r[a] * r[a] + r[b] * r[b]),
+            C_ADD_C => r[a] + decode_fmt_i(word, consts),
+            C_MUL_C => r[a] * decode_fmt_i(word, consts),
+            C_BOX_AX => r[a].abs() - decode_fmt_i(word, consts),
+            C_LEN2 => {
+                let ra = r[a];
+                let rb = r[((word >> 19) & 31) as usize];
+                sqrt_f32(ra * ra + rb * rb)
+            }
             C_LEN3 => {
                 let x = r[a];
                 let y = r[(a + 1) & 31];
@@ -1180,6 +1283,7 @@ pub fn eval_packet(pkt: &ZkTapePacket, p: [f32; 3]) -> f32 {
                 sqrt_f32(x * x + y * y + z * z)
             }
             C_FMA => {
+                let b = ((word >> 19) & 31) as usize;
                 let t = ((word >> 25) & 31) as usize;
                 r[a] * r[b] + r[t]
             }
@@ -1234,8 +1338,15 @@ fn sin_f32(x: f32) -> f32 {
     r * (1.0 + r2 * (-0.16666667 + r2 * (0.008333334 - r2 * 0.0001984127)))
 }
 
-/// Pure `no_std` FIPS 180-4 SHA-256 (zero external crate dependencies).
-pub fn sha256(data: &[u8]) -> [u8; 32] {
+/// Zero-allocation streaming FIPS 180-4 SHA-256 (pure `no_std`, stack-buffered).
+pub(crate) struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1248,19 +1359,22 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+
+    #[inline]
+    fn compress(h: &mut [u32; 8], chunk: &[u8]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -1275,11 +1389,12 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 =
+                hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -1301,11 +1416,55 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.h, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            Self::compress(&mut self.h, chunk);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.h, &self.buf);
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Pure `no_std` FIPS 180-4 SHA-256 (zero external crate dependencies, zero heap allocations).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
 }
 
 #[cfg(test)]
@@ -1442,5 +1601,64 @@ mod tests {
         assert_eq!(decoded.consts, pkt.consts);
         let d0 = eval_packet(&decoded, [0.0, 0.0, 0.0]);
         assert!((d0 + 0.25).abs() < 0.05, "unexpected center distance {d0}");
+    }
+
+    #[test]
+    fn shared_dag_reachability_never_drops_children() {
+        // Build a shared-node DAG (~216 unique nodes, exponentially many paths, Lipschitz = 1).
+        // Pop-time marking would overflow the 512-entry DFS stack and drop live children
+        // (leaving `reg_of[child] == u8::MAX`, emitting garbage register 31); push-time marking
+        // visits each node at most once so `sp <= n <= MAX_ENODES`.
+        let mut eg = MiniEGraph::new();
+        let x = eg.add(ENode::X(0));
+        let y = eg.add(ENode::Y(0));
+        let z = eg.add(ENode::Z(0));
+        let mut a = eg.add(ENode::Len3(x, y, z));
+        let mut b = eg.add(ENode::AddC(a, canon_f32_bits(0.125)));
+        let mut c = eg.add(ENode::AddC(b, canon_f32_bits(0.25)));
+        let p = [0.25f32, -0.5, 0.75];
+        let mut ea = sqrt_f32(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+        let mut eb = ea + 0.125;
+        let mut ec = eb + 0.25;
+        for i in 0..70u32 {
+            let step = ((i % 4) as f32 + 1.0) * 0.0625;
+            let n0 = eg.add(ENode::Min(a, b));
+            let n1 = eg.add(ENode::Max(n0, c));
+            let n2 = eg.add(ENode::AddC(n1, canon_f32_bits(step)));
+            a = b;
+            b = n1;
+            c = n2;
+            let en0 = ea.min(eb);
+            let en1 = en0.max(ec);
+            let en2 = en1 + step;
+            ea = eb;
+            eb = en1;
+            ec = en2;
+        }
+        let tape = eg.saturate_and_emit(c).expect("shared DAG compiles cleanly");
+        assert!(tape.ops.len() >= 210, "expected all shared DAG nodes emitted, got {}", tape.ops.len());
+        let hash = packet_hash_body(
+            42,
+            tape.out_reg,
+            tape.peak_regs,
+            tape.lipschitz,
+            &tape.ops,
+            &tape.consts,
+        );
+        let pkt = ZkTapePacket {
+            pair_id: 42,
+            flags: ZK_FLAG_EXCLUSION_MASK | ZK_FLAG_CONSERVING | ZK_FLAG_COMPACT_32,
+            out_reg: tape.out_reg,
+            peak_regs: tape.peak_regs,
+            lipschitz: tape.lipschitz,
+            work_cost: tape.work_cost,
+            hash,
+            ops: tape.ops,
+            consts: tape.consts,
+        };
+        let wire = pkt.encode().expect("shared DAG encodes");
+        let decoded = verify_zk_packet(&wire).expect("shared DAG verifies");
+        let d = eval_packet(&decoded, p);
+        assert!((d - ec).abs() < 1.0e-4, "shared DAG eval mismatch: got {d}, expected {ec}");
     }
 }

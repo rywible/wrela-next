@@ -6,7 +6,7 @@
 use crate::{
     C_ABS, C_ADD, C_ADD_C, C_BOX_AX, C_CONST, C_COPY, C_COS, C_FMA, C_LEN2, C_LEN3, C_MAX, C_MIN,
     C_MUL, C_MUL_C, C_NEG, C_NOP, C_SIN, C_SMAX, C_SMIN, C_SQRT, C_SUB, C_X, C_Y, C_Z,
-    ZkTapePacket, decode_imm, sqrt_f32,
+    ZkTapePacket, decode_fmt_i, decode_fmt_s, sqrt_f32,
 };
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -23,7 +23,7 @@ mod wasm_simd {
     use crate::{
         C_ABS, C_ADD, C_ADD_C, C_BOX_AX, C_CONST, C_COPY, C_COS, C_DIV, C_FMA, C_LEN2, C_LEN3,
         C_MAX, C_MIN, C_MUL, C_MUL_C, C_NEG, C_NOP, C_SIN, C_SMAX, C_SMIN, C_SQRT, C_SUB, C_X,
-        C_Y, C_Z, ZkTapePacket, decode_imm,
+        C_Y, C_Z, ZkTapePacket, decode_fmt_i, decode_fmt_s,
     };
 
     #[inline]
@@ -77,6 +77,7 @@ mod wasm_simd {
         let vx = f32x4(px[0], px[1], px[2], px[3]);
         let vy = f32x4(py[0], py[1], py[2], py[3]);
         let vz = f32x4(pz[0], pz[1], pz[2], pz[3]);
+        let consts = pkt.consts.as_slice();
         let mut r = [zero; 32];
         for &word in &pkt.ops {
             let op = word & 0x7F;
@@ -85,37 +86,42 @@ mod wasm_simd {
             }
             let dst = ((word >> 7) & 31) as usize;
             let a = ((word >> 13) & 31) as usize;
-            let b = ((word >> 19) & 31) as usize;
-            let imm = decode_imm(word, &pkt.consts);
             let ra = r[a];
-            let rb = r[b];
             let val = match op {
-                C_X => f32x4_sub(vx, f32x4_splat(imm)),
-                C_Y => f32x4_sub(vy, f32x4_splat(imm)),
-                C_Z => f32x4_sub(vz, f32x4_splat(imm)),
-                C_CONST => f32x4_splat(imm),
-                C_ADD => f32x4_add(ra, rb),
-                C_SUB => f32x4_sub(ra, rb),
-                C_MUL => f32x4_mul(ra, rb),
+                C_X => f32x4_sub(vx, f32x4_splat(decode_fmt_i(word, consts))),
+                C_Y => f32x4_sub(vy, f32x4_splat(decode_fmt_i(word, consts))),
+                C_Z => f32x4_sub(vz, f32x4_splat(decode_fmt_i(word, consts))),
+                C_CONST => f32x4_splat(decode_fmt_i(word, consts)),
+                C_ADD => f32x4_add(ra, r[((word >> 19) & 31) as usize]),
+                C_SUB => f32x4_sub(ra, r[((word >> 19) & 31) as usize]),
+                C_MUL => f32x4_mul(ra, r[((word >> 19) & 31) as usize]),
                 C_DIV => {
+                    let rb = r[((word >> 19) & 31) as usize];
                     let ok = f32x4_gt(f32x4_abs(rb), eps);
                     let safe_b = v128_bitselect(rb, f32x4_splat(1.0), ok);
                     v128_bitselect(f32x4_div(ra, safe_b), zero, ok)
                 }
-                C_MIN => f32x4_min(ra, rb),
-                C_MAX => f32x4_max(ra, rb),
-                C_SMIN => smin_v128(ra, rb, imm),
-                C_SMAX => f32x4_neg(smin_v128(f32x4_neg(ra), f32x4_neg(rb), imm)),
+                C_MIN => f32x4_min(ra, r[((word >> 19) & 31) as usize]),
+                C_MAX => f32x4_max(ra, r[((word >> 19) & 31) as usize]),
+                C_SMIN => smin_v128(ra, r[((word >> 19) & 31) as usize], decode_fmt_s(word, consts)),
+                C_SMAX => f32x4_neg(smin_v128(
+                    f32x4_neg(ra),
+                    f32x4_neg(r[((word >> 19) & 31) as usize]),
+                    decode_fmt_s(word, consts),
+                )),
                 C_NEG => f32x4_neg(ra),
                 C_ABS => f32x4_abs(ra),
                 C_SQRT => f32x4_sqrt(f32x4_max(ra, zero)),
                 C_SIN => sin_v128(ra),
                 C_COS => sin_v128(f32x4_add(ra, f32x4_splat(core::f32::consts::FRAC_PI_2))),
                 C_COPY => ra,
-                C_ADD_C => f32x4_add(ra, f32x4_splat(imm)),
-                C_MUL_C => f32x4_mul(ra, f32x4_splat(imm)),
-                C_BOX_AX => f32x4_sub(f32x4_abs(ra), f32x4_splat(imm)),
-                C_LEN2 => f32x4_sqrt(f32x4_add(f32x4_mul(ra, ra), f32x4_mul(rb, rb))),
+                C_ADD_C => f32x4_add(ra, f32x4_splat(decode_fmt_i(word, consts))),
+                C_MUL_C => f32x4_mul(ra, f32x4_splat(decode_fmt_i(word, consts))),
+                C_BOX_AX => f32x4_sub(f32x4_abs(ra), f32x4_splat(decode_fmt_i(word, consts))),
+                C_LEN2 => {
+                    let rb = r[((word >> 19) & 31) as usize];
+                    f32x4_sqrt(f32x4_add(f32x4_mul(ra, ra), f32x4_mul(rb, rb)))
+                }
                 C_LEN3 => {
                     let ry = r[(a + 1) & 31];
                     let rz = r[(a + 2) & 31];
@@ -126,6 +132,7 @@ mod wasm_simd {
                     f32x4_sqrt(s2)
                 }
                 C_FMA => {
+                    let rb = r[((word >> 19) & 31) as usize];
                     let t = ((word >> 25) & 31) as usize;
                     f32x4_add(f32x4_mul(ra, rb), r[t])
                 }
@@ -168,6 +175,7 @@ pub fn eval_packet_4(pkt: &ZkTapePacket, px: [f32; 4], py: [f32; 4], pz: [f32; 4
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
+        let consts = pkt.consts.as_slice();
         let mut r = [[0.0f32; 4]; 32];
         for &word in &pkt.ops {
             let op = word & 0x7F;
@@ -176,33 +184,56 @@ pub fn eval_packet_4(pkt: &ZkTapePacket, px: [f32; 4], py: [f32; 4], pz: [f32; 4
             }
             let dst = ((word >> 7) & 31) as usize;
             let a = ((word >> 13) & 31) as usize;
-            let b = ((word >> 19) & 31) as usize;
-            let imm = decode_imm(word, &pkt.consts);
             let ra = r[a];
-            let rb = r[b];
             let val = match op {
-                C_X => [px[0] - imm, px[1] - imm, px[2] - imm, px[3] - imm],
-                C_Y => [py[0] - imm, py[1] - imm, py[2] - imm, py[3] - imm],
-                C_Z => [pz[0] - imm, pz[1] - imm, pz[2] - imm, pz[3] - imm],
-                C_CONST => [imm; 4],
-                C_ADD => [ra[0] + rb[0], ra[1] + rb[1], ra[2] + rb[2], ra[3] + rb[3]],
-                C_SUB => [ra[0] - rb[0], ra[1] - rb[1], ra[2] - rb[2], ra[3] - rb[3]],
-                C_MUL => [ra[0] * rb[0], ra[1] * rb[1], ra[2] * rb[2], ra[3] * rb[3]],
+                C_X => {
+                    let imm = decode_fmt_i(word, consts);
+                    [px[0] - imm, px[1] - imm, px[2] - imm, px[3] - imm]
+                }
+                C_Y => {
+                    let imm = decode_fmt_i(word, consts);
+                    [py[0] - imm, py[1] - imm, py[2] - imm, py[3] - imm]
+                }
+                C_Z => {
+                    let imm = decode_fmt_i(word, consts);
+                    [pz[0] - imm, pz[1] - imm, pz[2] - imm, pz[3] - imm]
+                }
+                C_CONST => [decode_fmt_i(word, consts); 4],
+                C_ADD => {
+                    let rb = r[((word >> 19) & 31) as usize];
+                    [ra[0] + rb[0], ra[1] + rb[1], ra[2] + rb[2], ra[3] + rb[3]]
+                }
+                C_SUB => {
+                    let rb = r[((word >> 19) & 31) as usize];
+                    [ra[0] - rb[0], ra[1] - rb[1], ra[2] - rb[2], ra[3] - rb[3]]
+                }
+                C_MUL => {
+                    let rb = r[((word >> 19) & 31) as usize];
+                    [ra[0] * rb[0], ra[1] * rb[1], ra[2] * rb[2], ra[3] * rb[3]]
+                }
                 C_DIV => {
+                    let rb = r[((word >> 19) & 31) as usize];
                     let mut o = [0.0f32; 4];
                     for i in 0..4 {
                         o[i] = if rb[i].abs() > 1.0e-8 { ra[i] / rb[i] } else { 0.0 };
                     }
                     o
                 }
-                C_MIN => [ra[0].min(rb[0]), ra[1].min(rb[1]), ra[2].min(rb[2]), ra[3].min(rb[3])],
-                C_MAX => [ra[0].max(rb[0]), ra[1].max(rb[1]), ra[2].max(rb[2]), ra[3].max(rb[3])],
-                C_SMIN => smin4(ra, rb, imm),
+                C_MIN => {
+                    let rb = r[((word >> 19) & 31) as usize];
+                    [ra[0].min(rb[0]), ra[1].min(rb[1]), ra[2].min(rb[2]), ra[3].min(rb[3])]
+                }
+                C_MAX => {
+                    let rb = r[((word >> 19) & 31) as usize];
+                    [ra[0].max(rb[0]), ra[1].max(rb[1]), ra[2].max(rb[2]), ra[3].max(rb[3])]
+                }
+                C_SMIN => smin4(ra, r[((word >> 19) & 31) as usize], decode_fmt_s(word, consts)),
                 C_SMAX => {
+                    let rb = r[((word >> 19) & 31) as usize];
                     let neg = smin4(
                         [-ra[0], -ra[1], -ra[2], -ra[3]],
                         [-rb[0], -rb[1], -rb[2], -rb[3]],
-                        imm,
+                        decode_fmt_s(word, consts),
                     );
                     [-neg[0], -neg[1], -neg[2], -neg[3]]
                 }
@@ -222,15 +253,25 @@ pub fn eval_packet_4(pkt: &ZkTapePacket, px: [f32; 4], py: [f32; 4], pz: [f32; 4
                     sin_f32(ra[3] + core::f32::consts::FRAC_PI_2),
                 ],
                 C_COPY => ra,
-                C_ADD_C => [ra[0] + imm, ra[1] + imm, ra[2] + imm, ra[3] + imm],
-                C_MUL_C => [ra[0] * imm, ra[1] * imm, ra[2] * imm, ra[3] * imm],
-                C_BOX_AX => [
-                    ra[0].abs() - imm,
-                    ra[1].abs() - imm,
-                    ra[2].abs() - imm,
-                    ra[3].abs() - imm,
-                ],
+                C_ADD_C => {
+                    let imm = decode_fmt_i(word, consts);
+                    [ra[0] + imm, ra[1] + imm, ra[2] + imm, ra[3] + imm]
+                }
+                C_MUL_C => {
+                    let imm = decode_fmt_i(word, consts);
+                    [ra[0] * imm, ra[1] * imm, ra[2] * imm, ra[3] * imm]
+                }
+                C_BOX_AX => {
+                    let imm = decode_fmt_i(word, consts);
+                    [
+                        ra[0].abs() - imm,
+                        ra[1].abs() - imm,
+                        ra[2].abs() - imm,
+                        ra[3].abs() - imm,
+                    ]
+                }
                 C_LEN2 => {
+                    let rb = r[((word >> 19) & 31) as usize];
                     let mut o = [0.0f32; 4];
                     for i in 0..4 {
                         o[i] = sqrt_f32(ra[i] * ra[i] + rb[i] * rb[i]);
@@ -247,6 +288,7 @@ pub fn eval_packet_4(pkt: &ZkTapePacket, px: [f32; 4], py: [f32; 4], pz: [f32; 4
                     o
                 }
                 C_FMA => {
+                    let rb = r[((word >> 19) & 31) as usize];
                     let t = ((word >> 25) & 31) as usize;
                     let rt = r[t];
                     [
@@ -267,6 +309,7 @@ pub fn eval_packet_4(pkt: &ZkTapePacket, px: [f32; 4], py: [f32; 4], pz: [f32; 4
 /// Evaluates sound interval bounds `[lo, hi]` for a compact 32-bit Tape ISA v4-C packet over an
 /// axis-aligned box `[lo_xyz, hi_xyz]` (Algebra 2 on CPU).
 pub fn eval_packet_interval(pkt: &ZkTapePacket, lo_xyz: [f32; 3], hi_xyz: [f32; 3]) -> [f32; 2] {
+    let consts = pkt.consts.as_slice();
     let mut r = [[0.0f32; 2]; 32];
     for &word in &pkt.ops {
         let op = word & 0x7F;
@@ -275,32 +318,56 @@ pub fn eval_packet_interval(pkt: &ZkTapePacket, lo_xyz: [f32; 3], hi_xyz: [f32; 
         }
         let dst = ((word >> 7) & 31) as usize;
         let a = ((word >> 13) & 31) as usize;
-        let b = ((word >> 19) & 31) as usize;
-        let imm = decode_imm(word, &pkt.consts);
         let [al, ah] = r[a];
-        let [bl, bh] = r[b];
         let val = match op {
-            C_X => [lo_xyz[0] - imm, hi_xyz[0] - imm],
-            C_Y => [lo_xyz[1] - imm, hi_xyz[1] - imm],
-            C_Z => [lo_xyz[2] - imm, hi_xyz[2] - imm],
-            C_CONST => [imm, imm],
-            C_ADD => [al + bl, ah + bh],
-            C_SUB => [al - bh, ah - bl],
+            C_X => {
+                let imm = decode_fmt_i(word, consts);
+                [lo_xyz[0] - imm, hi_xyz[0] - imm]
+            }
+            C_Y => {
+                let imm = decode_fmt_i(word, consts);
+                [lo_xyz[1] - imm, hi_xyz[1] - imm]
+            }
+            C_Z => {
+                let imm = decode_fmt_i(word, consts);
+                [lo_xyz[2] - imm, hi_xyz[2] - imm]
+            }
+            C_CONST => {
+                let imm = decode_fmt_i(word, consts);
+                [imm, imm]
+            }
+            C_ADD => {
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
+                [al + bl, ah + bh]
+            }
+            C_SUB => {
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
+                [al - bh, ah - bl]
+            }
             C_MUL => {
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
                 let p0 = al * bl;
                 let p1 = al * bh;
                 let p2 = ah * bl;
                 let p3 = ah * bh;
                 [p0.min(p1).min(p2).min(p3), p0.max(p1).max(p2).max(p3)]
             }
-            C_MIN => [al.min(bl), ah.min(bh)],
-            C_MAX => [al.max(bl), ah.max(bh)],
+            C_MIN => {
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
+                [al.min(bl), ah.min(bh)]
+            }
+            C_MAX => {
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
+                [al.max(bl), ah.max(bh)]
+            }
             C_SMIN => {
-                let k = imm.max(0.0);
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
+                let k = decode_fmt_s(word, consts).max(0.0);
                 [al.min(bl) - 0.25 * k, ah.min(bh)]
             }
             C_SMAX => {
-                let k = imm.max(0.0);
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
+                let k = decode_fmt_s(word, consts).max(0.0);
                 [al.max(bl), ah.max(bh) + 0.25 * k]
             }
             C_NEG => [-ah, -al],
@@ -311,17 +378,23 @@ pub fn eval_packet_interval(pkt: &ZkTapePacket, lo_xyz: [f32; 3], hi_xyz: [f32; 
             C_SQRT => [sqrt_f32(al.max(0.0)), sqrt_f32(ah.max(0.0))],
             C_SIN | C_COS => [-1.0, 1.0],
             C_COPY => [al, ah],
-            C_ADD_C => [al + imm, ah + imm],
+            C_ADD_C => {
+                let imm = decode_fmt_i(word, consts);
+                [al + imm, ah + imm]
+            }
             C_MUL_C => {
+                let imm = decode_fmt_i(word, consts);
                 let p0 = al * imm;
                 let p1 = ah * imm;
                 [p0.min(p1), p0.max(p1)]
             }
             C_BOX_AX => {
+                let imm = decode_fmt_i(word, consts);
                 let lo = if al <= 0.0 && ah >= 0.0 { 0.0 } else { al.abs().min(ah.abs()) };
                 [lo - imm, al.abs().max(ah.abs()) - imm]
             }
             C_LEN2 => {
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
                 let alo = if al <= 0.0 && ah >= 0.0 { 0.0 } else { al.abs().min(ah.abs()) };
                 let blo = if bl <= 0.0 && bh >= 0.0 { 0.0 } else { bl.abs().min(bh.abs()) };
                 let ahi = al.abs().max(ah.abs());
@@ -343,6 +416,7 @@ pub fn eval_packet_interval(pkt: &ZkTapePacket, lo_xyz: [f32; 3], hi_xyz: [f32; 
                 ]
             }
             C_FMA => {
+                let [bl, bh] = r[((word >> 19) & 31) as usize];
                 let t = ((word >> 25) & 31) as usize;
                 let [tl, th] = r[t];
                 let p0 = al * bl;
