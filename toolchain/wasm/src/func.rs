@@ -168,6 +168,18 @@ enum Label {
     LoopContinue,
 }
 
+#[inline]
+fn valtype_idx(t: ValType) -> usize {
+    match t {
+        ValType::I32 => 0,
+        ValType::I64 => 1,
+        ValType::F32 => 2,
+        ValType::F64 => 3,
+        ValType::V128 => 4,
+        _ => 0,
+    }
+}
+
 struct Fe<'m> {
     m: &'m ir::Module,
     f: &'m ir::Function,
@@ -188,10 +200,8 @@ struct Fe<'m> {
     saved_sp: u32,
     /// Each value's local, from its definition on.
     values: Vec<u32>,
-    /// Locals free for reuse, by type: a value's, once its last use is emitted, and a
-    /// statement's scratch locals, once it is. Engines limit a function to 50,000 locals, and a
-    /// derived function can have hundreds of thousands of values (few alive at once).
-    free: HashMap<ValType, Vec<u32>>,
+    /// Locals free for reuse, indexed by `ValType` (`I32`, `I64`, `F32`, `F64`, `V128`).
+    free: [Vec<u32>; 5],
     /// The scratch locals of each statement being emitted, innermost last.
     scratch: Vec<Vec<u32>>,
     /// The values whose locals are free after each statement (see [`releases`]).
@@ -213,14 +223,14 @@ struct Fe<'m> {
     restores: Vec<usize>,
     /// Each comparison of a `u32` value with a constant (`if i >= n { break }`), and each
     /// negation of one: the operator, the value, the constant, and whether it's negated.
-    compares: HashMap<ir::ValueId, (ir::BinOp, ir::ValueId, u32, bool)>,
+    compares: Vec<Option<(ir::BinOp, ir::ValueId, u32, bool)>>,
     /// What's known where code is being emitted: some `u32` values are each less than a
     /// number, by a condition that leads there. A bounds check or a shift's check it proves is
     /// left out.
     less: HashMap<ir::ValueId, u32>,
     /// The aggregate zeros (`Expr::Zero`) that are only ever stored: each store zeros its place
     /// itself, rather than copy the zero from a slot of its own (`var a = [0.0; 64]`).
-    stored_zeros: HashSet<ir::ValueId>,
+    stored_zeros: Vec<bool>,
     /// Active SSA yield destination `ValueId`s (`If::results` or `Loop` back-edge `iter_args`).
     yield_targets: Vec<Vec<ir::ValueId>>,
     /// Active SSA loop targets: `(iter_arg param ValueIds, result ValueIds, has_continuing)`.
@@ -298,7 +308,7 @@ pub(crate) fn emit_function(
         fp: 0,
         saved_sp: 0,
         values: vec![u32::MAX; f.values.len()],
-        free: HashMap::new(),
+        free: Default::default(),
         scratch: Vec::new(),
         release: HashMap::new(),
         local_starts: HashMap::new(),
@@ -336,7 +346,7 @@ pub(crate) fn emit_function(
         });
         if let ir::Stmt::Let(v, e) = s
             && makes_memory(m, f, *v, e, simd)
-            && !fe.stored_zeros.contains(v)
+            && !fe.stored_zeros[v.index()]
         {
             made.push(*v);
         }
@@ -421,6 +431,7 @@ pub(crate) fn emit_function(
             I::GlobalSet(globals::SP),
         ]);
     }
+    peephole_local_tee(&mut fe);
     let mut func = function(fe.locals.iter().copied(), &prologue);
     // Each location starts at the offset its first instruction is written at.
     let mut lines = Vec::new();
@@ -435,28 +446,31 @@ pub(crate) fn emit_function(
 }
 
 /// `Fe::stored_zeros`: the zeros of types in memory whose every use is a store of them.
-fn stored_zeros(m: &ir::Module, f: &ir::Function, simd: bool) -> HashSet<ir::ValueId> {
-    let mut zeros = HashSet::new();
-    let mut other = HashSet::new();
-    ir::visit::walk(&f.body, &mut |s| {
-        match s {
-            // (A value too large for any stack is made, to trap: `ir::opt::KEEP_BYTES`.)
-            ir::Stmt::Let(v, ir::Expr::Zero(t))
-                if in_memory(&m.types, *t, simd)
-                    && layout(&m.types, *t).size < ir::opt::KEEP_BYTES =>
-            {
-                zeros.insert(*v);
-            }
-            // The stored value is the only use that's allowed; a place's index isn't.
-            ir::Stmt::Store(p, _) => p.for_each_value(&mut |x| {
-                other.insert(x);
-            }),
-            s => s.for_each_value(&mut |x| {
-                other.insert(x);
-            }),
+fn stored_zeros(m: &ir::Module, f: &ir::Function, simd: bool) -> Vec<bool> {
+    let n = f.values.len();
+    let mut zeros = vec![false; n];
+    let mut other = vec![false; n];
+    ir::visit::walk(&f.body, &mut |s| match s {
+        // (A value too large for any stack is made, to trap: `ir::opt::KEEP_BYTES`.)
+        ir::Stmt::Let(v, ir::Expr::Zero(t))
+            if in_memory(&m.types, *t, simd)
+                && layout(&m.types, *t).size < ir::opt::KEEP_BYTES =>
+        {
+            zeros[v.index()] = true;
         }
+        // The stored value is the only use that's allowed; a place's index isn't.
+        ir::Stmt::Store(p, _) => p.for_each_value(&mut |x| {
+            other[x.index()] = true;
+        }),
+        s => s.for_each_value(&mut |x| {
+            other[x.index()] = true;
+        }),
     });
-    zeros.retain(|v| !other.contains(v));
+    for i in 0..n {
+        if other[i] {
+            zeros[i] = false;
+        }
+    }
     zeros
 }
 
@@ -474,30 +488,74 @@ fn leaves(b: &ir::Block) -> bool {
 fn compares(
     m: &ir::Module,
     f: &ir::Function,
-) -> HashMap<ir::ValueId, (ir::BinOp, ir::ValueId, u32, bool)> {
-    let mut consts = HashMap::new();
-    let mut out = HashMap::new();
+) -> Vec<Option<(ir::BinOp, ir::ValueId, u32, bool)>> {
+    let n = f.values.len();
+    let mut consts = vec![None; n];
+    let mut out = vec![None; n];
     let u32_ty = m.types.lookup(&ir::TypeDef::Scalar(ir::Scalar::U32));
     ir::visit::walk(&f.body, &mut |s| match s {
-        ir::Stmt::Let(v, ir::Expr::Const(ir::Const::U32(n))) => {
-            consts.insert(*v, *n);
+        ir::Stmt::Let(v, ir::Expr::Const(ir::Const::U32(c))) => {
+            consts[v.index()] = Some(*c);
         }
         ir::Stmt::Let(c, ir::Expr::Binary(op, a, b))
             if matches!(op, ir::BinOp::Lt | ir::BinOp::Le | ir::BinOp::Gt | ir::BinOp::Ge)
                 && Some(f.value_ty(*a)) == u32_ty =>
         {
-            if let Some(&n) = consts.get(b) {
-                out.insert(*c, (*op, *a, n, false));
+            if let Some(k) = consts[b.index()] {
+                out[c.index()] = Some((*op, *a, k, false));
             }
         }
         ir::Stmt::Let(c, ir::Expr::Unary(ir::UnOp::Not, x)) => {
-            if let Some(&(op, a, n, negated)) = out.get(x) {
-                out.insert(*c, (op, a, n, !negated));
+            if let Some((op, a, k, negated)) = out[x.index()] {
+                out[c.index()] = Some((op, a, k, !negated));
             }
         }
         _ => {}
     });
     out
+}
+
+/// Peephole-fuses adjacent `local.set x; local.get x` into `local.tee x` while keeping source
+/// location marks aligned to their instructions.
+fn peephole_local_tee(fe: &mut Fe) {
+    let n = fe.ins.len();
+    if n < 2 {
+        return;
+    }
+    let has_marks = !fe.marks.is_empty();
+    let mut map = if has_marks { vec![0usize; n + 1] } else { Vec::new() };
+    let mut write = 0usize;
+    let mut read = 0usize;
+    while read < n {
+        if has_marks {
+            map[read] = write;
+        }
+        if read + 1 < n
+            && let (I::LocalSet(a), I::LocalGet(b)) = (&fe.ins[read], &fe.ins[read + 1])
+            && a == b
+        {
+            let loc = *a;
+            fe.ins[write] = I::LocalTee(loc);
+            write += 1;
+            if has_marks {
+                map[read + 1] = write;
+            }
+            read += 2;
+        } else {
+            if write != read {
+                fe.ins.swap(write, read);
+            }
+            write += 1;
+            read += 1;
+        }
+    }
+    if has_marks {
+        map[n] = write;
+        for mark in &mut fe.marks {
+            mark.0 = map[mark.0];
+        }
+    }
+    fe.ins.truncate(write);
 }
 
 /// Removes the restores of the stack pointer from a function that has no frame, keeping each
@@ -751,7 +809,7 @@ impl<'m> Fe<'m> {
 
     /// A free local of type `t`, else a new one.
     fn reuse_local(&mut self, t: ValType) -> u32 {
-        match self.free.get_mut(&t).and_then(Vec::pop) {
+        match self.free[valtype_idx(t)].pop() {
             Some(l) => l,
             None => self.fresh_local(t),
         }
@@ -759,7 +817,7 @@ impl<'m> Fe<'m> {
 
     fn free_local(&mut self, l: u32) {
         let t = self.locals[(l - self.nparams) as usize];
-        self.free.entry(t).or_default().push(l);
+        self.free[valtype_idx(t)].push(l);
     }
 
     fn slot(&mut self, t: ir::TypeId) -> u32 {
@@ -871,7 +929,10 @@ impl<'m> Fe<'m> {
 
     /// Pushes the address at offset `off` in the frame.
     fn frame_addr(&mut self, off: u32) {
-        self.ins.extend([I::LocalGet(self.fp), I::I32Const(off as i32), I::I32Add]);
+        self.ins.push(I::LocalGet(self.fp));
+        if off != 0 {
+            self.ins.extend([I::I32Const(off as i32), I::I32Add]);
+        }
     }
 
     /// Adds `off` to the address on top of the stack.
@@ -939,20 +1000,21 @@ impl<'m> Fe<'m> {
 
     // ---- places ----------------------------------------------------------------------------
 
-    /// Pushes the address of a place's root, which must be in memory (not a scalar local), and
-    /// returns its type.
-    fn root(&mut self, p: &ir::Place) -> R<ir::TypeId> {
-        match &p.root {
+    /// Pushes a place's base address (it must be in memory) and returns `(type, const_offset)`
+    /// where `const_offset` is folded from the root frame slot and any trailing constant `Field` /
+    /// `Comp` projections so loads and stores can encode it directly in `MemArg::offset`.
+    fn addr_with_offset(&mut self, p: &ir::Place) -> R<(ir::TypeId, u32)> {
+        let (mut t, mut off) = match &p.root {
             ir::PlaceRoot::Local(l) => match self.ir_locals[l.index()] {
-                LocalRepr::Scalar(_) => Err("internal: the address of a scalar local".into()),
-                LocalRepr::Slot(off) => {
-                    self.frame_addr(off);
-                    Ok(self.f.locals[l.index()].ty)
+                LocalRepr::Scalar(_) => return Err("internal: the address of a scalar local".into()),
+                LocalRepr::Slot(slot_off) => {
+                    self.ins.push(I::LocalGet(self.fp));
+                    (self.f.locals[l.index()].ty, slot_off)
                 }
             },
             ir::PlaceRoot::Param(i) => {
                 self.ins.push(I::LocalGet(self.param(*i)));
-                Ok(self.f.params[*i as usize].ty)
+                (self.f.params[*i as usize].ty, 0)
             }
             ir::PlaceRoot::Ptr(v) => {
                 let t = match self.ty(self.vty(*v)) {
@@ -960,23 +1022,57 @@ impl<'m> Fe<'m> {
                     _ => return Err("internal: a pointer place of a non-pointer value".into()),
                 };
                 self.ins.push(I::LocalGet(self.v(*v)));
-                Ok(t)
+                (t, 0)
             }
             ir::PlaceRoot::Data(d) => {
                 let at = self.at.data.get(d.index()).ok_or("internal: missing constant data")?;
                 self.ins.push(I::I32Const(*at as i32));
-                Ok(self.m.data[d.index()].ty)
+                (self.m.data[d.index()].ty, 0)
             }
-            ir::PlaceRoot::Resource(_) => Err("internal: a GPU resource in CPU code".into()),
+            ir::PlaceRoot::Resource(_) => return Err("internal: a GPU resource in CPU code".into()),
+        };
+        for proj in &p.path {
+            match (self.ty(t), proj) {
+                (ir::TypeDef::Struct { .. } | ir::TypeDef::Enum { .. }, ir::Proj::Field(k)) => {
+                    let delta = self.part_offset(t, *k)?;
+                    if let Some(sum) = off.checked_add(delta) {
+                        off = sum;
+                    } else {
+                        self.add_offset(off);
+                        off = delta;
+                    }
+                    t = self
+                        .m
+                        .proj_ty(t, proj)
+                        .ok_or_else(|| format!("internal: projection {proj:?} has no type"))?;
+                }
+                (ir::TypeDef::Vector(..), ir::Proj::Comp(c)) => {
+                    let delta = self.part_offset(t, u32::from(*c))?;
+                    if let Some(sum) = off.checked_add(delta) {
+                        off = sum;
+                    } else {
+                        self.add_offset(off);
+                        off = delta;
+                    }
+                    t = self
+                        .m
+                        .proj_ty(t, proj)
+                        .ok_or_else(|| format!("internal: projection {proj:?} has no type"))?;
+                }
+                _ => {
+                    self.add_offset(off);
+                    off = 0;
+                    t = self.project(t, proj)?;
+                }
+            }
         }
+        Ok((t, off))
     }
 
     /// Pushes a place's address (it must be in memory) and returns its type.
     fn addr(&mut self, p: &ir::Place) -> R<ir::TypeId> {
-        let mut t = self.root(p)?;
-        for proj in &p.path {
-            t = self.project(t, proj)?;
-        }
+        let (t, off) = self.addr_with_offset(p)?;
+        self.add_offset(off);
         Ok(t)
     }
 
@@ -1022,7 +1118,21 @@ impl<'m> Fe<'m> {
 
     /// Adds `i * stride` to the address on top of the stack.
     fn add_index(&mut self, i: ir::ValueId, stride: u32) {
-        self.ins.extend([I::LocalGet(self.v(i)), I::I32Const(stride as i32), I::I32Mul, I::I32Add]);
+        if stride == 0 {
+            return;
+        }
+        if stride == 1 {
+            self.ins.extend([I::LocalGet(self.v(i)), I::I32Add]);
+        } else if stride.is_power_of_two() {
+            self.ins.extend([
+                I::LocalGet(self.v(i)),
+                I::I32Const(stride.trailing_zeros() as i32),
+                I::I32Shl,
+                I::I32Add,
+            ]);
+        } else {
+            self.ins.extend([I::LocalGet(self.v(i)), I::I32Const(stride as i32), I::I32Mul, I::I32Add]);
+        }
     }
 
     fn bounds_check(&mut self, i: ir::ValueId, n: u32) {
@@ -1062,8 +1172,8 @@ impl<'m> Fe<'m> {
         }
         let t = self.vty(dst);
         if let Some(n) = self.vec_n(t) {
-            self.addr(p)?;
-            self.vec_load(n, 0);
+            let (_, off) = self.addr_with_offset(p)?;
+            self.vec_load(n, off);
             self.ins.push(I::LocalSet(self.v(dst)));
             return Ok(());
         }
@@ -1074,9 +1184,9 @@ impl<'m> Fe<'m> {
             self.copy(t);
             self.set_to_slot(dst)
         } else {
-            self.addr(p)?;
+            let (_, off) = self.addr_with_offset(p)?;
             let s = self.scalar(t)?;
-            self.ins.extend([load_op(s, 0), I::LocalSet(self.v(dst))]);
+            self.ins.extend([load_op(s, off), I::LocalSet(self.v(dst))]);
             Ok(())
         }
     }
@@ -1106,24 +1216,27 @@ impl<'m> Fe<'m> {
             return Ok(());
         }
         let t = self.vty(v);
-        self.addr(p)?;
-        if self.stored_zeros.contains(&v) {
+        if self.stored_zeros[v.index()] {
+            self.addr(p)?;
             let a = self.new_local(ValType::I32);
             self.ins.push(I::LocalSet(a));
             self.zero(a, layout(&self.m.types, t).size);
             return Ok(());
         }
         if let Some(n) = self.vec_n(t) {
+            let (_, off) = self.addr_with_offset(p)?;
             self.ins.push(I::LocalGet(self.v(v)));
-            self.vec_store(n, 0);
+            self.vec_store(n, off);
             return Ok(());
         }
         if self.m.types.is_aggregate(t) {
+            self.addr(p)?;
             self.ins.push(I::LocalGet(self.v(v)));
             self.copy(t);
         } else {
+            let (_, off) = self.addr_with_offset(p)?;
             let s = self.scalar(t)?;
-            self.ins.extend([I::LocalGet(self.v(v)), store_op(s, 0)]);
+            self.ins.extend([I::LocalGet(self.v(v)), store_op(s, off)]);
         }
         Ok(())
     }
@@ -1137,12 +1250,9 @@ impl<'m> Fe<'m> {
             return Ok(());
         }
         if self.m.types.is_aggregate(t) {
-            self.ins.extend([
-                I::LocalGet(addr),
-                I::I32Const(offset as i32),
-                I::I32Add,
-                I::LocalGet(self.v(v)),
-            ]);
+            self.ins.push(I::LocalGet(addr));
+            self.add_offset(offset);
+            self.ins.push(I::LocalGet(self.v(v)));
             self.copy(t);
         } else {
             let s = self.scalar(t)?;
@@ -1175,7 +1285,8 @@ impl<'m> Fe<'m> {
         if in_memory(&self.m.types, ty, self.at.simd) {
             let off = self.slot(ty);
             self.value_slots[v.index()] = Some(off);
-            self.ins.extend([I::LocalGet(self.fp), I::I32Const(off as i32), I::I32Add, I::LocalSet(loc)]);
+            self.frame_addr(off);
+            self.ins.push(I::LocalSet(loc));
         }
     }
 
@@ -1208,13 +1319,8 @@ impl<'m> Fe<'m> {
             for &(dst, src, ty) in &mem_copies {
                 let off = self.slot(ty);
                 let tmp = self.new_local(ValType::I32);
-                self.ins.extend([
-                    I::LocalGet(self.fp),
-                    I::I32Const(off as i32),
-                    I::I32Add,
-                    I::LocalTee(tmp),
-                    I::LocalGet(self.v(src)),
-                ]);
+                self.frame_addr(off);
+                self.ins.extend([I::LocalTee(tmp), I::LocalGet(self.v(src))]);
                 self.copy(ty);
                 tmps.push((dst, tmp, ty));
             }
@@ -1251,7 +1357,7 @@ impl<'m> Fe<'m> {
     /// Adds what `cond` being `holds` says (a value less than a number) to what's known, and
     /// returns what it replaced, for `forget`.
     fn learn(&mut self, cond: ir::ValueId, holds: bool) -> Option<(ir::ValueId, Option<u32>)> {
-        let &(op, v, n, negated) = self.compares.get(&cond)?;
+        let (op, v, n, negated) = self.compares.get(cond.index()).copied().flatten()?;
         let below = match (op, holds != negated) {
             (ir::BinOp::Lt, true) | (ir::BinOp::Ge, false) => n,
             (ir::BinOp::Le, true) | (ir::BinOp::Gt, false) => n.checked_add(1)?,
@@ -1290,7 +1396,7 @@ impl<'m> Fe<'m> {
         for l in self.local_starts.remove(&std::ptr::from_ref(s)).unwrap_or_default() {
             // A local used before holds an old value; the IR local starts at zero.
             let t = repr(&self.m.types, self.f.locals[l.index()].ty, self.at.simd);
-            let used = self.free.get(&t).is_some_and(|free| !free.is_empty());
+            let used = !self.free[valtype_idx(t)].is_empty();
             let w = self.reuse_local(t);
             if used {
                 self.ins.extend([zero(t), I::LocalSet(w)]);
@@ -1648,7 +1754,7 @@ impl<'m> Fe<'m> {
                 self.ins.extend([i, I::LocalSet(self.v(v))]);
             }
             ir::Expr::Zero(_) => {
-                if self.stored_zeros.contains(&v) {
+                if self.stored_zeros[v.index()] {
                     // Each store zeros its place (`store_place`).
                 } else if self.vec_n(t).is_some() {
                     self.ins.extend([I::V128Const(0), I::LocalSet(self.v(v))]);
