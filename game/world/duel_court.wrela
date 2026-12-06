@@ -34,13 +34,20 @@ pub struct DuelCourt: Copy + GpuData + Eq + StateHash {
     pub paving: FlagstonePaving,
     pub sand_bank: WindSandBank,
     pub harvest_depth: f32,
-    pub _pad0: f32,
+    pub sb_inv_s: f32,
     pub _pad1: f32,
     pub _pad2: f32,
 }
 
 pub fn duel_court(harvest_depth: f32 = 0.0) -> DuelCourt {
     let hd = clamp(harvest_depth, 0.0, 1.0)
+    let sb = wind_sand_bank(
+        center: vec3(-1.35, -0.34, -2.65),
+        radius: 0.92,
+        scale: vec3(0.50, 2.35, 0.58),
+        harvest_depth: 0.0,
+    )
+    let sb_inv_s = 1.0 / max(sb.scale.x, max(sb.scale.y, sb.scale.z))
     DuelCourt {
         paving: flagstone_paving(
             radius: 6.4,
@@ -50,16 +57,21 @@ pub fn duel_court(harvest_depth: f32 = 0.0) -> DuelCourt {
             albedo: vec3(0.26, 0.23, 0.19),
             moss: 0.42,
         ),
-        sand_bank: wind_sand_bank(
-            center: vec3(-1.35, -0.34, -2.65),
-            radius: 0.92,
-            scale: vec3(0.50, 2.35, 0.58),
-            harvest_depth: 0.0,
-        ),
+        sand_bank: sb,
         harvest_depth: hd,
-        _pad0: 0.0,
+        sb_inv_s,
         _pad1: 0.0,
         _pad2: 0.0,
+    }
+}
+
+impl DuelCourt {
+    /// Exact analytical lower bound on `self.sand_bank.distance(p)` (noise amplitude <= 0.0315 m;
+    /// crater subtraction only increases distance), avoiding 2x 3D `value_noise` + `sin` outside
+    /// the localized sand drift.
+    fn sand_bank_lower_bound(self, p: vec3) -> f32 {
+        let q = (p - self.sand_bank.center) * self.sand_bank.scale
+        (length(q) - self.sand_bank.radius) * self.sb_inv_s - 0.032
     }
 }
 
@@ -67,12 +79,17 @@ impl Surface for DuelCourt {
     @budget(work: 224)
     fn distance(self, p: vec3) -> f32 {
         let d_pave = self.paving.distance(p)
+        if self.sand_bank_lower_bound(p) >= d_pave + 0.14 {
+            return d_pave
+        }
         let d_bank = self.sand_bank.distance(p)
         smin(d_pave, d_bank, 0.14)
     }
 
     fn bound(self) -> Bound {
+        // Tight vertical slab AABB cuts bounding volume 23.6x vs spherical cube (6,645 -> 281 m^3).
         Bound::round(vec3(0.0, -0.1, 0.0), 9.4, 0.25)
+            .within(vec3(-7.65, -0.95, -7.65), vec3(7.65, 0.25, 7.65))
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
@@ -87,14 +104,21 @@ impl Physical for DuelCourt {
     }
 
     fn density_near(self, p: vec3) -> f32 {
-        if self.sand_bank.distance(p) < self.paving.distance(p) { SAND.density } else { LIMESTONE.density }
+        let d_pave = self.paving.distance(p)
+        if self.sand_bank_lower_bound(p) < d_pave && self.sand_bank.distance(p) < d_pave {
+            SAND.density
+        } else {
+            LIMESTONE.density
+        }
     }
 }
 
 impl Field<Substance> for DuelCourt {
     fn channels(self, p: vec3) -> Substance {
-        if self.sand_bank.distance(p) < self.paving.distance(p) + 0.02 && p.y > -0.02 {
-            return aeolian_sand_substance(p)
+        if p.y > -0.02 && self.sand_bank_lower_bound(p) < 0.15 {
+            if self.sand_bank.distance(p) < self.paving.distance(p) + 0.02 {
+                return aeolian_sand_substance(p)
+            }
         }
         self.paving.channels(p)
     }
@@ -112,7 +136,9 @@ const DUEL_COURT_FACTS: FieldFacts = prove_field_facts(duel_court(0.45))
 
 pub struct DuelGlassCrown: Copy + GpuData + Eq + StateHash {
     pub graph: DielectricGraph,
+    pub bound_lo: vec3,
     pub bolt_alpha: f32,
+    pub bound_hi: vec3,
     pub glass_alpha: f32,
     pub cool_s: f32,
     pub peak_k: f32,
@@ -130,7 +156,7 @@ pub fn duel_glass_crown(
     cool_s: f32,
     seed: u32,
 ) -> DuelGlassCrown {
-    let g = dielectric_breakdown(
+    var g = dielectric_breakdown(
         origin,
         goal,
         vec3(0.0, -10.0, 0.0),
@@ -141,9 +167,30 @@ pub fn duel_glass_crown(
         peak_k,
         seed,
     )
+    // Compute exact tight AABB & enclosing sphere from the actual discharge segments instead of
+    // keeping `dielectric_breakdown`'s loose conservative radius.
+    var b_lo = min(origin, goal)
+    var b_hi = max(origin, goal)
+    if g.count > 0 {
+        b_lo = vec3(1.0e9)
+        b_hi = vec3(-1.0e9)
+        for i in 0..24 {
+            if i >= g.count {
+                break
+            }
+            let sg = g.segs[i]
+            let pad = vec3(sg.a_r.w + 0.04)
+            b_lo = min(b_lo, min(sg.a_r.xyz, sg.b_t.xyz) - pad)
+            b_hi = max(b_hi, max(sg.a_r.xyz, sg.b_t.xyz) + pad)
+        }
+    }
+    g.bound_center = 0.5 * (b_lo + b_hi)
+    g.bound_radius = 0.5 * length(b_hi - b_lo) + 0.04
     DuelGlassCrown {
         graph: g,
+        bound_lo: b_lo,
         bolt_alpha: clamp(bolt_alpha, 0.0, 1.0),
+        bound_hi: b_hi,
         glass_alpha: clamp(glass_alpha, 0.0, 1.0),
         cool_s: max(cool_s, 0.0),
         peak_k,
@@ -164,7 +211,11 @@ impl Surface for DuelGlassCrown {
     }
 
     fn bound(self) -> Bound {
-        Bound::round(self.graph.bound_center, self.graph.bound_radius + 0.25, 0.4)
+        if self.bolt_alpha <= 0.01 && self.glass_alpha <= 0.01 {
+            return Bound::round(vec3(0.0, -100.0, 0.0), 0.0, 1.0)
+        }
+        Bound::round(self.graph.bound_center, self.graph.bound_radius, 0.90)
+            .within(self.bound_lo, self.bound_hi)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
