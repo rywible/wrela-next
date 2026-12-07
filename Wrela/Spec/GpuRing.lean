@@ -4,7 +4,7 @@ Pure-Kernel Fixed GPU Command Ring & Core WebGPU 1.0 Host Specification
 
 Pure-Kernel Tier (zero `bv_decide`, checked by `leanchecker-paranoid` + `nanoda_bin`).
 Models:
-- The closed `13`-op GPU Command Ring (`RingOp`, `32 B` wire `RingCmd` + `64 B` `DispatchUbo`)
+- The closed `15`-op GPU Command Ring (`RingOp`, `32 B` wire `RingCmd` + `64 B` `DispatchUbo`)
   with total injective `RingOp.code` / `RingOp.ofCode?`, `32 B` `encodeWireRingCmd`/`decodeWireRingCmd`,
   and wire-to-semantics bridge `wireToRingCmd` / `stepWireRingCmd`.
 - Zero-stall `upload_belt` with monotonic `4 B`-aligned per-encoder cursor
@@ -40,6 +40,8 @@ def maxSyncWasmBytes      : Nat := 4096
 def maxDeckWasmBytes      : Nat := 81920
 def defaultUploadBeltCap  : Nat := 16384
 def defaultUboRingCap     : Nat := 4096
+def defaultSlabCapBytes   : Nat := 134217728 -- 128 MiB Core WebGPU 1.0 `maxStorageBufferBindingSize`
+def indirectDispatchBytes : Nat := 12        -- 3 × u32 (`workgroups_x/y/z`)
 def maxStagingSlots       : Nat := 2
 def coiSabTotalBytes      : Nat := 65536
 def coiSabHeaderBytes     : Nat := 8
@@ -51,7 +53,9 @@ def maxCoreStorageBufs    : Nat := 4
 def maxCoreFilteredTex    : Nat := 3
 def maxCoreWorkgroupSram  : Nat := 16384
 
-/-- Closed `13`-opcode GPU Command Ring written by `deck.wasm` and executed by `host.gen.js`. -/
+/-- Closed `15`-opcode GPU Command Ring written by `deck.wasm` and executed by `host.gen.js`.
+    Includes GPU-local `.copySlabToTex3d` (`0` CPU `upload_belt` debit for `8x8x8` `r16float`
+    bricks) and `.dispatchIndirect` (GPU-driven indirect compute dispatch). -/
 inductive RingOp where
   | nop
   | setFrameUbo
@@ -66,28 +70,32 @@ inductive RingOp where
   | copyBufToTex3d
   | readbackAsync
   | present
+  | copySlabToTex3d
+  | dispatchIndirect
   deriving DecidableEq, BEq
 
 def allRingOps : List RingOp := [
   .nop, .setFrameUbo, .uploadSlab,
   .dispatchMicro12, .dispatchFast32, .dispatchTile, .dispatchWide, .dispatchAdmin, .dispatchTrace,
-  .renderVisbuf, .copyBufToTex3d, .readbackAsync, .present
+  .renderVisbuf, .copyBufToTex3d, .readbackAsync, .present, .copySlabToTex3d, .dispatchIndirect
 ]
 
 def RingOp.code : RingOp → UInt8
-  | .nop             => 0
-  | .setFrameUbo     => 1
-  | .uploadSlab      => 2
-  | .dispatchMicro12 => 3
-  | .dispatchFast32  => 4
-  | .dispatchTile    => 5
-  | .dispatchWide    => 6
-  | .dispatchAdmin   => 7
-  | .dispatchTrace   => 8
-  | .renderVisbuf    => 9
-  | .copyBufToTex3d  => 10
-  | .readbackAsync   => 11
-  | .present         => 12
+  | .nop              => 0
+  | .setFrameUbo      => 1
+  | .uploadSlab       => 2
+  | .dispatchMicro12  => 3
+  | .dispatchFast32   => 4
+  | .dispatchTile     => 5
+  | .dispatchWide     => 6
+  | .dispatchAdmin    => 7
+  | .dispatchTrace    => 8
+  | .renderVisbuf     => 9
+  | .copyBufToTex3d   => 10
+  | .readbackAsync    => 11
+  | .present          => 12
+  | .copySlabToTex3d  => 13
+  | .dispatchIndirect => 14
 
 def RingOp.ofCode? (b : UInt8) : Option RingOp :=
   if b == 0 then some .nop
@@ -103,6 +111,8 @@ def RingOp.ofCode? (b : UInt8) : Option RingOp :=
   else if b == 10 then some .copyBufToTex3d
   else if b == 11 then some .readbackAsync
   else if b == 12 then some .present
+  else if b == 13 then some .copySlabToTex3d
+  else if b == 14 then some .dispatchIndirect
   else none
 
 /-- Wire-level `32 B` `RingCmd` descriptor (`8 × u32`). -/
@@ -138,7 +148,8 @@ def encodeWireRingCmd (w : WireRingCmd) : List UInt8 :=
   pushLe32 w0 ++ pushLe32 w.uboOffset ++ pushLe32 w.uploadBytes ++ pushLe32 w.bytesPerRow ++
   pushLe32 w.readMask ++ pushLe32 w.writeMask ++ pushLe32 w.arg0 ++ pushLe32 w.arg1
 
-/-- Decodes an exact `32 B` command slot, rejecting non-32-byte inputs or unknown opcodes (`>= 13`). -/
+/-- Decodes an exact `32 B` command slot, rejecting non-32-byte inputs, unknown opcodes (`>= 15`),
+    or non-zero upper 24 bits in `readMask`/`writeMask` (preventing silent slab 8+ aliasing!). -/
 def decodeWireRingCmd (bs : List UInt8) : Option (RingOp × WireRingCmd) :=
   if bs.length != ringCmdBytes then none
   else
@@ -149,18 +160,22 @@ def decodeWireRingCmd (bs : List UInt8) : Option (RingOp × WireRingCmd) :=
     | some op =>
       let stagingSlot := ((w0 >>> 8) &&& 0xFF).toUInt8
       let flags := ((w0 >>> 16) &&& 0xFFFF).toUInt16
-      some (op, {
-        opByte := opByte
-        stagingSlot := stagingSlot
-        flags := flags
-        uboOffset := readLe32 bs 4
-        uploadBytes := readLe32 bs 8
-        bytesPerRow := readLe32 bs 12
-        readMask := readLe32 bs 16
-        writeMask := readLe32 bs 20
-        arg0 := readLe32 bs 24
-        arg1 := readLe32 bs 28
-      })
+      let readM := readLe32 bs 16
+      let writeM := readLe32 bs 20
+      if (readM >>> 8) != 0 || (writeM >>> 8) != 0 then none
+      else
+        some (op, {
+          opByte := opByte
+          stagingSlot := stagingSlot
+          flags := flags
+          uboOffset := readLe32 bs 4
+          uploadBytes := readLe32 bs 8
+          bytesPerRow := readLe32 bs 12
+          readMask := readM
+          writeMask := writeM
+          arg0 := readLe32 bs 24
+          arg1 := readLe32 bs 28
+        })
 
 /-- Wire-level `64 B` `DispatchUbo` (`16 × u32`). -/
 structure DispatchUbo where
@@ -196,6 +211,7 @@ structure RingCmd where
   bytesPerRow           : Nat
   usesDirectWriteBuffer : Bool
   stagingSlot           : Nat
+  srcOffset             : Nat := 0
   deriving DecidableEq, BEq
 
 /-- Expands an 8-bit slab bitmask into slab indices `0..7`. -/
@@ -212,6 +228,7 @@ def wireToRingCmd (op : RingOp) (w : WireRingCmd) : RingCmd := {
   bytesPerRow := w.bytesPerRow.toNat
   usesDirectWriteBuffer := (w.flags &&& 1) != 0
   stagingSlot := w.stagingSlot.toNat
+  srcOffset := w.arg0.toNat
 }
 
 def isPow2 (n : Nat) : Bool :=
@@ -267,6 +284,7 @@ structure GpuRingState where
   beltOffset    : Nat
   beltCapacity  : Nat
   uboCapacity   : Nat
+  slabCapacity  : Nat := defaultSlabCapBytes
   slot0         : MapReadState
   slot1         : MapReadState
   deriving DecidableEq, BEq
@@ -277,6 +295,7 @@ def initRingState : GpuRingState := {
   beltOffset := 0
   beltCapacity := defaultUploadBeltCap
   uboCapacity := defaultUboRingCap
+  slabCapacity := defaultSlabCapBytes
   slot0 := .idle
   slot1 := .idle
 }
@@ -306,11 +325,14 @@ def hasUniqueNats : List Nat → Bool
 def slabsSafe (cmd : RingCmd) : Bool :=
   cmd.readSlabs.all (fun r => !cmd.writeSlabs.contains r) && hasUniqueNats cmd.writeSlabs
 
-/-- Transitions any `.pendingSubmit` staging slots to `.submitted` on `queue.submit`. -/
+/-- Transitions any `.pendingSubmit` staging slots to `.submitted` on `queue.submit` (`0` wildcards!). -/
 private def promotePending (st : MapReadState) : MapReadState :=
   match st with
+  | .idle => .idle
   | .pendingSubmit => .submitted
-  | other => other
+  | .submitted => .submitted
+  | .mapping => .mapping
+  | .mapped => .mapped
 
 /-- Steps a single `RingCmd` on `GpuRingState`, returning `none` on any safety violation. -/
 def stepRingCmd (s : GpuRingState) (cmd : RingCmd) : Option GpuRingState :=
@@ -331,6 +353,14 @@ def stepRingCmd (s : GpuRingState) (cmd : RingCmd) : Option GpuRingState :=
       else some { s with encoderOpen := true, passState := .idle, beltOffset := s.beltOffset + aligned }
     | .dispatchMicro12 | .dispatchFast32 | .dispatchTile | .dispatchWide | .dispatchAdmin | .dispatchTrace =>
       some { s with encoderOpen := true, passState := .inCompute }
+    | .dispatchIndirect =>
+      -- WebGPU §19.2: indirect-args slab MUST be declared in `readSlabs` (disjoint from `writeSlabs`)
+      -- and `srcOffset` must be 4-byte aligned with `srcOffset + 12 <= slabCapacity` (`SandboxContained`)!
+      let hasIndirectSlab := !cmd.readSlabs.isEmpty
+      let offAligned := cmd.srcOffset % copyBufferAlign == 0
+      let offFits := cmd.srcOffset + indirectDispatchBytes <= s.slabCapacity
+      if !hasIndirectSlab || !offAligned || !offFits then none
+      else some { s with encoderOpen := true, passState := .inCompute }
     | .renderVisbuf =>
       some { s with encoderOpen := true, passState := .inRender }
     | .copyBufToTex3d =>
@@ -340,13 +370,23 @@ def stepRingCmd (s : GpuRingState) (cmd : RingCmd) : Option GpuRingState :=
       let beltFits := s.beltOffset + aligned <= s.beltCapacity
       if !bprOk || !copyBytesOk || !beltFits then none
       else some { s with encoderOpen := true, passState := .idle, beltOffset := s.beltOffset + aligned }
+    | .copySlabToTex3d =>
+      -- GPU-local storage slab -> 3D atlas copy: zero CPU `upload_belt` debit, strictly bounded by
+      -- `SandboxContained s.slabCapacity cmd.srcOffset cmd.uploadBytes` and declared `readSlabs`!
+      let hasSrcSlab := !cmd.readSlabs.isEmpty
+      let bprOk := cmd.bytesPerRow > 0 && cmd.bytesPerRow % copyBytesPerRowAlign == 0
+      let copyBytesOk := cmd.uploadBytes > 0 && cmd.uploadBytes % copyBufferAlign == 0 && cmd.uploadBytes >= cmd.bytesPerRow
+      let srcAligned := cmd.srcOffset % copyBufferAlign == 0
+      let slabFits := cmd.srcOffset + cmd.uploadBytes <= s.slabCapacity
+      if !hasSrcSlab || !bprOk || !copyBytesOk || !srcAligned || !slabFits then none
+      else some { s with encoderOpen := true, passState := .idle }
     | .readbackAsync =>
       match s.slotState? cmd.stagingSlot with
       | some .idle =>
         match s.setSlotState? cmd.stagingSlot .pendingSubmit with
         | some s' => some { s' with encoderOpen := true, passState := .idle }
         | none => none
-      | _ => none
+      | some .pendingSubmit | some .submitted | some .mapping | some .mapped | none => none
     | .present =>
       if !s.encoderOpen then none
       else some {
@@ -372,26 +412,26 @@ inductive MapReadOp where
   | unmapSlot     (slot : Nat)
   deriving DecidableEq, BEq
 
-/-- Steps a post-submit `MAP_READ` lifecycle operation. -/
+/-- Steps a post-submit `MAP_READ` lifecycle operation (`0` wildcards on `MapReadState`!). -/
 def stepMapRead (s : GpuRingState) (op : MapReadOp) : Option GpuRingState :=
   match op with
   | .beginMapAsync slot =>
     if s.encoderOpen then none
     else match s.slotState? slot with
       | some .submitted => s.setSlotState? slot .mapping
-      | _ => none
+      | some .idle | some .pendingSubmit | some .mapping | some .mapped | none => none
   | .completeMap slot =>
     match s.slotState? slot with
     | some .mapping => s.setSlotState? slot .mapped
-    | _ => none
+    | some .idle | some .pendingSubmit | some .submitted | some .mapped | none => none
   | .readMapped slot =>
     match s.slotState? slot with
     | some .mapped => some s
-    | _ => none
+    | some .idle | some .pendingSubmit | some .submitted | some .mapping | none => none
   | .unmapSlot slot =>
     match s.slotState? slot with
     | some .mapped => s.setSlotState? slot .idle
-    | _ => none
+    | some .idle | some .pendingSubmit | some .submitted | some .mapping | none => none
 
 /-- Executes a bounded command ring sequence. -/
 def runRing (s : GpuRingState) : List RingCmd → Option GpuRingState
@@ -459,13 +499,17 @@ structure VerifiedGpuRing (impl : GpuRingImpl) : Prop where
     SandboxContained s.uboCapacity cmd.uboOffset dispatchUboBytes
   acceptedBeltSandbox : ∀ s cmd s', impl.step s cmd = some s' → s.beltOffset < s'.beltOffset →
     SandboxContained s.beltCapacity s.beltOffset (s'.beltOffset - s.beltOffset)
+  acceptedSlabSandbox : ∀ s cmd s', impl.step s cmd = some s' → cmd.op = .copySlabToTex3d →
+    SandboxContained s.slabCapacity cmd.srcOffset cmd.uploadBytes
+  acceptedIndSandbox  : ∀ s cmd s', impl.step s cmd = some s' → cmd.op = .dispatchIndirect →
+    SandboxContained s.slabCapacity cmd.srcOffset indirectDispatchBytes
   execHalts           : ∀ s cmds, WcetHalts ringExecStep (cmds.length + 1) { ring := s, rem := cmds, ok := true }
   obsExact            : ∀ s cmds, impl.observe s cmds = specObserveRing cmds
   obsDet              : ∀ s, ExactBitDet (fun cmds => (impl.observe s cmds).outputWords) (fun cmds => (specObserveRing cmds).outputWords)
 
 -- ---- Positive & Negative Witnesses ----
 
-theorem witness_accept_ring_all_13_ops : allRingOps.length = 13 := by decide
+theorem witness_accept_ring_all_15_ops : allRingOps.length = 15 := by decide
 
 theorem witness_accept_ring_code_roundtrip :
     allRingOps.all (fun op => RingOp.ofCode? op.code == some op) = true := by decide
@@ -583,11 +627,57 @@ theorem witness_reject_ring_present_closed_encoder :
 
 theorem witness_reject_ring_unknown_wire_opcode :
     let w : WireRingCmd := {
-      opByte := 13, stagingSlot := 0, flags := 0,
+      opByte := 15, stagingSlot := 0, flags := 0,
       uboOffset := 0, uploadBytes := 0, bytesPerRow := 0,
       readMask := 0, writeMask := 0, arg0 := 0, arg1 := 0
     }
     decodeWireRingCmd (encodeWireRingCmd w) = none := by decide
+
+/-- Positive witness (Epoch P1): 4× GPU-local `8x8x8 r16float` (`16,384 B`) `.copySlabToTex3d`
+    copies + `.dispatchIndirect` execute with `beltOffset = 0` (zero CPU `upload_belt` exhaustion!). -/
+theorem witness_accept_ring_slab_to_tex3d_no_belt_exhaustion :
+    let brick : RingCmd := {
+      op := .copySlabToTex3d, readSlabs := [0], writeSlabs := [1],
+      uboOffset := 0, uploadBytes := 16384, bytesPerRow := 256,
+      usesDirectWriteBuffer := false, stagingSlot := 0
+    }
+    let ind : RingCmd := {
+      op := .dispatchIndirect, readSlabs := [1], writeSlabs := [2],
+      uboOffset := 256, uploadBytes := 0, bytesPerRow := 256,
+      usesDirectWriteBuffer := false, stagingSlot := 0
+    }
+    (match runRing initRingState [brick, brick, brick, brick, ind] with
+     | some sf => sf.beltOffset == 0 && sf.passState == .inCompute
+     | none => false) = true := by decide
+
+/-- Negative witness (Epoch P1): `.copySlabToTex3d` with unaligned `bytesPerRow = 128`,
+    empty `readSlabs`, or OOB `uploadBytes > slabCapacity`, `.dispatchIndirect` with unaligned
+    `srcOffset` or empty `readSlabs`, and wire `readMask` with upper-24-bit slab 8 are ALL rejected! -/
+theorem witness_reject_ring_slab_to_tex3d_bad_bpr :
+    let badBpr : RingCmd := {
+      op := .copySlabToTex3d, readSlabs := [0], writeSlabs := [1],
+      uboOffset := 0, uploadBytes := 16384, bytesPerRow := 128,
+      usesDirectWriteBuffer := false, stagingSlot := 0
+    }
+    let badNoSrc : RingCmd := { badBpr with readSlabs := [], bytesPerRow := 256 }
+    let badOob : RingCmd := { badBpr with bytesPerRow := 256, uploadBytes := defaultSlabCapBytes + 256 }
+    let badIndOff : RingCmd := {
+      op := .dispatchIndirect, readSlabs := [1], writeSlabs := [2],
+      uboOffset := 0, uploadBytes := 0, bytesPerRow := 256,
+      usesDirectWriteBuffer := false, stagingSlot := 0, srcOffset := 2
+    }
+    let badIndNoSrc : RingCmd := { badIndOff with readSlabs := [], srcOffset := 0 }
+    let badHighMask : WireRingCmd := {
+      opByte := RingOp.dispatchIndirect.code, stagingSlot := 0, flags := 0,
+      uboOffset := 0, uploadBytes := 0, bytesPerRow := 256,
+      readMask := 0x100, writeMask := 0x100, arg0 := 0, arg1 := 0
+    }
+    stepRingCmd initRingState badBpr = none ∧
+    stepRingCmd initRingState badNoSrc = none ∧
+    stepRingCmd initRingState badOob = none ∧
+    stepRingCmd initRingState badIndOff = none ∧
+    stepRingCmd initRingState badIndNoSrc = none ∧
+    decodeWireRingCmd (encodeWireRingCmd badHighMask) = none := by decide
 
 theorem witness_reject_ring_truncated_wire_cmd :
     decodeWireRingCmd [0, 0, 0, 0] = none := by decide

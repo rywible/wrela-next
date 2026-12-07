@@ -16,3 +16,11 @@
 ## Round 2 Sign-Offs
 REVIEWER_SIGNOFF: PASS (0 exploits) — Independent Red-Team Re-Auditor #1 (`380c8682-bcbf-46e3-ab43-30a941b00579`)
 REVIEWER_SIGNOFF: PASS (0 exploits) — Independent Red-Team Re-Auditor #2 (`e375aa5b-ca2d-44c9-9ad6-3785b0518cdd`)
+
+
+## Owner-Approved Greenfield Epoch Revision (P1 GPU-Local `copySlabToTex3d` + `dispatchIndirect` + Zero Wildcards)
+- Expanded `RingOp` to `15/15` with GPU-local `.copySlabToTex3d` (`0` CPU `upload_belt` debit) and `.dispatchIndirect` (WebGPU §19.2 disjoint `readSlabs` + `SandboxContained` on `slabCapacity`).
+- Eliminated all `MapReadState` wildcards and rejected non-zero upper 24 bits in wire slab masks.
+
+REVIEWER_SIGNOFF: PASS (0 exploits) — Epoch Red-Team Auditor #1 (`2f8dc09e-5e4b-49d4-8b26-d4ae8ad47236`)
+REVIEWER_SIGNOFF: PASS (0 exploits) — Epoch Red-Team Auditor #2 (`7316a7f4-fde5-4ead-931e-57ff834ade07`)

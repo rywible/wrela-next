@@ -168,8 +168,52 @@ def FluxOp.ofCode (c : BitVec 7) : Option FluxOp :=
   else if c == 65#7 then some .skipIfLe
   else if c == 80#7 then some .loopBegin
   else if c == 81#7 then some .loopEnd
-  else if c == 96#7 then some .macroCall
+  else if 96 ≤ c.toNat && c.toNat ≤ 125 then some .macroCall
   else if c == 127#7 then some .extOp
+  else none
+
+/-- Closed `OP_EXT` (`W1[3:0]`) sub-opcode table defining exact multi-register lane widths
+    `(dstWidth, raWidth, rbWidth)` so `OP_EXT` can NEVER read or write past `tierRegCap`! -/
+inductive FluxExtOp where
+  | scalar1   -- 1-lane dst, 1-lane ra, 1-lane rb
+  | vec2Op    -- 2-lane dst, 2-lane ra, 2-lane rb
+  | vec3Op    -- 3-lane dst, 3-lane ra, 3-lane rb
+  | vec4Op    -- 4-lane dst, 4-lane ra, 4-lane rb
+  | motor8Op  -- 8-lane PGA Motor dst, 8-lane ra, 8-lane rb
+  deriving DecidableEq, BEq
+
+def FluxExtOp.ofCode (c : BitVec 4) : Option FluxExtOp :=
+  if c == 0#4 then some .scalar1
+  else if c == 1#4 then some .vec2Op
+  else if c == 2#4 then some .vec3Op
+  else if c == 3#4 then some .vec4Op
+  else if c == 4#4 then some .motor8Op
+  else none
+
+def FluxExtOp.widths : FluxExtOp → Nat × Nat × Nat
+  | .scalar1  => (1, 1, 1)
+  | .vec2Op   => (2, 2, 2)
+  | .vec3Op   => (3, 3, 3)
+  | .vec4Op   => (4, 4, 4)
+  | .motor8Op => (8, 8, 8)
+
+def maxFluxLoopDepth : Nat := 8
+
+/-- Extracts the Ring-2 MDT macro slot index (`0..29` for opcodes `96..=125`). -/
+def decodeMacroSlot (w : BitVec 32) : Option Nat :=
+  let c := (w.truncate 7).toNat
+  if 96 ≤ c && c ≤ 125 then some (c - 96) else none
+
+/-- Encodes a Ring-2 MDT macro invocation word for `slot < 30` (`96..=125`); returns `none` if `slot ≥ 30`. -/
+def encodeFluxMacroWord? (slot : Nat) (dst ra rb rc : BitVec 6) (exact : Bool) : Option (BitVec 32) :=
+  if slot < 30 then
+    let c : BitVec 32 := (BitVec.ofNat 7 (96 + slot)).zeroExtend 32
+    let d : BitVec 32 := dst.zeroExtend 32 <<< 7
+    let a : BitVec 32 := ra.zeroExtend 32 <<< 13
+    let b : BitVec 32 := rb.zeroExtend 32 <<< 19
+    let r : BitVec 32 := rc.zeroExtend 32 <<< 25
+    let e : BitVec 32 := if exact then 0x80000000#32 else 0#32
+    some (c ||| d ||| a ||| b ||| r ||| e)
   else none
 
 /-- Total format classification for every `FluxOp` (`0` wildcards). -/
@@ -222,16 +266,26 @@ def FtzRel (a b : BitVec 32) : Prop :=
     (For Format I `constF12`, `exactFlag = true` selects `DATA_POOL` constant index `rb ++ rc`,
      otherwise `rb ++ rc` is an inline `f12` literal that MUST satisfy `isValidF12`). -/
 structure FluxInst where
-  op : FluxOp
-  dst : BitVec 6
-  ra : BitVec 6
-  rb : BitVec 6
-  rc : BitVec 6
-  exact : Bool
+  op        : FluxOp
+  dst       : BitVec 6
+  ra        : BitVec 6
+  rb        : BitVec 6
+  rc        : BitVec 6
+  exact     : Bool
+  macroSlot : Nat := 0
   deriving DecidableEq, BEq
 
 def encodeFluxWord (i : FluxInst) : BitVec 32 :=
-  let c : BitVec 32 := i.op.code.zeroExtend 32
+  let c7 : BitVec 7 :=
+    match i.op with
+    | .macroCall => BitVec.ofNat 7 (96 + i.macroSlot)
+    | .nop | .add | .sub | .mul | .div | .fma | .min | .max
+    | .abs | .neg | .sqrt | .rsqrt | .sin | .cos | .exp2 | .log2
+    | .floor | .ceil | .fract | .clamp | .mix | .step | .smoothstep
+    | .dot3 | .cross3 | .length3 | .norm3 | .select | .cmpLt | .cmpLe
+    | .cmpEq | .mov | .constF12 | .loadEnv | .loadParam | .storeOut
+    | .skipIfGt | .skipIfLe | .loopBegin | .loopEnd | .extOp => i.op.code
+  let c : BitVec 32 := c7.zeroExtend 32
   let d : BitVec 32 := i.dst.zeroExtend 32 <<< 7
   let a : BitVec 32 := i.ra.zeroExtend 32 <<< 13
   let b : BitVec 32 := i.rb.zeroExtend 32 <<< 19
@@ -244,6 +298,7 @@ def decodeFluxWord (w : BitVec 32) : Option FluxInst :=
   match FluxOp.ofCode c with
   | none => none
   | some op =>
+    let slot : Nat := if 96 ≤ c.toNat && c.toNat ≤ 125 then c.toNat - 96 else 0
     some {
       op := op
       dst := (w >>> 7).truncate 6
@@ -251,7 +306,19 @@ def decodeFluxWord (w : BitVec 32) : Option FluxInst :=
       rb := (w >>> 19).truncate 6
       rc := (w >>> 25).truncate 6
       exact := ((w >>> 31) &&& 1#32) == 1#32
+      macroSlot := slot
     }
+
+/-- Validates `OP_EXT` W1 payload (`FluxExtOp` sub-opcode in `W1[3:0]`, zero reserved upper bits
+    `W1[31:4]` optional or checked sub-op) AND multi-register lane bounds on `dst`, `ra`, and `rb`! -/
+def fluxExtValid (tierRegCap : Nat) (i : FluxInst) (w1 : BitVec 32) : Bool :=
+  match FluxExtOp.ofCode (w1.truncate 4) with
+  | none => false
+  | some extOp =>
+    let (dw, aw, bw) := extOp.widths
+    (i.dst.toNat + dw ≤ tierRegCap) &&
+    (i.ra.toNat + aw ≤ tierRegCap) &&
+    (i.rb.toNat + bw ≤ tierRegCap)
 
 /-- Static per-instruction validity at `pc` inside a stream of `totalWords` words with `tierRegCap`. -/
 def fluxInstValidAt (pc totalWords tierRegCap : Nat) (i : FluxInst) : Bool :=
@@ -262,7 +329,8 @@ def fluxInstValidAt (pc totalWords tierRegCap : Nat) (i : FluxInst) : Bool :=
     let f12 : BitVec 12 := (i.rc.zeroExtend 12 <<< 6) ||| i.rb.zeroExtend 12
     i.dst.toNat < tierRegCap && i.ra == 0#6 && (i.exact || isValidF12 f12)
   | .extOp =>
-    regsOk && extPcAligned pc && (pc + 1 < totalWords)
+    -- W1 sub-opcode and multi-reg `(dst, ra, rb)` lane bounds are checked by `fluxExtValid` in `validateFluxStream`
+    extPcAligned pc && (pc + 1 < totalWords)
   | .skipIfGt | .skipIfLe =>
     let target := pc + i.rc.toNat + 1
     i.ra.toNat < tierRegCap && i.rb.toNat < tierRegCap && target ≤ totalWords
@@ -280,54 +348,74 @@ def fluxInstValidAt (pc totalWords tierRegCap : Nat) (i : FluxInst) : Bool :=
   | .abs | .neg | .sqrt | .rsqrt | .sin | .cos | .exp2 | .log2
   | .floor | .ceil | .fract | .clamp | .mix | .step | .smoothstep
   | .dot3 | .cross3 | .length3 | .norm3 | .select | .cmpLt | .cmpLe
-  | .cmpEq | .mov | .macroCall => regsOk
+  | .cmpEq | .mov => regsOk
+  | .macroCall => regsOk && i.macroSlot < 30
 
-/-- Computes valid FLUX instruction-start PCs (skipping `W1` of 2-word `extOp`), returning `none`
-    if any instruction is invalid, truncated (`extOp` at EOF), unbalanced `loopBegin`/`loopEnd`,
-    or skips into a `W1` payload word. -/
+/-- Validates a FLUX instruction stream with:
+    1. Multiplicative nested-loop WCET (`outerWcet + (bodyWcet + 1) * trips + 1 ≤ tierWcetCap`)
+       and bounded loop nesting depth (`loopStack.length < maxFluxLoopDepth = 8`).
+    2. Strict loop-scope confinement for `skipIfGt`/`skipIfLe`: records `(pc, scope)` and
+       `(target, scope)` where `scope : List Nat` is the exact enclosing loop-PC stack, closing
+       ALL skip-into-loop, skip-out-of-loop, and cross-sibling-loop WCET hijacks!
+    3. Full `OP_EXT` W1 decoding (`FluxExtOp`) + multi-register `(dst, ra, rb)` bounds check! -/
 def validateFluxStream (words : List (BitVec 32)) (tierRegCap tierWcetCap : Nat) : Bool :=
-  if words.length > tierWcetCap then false
-  else
-    let total := words.length
-    let rec scan (pc : Nat) (skipNext : Bool) (loopDepth : Nat) (wcet : Nat)
-        (validPcs : List Nat) (skipTargets : List Nat) : List (BitVec 32) → Bool
-      | [] =>
-        !skipNext && loopDepth == 0 && wcet ≤ tierWcetCap &&
-        skipTargets.all (fun t => t == total || validPcs.contains t)
-      | w :: rest =>
-        if skipNext then
-          scan (pc + 1) false loopDepth wcet validPcs skipTargets rest
-        else
-          match decodeFluxWord w with
-          | none => false
-          | some inst =>
-            if !fluxInstValidAt pc total tierRegCap inst then false
-            else
-              let validPcs' := pc :: validPcs
-              let isWide := inst.op.wordLen == 2
-              let skipTargets' :=
-                match inst.op with
-                | .skipIfGt | .skipIfLe => (pc + inst.rc.toNat + 1) :: skipTargets
-                | .nop | .add | .sub | .mul | .div | .fma | .min | .max
-                | .abs | .neg | .sqrt | .rsqrt | .sin | .cos | .exp2 | .log2
-                | .floor | .ceil | .fract | .clamp | .mix | .step | .smoothstep
-                | .dot3 | .cross3 | .length3 | .norm3 | .select | .cmpLt | .cmpLe
-                | .cmpEq | .mov | .constF12 | .loadEnv | .loadParam | .storeOut
-                | .loopBegin | .loopEnd | .macroCall | .extOp => skipTargets
+  let total := words.length
+  let rec scan (pc : Nat) (pendingExt : Option FluxInst) (loopStack : List (Nat × Nat × Nat)) (wcet : Nat)
+      (validPcScopes : List (Nat × List Nat)) (skipTargetScopes : List (Nat × List Nat)) :
+      List (BitVec 32) → Bool
+    | [] =>
+      pendingExt.isNone && loopStack.isEmpty && wcet ≤ tierWcetCap &&
+      skipTargetScopes.all (fun (t, sc) =>
+        (t == total && sc.isEmpty) || validPcScopes.contains (t, sc))
+    | w :: rest =>
+      match pendingExt with
+      | some extInst =>
+        if !fluxExtValid tierRegCap extInst w then false
+        else scan (pc + 1) none loopStack wcet validPcScopes skipTargetScopes rest
+      | none =>
+        let curScope := loopStack.map (fun e => e.1)
+        match decodeFluxWord w with
+        | none => false
+        | some inst =>
+          if !fluxInstValidAt pc total tierRegCap inst then false
+          else
+            let validPcs' := (pc, curScope) :: validPcScopes
+            let skipTargets' :=
               match inst.op with
-              | .loopBegin =>
-                scan (pc + 1) false (loopDepth + 1) (wcet + inst.rc.toNat + 1) validPcs' skipTargets' rest
-              | .loopEnd =>
-                if loopDepth == 0 then false
-                else scan (pc + 1) false (loopDepth - 1) (wcet + 1) validPcs' skipTargets' rest
+              | .skipIfGt | .skipIfLe => (pc + inst.rc.toNat + 1, curScope) :: skipTargetScopes
               | .nop | .add | .sub | .mul | .div | .fma | .min | .max
               | .abs | .neg | .sqrt | .rsqrt | .sin | .cos | .exp2 | .log2
               | .floor | .ceil | .fract | .clamp | .mix | .step | .smoothstep
               | .dot3 | .cross3 | .length3 | .norm3 | .select | .cmpLt | .cmpLe
               | .cmpEq | .mov | .constF12 | .loadEnv | .loadParam | .storeOut
-              | .skipIfGt | .skipIfLe | .macroCall | .extOp =>
-                scan (pc + 1) isWide loopDepth (wcet + 1) validPcs' skipTargets' rest
-    scan 0 false 0 0 [] [] words
+              | .loopBegin | .loopEnd | .macroCall | .extOp => skipTargetScopes
+            match inst.op with
+            | .extOp =>
+              let nextWcet := wcet + 1
+              if nextWcet > tierWcetCap then false
+              else scan (pc + 1) (some inst) loopStack nextWcet validPcs' skipTargets' rest
+            | .loopBegin =>
+              if loopStack.length >= maxFluxLoopDepth then false
+              else
+                -- Push `(loopPc, outerWcet, tripCount)` and start body WCET from `0`
+                scan (pc + 1) none ((pc, wcet, inst.rc.toNat) :: loopStack) 0 validPcs' skipTargets' rest
+            | .loopEnd =>
+              match loopStack with
+              | [] => false
+              | (_, outerWcet, trips) :: restStack =>
+                let combinedWcet := outerWcet + (wcet + 1) * trips + 1
+                if combinedWcet > tierWcetCap then false
+                else scan (pc + 1) none restStack combinedWcet validPcs' skipTargets' rest
+            | .nop | .add | .sub | .mul | .div | .fma | .min | .max
+            | .abs | .neg | .sqrt | .rsqrt | .sin | .cos | .exp2 | .log2
+            | .floor | .ceil | .fract | .clamp | .mix | .step | .smoothstep
+            | .dot3 | .cross3 | .length3 | .norm3 | .select | .cmpLt | .cmpLe
+            | .cmpEq | .mov | .constF12 | .loadEnv | .loadParam | .storeOut
+            | .skipIfGt | .skipIfLe | .macroCall =>
+              let nextWcet := wcet + 1
+              if nextWcet > tierWcetCap then false
+              else scan (pc + 1) none loopStack nextWcet validPcs' skipTargets' rest
+  scan 0 none [] 0 [] [] words
 
 /-- Pure-Kernel round-trip theorem: `ofCode (code op) = some op` for all `42` `FluxOp`s. -/
 theorem fluxOp_ofCode_code (op : FluxOp) : FluxOp.ofCode op.code = some op := by
@@ -355,7 +443,10 @@ structure FluxMachineImpl where
 structure VerifiedFluxIsa (impl : FluxMachineImpl) : Prop where
   tierPositive : 0 < impl.tierRegCap ∧ 0 < impl.tierWcetCap
   decodeMatchesSpec : ∀ w, impl.decode w = decodeFluxWord w
-  decodeRoundTrip : ∀ i : FluxInst, impl.decode (encodeFluxWord i) = some i
+  decodeRoundTrip : ∀ i : FluxInst,
+    (i.op = .macroCall → i.macroSlot < 30) →
+    (i.op ≠ .macroCall → i.macroSlot = 0) →
+    impl.decode (encodeFluxWord i) = some i
   certifiedHalts : ∀ prog, validateFluxStream prog impl.tierRegCap impl.tierWcetCap = true →
     WcetHalts (impl.step prog) impl.tierWcetCap (impl.initState prog)
   exactCanonical : ∀ s,
@@ -368,7 +459,7 @@ theorem witness_accept_flux_isa :
     let i : FluxInst := { op := .add, dst := 1#6, ra := 2#6, rb := 3#6, rc := 0#6, exact := true }
     let wExt := encodeFluxWord { op := .extOp, dst := 1#6, ra := 2#6, rb := 3#6, rc := 0#6, exact := false }
     decodeFluxWord (encodeFluxWord i) = some i ∧
-    validateFluxStream [wExt, 0xDEADBEEF#32, encodeFluxWord i] 12 64 = true := by
+    validateFluxStream [wExt, 0x00000001#32, encodeFluxWord i] 12 64 = true := by
   decide
 
 theorem witness_reject_flux_odd_ext :
@@ -404,6 +495,57 @@ theorem witness_reject_flux_unassigned_op :
 theorem witness_reject_flux_nan_ftz :
     ¬ FtzRel 0x7FC00000#32 0x7FC00000#32 := by
   unfold FtzRel isF32Finite
+  decide
+
+/-- Positive witness (Epoch P1): all `30` Ring-2 MDT macro slots (`96..=125`) roundtrip cleanly
+    through `encodeFluxMacroWord?` → `decodeFluxWord` → `encodeFluxWord`, and `slot = 30` returns `none`! -/
+theorem witness_accept_flux_mdt_30_slots :
+    encodeFluxMacroWord? 30 1#6 2#6 3#6 4#6 false = none ∧
+    [0, 1, 5, 15, 29].all (fun slot =>
+      match encodeFluxMacroWord? slot 1#6 2#6 3#6 4#6 false with
+      | none => false
+      | some w =>
+        decodeMacroSlot w == some slot &&
+        (match decodeFluxWord w with
+         | some i => i.op == .macroCall && i.macroSlot == slot && encodeFluxWord i == w
+         | none => false)) = true := by
+  decide
+
+/-- Negative witness (Epoch P0): nested loops (`10 × 10` trips = `>= 200` ops) exceed `tierWcetCap = 50`. -/
+theorem witness_reject_flux_nested_loop_wcet_overflow :
+    let wLoop := encodeFluxWord { op := .loopBegin, dst := 0#6, ra := 0#6, rb := 0#6, rc := 10#6, exact := false }
+    let wAdd  := encodeFluxWord { op := .add, dst := 1#6, ra := 1#6, rb := 2#6, rc := 0#6, exact := false }
+    let wEnd  := encodeFluxWord { op := .loopEnd, dst := 0#6, ra := 0#6, rb := 0#6, rc := 0#6, exact := false }
+    validateFluxStream [wLoop, wLoop, wAdd, wEnd, wEnd] 12 50 = false := by
+  decide
+
+/-- Negative witness (Epoch P0): `skipIfLe` crossing a loop boundary (`WCET multiplier hijack`
+    and skip-into-loop underflow) is strictly rejected by `scope` confinement! -/
+theorem witness_reject_flux_cross_loop_skip :
+    let wL63  := encodeFluxWord { op := .loopBegin, dst := 0#6, ra := 0#6, rb := 0#6, rc := 63#6, exact := false }
+    let wL1   := encodeFluxWord { op := .loopBegin, dst := 0#6, ra := 0#6, rb := 0#6, rc := 1#6, exact := false }
+    let wSkip := encodeFluxWord { op := .skipIfLe, dst := 0#6, ra := 0#6, rb := 0#6, rc := 2#6, exact := false }
+    let wSkipIn := encodeFluxWord { op := .skipIfLe, dst := 0#6, ra := 0#6, rb := 0#6, rc := 1#6, exact := false }
+    let wAdd  := encodeFluxWord { op := .add, dst := 1#6, ra := 1#6, rb := 2#6, rc := 0#6, exact := false }
+    let wEnd  := encodeFluxWord { op := .loopEnd, dst := 0#6, ra := 0#6, rb := 0#6, rc := 0#6, exact := false }
+    validateFluxStream [wL63, wSkip, wEnd, wL1, wAdd, wEnd] 12 200 = false ∧
+    validateFluxStream [wSkipIn, wL1, wAdd, wEnd] 12 64 = false := by
+  decide
+
+/-- Negative witness (Epoch P0): `OP_EXT` with invalid W1 sub-opcode (`0xF`) OR multi-reg `dst`/`ra`
+    overflow (`vec4Op` at `dst = 30` or `ra = 31` on `tierRegCap = 32`) is rejected! -/
+theorem witness_reject_flux_ext_multi_reg_overflow :
+    let wExtDst := encodeFluxWord { op := .extOp, dst := 30#6, ra := 1#6, rb := 2#6, rc := 0#6, exact := false }
+    let wExtSrc := encodeFluxWord { op := .extOp, dst := 0#6, ra := 31#6, rb := 2#6, rc := 0#6, exact := false }
+    let wExtBad := encodeFluxWord { op := .extOp, dst := 0#6, ra := 1#6, rb := 2#6, rc := 0#6, exact := false }
+    validateFluxStream [wExtDst, 3#32] 32 64 = false ∧
+    validateFluxStream [wExtSrc, 3#32] 32 64 = false ∧
+    validateFluxStream [wExtBad, 0xF#32] 32 64 = false := by
+  decide
+
+/-- Negative witness (Epoch P1): opcode `126` (above the `30` MDT slots `96..=125`) is unassigned. -/
+theorem witness_reject_flux_oob_macro_slot :
+    FluxOp.ofCode 126#7 = none ∧ decodeMacroSlot 126#32 = none := by
   decide
 
 end Wrela.Spec.FluxIsa

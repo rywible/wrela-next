@@ -74,7 +74,9 @@ structure TransactionalSim (Val : Type) where
   hashedMem : SimMem Val
   cachedHash : BitVec 128
   gateBitmap : Nat → Bool
+  gateSetLines : List Nat
   cowSavedBitmap : Nat → Bool
+  cowSetLines : List Nat
   hashDirtyBitmap : Nat → Bool
   dirtyHashLines : List Nat
   undoStack : List (UndoEntry Val)
@@ -87,7 +89,9 @@ def initSim {Val : Type} (nLines undoCap : Nat) (zeroVal : Val) : TransactionalS
   hashedMem := fun _ => zeroVal
   cachedHash := 0#128
   gateBitmap := fun _ => false
+  gateSetLines := []
   cowSavedBitmap := fun _ => false
+  cowSetLines := []
   hashDirtyBitmap := fun _ => false
   dirtyHashLines := []
   undoStack := []
@@ -96,6 +100,11 @@ def initSim {Val : Type} (nLines undoCap : Nat) (zeroVal : Val) : TransactionalS
 
 def setBit (bm : Nat → Bool) (idx : Nat) (b : Bool) : Nat → Bool :=
   fun i => if i == idx then b else bm i
+
+/-- Undo-list-driven `O(written_lines)` bitmap clear (clears ONLY touched indices instead of
+    `O(nLines)` full-bitmap wipes!). -/
+def clearBitsByList (bm : Nat → Bool) (lines : List Nat) : Nat → Bool :=
+  lines.foldl (fun b idx => setBit b idx false) bm
 
 /-- On `undoCap` overflow, materialize pre-mark snapshots for any active mark frames lacking one
     by rewinding their existing undo slice from `curMem`, guaranteeing exact rewind even after
@@ -122,14 +131,18 @@ def simWriteLine {Val : Type} (s : TransactionalSim Val) (idx : Nat) (newVal : V
       { s with mem := mem' }
     else
       let gate' := setBit s.gateBitmap idx true
-      let (cow', undo', frames') :=
-        if s.cowSavedBitmap idx then
-          (s.cowSavedBitmap, s.undoStack, s.markFrames)
+      let gateLines' := idx :: s.gateSetLines
+      let (cow', cowLines', undo', frames') :=
+        if s.markFrames.isEmpty then
+          -- Outside any active mark frame: never leak dead undo entries into `undoStack`!
+          (s.cowSavedBitmap, s.cowSetLines, s.undoStack, s.markFrames)
+        else if s.cowSavedBitmap idx then
+          (s.cowSavedBitmap, s.cowSetLines, s.undoStack, s.markFrames)
         else if s.undoStack.length < s.undoCap then
-          (setBit s.cowSavedBitmap idx true, ⟨idx, s.mem idx⟩ :: s.undoStack, s.markFrames)
+          (setBit s.cowSavedBitmap idx true, idx :: s.cowSetLines, ⟨idx, s.mem idx⟩ :: s.undoStack, s.markFrames)
         else
           -- Overflow fallback: snapshot pre-mark images BEFORE mutating `s.mem`!
-          (setBit s.cowSavedBitmap idx true, s.undoStack,
+          (setBit s.cowSavedBitmap idx true, idx :: s.cowSetLines, s.undoStack,
            materializeOverflowSnapshots s.undoStack s.mem s.markFrames)
       let (hDirty', hList') :=
         if s.hashDirtyBitmap idx then
@@ -139,20 +152,25 @@ def simWriteLine {Val : Type} (s : TransactionalSim Val) (idx : Nat) (newVal : V
       { s with
         mem := mem'
         gateBitmap := gate'
+        gateSetLines := gateLines'
         cowSavedBitmap := cow'
+        cowSetLines := cowLines'
         hashDirtyBitmap := hDirty'
         dirtyHashLines := hList'
         undoStack := undo'
         markFrames := frames' }
 
-/-- `SIM_MARK`: clears `gate_bitmap` AND `cow_saved_bitmap`; captures a pre-mark fallback snapshot
-    whenever remaining `undoCap` headroom is `< s.nLines` (so arbitrarily nested marks always rewind
-    to the exact pre-mark image!). -/
+/-- `SIM_MARK`: clears touched `gate_bitmap` & `cow_saved_bitmap` entries in `O(written_lines)`
+    via `clearBitsByList`; captures an eager pre-mark snapshot ONLY when `undoStack.length >= undoCap`
+    (avoiding the depth-2 snapshot cliff while `simWriteLine`'s lazy `materializeOverflowSnapshots`
+    guarantees exact rewind if a subsequent write ever fills `undoCap`!). -/
 def simMark {Val : Type} (s : TransactionalSim Val) : TransactionalSim Val :=
-  let snap := if s.undoStack.length + s.nLines ≤ s.undoCap then none else some s.mem
+  let snap := if s.undoStack.length < s.undoCap then none else some s.mem
   { s with
-    gateBitmap := fun _ => false
-    cowSavedBitmap := fun _ => false
+    gateBitmap := clearBitsByList s.gateBitmap s.gateSetLines
+    gateSetLines := []
+    cowSavedBitmap := clearBitsByList s.cowSavedBitmap s.cowSetLines
+    cowSetLines := []
     markFrames := { undoBase := s.undoStack.length, preMarkSnapshot := snap } :: s.markFrames }
 
 /-- Marks every line `0..n-1` dirty for incremental hash resync after snapshot restore. -/
@@ -163,8 +181,7 @@ private def markAllDirty (n : Nat) : List Nat :=
   go n
 
 /-- `SIM_REWIND`: pops the most recent `MarkFrame` and restores the exact pre-mark `mem`,
-    marking restored lines in `hashDirtyBitmap`/`dirtyHashLines` and clearing `gate_bitmap`
-    so `SIM_HASH` stays 100% synchronized even after intermediate `SIM_HASH` calls! -/
+    clearing `gateBitmap` and `cowSavedBitmap` in `O(written_lines)` via `clearBitsByList`! -/
 def simRewind {Val : Type} (s : TransactionalSim Val) : TransactionalSim Val :=
   match s.markFrames with
   | [] => s
@@ -172,12 +189,16 @@ def simRewind {Val : Type} (s : TransactionalSim Val) : TransactionalSim Val :=
     let popCount := s.undoStack.length - frame.undoBase
     let popped := s.undoStack.take popCount
     let remainingUndo := s.undoStack.drop popCount
+    let clearedGate := clearBitsByList s.gateBitmap s.gateSetLines
+    let clearedCow := clearBitsByList s.cowSavedBitmap s.cowSetLines
     match frame.preMarkSnapshot with
     | some snapMem =>
       { s with
         mem := snapMem
-        gateBitmap := fun _ => false
-        cowSavedBitmap := fun _ => false
+        gateBitmap := clearedGate
+        gateSetLines := []
+        cowSavedBitmap := clearedCow
+        cowSetLines := []
         hashDirtyBitmap := fun i => i < s.nLines
         dirtyHashLines := markAllDirty s.nLines
         undoStack := remainingUndo
@@ -189,27 +210,31 @@ def simRewind {Val : Type} (s : TransactionalSim Val) : TransactionalSim Val :=
         (s.hashDirtyBitmap, s.dirtyHashLines)
       { s with
         mem := restoredMem
-        gateBitmap := fun _ => false
-        cowSavedBitmap := fun _ => false
+        gateBitmap := clearedGate
+        gateSetLines := []
+        cowSavedBitmap := clearedCow
+        cowSetLines := []
         hashDirtyBitmap := hDirty'
         dirtyHashLines := hList'
         undoStack := remainingUndo
         markFrames := restFrames }
 
-/-- `SIM_COMMIT`: drops the most recent `MarkFrame` (committing its writes cleanly with zero double-XOR). -/
+/-- `SIM_COMMIT`: drops the most recent `MarkFrame` with `O(written_lines)` bitmap clear. -/
 def simCommit {Val : Type} (s : TransactionalSim Val) : TransactionalSim Val :=
   match s.markFrames with
   | [] => s
   | _ :: restFrames =>
     let undo' := if restFrames.isEmpty then [] else s.undoStack
     { s with
-      gateBitmap := fun _ => false
-      cowSavedBitmap := fun _ => false
+      gateBitmap := clearBitsByList s.gateBitmap s.gateSetLines
+      gateSetLines := []
+      cowSavedBitmap := clearBitsByList s.cowSavedBitmap s.cowSetLines
+      cowSetLines := []
       undoStack := undo'
       markFrames := restFrames }
 
-/-- `SIM_HASH`: folds every line in `dirtyHashLines` once (`old ^^^ new`), clears BOTH
-    `gate_bitmap` and `hash_dirty_bitmap`, and returns `(lo64, hi64)` into `(r[rd], r[rd+1])`. -/
+/-- `SIM_HASH`: folds every line in `dirtyHashLines` once (`old ^^^ new`), clears touched
+    `gate_bitmap` and `hash_dirty_bitmap` entries in `O(written_lines)`, and returns `(lo64, hi64)`. -/
 def simHash {Val : Type} (f : Nat → Val → BitVec 128) (s : TransactionalSim Val) :
     TransactionalSim Val × (BitVec 64 × BitVec 64) :=
   let (h', hMem') := s.dirtyHashLines.foldl (fun (acc, hm) idx =>
@@ -220,8 +245,9 @@ def simHash {Val : Type} (f : Nat → Val → BitVec 128) (s : TransactionalSim 
   let s' := { s with
     hashedMem := hMem'
     cachedHash := h'
-    gateBitmap := fun _ => false
-    hashDirtyBitmap := fun _ => false
+    gateBitmap := clearBitsByList s.gateBitmap s.gateSetLines
+    gateSetLines := []
+    hashDirtyBitmap := clearBitsByList s.hashDirtyBitmap s.dirtyHashLines
     dirtyHashLines := [] }
   (s', splitHash128 h')
 
@@ -239,12 +265,30 @@ structure SimRollbackImpl (Val : Type) where
   zeroVal : Val
   observe : TransactionalSim Val → GenesisObs
 
-/-- Non-tautological Pure-Kernel `VerifiedSimRollback` contract anchored to `Genesis.RewindExact`. -/
+/-- Well-formedness invariant coupling bitmaps to their `O(written_lines)` dirty-index lists
+    so `clearBitsByList` is guaranteed to clear EVERY set bit! -/
+structure SimWellFormed {Val : Type} (s : TransactionalSim Val) : Prop where
+  gateTracked : ∀ i, s.gateBitmap i = true → i ∈ s.gateSetLines
+  cowTracked  : ∀ i, s.cowSavedBitmap i = true → i ∈ s.cowSetLines
+  hashTracked : ∀ i, s.hashDirtyBitmap i = true → i ∈ s.dirtyHashLines
+
+/-- Non-tautological Pure-Kernel `VerifiedSimRollback` contract anchored to `Genesis.RewindExact`,
+    covering `O(written_lines)` `clearBitsByList`, normal undo-log rewind, AND snapshot overflow! -/
 structure VerifiedSimRollback {Val : Type} (impl : SimRollbackImpl Val) : Prop where
   layoutValid : impl.layout.valid = true
   coldHashZero : foldHash (phiNorm impl.phi impl.zeroVal) (fun _ => impl.zeroVal) impl.layout.simTotalLines = 0#128
-  rewindExact : ∀ (ws : List (Nat × Val)) (s0 : TransactionalSim Val),
-    ¬(s0.undoStack.length + s0.nLines ≤ s0.undoCap) →
+  clearBitsZero : ∀ (s : TransactionalSim Val), SimWellFormed s →
+    (∀ i, clearBitsByList s.gateBitmap s.gateSetLines i = false) ∧
+    (∀ i, clearBitsByList s.cowSavedBitmap s.cowSetLines i = false)
+  rewindUndoExact : ∀ (ws : List (Nat × Val)) (s0 : TransactionalSim Val),
+    SimWellFormed s0 →
+    s0.undoStack.length + ws.length ≤ s0.undoCap →
+    RewindExact (fun m => foldHash (phiNorm impl.phi impl.zeroVal) m s0.nLines)
+      (fun m => (simDeltaDecSim ws (simMark { s0 with mem := m })).mem)
+      (fun m => (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem)
+      s0.mem
+  rewindSnapshotExact : ∀ (ws : List (Nat × Val)) (s0 : TransactionalSim Val),
+    ¬(s0.undoStack.length < s0.undoCap) →
     RewindExact (fun m => foldHash (phiNorm impl.phi impl.zeroVal) m s0.nLines)
       (fun m => (simDeltaDecSim ws (simMark { s0 with mem := m })).mem)
       (fun m => (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem)
@@ -300,6 +344,31 @@ theorem witness_reject_sim_double_xor :
 theorem witness_reject_sim_undo_overflow :
     let badLayout : RegionLayout := { simTotalLines := 64, undoEntryBytes := 68, undoRingBytes := 4096 }
     badLayout.valid = false := by
+  decide
+
+/-- Positive witness (Epoch P1): depth-4 nested `simMark` with `undoCap = 2 * nLines` triggers
+    ZERO eager snapshots (`preMarkSnapshot = none`), pre-mark writes leak ZERO undo entries,
+    and lazy `materializeOverflowSnapshots` restores exact memory on mid-mark overflow! -/
+theorem witness_accept_sim_deep_nested_no_snapshot_cliff :
+    let sPre := simWriteLine (simWriteLine (initSim (Val := BitVec 32) 8 16 0#32) 6 0xAA#32) 7 0xBB#32
+    let preUndoEmpty := sPre.undoStack.isEmpty
+    let s1 := simWriteLine (simMark sPre) 0 1#32
+    let s2 := simWriteLine (simMark s1) 1 2#32
+    let s3 := simWriteLine (simMark s2) 2 3#32
+    let s4 := simWriteLine (simMark s3) 3 4#32
+    let noSnapshots := s4.markFrames.all (fun fr => fr.preMarkSnapshot.isNone)
+    let r3 := simRewind s4
+    let r2 := simRewind r3
+    let r1 := simRewind r2
+    let r0 := simRewind r1
+    -- Lazy overflow witness (`undoCap = 2`, 3 distinct writes inside mark -> lazy snapshot restores exact `mem`!)
+    let sTiny := simMark (initSim (Val := BitVec 32) 4 2 0#32)
+    let sOver := simDeltaDecSim [(0, 10#32), (1, 20#32), (2, 30#32)] sTiny
+    let rOver := simRewind sOver
+    preUndoEmpty = true ∧ noSnapshots = true ∧
+    r0.mem 0 = 0#32 ∧ r0.mem 3 = 0#32 ∧ r0.mem 6 = 0xAA#32 ∧
+    r2.mem 1 = 2#32 ∧ r2.mem 2 = 0#32 ∧
+    rOver.mem 0 = 0#32 ∧ rOver.mem 1 = 0#32 ∧ rOver.mem 2 = 0#32 := by
   decide
 
 end Wrela.Spec.SimRollback
