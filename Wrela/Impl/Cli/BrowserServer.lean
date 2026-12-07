@@ -307,54 +307,57 @@ private def fetchCdpAxTree (cdpPort : UInt16) : IO (Except String String) := do
     for i in [:payload.size] do
       frame := frame.push (payload.get! i ^^^ mask[i % 4]!)
     let _ ← (c2.send frame).block
-    -- Read complete RFC 6455 unmasked server frame using frame header length
-    let mut wsResp : ByteArray := ByteArray.empty
+    -- Read RFC 6455 server frames (supports multi-frame fragmentation & skips unsolicited CDP events
+    -- until the complete message containing `"id":1` and `"nodes"` arrives!)
+    let mut rawBuf : ByteArray := ByteArray.empty
+    let mut curMsg : ByteArray := ByteArray.empty
+    let mut foundAx : Option String := none
     for _ in [:256] do
-      let frameReady :=
-        if wsResp.size < 2 then false
+      if foundAx.isSome then break
+      -- Try to consume one complete frame from `rawBuf`
+      let frameInfo? : Option (Bool × Nat × Nat) :=
+        if rawBuf.size < 2 then none
         else
-          let len7 := (wsResp.get! 1).toNat &&& 0x7F
+          let fin := ((rawBuf.get! 0).toNat &&& 0x80) != 0
+          let len7 := (rawBuf.get! 1).toNat &&& 0x7F
           if len7 < 126 then
-            wsResp.size >= 2 + len7
+            if rawBuf.size >= 2 + len7 then some (fin, 2, 2 + len7) else none
           else if len7 == 126 then
-            if wsResp.size < 4 then false
+            if rawBuf.size < 4 then none
             else
-              let plen := ((wsResp.get! 2).toNat <<< 8) ||| (wsResp.get! 3).toNat
-              wsResp.size >= 4 + plen
+              let plen := ((rawBuf.get! 2).toNat <<< 8) ||| (rawBuf.get! 3).toNat
+              if rawBuf.size >= 4 + plen then some (fin, 4, 4 + plen) else none
           else
-            if wsResp.size < 10 then false
+            if rawBuf.size < 10 then none
             else
               let plen :=
-                ((wsResp.get! 6).toNat <<< 24) ||| ((wsResp.get! 7).toNat <<< 16) |||
-                ((wsResp.get! 8).toNat <<< 8) ||| (wsResp.get! 9).toNat
-              wsResp.size >= 10 + plen
-      if frameReady then break
-      match ← (c2.recv? 65536).block with
-      | none => break
-      | some ch =>
-        if ch.isEmpty then break
-        wsResp := wsResp ++ ch
+                ((rawBuf.get! 6).toNat <<< 24) ||| ((rawBuf.get! 7).toNat <<< 16) |||
+                ((rawBuf.get! 8).toNat <<< 8) ||| (rawBuf.get! 9).toNat
+              if rawBuf.size >= 10 + plen then some (fin, 10, 10 + plen) else none
+      match frameInfo? with
+      | some (fin, bodyStart, frameEnd) =>
+        let opcode := (rawBuf.get! 0).toNat &&& 0x0F
+        let chunk := rawBuf.extract bodyStart frameEnd
+        rawBuf := rawBuf.extract frameEnd rawBuf.size
+        if opcode == 0x1 || opcode == 0x0 then
+          curMsg := curMsg ++ chunk
+          if fin then
+            let msgStr := (String.fromUTF8? curMsg).getD ""
+            curMsg := ByteArray.empty
+            if (msgStr.splitOn "\"nodes\"").length > 1 then
+              foundAx := some msgStr
+        else if opcode == 0x8 then
+          break
+      | none =>
+        match ← (c2.recv? 65536).block with
+        | none => break
+        | some ch =>
+          if ch.isEmpty then break
+          rawBuf := rawBuf ++ ch
     let _ ← c2.shutdown.block
-    -- Extract exact WebSocket frame payload (2, 4, or 10 byte header)
-    let (bodyStart, bodyEnd) :=
-      if wsResp.size < 2 then (0, wsResp.size)
-      else
-        let len7 := (wsResp.get! 1).toNat &&& 0x7F
-        if len7 < 126 then
-          (2, min wsResp.size (2 + len7))
-        else if len7 == 126 && wsResp.size >= 4 then
-          let plen := ((wsResp.get! 2).toNat <<< 8) ||| (wsResp.get! 3).toNat
-          (4, min wsResp.size (4 + plen))
-        else if wsResp.size >= 10 then
-          let plen :=
-            ((wsResp.get! 6).toNat <<< 24) ||| ((wsResp.get! 7).toNat <<< 16) |||
-            ((wsResp.get! 8).toNat <<< 8) ||| (wsResp.get! 9).toNat
-          (10, min wsResp.size (10 + plen))
-        else (0, wsResp.size)
-    let axJson := (String.fromUTF8? (wsResp.extract bodyStart bodyEnd)).getD ""
-    if (axJson.splitOn "\"nodes\"").length <= 1 then
-      return .error s!"CDP Accessibility.getFullAXTree returned invalid payload ({axJson.length} B)"
-    pure (.ok axJson)
+    match foundAx with
+    | some axJson => pure (.ok axJson)
+    | none => .error s!"CDP Accessibility.getFullAXTree returned no valid AXTree message (buffered {rawBuf.size} B)"
   catch e =>
     pure (.error s!"CDP TCP error: {e}")
 

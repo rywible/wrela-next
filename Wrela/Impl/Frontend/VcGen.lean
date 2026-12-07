@@ -158,8 +158,15 @@ private def maxVarId : VcExpr → Nat
   | .add a b | .sub a b | .eq a b | .le a b | .lt a b | .and a b | .or a b | .implies a b =>
     max (maxVarId a) (maxVarId b)
 
+/-- Returns `true` iff `e` evaluates strictly to a boolean truth value (`0` or `1`) in `evalVcInt`
+    so boolean bi-implication (`↔`) agrees with integer equality `evalVcInt a == evalVcInt b`.
+    Variables (`.var`) hold arbitrary integers, so `.eq (.var x) (.var y)` is NOT boolean `↔`! -/
+private def isStrictBoolVc : VcExpr → Bool
+  | .litBool _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .eq _ _ | .le _ _ | .lt _ _ => true
+  | .litInt _ | .var _ | .add _ _ | .sub _ _ | .mulConst _ _ | .modNat _ _ => false
+
 /-- General Tseitin CNF encoder for arbitrary propositional `VcExpr` (`.litBool`, `.var`, `.not`,
-    `.and`, `.or`, `.implies`, `.eq`). Returns `(rootLit, clauses, nextVar)` with zero wildcards. -/
+    `.and`, `.or`, `.implies`, and boolean-only `.eq`). Returns `(rootLit, clauses, nextVar)` with zero wildcards. -/
 private def tseitinEncode (e : VcExpr) (nextV : Nat) : Option (Int × CnfFormula × Nat) :=
   match e with
   | .var a => some (Int.ofNat (a + 1), [], nextV)
@@ -201,15 +208,17 @@ private def tseitinEncode (e : VcExpr) (nextV : Nat) : Option (Int × CnfFormula
         -- v <-> (¬la ∨ lb): (¬v ∨ ¬la ∨ lb) ∧ (v ∨ la) ∧ (v ∨ ¬lb)
         some (v, ca ++ cb ++ [[-v, -la, lb], [v, la], [v, -lb]], nv2 + 1)
   | .eq a b =>
-    match tseitinEncode a nextV with
-    | none => none
-    | some (la, ca, nv1) =>
-      match tseitinEncode b nv1 with
+    if !isStrictBoolVc a || !isStrictBoolVc b then none
+    else
+      match tseitinEncode a nextV with
       | none => none
-      | some (lb, cb, nv2) =>
-        let v := Int.ofNat nv2
-        -- v <-> (la <-> lb)
-        some (v, ca ++ cb ++ [[-v, -la, lb], [-v, la, -lb], [v, la, lb], [v, -la, -lb]], nv2 + 1)
+      | some (la, ca, nv1) =>
+        match tseitinEncode b nv1 with
+        | none => none
+        | some (lb, cb, nv2) =>
+          let v := Int.ofNat nv2
+          -- Sound ONLY when both `a` and `b` are strictly boolean-valued (`0`/`1`):
+          some (v, ca ++ cb ++ [[-v, -la, lb], [-v, la, -lb], [v, la, lb], [v, -la, -lb]], nv2 + 1)
   | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .le _ _ | .lt _ _ | .modNat _ _ => none
 
 /-- Negate an arbitrary propositional `VcExpr` into equisatisfiable Tseitin CNF for `CdclLrat`. -/

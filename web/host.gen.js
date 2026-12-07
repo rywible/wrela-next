@@ -33,6 +33,8 @@ function runDeckWasmSelfTest(exports) {
   if (exports.deck_phase_rem_s32(-2147483648, -1) !== 0) throw new Error('INT_MIN%-1 rem failed');
   const negZ = exports.deck_flux_eval_op(-0.0, 0.0, 1);
   if (Object.is(negZ, -0)) throw new Error('negative zero escaped FLUX');
+  if (exports.deck_flux_eval_op(1e38, 10.0, 3) !== 0) throw new Error('Inf escaped FLUX mul');
+  if (exports.deck_flux_eval_op(NaN, 1.0, 1) !== 0) throw new Error('NaN escaped FLUX add');
   if (exports.deck_flux_eval_op(1.0, 2.0, 1) !== 3.0) throw new Error('cross-oracle FLUX add mismatch');
   if (exports.deck_flux_eval_op(1.0, 2.0, 2) !== -1.0) throw new Error('cross-oracle FLUX sub mismatch');
   if (exports.deck_flux_eval_op(1.0, 2.0, 3) !== 2.0) throw new Error('cross-oracle FLUX mul mismatch');
@@ -54,6 +56,9 @@ async function runModal16SelfTest() {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const ex = instance.exports;
   if (ex.clamp_sample(NaN) !== 0) throw new Error('modal16 NaN escaped');
+  if (ex.clamp_sample(Infinity) !== 0) throw new Error('modal16 +Inf escaped');
+  if (ex.clamp_sample(-Infinity) !== 0) throw new Error('modal16 -Inf escaped');
+  if (!Object.is(ex.clamp_sample(-0.0), 0)) throw new Error('modal16 -0.0 escaped');
   if (ex.clamp_sample(3.5) !== 1.0) throw new Error('modal16 +clamp failed');
   if (ex.clamp_sample(-3.5) !== -1.0) throw new Error('modal16 -clamp failed');
   const n = ex.modal16_render(0, 128);
@@ -237,6 +242,7 @@ export async function bootWrela() {
       const pendingSlots = [];
       const hasTs = perfMode && device.features.has('timestamp-query');
       const tsSet = hasTs ? device.createQuerySet({ type: 'timestamp', count: 2 }) : null;
+      let tsAttached = false;
       const tsResolve = hasTs ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
       const tsRead = hasTs ? device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
       const gpuT0 = performance.now();
@@ -288,7 +294,9 @@ case 7: {
 break;
 }
 case 8: {
-  runComputePass(encoder, pipelines.trace, 80, 45, 1, activeUboOff, tsSet && i === 2 ? { querySet: tsSet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined);
+  const tsWrites = (tsSet && !tsAttached) ? { querySet: tsSet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined;
+  if (tsWrites) tsAttached = true;
+  runComputePass(encoder, pipelines.trace, 80, 45, 1, activeUboOff, tsWrites);
 break;
 }
 case 9: {

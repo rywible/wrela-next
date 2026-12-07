@@ -36,30 +36,54 @@ private def hasCallWithOptionalSpace (src fnName : String) : Bool :=
       let t := chunk.trimAsciiStart.toString
       t.startsWith "("
 
-private def braceDelta (s : String) : Int :=
-  s.toList.foldl (fun d c => if c == '{' then d + 1 else if c == '}' then d - 1 else d) 0
+/-- Strips `//` line comments and `"..."` string literals from a `.wrela` line before counting braces. -/
+private def stripWrelaCommentsAndStrings (line : String) : List Char :=
+  let rec go (inStr esc : Bool) (acc : List Char) : List Char → List Char
+    | [] => acc.reverse
+    | '/' :: '/' :: _ => if inStr then go true false ('/' :: '/' :: acc) [] else acc.reverse
+    | c :: rest =>
+      if inStr then
+        if esc then go true false acc rest
+        else if c == '\\' then go true true acc rest
+        else if c == '"' then go false false acc rest
+        else go true false acc rest
+      else if c == '"' then go true false acc rest
+      else go false false (c :: acc) rest
+  go false false [] line.toList
 
-/-- Counts non-test lines, resetting `inTest := false` as soon as the annotated `@test` block closes! -/
-private def countNonTestLines (src : String) : Nat :=
+private def braceDelta (s : String) : Int × Bool :=
+  (stripWrelaCommentsAndStrings s).foldl
+    (fun (d, saw) c =>
+      if c == '{' then (d + 1, true)
+      else if c == '}' then (d - 1, saw)
+      else (d, saw))
+    (0, false)
+
+/-- Counts non-test lines: every line counts for `.lean` (`isWrela = false`); for `.wrela`
+    (`isWrela = true`), resets `inTest := false` as soon as the `@test` block closes
+    (stripping `//` comments & strings so `@test\n// {\n` cannot bypass the cap!). -/
+private def countNonTestLines (src : String) (isWrela : Bool := true) : Nat :=
   let lines := src.splitOn "\n"
-  let rec go (inTest : Bool) (sawBrace : Bool) (depth : Int) (acc : Nat) : List String → Nat
-    | [] => acc
-    | l :: ls =>
-      let t := l.trimAscii.toString
-      if !inTest then
-        if t.startsWith "@test" || t.startsWith "#[cfg(test)]" then
-          let d := braceDelta t
-          let sb := t.contains '{'
+  if !isWrela then lines.length
+  else
+    let rec go (inTest : Bool) (sawBrace : Bool) (depth : Int) (acc : Nat) : List String → Nat
+      | [] => acc
+      | l :: ls =>
+        let t := l.trimAscii.toString
+        if !inTest then
+          if t.startsWith "@test" || t.startsWith "#[cfg(test)]" then
+            let (d, sb) := braceDelta l
+            if sb && d <= 0 then go false false 0 acc ls
+            else go true sb d acc ls
+          else
+            go false false 0 (acc + 1) ls
+        else
+          let (dl, sbl) := braceDelta l
+          let sb := sawBrace || sbl
+          let d := depth + dl
           if sb && d <= 0 then go false false 0 acc ls
           else go true sb d acc ls
-        else
-          go false false 0 (acc + 1) ls
-      else
-        let sb := sawBrace || t.contains '{'
-        let d := depth + braceDelta t
-        if sb && d <= 0 then go false false 0 acc ls
-        else go true sb d acc ls
-  go false false 0 0 lines
+    go false false 0 0 lines
 
 private def hasStdGpuUse (src : String) : Bool :=
   let lines := src.splitOn "\n"
@@ -87,7 +111,7 @@ def cmdLayers : IO UInt32 := do
     if path.endsWith ".lean" || path.endsWith ".wrela" then
       checkedFiles := checkedFiles + 1
       let src ← IO.FS.readFile path
-      let nLines := countNonTestLines src
+      let nLines := countNonTestLines src (path.endsWith ".wrela")
       if nLines > 2500 then
         IO.eprintln s!"FAIL layers (Rule 11): {path} has {nLines} non-test lines (> 2500)"
         return 1
@@ -233,14 +257,17 @@ def cmdMutantCheck : IO UInt32 := do
       return false
     return true
   if !(← assertAuditKills "MutExtern"
-      "@[extern \"c_bad_mutant\"] opaque badExtMut : Unit → Unit\n") then return 1
+      "@[extern \"c_bad_mutant\"] def badExtMut : Unit → Unit := fun _ => ()\n") then return 1
   if !(← assertAuditKills "MutCsimp"
       "@[csimp] theorem badCsimpMut : @Nat.add = @Nat.add := rfl\n") then return 1
   if !(← assertAuditKills "MutImplBy"
       "def badImplTargetMut : Nat := 1\n@[implemented_by badImplTargetMut] def badImplSrcMut : Nat := 0\n") then return 1
   if !(← assertAuditKills "MutMultiMatch"
       "import Wrela.Spec.FluxIsa\ndef badMultiMut (a b : Wrela.Spec.FluxIsa.FluxOp) : Nat := match a, b with | .add, .sub => 1 | _, _ => 0\n") then return 1
-  -- 16-17. `w check` missing `web/deck.wasm` and missing `web/host.gen.js` mutants (no `if pathExists` skip!)
+  -- 16. Named catch-all multi-discriminant matcher with `8 >= 7` alts on `GenesisLawId`!
+  if !(← assertAuditKills "MutNamedCatchAll"
+      "import Wrela.Spec.Genesis\ndef badNamed (law : Wrela.Spec.Genesis.GenesisLawId) (n : Nat) : Nat := match law, n with | .sandboxContained, 0 => 0 | .sandboxContained, 1 => 1 | .sandboxContained, 2 => 2 | .sandboxContained, 3 => 3 | .sandboxContained, 4 => 4 | .sandboxContained, 5 => 5 | .sandboxContained, 6 => 6 | other, _ => 99\n") then return 1
+  -- 17-18. `w check` missing `web/deck.wasm` and missing `web/host.gen.js` mutants (no `if pathExists` skip!)
   let wBin := (cwd / ".lake" / "build" / "bin" / "w").toString
   let deckBak := mutDir / "deck.wasm.bak"
   let deckBytes ← IO.FS.readBinFile "web/deck.wasm"
@@ -266,8 +293,38 @@ def cmdMutantCheck : IO UInt32 := do
   if !hostMissingKilled then
     IO.eprintln "FAIL mutant-kill: missing web/host.gen.js SURVIVED `w check`!"
     return 1
+  -- 19. P0-1 integer-equality boolean-Tseitin soundness exploit mutant
+  if !(← assertWrelaKills "p0_eq_bool_unsound" "prove"
+      "prove bad_eq { (a && b && c) ==> (a == b) }\n") then return 1
+  -- 20-23. P1-5 contract bypass mutants (implicit return, multi-return, false loop invariant, unchanged decreases)
+  if !(← assertWrelaKills "ensures_implicit_ret" "prove"
+      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= x { -999 }\n") then return 1
+  if !(← assertWrelaKills "ensures_multi_ret" "prove"
+      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result { if x == 999 { return x } return -999 }\n") then return 1
+  if !(← assertWrelaKills "loop_false_inv" "prove"
+      "pub fn bad() { for i in 0..1000 invariant 1 > 2 { } }\n") then return 1
+  if !(← assertWrelaKills "decreases_unchanged" "prove"
+      "pub fn inf(x: i64) -> i64 decreases x { inf(x) }\n") then return 1
+  -- 24-27. P1-7 `@test` / `#replay` rubber-stamping mutants (`var`, float cmp, bare `false`, `#replay let`)
+  if !(← assertWrelaKills "test_var_false" "test"
+      "@test\nfn bad_var() { var x = 2; assert(x > 5) }\n") then return 1
+  if !(← assertWrelaKills "test_float_false" "test"
+      "@test\nfn bad_flt() { assert(1.0 > 2.0) }\n") then return 1
+  if !(← assertWrelaKills "test_bare_false" "test"
+      "@test\nfn bad_bool() -> bool { false }\n") then return 1
+  if !(← assertWrelaKills "replay_let_false" "test"
+      "#replay\n@test\npub fn bad_r() -> bool { let x = 0; x == 1 }\n") then return 1
+  -- 28. P1-6 comment-brace `@test` line-count bypass mutant (`@test\n// {\n` + 2501 lines)
+  let commentBypassSrc := "@test\nfn t() {}\n// {\n" ++ String.join (List.replicate 2501 "let a = 1\n")
+  if countNonTestLines commentBypassSrc true <= 2500 then
+    IO.eprintln s!"FAIL mutant-kill: countNonTestLines comment-brace bypass SURVIVED ({countNonTestLines commentBypassSrc true})!"
+    return 1
+  let leanCommentBypass := "/-\n@test\n-/\n" ++ String.join (List.replicate 2501 "def x := 1\n")
+  if countNonTestLines leanCommentBypass false <= 2500 then
+    IO.eprintln s!"FAIL mutant-kill: countNonTestLines .lean @test bypass SURVIVED!"
+    return 1
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
-  IO.println "PASS mutant-kill: 17/17 negative mutants killed (ensures, decreases, literal-prove, test-syn/local/replay, use-gpu, sdf-space, 2501L-test-bypass, broken-WGSL, wrela-audit extern/csimp/impl_by/multi-match, missing deck.wasm/host.gen.js)"
+  IO.println "PASS mutant-kill: 29/29 negative mutants killed (P0-1 eq-Tseitin, ensures implicit/multi-ret, loop-inv, decreases, literal-prove, test var/float/false/replay-let/syn, use-gpu, sdf-space, 2501L comment/lean bypass, broken-WGSL, wrela-audit extern/csimp/impl_by/multi-match/named-catchall, missing deck.wasm/host.gen.js)"
   pure 0
 
 /-- `w test [pkg ...]`: runs `layers` + pure-`.wrela` CPU `test` & `prove` with zero GPU use. -/

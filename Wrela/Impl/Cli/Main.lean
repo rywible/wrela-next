@@ -362,37 +362,68 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
-/-- Parses `"key": number` entries from `tools/gate.json` and checks every `light/*` mark `<= 10.0%`
-    and every mark against `tools/gate-ceilings.json`. -/
+/-- Parses all `"key": number` entries from a flat JSON object (`tools/gate.json` / `tools/gate-ceilings.json`). -/
+private def parseFlatJsonNumbers (raw : String) : List (String × Float) :=
+  Id.run do
+    let mut acc : List (String × Float) := []
+    for line in raw.splitOn "\n" do
+      let t := line.trimAscii.toString
+      if t.startsWith "\"" then
+        match t.splitOn "\":" with
+        | kPart :: vPart :: _ =>
+          let key := (kPart.drop 1).toString
+          let vStr := (vPart.trimAscii.toString.takeWhile fun c => c.isDigit || c == '.' || c == '-').toString
+          if !vStr.isEmpty then
+            let neg := vStr.startsWith "-"
+            let absStr := if neg then (vStr.drop 1).toString else vStr
+            let mag : Float :=
+              match absStr.splitOn "." with
+              | [w] => Float.ofNat (w.toNat?.getD 0)
+              | w :: f :: _ =>
+                let wf := Float.ofNat (w.toNat?.getD 0)
+                let ff := Float.ofNat (f.toNat?.getD 0) / Float.pow 10.0 (Float.ofNat f.length)
+                wf + ff
+              | [] => 0.0
+            let v := if neg then -mag else mag
+            acc := (key, v) :: acc
+        | _ => pure ()
+    pure acc.reverse
+
+/-- Checks EVERY `light/*` mark `<= 10.0%` AND EVERY mark in `tools/gate.json` against its
+    hard ceiling in `tools/gate-ceilings.json` (AGENTS.md Rule 8 — zero unchecked marks!). -/
 private def checkGateMarks : IO UInt32 := do
   if !(← System.FilePath.pathExists "tools/gate.json") then
     IO.eprintln "FAIL gate: missing tools/gate.json"
     return 1
-  let raw ← IO.FS.readFile "tools/gate.json"
-  let mut checked : Nat := 0
-  for line in raw.splitOn "\n" do
-    let t := line.trimAscii.toString
-    if t.startsWith "\"light/" then
-      match t.splitOn ":" with
-      | kPart :: vPart :: _ =>
-        let vStr := (vPart.trimAscii.toString.takeWhile fun c => c.isDigit || c == '.' || c == '-').toString
-        let v : Float :=
-          match vStr.splitOn "." with
-          | [w] => Float.ofNat (w.toNat?.getD 0)
-          | w :: f :: _ =>
-            let wf := Float.ofNat (w.toNat?.getD 0)
-            let ff := Float.ofNat (f.toNat?.getD 0) / Float.pow 10.0 (Float.ofNat f.length)
-            wf + ff
-          | [] => 0.0
-        checked := checked + 1
-        if v > 10.0 then
-          IO.eprintln s!"FAIL gate: {kPart} = {vStr}% exceeds 10.0% limit in tools/gate.json"
-          return 1
-      | _ => pure ()
-  if checked == 0 then
+  if !(← System.FilePath.pathExists "tools/gate-ceilings.json") then
+    IO.eprintln "FAIL gate: missing tools/gate-ceilings.json"
+    return 1
+  let gateEntries := parseFlatJsonNumbers (← IO.FS.readFile "tools/gate.json")
+  let ceilingEntries := parseFlatJsonNumbers (← IO.FS.readFile "tools/gate-ceilings.json")
+  if gateEntries.isEmpty || ceilingEntries.isEmpty then
+    IO.eprintln "FAIL gate: empty tools/gate.json or tools/gate-ceilings.json"
+    return 1
+  let mut lightChecked : Nat := 0
+  let mut totalChecked : Nat := 0
+  for (key, val) in gateEntries do
+    totalChecked := totalChecked + 1
+    if key.startsWith "light/" then
+      lightChecked := lightChecked + 1
+      if val > 10.0 then
+        IO.eprintln s!"FAIL gate: \"{key}\" = {val}% exceeds 10.0% limit in tools/gate.json"
+        return 1
+    match ceilingEntries.find? (fun p => p.1 == key) with
+    | none =>
+      IO.eprintln s!"FAIL gate: \"{key}\" in tools/gate.json has no ceiling entry in tools/gate-ceilings.json"
+      return 1
+    | some (_, ceil) =>
+      if val > ceil then
+        IO.eprintln s!"FAIL gate: \"{key}\" = {val} exceeds hard ceiling {ceil} in tools/gate-ceilings.json"
+        return 1
+  if lightChecked == 0 then
     IO.eprintln "FAIL gate: no light/* marks found in tools/gate.json"
     return 1
-  IO.println s!"PASS gate-marks: {checked}/{checked} light/* marks <= 10.0% in tools/gate.json"
+  IO.println s!"PASS gate-marks: {totalChecked}/{totalChecked} marks <= tools/gate-ceilings.json ({lightChecked}/{lightChecked} light/* <= 10.0%)"
   pure 0
 
 /-- `w gate`: uncached full verification gate (`w check --uncached`, `w check --mutants`,
@@ -408,7 +439,7 @@ def cmdGate : IO UInt32 := do
   if sRc != 0 then return sRc
   let gRc ← checkGateMarks
   if gRc != 0 then return gRc
-  IO.println "PASS w gate (uncached nanoda_bin + 17/17 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
+  IO.println "PASS w gate (uncached nanoda_bin + 29/29 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
   pure 0
 
 def cmdStatus : IO UInt32 := do

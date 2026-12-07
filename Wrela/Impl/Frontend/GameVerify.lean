@@ -78,12 +78,15 @@ private def extractConstNat? (src constName : String) : Option Nat :=
   | _ => none
 
 /-- Verifies REAL §16 game contracts extracted directly from `game/rules/*.wrela` and `game/ui/*.wrela`
-    (when present in the target workspace) in addition to the canonical positive+negative test suite! -/
+    (hard-failing if any required game contract file is absent when running inside the game repo). -/
 def verifyGameFilesInRepo : IO Bool := do
   let impl := runtimeGameInvariantsImpl
   let mut ok := gameInvariantsSelfCheck
-  let duelFp : System.FilePath := ⟨"game/rules/parry_duel.wrela"⟩
-  if ← duelFp.pathExists then
+  let hasGameDir ← System.FilePath.pathExists "game/rules"
+  if hasGameDir then
+    let duelFp : System.FilePath := ⟨"game/rules/parry_duel.wrela"⟩
+    if !(← duelFp.pathExists) then
+      return false
     let src ← IO.FS.readFile duelFp
     match extractConstNat? src "PARRY_WINDOW_TICKS",
           extractConstNat? src "INPUT_LATENCY_TICKS",
@@ -93,22 +96,24 @@ def verifyGameFilesInRepo : IO Bool := do
       if !impl.checkParryLiveness cfg then
         ok := false
     | _, _, _ => ok := false
-  let wbFp : System.FilePath := ⟨"game/rules/spell_workbench.wrela"⟩
-  if ← wbFp.pathExists then
-    let src ← IO.FS.readFile wbFp
-    match extractConstNat? src "CIPHER_DOMAIN_SIZE",
-          extractConstNat? src "CIPHER_MULT",
-          extractConstNat? src "MAX_COUNTER_HOPS" with
+    let wbFp : System.FilePath := ⟨"game/rules/spell_workbench.wrela"⟩
+    if !(← wbFp.pathExists) then
+      return false
+    let src2 ← IO.FS.readFile wbFp
+    match extractConstNat? src2 "CIPHER_DOMAIN_SIZE",
+          extractConstNat? src2 "CIPHER_MULT",
+          extractConstNat? src2 "MAX_COUNTER_HOPS" with
     | some dom, some mult, some hops =>
       let inv := (List.range dom).find? (fun k => (mult * k) % dom == 1) |>.getD 0
       let cipher : SeasonCipherParams := { modulus := dom, mult := mult, invMult := inv, addend := 7 }
       if !impl.checkCipherBijective cipher then ok := false
       if !impl.checkCounterReach { canonicalCounterGraph with maxHops := hops } then ok := false
     | _, _, _ => ok := false
-  let shellFp : System.FilePath := ⟨"game/ui/shell.wrela"⟩
-  if ← shellFp.pathExists then
-    let src ← IO.FS.readFile shellFp
-    match extractConstNat? src "SHELL_NODE_MIN", extractConstNat? src "SHELL_NODE_MAX" with
+    let shellFp : System.FilePath := ⟨"game/ui/shell.wrela"⟩
+    if !(← shellFp.pathExists) then
+      return false
+    let src3 ← IO.FS.readFile shellFp
+    match extractConstNat? src3 "SHELL_NODE_MIN", extractConstNat? src3 "SHELL_NODE_MAX" with
     | some lo, some hi =>
       if !(lo <= hi && impl.checkUiReach canonicalUiGraph) then ok := false
     | _, _ => ok := false

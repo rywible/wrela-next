@@ -202,30 +202,29 @@ def emitDeckWasmSections : List (List UInt8) :=
     i32Const 0 ++ i32Const 0 ++ i32Store 2 36 ++
     i32Const 0
   )
-  -- Body 2: deck_sim_write32(off: 0, val: 1) -> sandboxed SIM store + bounded UNDO_RING / snapshot fallback + state-canonical XOR-128 hash
-  -- Locals: 2 = maskedOff, 3 = oldVal, 4 = undoTop, 5 = i (copy cursor)
+  -- Body 2: deck_sim_write32(off: 0, val: 1) -> sandboxed SIM store + bounded UNDO_RING / overflow depth tracking + state-canonical XOR-128 hash
+  -- Locals: 2 = maskedOff, 3 = oldVal, 4 = undoTop, 5 = curDepth
   let b2 := encCodeBody [(4, tyI32)] (
     localGet 0 ++ i32Const 0xFFFC ++ op 0x71 ++ localTee 2 ++
     i32Load 2 memSimBase ++ localSet 3 ++
-    -- If undoTop < memUndoRingCap (14336): push undo entry; else materialize 64 KiB SIM snapshot once BEFORE write!
+    -- If undoTop < memUndoRingCap (14336): push undo entry; else record outermost overflowing markDepth at @36
     i32Const 0 ++ i32Load 2 0 ++ localTee 4 ++ i32Const memUndoRingCap ++ op 0x49 ++ -- i32.lt_u
     op 0x04 ++ op 0x40 ++
       localGet 4 ++ i32Const 8 ++ op 0x6C ++ localGet 2 ++ i32Store 2 memUndoRingBase ++
       localGet 4 ++ i32Const 8 ++ op 0x6C ++ localGet 3 ++ i32Store 2 (memUndoRingBase + 4) ++
       i32Const 0 ++ localGet 4 ++ i32Const 1 ++ op 0x6A ++ i32Store 2 0 ++
     op 0x05 ++
-      i32Const 0 ++ i32Load 2 36 ++ op 0x45 ++ -- snapSaved == 0
+      i32Const 0 ++ i32Load 2 4 ++ localTee 5 ++
       op 0x04 ++ op 0x40 ++
-        i32Const 0 ++ localSet 5 ++
-        op 0x02 ++ op 0x40 ++
-          op 0x03 ++ op 0x40 ++
-            localGet 5 ++ i32Const 65536 ++ op 0x4F ++ op 0x0D ++ uleb128 1 ++
-            localGet 5 ++ localGet 5 ++ i32Load 2 memSimBase ++ i32Store 2 memSnapBase ++
-            localGet 5 ++ i32Const 4 ++ op 0x6A ++ localSet 5 ++
-            op 0x0C ++ uleb128 0 ++
+        i32Const 0 ++ i32Load 2 36 ++ op 0x45 ++
+        op 0x04 ++ op 0x40 ++
+          i32Const 0 ++ localGet 5 ++ i32Store 2 36 ++
+        op 0x05 ++
+          localGet 5 ++ i32Const 0 ++ i32Load 2 36 ++ op 0x49 ++
+          op 0x04 ++ op 0x40 ++
+            i32Const 0 ++ localGet 5 ++ i32Store 2 36 ++
           op 0x0B ++
         op 0x0B ++
-        i32Const 0 ++ i32Const 1 ++ i32Store 2 36 ++
       op 0x0B ++
     op 0x0B ++
     -- set gate_bitmap[maskedOff >> 6] = 1
@@ -253,9 +252,10 @@ def emitDeckWasmSections : List (List UInt8) :=
   let b3 := encCodeBody [] (
     localGet 0 ++ i32Const 0xFFFC ++ op 0x71 ++ i32Load 2 memSimBase
   )
-  -- Body 4: deck_sim_mark() -> bounds-checked markStack push (< 960) + clear gate_bitmap
-  -- Locals: 0 = depth, 1 = i
-  let b4 := encCodeBody [(2, tyI32)] (
+  -- Body 4: deck_sim_mark() -> bounds-checked markStack push (< 960, returns -1 on overflow)
+  -- + clears gate_bitmap + captures exact pre-mark 64 KiB snapshot in per-depth slot (depths 0..3: 0x30000, 0xD0000, 0xE0000, 0xF0000)
+  -- Locals: 0 = depth, 1 = i, 2 = snapBase
+  let b4 := encCodeBody [(3, tyI32)] (
     -- Clear gate_bitmap (1024 words = 4096 B at memGateBmBase)
     i32Const 0 ++ localSet 1 ++
     op 0x02 ++ op 0x40 ++
@@ -269,65 +269,92 @@ def emitDeckWasmSections : List (List UInt8) :=
     i32Const 0 ++ i32Load 2 4 ++ localTee 0 ++
     i32Const memMarkStackCap ++ op 0x49 ++ -- depth < 960
     op 0x04 ++ op 0x7F ++
+      -- Capture exact pre-mark 64 KiB snapshot for depth < 4 (zero cross-mark corruption on overflow!)
+      localGet 0 ++ i32Const 4 ++ op 0x49 ++
+      op 0x04 ++ op 0x40 ++
+        localGet 0 ++ op 0x45 ++
+        op 0x04 ++ op 0x7F ++ i32Const memSnapBase ++
+        op 0x05 ++ i32Const 0xD0000 ++ localGet 0 ++ i32Const 1 ++ op 0x6B ++ i32Const 65536 ++ op 0x6C ++ op 0x6A ++
+        op 0x0B ++ localSet 2 ++
+        i32Const 0 ++ localSet 1 ++
+        op 0x02 ++ op 0x40 ++
+          op 0x03 ++ op 0x40 ++
+            localGet 1 ++ i32Const 65536 ++ op 0x4F ++ op 0x0D ++ uleb128 1 ++
+            localGet 2 ++ localGet 1 ++ op 0x6A ++
+            localGet 1 ++ i32Load 2 memSimBase ++ i32Store 2 0 ++
+            localGet 1 ++ i32Const 4 ++ op 0x6A ++ localSet 1 ++
+            op 0x0C ++ uleb128 0 ++
+          op 0x0B ++
+        op 0x0B ++
+      op 0x0B ++
       localGet 0 ++ i32Const 4 ++ op 0x6C ++
       i32Const 0 ++ i32Load 2 0 ++ i32Store 2 256 ++
       i32Const 0 ++ localGet 0 ++ i32Const 1 ++ op 0x6A ++ localTee 0 ++ i32Store 2 4 ++
       localGet 0 ++
     op 0x05 ++
-      localGet 0 ++
+      i32Const (-1) ++ -- Explicit overflow error code (never silently drops a mark!)
     op 0x0B
   )
-  -- Body 5: deck_sim_rewind() -> restore snapshot if overflowed, else rewind undo entries + state-canonical hash
-  -- Locals: 0=depth, 1=base, 2=top, 3=off, 4=pre, 5=cur, 6=restored
-  let b5 := encCodeBody [(7, tyI32)] (
+  -- Body 5: deck_sim_rewind() -> if this mark overflowed undo ring, restore its exact per-depth snapshot
+  -- + recompute canonical SIM_HASH; otherwise rewind undo entries O(written_lines)
+  -- Locals: 0=depth, 1=base, 2=top, 3=off, 4=pre, 5=cur, 6=restored, 7=snapBase
+  let b5 := encCodeBody [(8, tyI32)] (
     i32Const 0 ++ i32Load 2 4 ++ localTee 0 ++ op 0x45 ++
     op 0x04 ++ op 0x7F ++ i32Const 0 ++ op 0x05 ++
       i32Const 0 ++ localGet 0 ++ i32Const 1 ++ op 0x6B ++ localTee 0 ++ i32Store 2 4 ++
       localGet 0 ++ i32Const 4 ++ op 0x6C ++ i32Load 2 256 ++ localSet 1 ++
-      -- If snapSaved != 0: restore full SIM from SNAP before popping undo ring
-      i32Const 0 ++ i32Load 2 36 ++ op 0x45 ++ op 0x45 ++ -- snapSaved != 0
-      op 0x04 ++ op 0x40 ++
+      i32Const 0 ++ i32Load 2 36 ++ localTee 7 ++ op 0x45 ++ op 0x45 ++
+      localGet 7 ++ localGet 0 ++ i32Const 1 ++ op 0x6A ++ op 0x4D ++ op 0x71 ++
+      localGet 0 ++ i32Const 4 ++ op 0x49 ++ op 0x71 ++
+      op 0x04 ++ op 0x7F ++
+        localGet 0 ++ op 0x45 ++
+        op 0x04 ++ op 0x7F ++ i32Const memSnapBase ++
+        op 0x05 ++ i32Const 0xD0000 ++ localGet 0 ++ i32Const 1 ++ op 0x6B ++ i32Const 65536 ++ op 0x6C ++ op 0x6A ++
+        op 0x0B ++ localSet 7 ++
         i32Const 0 ++ i64Const 0 ++ i64Store 3 8 ++
         i32Const 0 ++ i64Const 0 ++ i64Store 3 16 ++
         i32Const 0 ++ localSet 3 ++
         op 0x02 ++ op 0x40 ++
           op 0x03 ++ op 0x40 ++
             localGet 3 ++ i32Const 65536 ++ op 0x4F ++ op 0x0D ++ uleb128 1 ++
-            localGet 3 ++ i32Load 2 memSnapBase ++ localTee 4 ++
+            localGet 7 ++ localGet 3 ++ op 0x6A ++ i32Load 2 0 ++ localSet 4 ++
             localGet 3 ++ localGet 4 ++ i32Store 2 memSimBase ++
-            op 0x1A ++
             i32Const 0 ++ i32Const 0 ++ i64Load 3 8 ++ localGet 3 ++ localGet 4 ++ callFn 14 ++ op 0x85 ++ i64Store 3 8 ++
             i32Const 0 ++ i32Const 0 ++ i64Load 3 16 ++ localGet 3 ++ localGet 4 ++ callFn 15 ++ op 0x85 ++ i64Store 3 16 ++
             localGet 3 ++ i32Const 4 ++ op 0x6A ++ localSet 3 ++
             op 0x0C ++ uleb128 0 ++
           op 0x0B ++
         op 0x0B ++
-        i32Const 0 ++ i32Const 0 ++ i32Store 2 36 ++
-      op 0x0B ++
-      i32Const 0 ++ i32Load 2 0 ++ localSet 2 ++
-      i32Const 0 ++ localSet 6 ++
-      op 0x02 ++ op 0x40 ++
-        op 0x03 ++ op 0x40 ++
-          localGet 2 ++ localGet 1 ++ op 0x4D ++ op 0x0D ++ uleb128 1 ++
-          localGet 2 ++ i32Const 1 ++ op 0x6B ++ localTee 2 ++
-          i32Const 8 ++ op 0x6C ++ i32Load 2 memUndoRingBase ++ localSet 3 ++
-          localGet 2 ++ i32Const 8 ++ op 0x6C ++ i32Load 2 (memUndoRingBase + 4) ++ localSet 4 ++
-          localGet 3 ++ i32Load 2 memSimBase ++ localSet 5 ++
-          localGet 3 ++ localGet 4 ++ i32Store 2 memSimBase ++
-          i32Const 0 ++ i32Const 0 ++ i64Load 3 8 ++
-            localGet 3 ++ localGet 5 ++ callFn 14 ++
-            localGet 3 ++ localGet 4 ++ callFn 14 ++ op 0x85 ++ op 0x85 ++
-          i64Store 3 8 ++
-          i32Const 0 ++ i32Const 0 ++ i64Load 3 16 ++
-            localGet 3 ++ localGet 5 ++ callFn 15 ++
-            localGet 3 ++ localGet 4 ++ callFn 15 ++ op 0x85 ++ op 0x85 ++
-          i64Store 3 16 ++
-          localGet 6 ++ i32Const 1 ++ op 0x6A ++ localSet 6 ++
-          op 0x0C ++ uleb128 0 ++
+        i32Const 0 ++ localGet 1 ++ i32Store 2 0 ++
+        localGet 0 ++ op 0x45 ++
+        op 0x04 ++ op 0x40 ++ i32Const 0 ++ i32Const 0 ++ i32Store 2 36 ++ op 0x0B ++
+        i32Const 16384 ++
+      op 0x05 ++
+        i32Const 0 ++ i32Load 2 0 ++ localSet 2 ++
+        i32Const 0 ++ localSet 6 ++
+        op 0x02 ++ op 0x40 ++
+          op 0x03 ++ op 0x40 ++
+            localGet 2 ++ localGet 1 ++ op 0x4D ++ op 0x0D ++ uleb128 1 ++
+            localGet 2 ++ i32Const 1 ++ op 0x6B ++ localTee 2 ++
+            i32Const 8 ++ op 0x6C ++ i32Load 2 memUndoRingBase ++ localSet 3 ++
+            localGet 2 ++ i32Const 8 ++ op 0x6C ++ i32Load 2 (memUndoRingBase + 4) ++ localSet 4 ++
+            localGet 3 ++ i32Load 2 memSimBase ++ localSet 5 ++
+            localGet 3 ++ localGet 4 ++ i32Store 2 memSimBase ++
+            i32Const 0 ++ i32Const 0 ++ i64Load 3 8 ++
+              localGet 3 ++ localGet 5 ++ callFn 14 ++
+              localGet 3 ++ localGet 4 ++ callFn 14 ++ op 0x85 ++ op 0x85 ++
+            i64Store 3 8 ++
+            i32Const 0 ++ i32Const 0 ++ i64Load 3 16 ++
+              localGet 3 ++ localGet 5 ++ callFn 15 ++
+              localGet 3 ++ localGet 4 ++ callFn 15 ++ op 0x85 ++ op 0x85 ++
+            i64Store 3 16 ++
+            localGet 6 ++ i32Const 1 ++ op 0x6A ++ localSet 6 ++
+            op 0x0C ++ uleb128 0 ++
+          op 0x0B ++
         op 0x0B ++
+        i32Const 0 ++ localGet 1 ++ i32Store 2 0 ++
+        localGet 6 ++
       op 0x0B ++
-      i32Const 0 ++ localGet 1 ++ i32Store 2 0 ++
-      localGet 6 ++
     op 0x0B
   )
   -- Body 6 & 7: deck_sim_hash_lo / deck_sim_hash_hi
@@ -356,8 +383,10 @@ def emitDeckWasmSections : List (List UInt8) :=
     op 0x0B
   )
   -- Body 10: deck_flux_eval_op(a: 0, b: 1, opCode: 2) -> f32
-  -- Supports add=1, sub=2, mul=3, div=4, min=6, max=7, abs=8, neg=9, sqrt=10; canonicalizes -0.0 -> +0.0.
-  let b10 := encCodeBody [(1, tyF32)] (
+  -- Supports add=1, sub=2, mul=3, div=4, min=6, max=7, abs=8, neg=9, sqrt=10;
+  -- sanitizes ALL NaN, +Inf, -Inf, and -0.0 to canonical +0.0 (matching DeckOracle & EmitWgsl!).
+  -- Locals: 3 = res (f32), 4 = absBits (i32)
+  let b10 := encCodeBody [(1, tyF32), (1, tyI32)] (
     localGet 2 ++ i32Const 1 ++ op 0x46 ++
     op 0x04 ++ op 0x7D ++ localGet 0 ++ localGet 1 ++ op 0x92 ++ op 0x05 ++ -- 1: add
       localGet 2 ++ i32Const 2 ++ op 0x46 ++
@@ -396,7 +425,9 @@ def emitDeckWasmSections : List (List UInt8) :=
       op 0x0B ++
     op 0x0B ++
     localTee 3 ++
-    op 0xBC ++ i32Const (-2147483648) ++ op 0x46 ++
+    op 0xBC ++ i32Const 0x7FFFFFFF ++ op 0x71 ++ localTee 4 ++
+    i32Const 0x7F800000 ++ op 0x4F ++
+    localGet 4 ++ op 0x45 ++ op 0x72 ++
     op 0x04 ++ op 0x7D ++ f32ConstBits 0 ++ op 0x05 ++ localGet 3 ++ op 0x0B
   )
   -- Body 11: deck_lru_alloc() -> slot in 64..127, 24-bit wrapping non-zero gen in 1..0xFFFFFF
@@ -487,6 +518,10 @@ def emitDeckWasmSections : List (List UInt8) :=
   let codeSec := encSection 10 (encVec [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15])
   [typeSec, funcSec, tableSec, memSec, expSec, codeSec]
 
+/-- Exact byte length of `emitDeckWasmBytes` (fast to reduce in Pure-Kernel proofs). -/
+def deckWasmByteLen : Nat :=
+  8 + emitDeckWasmSections.foldl (fun acc s => acc + s.length) 0
+
 /-- Emits the complete, valid Core WebAssembly 2.0 `web/deck.wasm` byte list (`0 B` Lean runtime). -/
 def emitDeckWasmBytes : List UInt8 :=
   deckWasmMagic ++ emitDeckWasmSections.flatten
@@ -495,7 +530,8 @@ def emitDeckWasm : ByteArray :=
   ByteArray.mk emitDeckWasmBytes.toArray
 
 /-- Emits a `< 1.5 KiB` standalone Core WebAssembly 2.0 `MODAL16` AudioWorklet synthesizer module
-    with finite `[-1.0, 1.0]` sample clamping (zero NaN/Inf spikes). -/
+    with finite `[-1.0, 1.0]` sample clamping matching `Wrela.Spec.AudioRing.clampAudioSample`
+    (`NaN`, `+Inf`, `-Inf`, and `-0.0` all map to canonical `+0.0`). -/
 def emitModal16WasmBytes : List UInt8 :=
   let magic := encBytes [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
   let typeSec := encSection 1 (encVec [
@@ -509,8 +545,12 @@ def emitModal16WasmBytes : List UInt8 :=
     encExport "clamp_sample" 0x00 0,
     encExport "modal16_render" 0x00 1
   ])
-  let b0 := encCodeBody [] (
-    localGet 0 ++ localGet 0 ++ op 0x5C ++
+  -- clamp_sample(x: 0) -> f32; local 1 = absBits
+  let b0 := encCodeBody [(1, tyI32)] (
+    localGet 0 ++ op 0xBC ++ i32Const 0x7FFFFFFF ++ op 0x71 ++ localTee 1 ++
+    i32Const 0x7F800000 ++ op 0x4F ++ -- NaN, +Inf, -Inf
+    localGet 1 ++ op 0x45 ++          -- +0.0, -0.0
+    op 0x72 ++
     op 0x04 ++ op 0x7D ++ f32ConstBits 0 ++ op 0x05 ++
       localGet 0 ++ f32ConstBits 0x3F800000 ++ op 0x5E ++
       op 0x04 ++ op 0x7D ++ f32ConstBits 0x3F800000 ++ op 0x05 ++

@@ -34,7 +34,8 @@ private def projectRoots : List Name := [
 
 private def pureKernelSpecPrefix : Name := `Wrela.Spec
 
-/-- Modules in `Wrela.Proof.*` that MUST stay strictly Pure-Kernel Tier (zero `bv_decide` axioms). -/
+/-- Modules in `Wrela.Proof.*` that MUST stay strictly Pure-Kernel Tier (zero `bv_decide` axioms,
+    independently checked by `leanchecker-paranoid` AND `nanoda_bin`). -/
 private def pureKernelProofModules : List String := [
   "Wrela.Proof.Certifier",
   "Wrela.Proof.SimRollback",
@@ -42,7 +43,10 @@ private def pureKernelProofModules : List String := [
   "Wrela.Proof.UiA11y",
   "Wrela.Proof.AudioRing",
   "Wrela.Proof.FrontendSema",
-  "Wrela.Proof.GameInvariants"
+  "Wrela.Proof.GameInvariants",
+  "Wrela.Proof.WgslVm",
+  "Wrela.Proof.CompilerTV",
+  "Wrela.Proof.FluxBoundsConst"
 ]
 
 /-- Executables whose `transImports` must contain zero `Lean.*` and zero `Mathlib.*` module roots. -/
@@ -581,8 +585,9 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
     return 1
   -- 3. Load combined zero-Lean library environment (`level := .private`; all module extensions inspected via `getModuleEntries` & `modData.entries`)
   let env ← Lean.importModules libImports {} (loadExts := false) (level := .private)
-  -- 4. Spec lock & witness_reject checks + Proof-to-Impl structural binding
+  -- 4. Spec lock & witness_reject checks + Proof-to-Impl structural binding (imports + actual symbol use + 15/15 Verified* instantiation!)
   errs := errs ++ (← auditSpecLock env)
+  let mut verifiedInstantiated : NameSet := {}
   for m in builtMods do
     if m.startsWith "Wrela.Proof." then
       let mName := strToName m
@@ -590,20 +595,44 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
         let modData := env.header.moduleData[idx.toNat]!
         let hasImplImport := modData.imports.any fun imp =>
           imp.module.toString.startsWith "Wrela.Impl."
+        let mut usesImplConst := false
+        for cName in modData.constNames do
+          if let some info := env.find? cName then
+            let tConsts := info.type.getUsedConstantsAsSet
+            let vConsts := match info.value? with | some v => v.getUsedConstantsAsSet | none => {}
+            if tConsts.any (fun c => c.toString.startsWith "Wrela.Impl.") ||
+               vConsts.any (fun c => c.toString.startsWith "Wrela.Impl.") then
+              usesImplConst := true
+            -- Record any `Wrela.Spec.<X>.Verified*` structure instantiated by a theorem in `Wrela.Proof.*`
+            match info with
+            | .thmInfo t =>
+              match t.type.getAppFn with
+              | .const vName _ =>
+                match vName with
+                | .str _ base =>
+                  if vName.toString.startsWith "Wrela.Spec." && base.startsWith "Verified" then
+                    verifiedInstantiated := verifiedInstantiated.insert vName
+                | _ => pure ()
+              | _ => pure ()
+            | _ => pure ()
         if !hasImplImport then
-          errs := errs.push s!"Proof-to-Impl binding violation: {m} imports zero Wrela.Impl.* modules (disconnected toy proof)"
+          errs := errs.push s!"Proof-to-Impl binding violation: {m} imports zero Wrela.Impl.* modules"
+        else if !usesImplConst then
+          errs := errs.push s!"Proof-to-Impl binding violation: {m} imports Wrela.Impl.* but references zero Wrela.Impl.* constants in its proofs"
+  -- Verify EVERY `Wrela.Spec.<X>.Verified*` contract structure has a theorem witness in `Wrela.Proof.*`!
+  for (n, info) in env.constants.map₁.toList do
+    match info with
+    | .inductInfo _ =>
+      match n with
+      | .str _ base =>
+        if n.toString.startsWith "Wrela.Spec." && base.startsWith "Verified" then
+          if !verifiedInstantiated.contains n then
+            errs := errs.push s!"uninstantiated spec contract: {n} has no theorem witness in Wrela.Proof.*"
+      | _ => pure ()
+    | _ => pure ()
   -- 5 & 6. Kernel constant & Verified-SAT audit + zero `Lean`/`Mathlib` roots on exe entries
-  let mut satKeyAcc := "kernel-all-v2\n"
-  for m in builtMods do
-    if !m.startsWith "Wrela.Impl.Audit" && !isExeEntryModule m then
-      let base := ".lake/build/lib/lean/" ++ String.intercalate "/" (m.splitOn ".")
-      let olean := base ++ ".olean"
-      let priv := base ++ ".olean.private"
-      if ← System.FilePath.pathExists olean then
-        satKeyAcc := satKeyAcc ++ m ++ ":" ++ (← sha256File olean) ++ "\n"
-      if ← System.FilePath.pathExists priv then
-        satKeyAcc := satKeyAcc ++ m ++ ".priv:" ++ (← sha256File priv) ++ "\n"
-  let satCacheFile : System.FilePath := ".wrela-cache/nanoda/sat-" ++ sha256String satKeyAcc ++ ".ok"
+  let allWrelaHash ← computeModuleCacheKey "all-wrela"
+  let satCacheFile : System.FilePath := ".wrela-cache/nanoda/sat-" ++ allWrelaHash ++ ".ok"
   if uncached || !(← satCacheFile.pathExists) then
     let kErrs ← auditKernelConstants env
     errs := errs ++ kErrs
@@ -611,10 +640,7 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
       IO.FS.createDirAll ".wrela-cache/nanoda"
       IO.FS.writeFile satCacheFile "ok\n"
   for em in exeMods do
-    let emBase := ".lake/build/lib/lean/" ++ String.intercalate "/" (em.splitOn ".")
-    let emHash ← sha256File (emBase ++ ".olean")
-    let emPrivHash ← if ← System.FilePath.pathExists (emBase ++ ".olean.private") then sha256File (emBase ++ ".olean.private") else pure "none"
-    let emCache : System.FilePath := ".wrela-cache/nanoda/exe-" ++ em ++ "-" ++ sha256String (emHash ++ ":" ++ emPrivHash) ++ ".ok"
+    let emCache : System.FilePath := ".wrela-cache/nanoda/exe-" ++ em ++ "-" ++ allWrelaHash ++ ".ok"
     if uncached || !(← emCache.pathExists) then
       let eEnv ← Lean.importModules #[{ module := strToName em }] {} (loadExts := false) (level := .private)
       let mut eErrs ← auditKernelConstants eEnv
@@ -628,15 +654,8 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
       if eErrs.isEmpty then
         IO.FS.createDirAll ".wrela-cache/nanoda"
         IO.FS.writeFile emCache "ok\n"
-  -- Audit `Wrela.Impl.Audit.*` (cached by `.olean` + `.olean.private` SHA-256 unless `--uncached`)
-  let mut auditKeyAcc := "audit-self-v2\n"
-  for am in auditMods do
-    let base := ".lake/build/lib/lean/" ++ String.intercalate "/" (am.splitOn ".")
-    if ← System.FilePath.pathExists (base ++ ".olean") then
-      auditKeyAcc := auditKeyAcc ++ am ++ ":" ++ (← sha256File (base ++ ".olean")) ++ "\n"
-    if ← System.FilePath.pathExists (base ++ ".olean.private") then
-      auditKeyAcc := auditKeyAcc ++ am ++ ".priv:" ++ (← sha256File (base ++ ".olean.private")) ++ "\n"
-  let auditCacheFile : System.FilePath := ".wrela-cache/nanoda/self-" ++ sha256String auditKeyAcc ++ ".ok"
+  -- Audit `Wrela.Impl.Audit.*` (keyed by FULL transitive `allWrelaHash`, never stale!)
+  let auditCacheFile : System.FilePath := ".wrela-cache/nanoda/self-" ++ allWrelaHash ++ ".ok"
   if uncached || !(← auditCacheFile.pathExists) then
     if auditMods.contains "Wrela.Impl.Audit.Main" then
       let aEnv ← Lean.importModules #[{ module := `Wrela.Impl.Audit.Main }] {} (loadExts := false) (level := .private)

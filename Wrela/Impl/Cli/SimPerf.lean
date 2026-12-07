@@ -170,7 +170,7 @@ def sceneWorkloads (scene : Nat) : List PassWorkload :=
       { name := "atlas_bake", tier := "deck_fast32", wcetOps := 112, peakRegs := 24, texOps := 0, extOps := 0, pixels := 16384 },
       { name := "surface_finish", tier := "deck_fast32", wcetOps := 420, peakRegs := 28, texOps := 2, extOps := 1, pixels := px },
       { name := "tile_shade", tier := "deck_tile", wcetOps := 820, peakRegs := 32, texOps := 3, extOps := 5, pixels := px },
-      { name := "refract_disperse", tier := "deck_wide", wcetOps := 780, peakRegs := 32, texOps := 4, extOps := 5, pixels := px / 3 }
+      { name := "refract_disperse", tier := "deck_wide", wcetOps := 780, peakRegs := 32, texOps := 4, extOps := 4, pixels := px / 3 }
     ]
   else
     -- General world scene scaled deterministically by scene index
@@ -231,13 +231,15 @@ def checkCostBudgets : IO UInt32 := do
       if m.workgroupSramBytes > maxSram || m.workgroupSramBytes > 16384 then
         IO.eprintln s!"FAIL cost-budget: {baseName} sram_bytes={m.workgroupSramBytes} exceeds budget {maxSram}"
         return 1
-      -- Verify emitted WGSL actually has zero spilled stack arrays (`var<private>` kept arrays == 0)
-      if ← System.FilePath.pathExists m.id.filename then
-        let wgslSrc ← IO.FS.readFile m.id.filename
-        let privateDecls := (wgslSrc.splitOn "var<private>").length - 1
-        if privateDecls > maxKept then
-          IO.eprintln s!"FAIL cost-budget: {baseName} has {privateDecls} var<private> spills (budget kept={maxKept})"
-          return 1
+      -- Verify emitted WGSL exists (zero silent pathExists skip!) and has zero spilled `var<private>` arrays
+      if !(← System.FilePath.pathExists m.id.filename) then
+        IO.eprintln s!"FAIL cost-budget: missing emitted WGSL file {m.id.filename}"
+        return 1
+      let wgslSrc ← IO.FS.readFile m.id.filename
+      let privateDecls := (wgslSrc.splitOn "var<private>").length - 1
+      if privateDecls > maxKept then
+        IO.eprintln s!"FAIL cost-budget: {baseName} has {privateDecls} var<private> spills (budget kept={maxKept})"
+        return 1
       let estLive := m.regFileVec4Count * 4
       if estLive > maxLiveWithHeadroom then
         IO.eprintln s!"FAIL cost-budget: {baseName} live_scalars={estLive} exceeds +5% budget {maxLiveWithHeadroom}"
@@ -245,24 +247,26 @@ def checkCostBudgets : IO UInt32 := do
     | _ =>
       IO.eprintln s!"FAIL cost-budget: missing deck_modules entry for {baseName} in {budgetPath}"
       return 1
-  -- Level 2: Verify `flux_passes` budgets
-  let workloads := sceneWorkloads 21
-  for pass in workloads do
-    let pKey := "\"" ++ pass.name ++ "\":"
-    match raw.splitOn pKey with
-    | _ :: rest :: _ =>
-      let entry := (rest.takeWhile (· != '}')).toString
-      let maxWcet := (jsonExtractNat entry "wcet_ops" 1024 * 105) / 100
-      let maxRegs := jsonExtractNat entry "peak_regs" 32
-      let maxTex := jsonExtractNat entry "tex_ops" 8
-      let maxExt := jsonExtractNat entry "ext_ops" 8
-      if pass.wcetOps > maxWcet || pass.peakRegs > maxRegs || pass.texOps > maxTex || pass.extOps > maxExt then
-        IO.eprintln s!"FAIL cost-budget (flux_passes): {pass.name} exceeds budget (wcet={pass.wcetOps}/{maxWcet}, regs={pass.peakRegs}/{maxRegs}, tex={pass.texOps}/{maxTex}, ext={pass.extOps}/{maxExt})"
+  -- Level 2: Verify `flux_passes` budgets across BOTH SCENE 21 and SCENE 22!
+  let mut passChecks : Nat := 0
+  for sceneId in [21, 22] do
+    for pass in sceneWorkloads sceneId do
+      passChecks := passChecks + 1
+      let pKey := "\"" ++ pass.name ++ "\":"
+      match raw.splitOn pKey with
+      | _ :: rest :: _ =>
+        let entry := (rest.takeWhile (· != '}')).toString
+        let maxWcet := (jsonExtractNat entry "wcet_ops" 1024 * 105) / 100
+        let maxRegs := jsonExtractNat entry "peak_regs" 32
+        let maxTex := jsonExtractNat entry "tex_ops" 8
+        let maxExt := jsonExtractNat entry "ext_ops" 8
+        if pass.wcetOps > maxWcet || pass.peakRegs > maxRegs || pass.texOps > maxTex || pass.extOps > maxExt then
+          IO.eprintln s!"FAIL cost-budget (flux_passes, scene={sceneId}): {pass.name} exceeds budget (wcet={pass.wcetOps}/{maxWcet}, regs={pass.peakRegs}/{maxRegs}, tex={pass.texOps}/{maxTex}, ext={pass.extOps}/{maxExt})"
+          return 1
+      | _ =>
+        IO.eprintln s!"FAIL cost-budget: missing flux_passes entry for {pass.name} in {budgetPath}"
         return 1
-    | _ =>
-      IO.eprintln s!"FAIL cost-budget: missing flux_passes entry for {pass.name} in {budgetPath}"
-      return 1
-  IO.println s!"PASS cost-budget: 8/8 deck_*.wgsl + {workloads.length}/{workloads.length} flux_passes within tools/cost-budget.json (+5% budget, kept=0, SRAM<=16384 B)"
+  IO.println s!"PASS cost-budget: 8/8 deck_*.wgsl + {passChecks}/{passChecks} flux_passes (S21+S22) within tools/cost-budget.json (+5% budget, kept=0, SRAM<=16384 B)"
   pure 0
 
 /-- `w perf <scene> <view> [--diff] [--serial]`: captures live Dawn GPU timings + 9-GPU `wrela-sim` predictions. -/

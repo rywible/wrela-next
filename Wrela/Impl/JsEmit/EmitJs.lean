@@ -16,6 +16,7 @@ in `Wrela/Proof/GpuRing.lean` and `Wrela/Proof/UiA11y.lean`, emitting ALL `6` st
 
 import Wrela.Spec.GpuRing
 import Wrela.Spec.UiA11y
+import Wrela.Impl.Deck.EmitWasm
 
 namespace Wrela.Impl.JsEmit.EmitJs
 
@@ -40,7 +41,7 @@ def hostBootCfg : GpuDeviceBoot := {
   devloopPerfMode := false
   requestsTimestampQuery := false
   requiredExtraFeatures := []
-  wasmBytesLen := 1273
+  wasmBytesLen := Wrela.Impl.Deck.EmitWasm.deckWasmByteLen
   usesAsyncWasmInstantiate := true
   supportsCoiSabAudio := true
   coiSabSampleCap := 8192 -- exact power-of-2 inside 64 KiB SAB (8 + 8192 * 4 = 32776 B <= 65536 B)
@@ -154,7 +155,11 @@ private def stageRingOpSwitch : JsCode Unit :=
     | .dispatchTile    => (codeStr, jsStmt "  runComputePass(encoder, pipelines.tile, 80, 45, 1, activeUboOff);")
     | .dispatchWide    => (codeStr, jsStmt "  runComputePass(encoder, pipelines.wide, 80, 45, 1, activeUboOff);")
     | .dispatchAdmin   => (codeStr, jsStmt "  runComputePass(encoder, pipelines.admin, 1, 1, 1, activeUboOff);")
-    | .dispatchTrace   => (codeStr, jsStmt "  runComputePass(encoder, pipelines.trace, 80, 45, 1, activeUboOff, tsSet && i === 2 ? { querySet: tsSet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined);")
+    | .dispatchTrace   => (codeStr, jsSeq [
+        jsStmt "  const tsWrites = (tsSet && !tsAttached) ? { querySet: tsSet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined;",
+        jsStmt "  if (tsWrites) tsAttached = true;",
+        jsStmt "  runComputePass(encoder, pipelines.trace, 80, 45, 1, activeUboOff, tsWrites);"
+      ])
     | .dispatchIndirect => (codeStr, jsSeq [
         jsStmt "  const indOff = arg0 & ~3;",
         jsStmt "  if (indOff + 12 <= pongSlab.size) runIndirectComputePass(encoder, pipelines.trace, pongSlab, indOff, activeUboOff);"
@@ -226,6 +231,8 @@ def emitHostJs : String :=
     jsStmt "  if (exports.deck_phase_rem_s32(-2147483648, -1) !== 0) throw new Error('INT_MIN%-1 rem failed');",
     jsStmt "  const negZ = exports.deck_flux_eval_op(-0.0, 0.0, 1);",
     jsStmt "  if (Object.is(negZ, -0)) throw new Error('negative zero escaped FLUX');",
+    jsStmt "  if (exports.deck_flux_eval_op(1e38, 10.0, 3) !== 0) throw new Error('Inf escaped FLUX mul');",
+    jsStmt "  if (exports.deck_flux_eval_op(NaN, 1.0, 1) !== 0) throw new Error('NaN escaped FLUX add');",
     jsStmt "  if (exports.deck_flux_eval_op(1.0, 2.0, 1) !== 3.0) throw new Error('cross-oracle FLUX add mismatch');",
     jsStmt "  if (exports.deck_flux_eval_op(1.0, 2.0, 2) !== -1.0) throw new Error('cross-oracle FLUX sub mismatch');",
     jsStmt "  if (exports.deck_flux_eval_op(1.0, 2.0, 3) !== 2.0) throw new Error('cross-oracle FLUX mul mismatch');",
@@ -247,6 +254,9 @@ def emitHostJs : String :=
     jsStmt "  const { instance } = await WebAssembly.instantiate(bytes, {});",
     jsStmt "  const ex = instance.exports;",
     jsStmt "  if (ex.clamp_sample(NaN) !== 0) throw new Error('modal16 NaN escaped');",
+    jsStmt "  if (ex.clamp_sample(Infinity) !== 0) throw new Error('modal16 +Inf escaped');",
+    jsStmt "  if (ex.clamp_sample(-Infinity) !== 0) throw new Error('modal16 -Inf escaped');",
+    jsStmt "  if (!Object.is(ex.clamp_sample(-0.0), 0)) throw new Error('modal16 -0.0 escaped');",
     jsStmt "  if (ex.clamp_sample(3.5) !== 1.0) throw new Error('modal16 +clamp failed');",
     jsStmt "  if (ex.clamp_sample(-3.5) !== -1.0) throw new Error('modal16 -clamp failed');",
     jsStmt "  const n = ex.modal16_render(0, 128);",
@@ -430,6 +440,7 @@ def emitHostJs : String :=
     jsStmt "      const pendingSlots = [];",
     jsStmt "      const hasTs = perfMode && device.features.has('timestamp-query');",
     jsStmt "      const tsSet = hasTs ? device.createQuerySet({ type: 'timestamp', count: 2 }) : null;",
+    jsStmt "      let tsAttached = false;",
     jsStmt "      const tsResolve = hasTs ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;",
     jsStmt "      const tsRead = hasTs ? device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;",
     jsStmt "      const gpuT0 = performance.now();",
@@ -658,8 +669,6 @@ def emitAudioWorkletJs : String :=
   "    }\n" ++
   "    return true;\n" ++
   "  }\n" ++
-  "  connectSocket(url) { return typeof WebSocket !== 'undefined' ? new WebSocket(url) : null; }\n" ++
-  "  openIdb(name) { return typeof indexedDB !== 'undefined' ? indexedDB.open(name, 1) : null; }\n" ++
   "}\n" ++
   "registerProcessor('wrela-modal16', WrelaModal16Processor);\n"
 

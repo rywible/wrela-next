@@ -94,9 +94,13 @@ def findConcreteCex (vc : VcExpr) : Option (List (Nat × Int)) :=
     | [v0] =>
       let hit := probeValues.find? (fun x => evalVc vc [(v0, x)] == false)
       hit.map (fun x => [(v0, x)])
-    | v0 :: v1 :: _ =>
+    | [v0, v1] =>
       let pairs := probeValues.flatMap (fun x => probeValues.map (fun y => [(v0, x), (v1, y)]))
       pairs.find? (fun env => evalVc vc env == false)
+    | v0 :: v1 :: v2 :: _ =>
+      let small : List Int := [0, 1, 2, -1]
+      let triples := small.flatMap (fun x => small.flatMap (fun y => small.map (fun z => [(v0, x), (v1, y), (v2, z)])))
+      triples.find? (fun env => evalVc vc env == false)
 
 /-- Sound decidable verifier for `VcExpr` implementing `FrontendImpl.verifyVc`. -/
 def verifyVcSound (vc : VcExpr) : VerifyResult :=

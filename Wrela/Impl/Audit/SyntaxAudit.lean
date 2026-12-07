@@ -93,63 +93,63 @@ private def checkCommentStubs (src : String) : Array String :=
       idx := idx + 1
     pure errs
 
-/-- Walks a `Syntax` CST to detect `| _ =>` or bare catch-all variable match arms when the match
-    explicitly scrutinizes a closed enum constructor/type. -/
-private def checkCstWildcards (fuel : Nat) (stx : Syntax) (path : String) (acc : Array String) : Array String :=
-  match fuel with
-  | 0 => acc
-  | f + 1 =>
-    match stx with
-    | .node _ kind args =>
-      let acc' :=
-        if kind == ``Lean.Parser.Term.matchAlt then
-          let flat := stx.prettyPrint.pretty
-          -- Check if any closed enum name is referenced in the enclosing file and this arm is `| _ =>`
-          if containsSubstr flat "| _ =>" then
-            acc.push s!"{path}: wildcard arm `| _ =>` found in CST"
-          else acc
-        else acc
-      args.foldl (fun a child => checkCstWildcards f child path a) acc'
-    | _ => acc
+/-- Strips `//` line comments and `"..."` string literals from a single `.wrela` line
+    before counting `{`/`}` braces so `@test\n// {\n` can never poison brace depth! -/
+private def stripWrelaCommentsAndStrings (line : String) : List Char :=
+  let rec go (inStr esc : Bool) (acc : List Char) : List Char → List Char
+    | [] => acc.reverse
+    | '/' :: '/' :: _ => if inStr then go true false ('/' :: '/' :: acc) [] else acc.reverse
+    | c :: rest =>
+      if inStr then
+        if esc then go true false acc rest
+        else if c == '\\' then go true true acc rest
+        else if c == '"' then go false false acc rest
+        else go true false acc rest
+      else if c == '"' then go true false acc rest
+      else go false false (c :: acc) rest
+  go false false [] line.toList
 
-/-- Counts non-test lines of a `.lean` or `.wrela` file. Tracks brace depth inside `@test` blocks
-    so `@test` placed near the top of a file only excludes that test block, never the whole file! -/
-def countNonTestLines (src : String) : Nat :=
+/-- Counts non-test lines of a `.lean` or `.wrela` file.
+    - For `.lean` files (`isWrela = false`): every line counts (`@test` skipping never applies to Lean!).
+    - For `.wrela` files (`isWrela = true`): tracks comment/string-stripped brace depth inside `@test` blocks. -/
+def countNonTestLines (src : String) (isWrela : Bool := true) : Nat :=
   let lines := src.splitOn "\n"
-  Id.run do
-    let mut count : Nat := 0
-    let mut inTest := false
-    let mut testDepth : Int := 0
-    let mut sawOpenBrace := false
-    for line in lines do
-      let t := line.trimAsciiStart.toString
-      if !inTest && (t.startsWith "@test" || t.startsWith "#[cfg(test)]") then
-        inTest := true
-        testDepth := 0
-        sawOpenBrace := false
-      if inTest then
-        let mut opens : Int := 0
-        let mut closes : Int := 0
-        for c in line.toList do
-          if c == '{' then
-            opens := opens + 1
-            sawOpenBrace := true
-          else if c == '}' then
-            closes := closes + 1
-        testDepth := testDepth + opens - closes
-        if sawOpenBrace && testDepth <= 0 then
-          inTest := false
+  if !isWrela then lines.length
+  else
+    Id.run do
+      let mut count : Nat := 0
+      let mut inTest := false
+      let mut testDepth : Int := 0
+      let mut sawOpenBrace := false
+      for line in lines do
+        let t := line.trimAsciiStart.toString
+        if !inTest && (t.startsWith "@test" || t.startsWith "#[cfg(test)]") then
+          inTest := true
+          testDepth := 0
           sawOpenBrace := false
-      else
-        count := count + 1
-    pure count
+        if inTest then
+          let mut opens : Int := 0
+          let mut closes : Int := 0
+          for c in stripWrelaCommentsAndStrings line do
+            if c == '{' then
+              opens := opens + 1
+              sawOpenBrace := true
+            else if c == '}' then
+              closes := closes + 1
+          testDepth := testDepth + opens - closes
+          if sawOpenBrace && testDepth <= 0 then
+            inTest := false
+            sawOpenBrace := false
+        else
+          count := count + 1
+      pure count
 
 /-- Audits a single `.lean` source file using `Lean.Parser.parseFile` (CST) and line count. -/
 def auditLeanSource (env : Environment) (path : System.FilePath) (maxLines : Nat) : IO (Array String) := do
   let src ← IO.FS.readFile path
   let pathStr := path.toString
   let mut errs : Array String := #[]
-  let lineCount := countNonTestLines src
+  let lineCount := countNonTestLines src false
   if lineCount > maxLines then
     errs := errs.push s!"{pathStr}: {lineCount} non-test lines exceeds ratchet {maxLines}"
   -- Skip CST stub check on this file's own token definitions, but still parse & check wildcards
@@ -230,33 +230,45 @@ def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name)
           let minfo := entry.info
           matchersScanned := matchersScanned + 1
           if let some info := env.find? n then
-            -- Inspect ONLY the matcher's discriminant parameter types (at positions
-            -- `[minfo.numParams + 1 .. minfo.numParams + 1 + minfo.numDiscrs)`, i.e., after
-            -- type params + motive, BEFORE the alternative branch types!).
-            let rec inspectDiscrs (fuel : Nat) (ty : Expr) (argIdx : Nat) : List Name :=
+            -- Inspect BOTH the matcher's discriminant parameter types `[discStart .. discEnd)`
+            -- AND each alternative branch's return type `motive arg_0 ... arg_{numDiscrs-1}`!
+            -- A catch-all arm (`| _ =>`, `| x =>`, `| other, _ =>`, `| _, _, _ =>`) passes a bound
+            -- variable (`Expr.bvar`) directly at the closed-enum discriminant slot `j` of `motive`
+            -- even when `numAlts >= numCtors`!
+            let rec collectBinders (fuel : Nat) (ty : Expr) (argIdx : Nat)
+                (discs : List (Nat × Name)) (alts : List Expr) : List (Nat × Name) × List Expr :=
               match fuel, ty with
-              | 0, _ => []
+              | 0, _ => (discs.reverse, alts.reverse)
               | f + 1, .forallE _ dom body _ =>
                 let discStart := minfo.numParams + 1
                 let discEnd := discStart + minfo.numDiscrs
-                if argIdx >= discEnd then
-                  []
+                let altEnd := discEnd + minfo.altNumParams.size
+                if argIdx >= altEnd then
+                  (discs.reverse, alts.reverse)
+                else if argIdx >= discStart && argIdx < discEnd then
+                  let discIdx := argIdx - discStart
+                  let discs' :=
+                    match dom.getAppFn with
+                    | .const indName _ =>
+                      if closedInductives.contains indName then (discIdx, indName) :: discs else discs
+                    | _ => discs
+                  collectBinders f body (argIdx + 1) discs' alts
+                else if argIdx >= discEnd then
+                  collectBinders f body (argIdx + 1) discs (dom :: alts)
                 else
-                  let hits :=
-                    if argIdx >= discStart then
-                      match dom.getAppFn with
-                      | .const indName _ =>
-                        if closedInductives.contains indName then [indName] else []
-                      | _ => []
-                    else []
-                  hits ++ inspectDiscrs f body (argIdx + 1)
-              | _, _ => []
-            let matchedEnums := inspectDiscrs 64 info.type 0
+                  collectBinders f body (argIdx + 1) discs alts
+              | _, _ => (discs.reverse, alts.reverse)
+            let rec stripForalls (fuel : Nat) (e : Expr) : Expr :=
+              match fuel, e with
+              | 0, _ => e
+              | f + 1, .forallE _ _ body _ => stripForalls f body
+              | _, _ => e
+            let (matchedDiscs, altTypes) := collectBinders 128 info.type 0 [] []
             let usedConsts : NameSet :=
               match info.value? with
               | some v => v.getUsedConstantsAsSet
               | none => {}
-            for indName in matchedEnums do
+            for (discIdx, indName) in matchedDiscs do
               if let some numCtors := closedInductives[indName]? then
                 let hasSparseCasesOn :=
                   usedConsts.any (fun c => containsSubstr c.toString "_sparseCasesOn")
@@ -265,13 +277,37 @@ def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name)
                   usedConsts.contains (Name.str indName "rec") ||
                   usedConsts.contains (Name.str indName "ctorIdx") ||
                   hasSparseCasesOn
-                -- Catch:
-                -- (1) Any 1-alt catch-all (`match a, b with | _, _ => ...`) on a closed enum
-                -- (2) Any single-discriminant match with `alts < numCtors`
-                -- (3) Any multi-discriminant match that splits on `indName` with `alts < numCtors`
-                if minfo.numDiscrs >= 1 && minfo.altNumParams.size < numCtors &&
-                   (minfo.altNumParams.size <= 1 || minfo.numDiscrs == 1 || splitsOnEnum) then
+                let activeMatch := minfo.altNumParams.size <= 1 || minfo.numDiscrs == 1 || splitsOnEnum
+                -- Check 1: fewer alts than constructors
+                if minfo.numDiscrs >= 1 && minfo.altNumParams.size < numCtors && activeMatch then
                   errs := errs.push s!"elaborated matcher {n} (numDiscrs={minfo.numDiscrs}) on closed enum {indName} has {minfo.altNumParams.size} alts < {numCtors} ctors (wildcard/catch-all detected)"
+                -- Check 2: ANY alternative passing a bare bound variable (`Expr.bvar`) to `motive` at `discIdx`
+                -- catches `| x =>`, `| other, _ =>` (even with `8 >= 7` alts!), and `| _, _, _ =>`!
+                -- (Skip ONLY Lean's compiler-derived `BEq` instance `instBEq*.beq.match_1` whose type is `BEq indName`.)
+                else if activeMatch then
+                  let isDerivedBeq :=
+                    match n with
+                    | .str (.str instName "beq") "match_1" =>
+                      match env.find? instName with
+                      | some ci =>
+                        ci.type.getAppFn.constName? == some ``BEq &&
+                        ci.type.getAppArgs.size == 1 &&
+                        ci.type.getAppArgs[0]!.getAppFn.constName? == some indName
+                      | none => false
+                    | _ => false
+                  let hasVarCatchAll :=
+                    if isDerivedBeq then false
+                    else
+                      altTypes.any fun altTy =>
+                        let ret := stripForalls 64 altTy
+                        let mArgs := ret.getAppArgs
+                        if discIdx < mArgs.size then
+                          match mArgs[discIdx]! with
+                          | .bvar _ => true
+                          | _ => false
+                        else false
+                  if hasVarCatchAll then
+                    errs := errs.push s!"elaborated matcher {n} (numDiscrs={minfo.numDiscrs}) on closed enum {indName} contains wildcard/named catch-all arm"
     if requireNonZero && matchersScanned == 0 then
       errs := errs.push "anti-vacuity failure: auditElaboratedMatchers scanned 0 matchers"
     pure errs

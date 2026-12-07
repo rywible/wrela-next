@@ -220,7 +220,7 @@ def emittedGpuRingImpl : GpuRingImpl := {
 }
 
 theorem verifiedGpuRingWitness : VerifiedGpuRing emittedGpuRingImpl := {
-  bootValid := by decide
+  bootValid := by set_option maxRecDepth 32768 in decide
   hostHeaderGenerated := ⟨" (JsEmit Core WebGPU 1.0 + Core WASM 2.0 host)\n", rfl⟩
   audioHeaderGenerated := ⟨" (JsEmit MODAL16 AudioWorklet COI SAB + non-COI MessagePort PCM ring)\n", rfl⟩
   allOpsExact := rfl

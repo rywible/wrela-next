@@ -7,7 +7,7 @@ Used by `CryptoWreel`, `Ed25519`, `ContentTable`, and `wrela-daemon`.
 
 namespace Wrela.Impl.Crypto.Sha256
 
-private def k256 : Array UInt32 := #[
+def k256 : Array UInt32 := #[
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
   0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -18,61 +18,73 @@ private def k256 : Array UInt32 := #[
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
 ]
 
-private def rotr32 (x n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
-private def rotr64 (x n : UInt64) : UInt64 := (x >>> n) ||| (x <<< (64 - n))
+def rotr32 (x n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
+def rotr64 (x n : UInt64) : UInt64 := (x >>> n) ||| (x <<< (64 - n))
 
-private def readBe32 (bs : ByteArray) (off : Nat) : UInt32 :=
-  ((bs.get! off).toUInt32 <<< 24) ||| ((bs.get! (off + 1)).toUInt32 <<< 16) |||
-  ((bs.get! (off + 2)).toUInt32 <<< 8) ||| (bs.get! (off + 3)).toUInt32
+def foldNat {α : Type} (n : Nat) (f : Nat → α → α) (init : α) : α :=
+  let rec go : Nat → Nat → α → α
+    | 0, _, acc => acc
+    | k + 1, i, acc => go k (i + 1) (f i acc)
+  go n 0 init
 
-private def readBe64 (bs : ByteArray) (off : Nat) : UInt64 :=
-  ((readBe32 bs off).toUInt64 <<< 32) ||| (readBe32 bs (off + 4)).toUInt64
+def readBe32Arr (bs : Array UInt8) (off : Nat) : UInt32 :=
+  ((bs.getD off 0).toUInt32 <<< 24) ||| ((bs.getD (off + 1) 0).toUInt32 <<< 16) |||
+  ((bs.getD (off + 2) 0).toUInt32 <<< 8) ||| (bs.getD (off + 3) 0).toUInt32
 
-def sha256 (msg : ByteArray) : ByteArray :=
+def readBe64Arr (bs : Array UInt8) (off : Nat) : UInt64 :=
+  ((readBe32Arr bs off).toUInt64 <<< 32) ||| (readBe32Arr bs (off + 4)).toUInt64
+
+/-- Pure kernel-reducible FIPS 180-4 SHA-256 over `Array UInt8` (structural recursion, zero `forIn'`). -/
+def sha256Arr (msg : Array UInt8) : Array UInt8 :=
   let bitLen : UInt64 := msg.size.toUInt64 * 8
   let rem := (msg.size + 1) % 64
   let padZeros := if rem <= 56 then 56 - rem else 120 - rem
-  Id.run do
-    let mut padded := ByteArray.emptyWithCapacity (msg.size + 1 + padZeros + 8)
-    padded := padded ++ msg
-    padded := padded.push 0x80
-    for _ in [:padZeros] do padded := padded.push 0
-    for i in [:8] do padded := padded.push ((bitLen >>> UInt64.ofNat ((7 - i) * 8)) &&& 0xFF).toUInt8
-    let mut st : Array UInt32 := #[
-      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-    ]
-    for blk in [:padded.size / 64] do
-      let base := blk * 64
-      let mut w : Array UInt32 := Array.replicate 64 0
-      for i in [:16] do w := w.set! i (readBe32 padded (base + i * 4))
-      for i in [16:64] do
-        let w15 := w.getD (i - 15) 0
-        let w2 := w.getD (i - 2) 0
-        let s0 := (rotr32 w15 7) ^^^ (rotr32 w15 18) ^^^ (w15 >>> 3)
-        let s1 := (rotr32 w2 17) ^^^ (rotr32 w2 19) ^^^ (w2 >>> 10)
-        w := w.set! i (w.getD (i - 16) 0 + s0 + w.getD (i - 7) 0 + s1)
-      let mut a := st[0]!; let mut b := st[1]!; let mut c := st[2]!; let mut d := st[3]!
-      let mut e := st[4]!; let mut f := st[5]!; let mut g := st[6]!; let mut h := st[7]!
-      for i in [:64] do
-        let s1 := (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
-        let ch := (e &&& f) ^^^ ((~~~e) &&& g)
-        let t1 := h + s1 + ch + k256[i]! + w[i]!
-        let s0 := (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
-        let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-        let t2 := s0 + maj
-        h := g; g := f; f := e; e := d + t1; d := c; c := b; b := a; a := t1 + t2
-      st := #[st[0]! + a, st[1]! + b, st[2]! + c, st[3]! + d,
-              st[4]! + e, st[5]! + f, st[6]! + g, st[7]! + h]
-    let mut out := ByteArray.emptyWithCapacity 32
-    for word in st do
-      out := out.push ((word >>> 24) &&& 0xFF).toUInt8
-      out := out.push ((word >>> 16) &&& 0xFF).toUInt8
-      out := out.push ((word >>> 8) &&& 0xFF).toUInt8
-      out := out.push (word &&& 0xFF).toUInt8
-    pure out
+  let lenBytes : List UInt8 := (List.range 8).map fun i =>
+    ((bitLen >>> UInt64.ofNat ((7 - i) * 8)) &&& 0xFF).toUInt8
+  let padded : Array UInt8 :=
+    (msg.toList ++ (0x80 :: List.replicate padZeros 0) ++ lenBytes).toArray
+  let initSt : Array UInt32 := #[
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+  ]
+  let finalSt := foldNat (padded.size / 64) (fun blk st =>
+    let base := blk * 64
+    let w0 := foldNat 16 (fun i w => w.set! i (readBe32Arr padded (base + i * 4))) (Array.replicate 64 0)
+    let w := foldNat 48 (fun j w =>
+      let i := j + 16
+      let w15 := w.getD (i - 15) 0
+      let w2 := w.getD (i - 2) 0
+      let s0 := (rotr32 w15 7) ^^^ (rotr32 w15 18) ^^^ (w15 >>> 3)
+      let s1 := (rotr32 w2 17) ^^^ (rotr32 w2 19) ^^^ (w2 >>> 10)
+      w.set! i (w.getD (i - 16) 0 + s0 + w.getD (i - 7) 0 + s1)) w0
+    let st' := foldNat 64 (fun i cur =>
+      let a := cur.getD 0 0; let b := cur.getD 1 0; let c := cur.getD 2 0; let d := cur.getD 3 0
+      let e := cur.getD 4 0; let f := cur.getD 5 0; let g := cur.getD 6 0; let h := cur.getD 7 0
+      let s1 := (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
+      let ch := (e &&& f) ^^^ ((~~~e) &&& g)
+      let t1 := h + s1 + ch + k256.getD i 0 + w.getD i 0
+      let s0 := (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
+      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+      let t2 := s0 + maj
+      #[t1 + t2, a, b, c, d + t1, e, f, g]) st
+    #[st.getD 0 0 + st'.getD 0 0, st.getD 1 0 + st'.getD 1 0,
+      st.getD 2 0 + st'.getD 2 0, st.getD 3 0 + st'.getD 3 0,
+      st.getD 4 0 + st'.getD 4 0, st.getD 5 0 + st'.getD 5 0,
+      st.getD 6 0 + st'.getD 6 0, st.getD 7 0 + st'.getD 7 0]) initSt
+  (finalSt.toList.flatMap fun (word : UInt32) => [
+    ((word >>> 24) &&& 0xFF).toUInt8,
+    ((word >>> 16) &&& 0xFF).toUInt8,
+    ((word >>> 8) &&& 0xFF).toUInt8,
+    (word &&& 0xFF).toUInt8
+  ]).toArray
 
-private def k512 : Array UInt64 := #[
+def sha256List (msg : List UInt8) : List UInt8 :=
+  (sha256Arr msg.toArray).toList
+
+def sha256 (msg : ByteArray) : ByteArray :=
+  ByteArray.mk (sha256Arr msg.data)
+
+def k512 : Array UInt64 := #[
   0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
   0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
   0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
@@ -95,49 +107,48 @@ private def k512 : Array UInt64 := #[
   0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
 ]
 
-/-- FIPS 180-4 SHA-512 (64-byte digest), used by RFC 8032 Ed25519. -/
-def sha512 (msg : ByteArray) : ByteArray :=
+/-- Pure kernel-reducible FIPS 180-4 SHA-512 (64-byte digest), used by RFC 8032 Ed25519. -/
+def sha512Arr (msg : Array UInt8) : Array UInt8 :=
   let bitLen : UInt64 := msg.size.toUInt64 * 8
   let rem := (msg.size + 1) % 128
   let padZeros := if rem <= 112 then 112 - rem else 240 - rem
-  Id.run do
-    let mut padded := ByteArray.emptyWithCapacity (msg.size + 1 + padZeros + 16)
-    padded := padded ++ msg
-    padded := padded.push 0x80
-    for _ in [:padZeros] do padded := padded.push 0
-    for _ in [:8] do padded := padded.push 0 -- upper 64 bits of 128-bit length
-    for i in [:8] do padded := padded.push ((bitLen >>> UInt64.ofNat ((7 - i) * 8)) &&& 0xFF).toUInt8
-    let mut st : Array UInt64 := #[
-      0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
-      0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179
-    ]
-    for blk in [:padded.size / 128] do
-      let base := blk * 128
-      let mut w : Array UInt64 := Array.replicate 80 0
-      for i in [:16] do w := w.set! i (readBe64 padded (base + i * 8))
-      for i in [16:80] do
-        let w15 := w.getD (i - 15) 0
-        let w2 := w.getD (i - 2) 0
-        let s0 := (rotr64 w15 1) ^^^ (rotr64 w15 8) ^^^ (w15 >>> 7)
-        let s1 := (rotr64 w2 19) ^^^ (rotr64 w2 61) ^^^ (w2 >>> 6)
-        w := w.set! i (w.getD (i - 16) 0 + s0 + w.getD (i - 7) 0 + s1)
-      let mut a := st[0]!; let mut b := st[1]!; let mut c := st[2]!; let mut d := st[3]!
-      let mut e := st[4]!; let mut f := st[5]!; let mut g := st[6]!; let mut h := st[7]!
-      for i in [:80] do
-        let s1 := (rotr64 e 14) ^^^ (rotr64 e 18) ^^^ (rotr64 e 41)
-        let ch := (e &&& f) ^^^ ((~~~e) &&& g)
-        let t1 := h + s1 + ch + k512[i]! + w[i]!
-        let s0 := (rotr64 a 28) ^^^ (rotr64 a 34) ^^^ (rotr64 a 39)
-        let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-        let t2 := s0 + maj
-        h := g; g := f; f := e; e := d + t1; d := c; c := b; b := a; a := t1 + t2
-      st := #[st[0]! + a, st[1]! + b, st[2]! + c, st[3]! + d,
-              st[4]! + e, st[5]! + f, st[6]! + g, st[7]! + h]
-    let mut out := ByteArray.emptyWithCapacity 64
-    for word in st do
-      for j in [:8] do
-        out := out.push ((word >>> UInt64.ofNat ((7 - j) * 8)) &&& 0xFF).toUInt8
-    pure out
+  let lenBytes : List UInt8 := List.replicate 8 0 ++ (List.range 8).map fun i =>
+    ((bitLen >>> UInt64.ofNat ((7 - i) * 8)) &&& 0xFF).toUInt8
+  let padded : Array UInt8 :=
+    (msg.toList ++ (0x80 :: List.replicate padZeros 0) ++ lenBytes).toArray
+  let initSt : Array UInt64 := #[
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179
+  ]
+  let finalSt := foldNat (padded.size / 128) (fun blk st =>
+    let base := blk * 128
+    let w0 := foldNat 16 (fun i w => w.set! i (readBe64Arr padded (base + i * 8))) (Array.replicate 80 0)
+    let w := foldNat 64 (fun j w =>
+      let i := j + 16
+      let w15 := w.getD (i - 15) 0
+      let w2 := w.getD (i - 2) 0
+      let s0 := (rotr64 w15 1) ^^^ (rotr64 w15 8) ^^^ (w15 >>> 7)
+      let s1 := (rotr64 w2 19) ^^^ (rotr64 w2 61) ^^^ (w2 >>> 6)
+      w.set! i (w.getD (i - 16) 0 + s0 + w.getD (i - 7) 0 + s1)) w0
+    let st' := foldNat 80 (fun i cur =>
+      let a := cur.getD 0 0; let b := cur.getD 1 0; let c := cur.getD 2 0; let d := cur.getD 3 0
+      let e := cur.getD 4 0; let f := cur.getD 5 0; let g := cur.getD 6 0; let h := cur.getD 7 0
+      let s1 := (rotr64 e 14) ^^^ (rotr64 e 18) ^^^ (rotr64 e 41)
+      let ch := (e &&& f) ^^^ ((~~~e) &&& g)
+      let t1 := h + s1 + ch + k512.getD i 0 + w.getD i 0
+      let s0 := (rotr64 a 28) ^^^ (rotr64 a 34) ^^^ (rotr64 a 39)
+      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+      let t2 := s0 + maj
+      #[t1 + t2, a, b, c, d + t1, e, f, g]) st
+    #[st.getD 0 0 + st'.getD 0 0, st.getD 1 0 + st'.getD 1 0,
+      st.getD 2 0 + st'.getD 2 0, st.getD 3 0 + st'.getD 3 0,
+      st.getD 4 0 + st'.getD 4 0, st.getD 5 0 + st'.getD 5 0,
+      st.getD 6 0 + st'.getD 6 0, st.getD 7 0 + st'.getD 7 0]) initSt
+  (finalSt.toList.flatMap fun (word : UInt64) => (List.range 8).map fun j =>
+    ((word >>> UInt64.ofNat ((7 - j) * 8)) &&& 0xFF).toUInt8).toArray
+
+def sha512 (msg : ByteArray) : ByteArray :=
+  ByteArray.mk (sha512Arr msg.data)
 
 private def hexChars : Array Char :=
   #['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']

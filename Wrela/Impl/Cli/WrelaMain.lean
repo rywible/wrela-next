@@ -181,8 +181,8 @@ def cmdTest (args : List String) : IO UInt32 := do
         if let some synErr := tc.bodySyntaxErr? then
           IO.eprintln s!"FAIL wrela test: syntax error in {u.mod.layerPath}::{tc.fnName}: {synErr}"
           return 1
-        if tc.isReplay && tc.replayReturnsFalse then
-          IO.eprintln s!"FAIL wrela test: #replay {u.mod.layerPath}::{tc.fnName} returned false"
+        if tc.replayReturnsFalse then
+          IO.eprintln s!"FAIL wrela test: @test/#replay {u.mod.layerPath}::{tc.fnName} returned false"
           return 1
         unparsedAsserts := unparsedAsserts + tc.unparsedAsserts
         for avc in tc.assertVcs do

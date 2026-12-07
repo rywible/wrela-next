@@ -34,7 +34,5 @@ class WrelaModal16Processor extends AudioWorkletProcessor {
     }
     return true;
   }
-  connectSocket(url) { return typeof WebSocket !== 'undefined' ? new WebSocket(url) : null; }
-  openIdb(name) { return typeof indexedDB !== 'undefined' ? indexedDB.open(name, 1) : null; }
 }
 registerProcessor('wrela-modal16', WrelaModal16Processor);

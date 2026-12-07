@@ -12,15 +12,15 @@ namespace Wrela.Impl.Crypto.Ed25519
 
 open Wrela.Impl.Crypto.Sha256
 
-private def p : Nat := (1 <<< 255) - 19
-private def q : Nat := (1 <<< 252) + 27742317777372353535851937790883648493
+def p : Nat := (1 <<< 255) - 19
+def q : Nat := (1 <<< 252) + 27742317777372353535851937790883648493
 
-private def modP (x : Nat) : Nat := x % p
-private def addP (a b : Nat) : Nat := (a + b) % p
-private def subP (a b : Nat) : Nat := (a + p - (b % p)) % p
-private def mulP (a b : Nat) : Nat := (a * b) % p
+def modP (x : Nat) : Nat := x % p
+def addP (a b : Nat) : Nat := (a + b) % p
+def subP (a b : Nat) : Nat := (a + p - (b % p)) % p
+def mulP (a b : Nat) : Nat := (a * b) % p
 
-private def powMod (base exp modulus : Nat) : Nat :=
+def powMod (base exp modulus : Nat) : Nat :=
   let rec go (fuel : Nat) (b e acc : Nat) : Nat :=
     match fuel with
     | 0 => acc
@@ -31,14 +31,14 @@ private def powMod (base exp modulus : Nat) : Nat :=
         go f ((b * b) % modulus) (e / 2) acc'
   go 260 (base % modulus) exp 1
 
-private def invP (a : Nat) : Nat := powMod a (p - 2) p
+def invP (a : Nat) : Nat := powMod a (p - 2) p
 
-private def edD : Nat := mulP (subP 0 121665) (invP 121666)
-private def sqrtM1 : Nat := powMod 2 ((p - 1) / 4) p
+/-- RFC 8032 §5.1 canonical Edwards25519 constants (`-121665/121666`, `√(-1)`, `4/5`, base point `B`). -/
+def edD : Nat := 37095705934669439343138083508754565189542113879843219016388785533085940283555
+def sqrtM1 : Nat := 19681161376707505956807079304988542015446066515923890162744021073123829784752
+def gy : Nat := 46316835694926478169428394003475163141307993866256225615783033603165251855960
 
-private def gy : Nat := mulP 4 (invP 5)
-
-private def recoverX (y : Nat) (sign : Bool) : Option Nat :=
+def recoverX (y : Nat) (sign : Bool) : Option Nat :=
   if y >= p then none
   else
     let y2 := mulP y y
@@ -61,13 +61,16 @@ structure ExtPoint where
   t : Nat
   deriving DecidableEq, BEq
 
-private def pointZero : ExtPoint := { x := 0, y := 1, z := 1, t := 0 }
+def pointZero : ExtPoint := { x := 0, y := 1, z := 1, t := 0 }
 
-private def basePoint : ExtPoint :=
-  let bx := (recoverX gy false).getD 0
-  { x := bx, y := gy, z := 1, t := mulP bx gy }
+def basePoint : ExtPoint := {
+  x := 15112221349535400772501151409588531511454012693041857206046113283949847762202
+  y := gy
+  z := 1
+  t := 46827403850823179245072216630277197565144205554125654976674165829533817101731
+}
 
-private def pointAdd (a b : ExtPoint) : ExtPoint :=
+def pointAdd (a b : ExtPoint) : ExtPoint :=
   let a1 := mulP (subP a.y a.x) (subP b.y b.x)
   let b1 := mulP (addP a.y a.x) (addP b.y b.x)
   let c1 := mulP (mulP 2 edD) (mulP a.t b.t)
@@ -78,7 +81,7 @@ private def pointAdd (a b : ExtPoint) : ExtPoint :=
   let h1 := addP b1 a1
   { x := mulP e1 f1, y := mulP g1 h1, z := mulP f1 g1, t := mulP e1 h1 }
 
-private def pointMul (s : Nat) (pt : ExtPoint) : ExtPoint :=
+def pointMul (s : Nat) (pt : ExtPoint) : ExtPoint :=
   let rec go (fuel : Nat) (k : Nat) (addend acc : ExtPoint) : ExtPoint :=
     match fuel with
     | 0 => acc
@@ -145,21 +148,55 @@ def sign (seed msg : ByteArray) : ByteArray :=
   let s := (r + k * a) % q
   rEnc ++ natToLE32 s
 
-/-- Verifies a 64-byte RFC 8032 Ed25519 signature against 32-byte `pubKey` and `msg`. -/
-def verify (pubKey msg sig : ByteArray) : Bool :=
-  if pubKey.size != 32 || sig.size != 64 then false
+def natFromLEList : List UInt8 → Nat
+  | [] => 0
+  | b :: rest => b.toNat + 256 * natFromLEList rest
+
+def natToLE32List (n : Nat) : List UInt8 :=
+  let rec go : Nat → Nat → List UInt8
+    | 0, _ => []
+    | k + 1, v => UInt8.ofNat (v % 256) :: go k (v / 256)
+  go 32 n
+
+def encodePointList (pt : ExtPoint) : List UInt8 :=
+  let zi := invP pt.z
+  let x := mulP pt.x zi
+  let y := mulP pt.y zi
+  let bs := natToLE32List y
+  if x % 2 == 1 then
+    bs.take 31 ++ [(bs.getD 31 0) ||| 0x80]
+  else bs
+
+def decodePointList (bs : List UInt8) : Option ExtPoint :=
+  if bs.length != 32 then none
   else
-    let rEnc := sig.extract 0 32
-    let s := natFromLE (sig.extract 32 64)
+    let last := bs.getD 31 0
+    let sign := (last &&& 0x80) != 0
+    let bs' := bs.take 31 ++ [last &&& 0x7F]
+    let y := natFromLEList bs'
+    match recoverX y sign with
+    | none => none
+    | some x => some { x := x, y := y, z := 1, t := mulP x y }
+
+/-- Pure kernel-reducible RFC 8032 Ed25519 verifier over `List UInt8` (structural recursion!). -/
+def verifyList (pubKey msg sig : List UInt8) : Bool :=
+  if pubKey.length != 32 || sig.length != 64 then false
+  else
+    let rEnc := sig.take 32
+    let s := natFromLEList (sig.drop 32)
     if s >= q then false
     else
-      match decodePoint pubKey, decodePoint rEnc with
+      match decodePointList pubKey, decodePointList rEnc with
       | some aPt, some rPt =>
-        let k := natFromLE (sha512 (rEnc ++ pubKey ++ msg)) % q
+        let k := natFromLEList (sha512Arr (rEnc ++ pubKey ++ msg).toArray).toList % q
         let lhs := pointMul s basePoint
         let rhs := pointAdd rPt (pointMul k aPt)
-        encodePoint lhs == encodePoint rhs
+        mulP lhs.x rhs.z == mulP rhs.x lhs.z && mulP lhs.y rhs.z == mulP rhs.y lhs.z
       | _, _ => false
+
+/-- Verifies a 64-byte RFC 8032 Ed25519 signature against 32-byte `pubKey` and `msg`. -/
+def verify (pubKey msg sig : ByteArray) : Bool :=
+  verifyList pubKey.data.toList msg.data.toList sig.data.toList
 
 private def hexNibble? (c : Char) : Option Nat :=
   if '0' <= c && c <= '9' then some (c.toNat - '0'.toNat)
