@@ -9,6 +9,7 @@ bottom-up `PhaseIR` optimization + all 5 deterministic pure-Lean solvers (`Lia`,
 -/
 
 import Wrela.Spec.CompilerTV
+import Wrela.Impl.Ir.FluxBounds
 import Wrela.Impl.Solver.Lia
 import Wrela.Impl.Solver.EGraphInv
 import Wrela.Impl.Solver.Cyk
@@ -174,6 +175,9 @@ def runStage3SelfCheck : Except String String := do
   match solveSatVerified 0 [[1, 2], [-1, 2]] with
   | .sat _ => pure ()
   | _ => throw "CDCL+LRAT failed conflict-free SAT with maxConflicts=0"
+
+  -- 11. Wired FluxBounds SlopeBox/CCD4/r16float/sagitta check
+  let _ ← Wrela.Impl.Ir.FluxBounds.runStage4BoundsCheck
 
   .ok s!"PASS stage3-compiler-tv: FluxIR+PhaseIR multi-step TV OK, @exact FMA & stale-cache blocked, 5/5 solvers OK (unbounded LIA, EGraphInv, CYK, BFS, CDCL+LRAT.check)"
 

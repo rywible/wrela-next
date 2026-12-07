@@ -11,3 +11,4 @@ import Wrela.Spec.WgslVm
 import Wrela.Spec.GpuRing
 import Wrela.Spec.UiA11y
 import Wrela.Spec.CompilerTV
+import Wrela.Spec.FluxBoundsConst

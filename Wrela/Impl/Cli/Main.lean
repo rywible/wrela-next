@@ -15,6 +15,7 @@ import Wrela.Impl.Wgsl.EmitWgsl
 import Wrela.Impl.JsEmit.EmitJs
 import Wrela.Impl.Codec.Png
 import Wrela.Impl.Ir.Compiler
+import Wrela.Impl.Ir.FluxBounds
 
 namespace Wrela.Impl.Cli.Main
 
@@ -152,6 +153,72 @@ private def checkStage2Artifacts : IO UInt32 := do
   IO.println s!"PASS stage2-artifacts: 6/6 web/*.gen.* 0-drift + line caps + 0 backdrop-filter + total web/={totalBytes} B (<500 KiB)"
   runChromiumCheck 21 0 none
 
+/-- Runs the isolated leaf Mathlib package (`proofs/`) verifying `ℝ → f32` and `ℝ → f16`
+    outward-rounding soundness (`Theory -> Spec <- Impl`) with `0` sorry and `0` custom axioms. -/
+def cmdProveMath : IO UInt32 := do
+  if !(← System.FilePath.pathExists "proofs/lakefile.toml") then
+    IO.eprintln "FAIL prove --math: missing proofs/lakefile.toml"
+    return 1
+  let out ← IO.Process.output { cmd := "lake", args := #["build"], cwd := some "proofs" }
+  if out.exitCode != 0 then
+    IO.eprintln s!"FAIL prove --math:\n{out.stdout}\n{out.stderr}"
+    return 1
+  -- Verify zero `sorryAx` or custom axioms on every main theorem in `ProofMath.FluxBoundsSound`
+  let axScript :=
+    "import ProofMath.FluxBoundsSound\n" ++
+    "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF32_sound\n" ++
+    "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF16_sound\n" ++
+    "#print axioms ProofMath.FluxBoundsSound.spec_r16QuantMarginMicro_sound\n" ++
+    "#print axioms ProofMath.FluxBoundsSound.spec_convexSagittaUpperMicro_sound\n" ++
+    "#print axioms ProofMath.FluxBoundsSound.spec_roundingPolicy_sound\n" ++
+    "#print axioms ProofMath.FluxBoundsSound.spec_slopeBox_miss_ahead_sound\n" ++
+    "#print axioms ProofMath.FluxBoundsSound.spec_slopeBox_tangent_step_sound\n" ++
+    "#print axioms ProofMath.FluxBoundsSound.spec_ccd4_separated_sound\n"
+  IO.FS.createDirAll ".wrela-cache"
+  IO.FS.writeFile ".wrela-cache/check_proofmath_axioms.lean" axScript
+  let axRes ← IO.Process.output {
+    cmd := "lake", args := #["env", "lean", "../.wrela-cache/check_proofmath_axioms.lean"], cwd := some "proofs"
+  }
+  if axRes.exitCode != 0 then
+    IO.eprintln s!"FAIL prove --math axiom check:\n{axRes.stdout}\n{axRes.stderr}"
+    return 1
+  -- Strictly parse every `#print axioms` statement (handling multi-line wrapped `[...]` lists)
+  -- and reject ANY axiom outside the 3 standard Lean axioms.
+  let allowedAxioms : List String := ["propext", "Classical.choice", "Quot.sound"]
+  let flat := String.intercalate " " ((axRes.stdout.splitOn "\n").map (fun l => l.trimAscii.toString))
+  let mut checkedLines : Nat := 0
+  let chunks := flat.splitOn "depends on axioms:"
+  -- First chunk may contain theorems with "does not depend on any axioms"
+  for chunk in chunks do
+    let noAxParts := chunk.splitOn "does not depend on any axioms"
+    if noAxParts.length > 1 then
+      checkedLines := checkedLines + (noAxParts.length - 1)
+  match chunks with
+  | [] => pure ()
+  | _ :: rest =>
+    for rhs in rest do
+      match rhs.splitOn "[" with
+      | _ :: afterOpen :: _ =>
+        match afterOpen.splitOn "]" with
+        | inside :: _ =>
+          checkedLines := checkedLines + 1
+          for tok in inside.splitOn "," do
+            let ax := tok.trimAscii.toString
+            if !ax.isEmpty && !allowedAxioms.contains ax then
+              IO.eprintln s!"FAIL prove --math: forbidden/custom axiom '{ax}' in:\n{axRes.stdout}"
+              return 1
+        | [] =>
+          IO.eprintln s!"FAIL prove --math: unclosed '[' in #print axioms output:\n{axRes.stdout}"
+          return 1
+      | _ =>
+        IO.eprintln s!"FAIL prove --math: missing '[' in #print axioms output:\n{axRes.stdout}"
+        return 1
+  if checkedLines < 8 then
+    IO.eprintln s!"FAIL prove --math: expected >= 8 verified theorems, got {checkedLines}\n{axRes.stdout}"
+    return 1
+  IO.println "PASS prove --math: leaf proofs/ built with 0 sorry & 0 custom axioms (Theory -> Spec <- Impl)"
+  pure 0
+
 def cmdCheck (uncached : Bool) : IO UInt32 := do
   let stage ← readActiveStage
   let (bCode, bOut, bErr) ← runCmd "lake" #["build"]
@@ -185,6 +252,15 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
     | .error err =>
       IO.eprintln s!"FAIL stage3-compiler-tv: {err}"
       return 1
+  -- Stage 4+: SlopeBox/CCD4/r16float/sagitta bounds check + leaf Mathlib proofs gate
+  if stage >= 4 then
+    match Wrela.Impl.Ir.FluxBounds.runStage4BoundsCheck with
+    | .ok msg => IO.println msg
+    | .error err =>
+      IO.eprintln s!"FAIL stage4-flux-bounds: {err}"
+      return 1
+    let pm ← cmdProveMath
+    if pm != 0 then return pm
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
@@ -208,7 +284,8 @@ def main (args : List String) : IO UInt32 :=
   | ["web", "--shot", outPng] => Wrela.Impl.Cli.BrowserServer.runChromiumCheck 21 0 (some outPng)
   | ["shot", sceneStr, viewStr, "-o", outPng] =>
     Wrela.Impl.Cli.BrowserServer.runChromiumCheck (sceneStr.toNat?.getD 21) (viewStr.toNat?.getD 0) (some outPng)
+  | ["prove", "--math"] => Wrela.Impl.Cli.Main.cmdProveMath
   | ["status"] => Wrela.Impl.Cli.Main.cmdStatus
   | _ => do
-    IO.eprintln "usage: w (check [--uncached] | emit | spec --ratify <Spec.lean> | web [--check|--serve|--shot <png>] | shot <scene> <view> -o <png> | status)"
+    IO.eprintln "usage: w (check [--uncached] | emit | spec --ratify <Spec.lean> | web [--check|--serve|--shot <png>] | shot <scene> <view> -o <png> | prove --math | status)"
     pure 2

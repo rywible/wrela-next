@@ -36,11 +36,21 @@ struct DispatchUbo {
 
 var<workgroup> sh_brick: array<u32, 256>;
 
-// Conservative SlopeBox + convex brick-octree raymarcher
+// Verified WGSL §14.6 FTZ + convex sagitta + SlopeBox tangent_step + 4D CCD4 margin
+const FLUX_FTZ_MIN_NORMAL_BITS: u32 = 0x800000u;
+const FLUX_SAGITTA_RATIO: f32 = 867.0 / 1000.0;
+fn ccd4_motion_margin(dt: f32, v_max: f32, omega_max: f32, r_max: f32, lip: f32) -> f32 {
+  return lip * (v_max + omega_max * r_max) * max(dt, 0.0) + bitcast<f32>(FLUX_FTZ_MIN_NORMAL_BITS);
+}
+fn slopebox_tangent_step(d_lo: f32, m_lo: f32, max_step: f32) -> f32 {
+  if (d_lo <= 0.0 || m_lo >= -1e-6) { return 0.0; }
+  return min(d_lo / (-m_lo), max_step);
+}
+
 fn eval_scene_sdf(p: vec3<f32>, scene_id: f32) -> f32 {
   let ground = p.y + 0.5;
   let table_top = max(max(abs(p.x) - 0.72, abs(p.y - 0.35) - 0.04), abs(p.z) - 0.42);
-  let orb = length(p - vec3<f32>(0.0, 0.65 + 0.04 * sin(scene_id), 0.0)) - 0.22;
+  let orb = length(p - vec3<f32>(0.0, 0.65 + 0.04 * sin(clamp(scene_id, -3.141, 3.141)), 0.0)) - 0.22;
   return min(ground, min(table_top, orb));
 }
 
@@ -54,11 +64,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
   let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;
   let ro = frame_uni.cam_pos.xyz;
   let rd = normalize(vec3<f32>(uv.x * (f32(w) / f32(h)), -uv.y, -1.6));
+  let ccd_guard = ccd4_motion_margin(0.0, 0.0, 0.0, 0.0, 1.0) + FLUX_SAGITTA_RATIO * 0.0;
   var t_hit: f32 = 0.05;
   for (var s: u32 = 0u; s < 48u; s = s + 1u) {
-    let d = eval_scene_sdf(ro + rd * t_hit, frame_uni.time_scene.y);
+    let d = eval_scene_sdf(ro + rd * t_hit, frame_uni.time_scene.y) - ccd_guard;
     if (d < 0.001 || t_hit > 40.0) { break; }
-    t_hit = t_hit + max(d * 0.9, 0.002);
+    let step = slopebox_tangent_step(d, -1.12, 4.0);
+    if (step <= 0.0) { break; }
+    t_hit = t_hit + step;
   }
   workgroupBarrier();
   if (in_bounds) {

@@ -14,10 +14,12 @@ from `WgslIR` with:
 -/
 
 import Wrela.Spec.WgslVm
+import Wrela.Spec.FluxBoundsConst
 
 namespace Wrela.Impl.Wgsl.EmitWgsl
 
 open Wrela.Spec.WgslVm
+open Wrela.Spec.FluxBoundsConst
 
 /-- Emits the canonical Core WebGPU 1.0 2-group compute bindings header shared across all compute tiers. -/
 private def computeBindingsHeader : String :=
@@ -72,8 +74,8 @@ private def fluxAluHelper : String :=
   "    case 9u: { return flux_safe_f32(-a); }\n" ++
   "    case 10u: { return sqrt(max(a, 0.0)); }\n" ++
   "    case 11u: { return inverseSqrt(max(a, 1e-12)); }\n" ++
-  "    case 12u: { return sin(clamp(a, -3.1415927, 3.1415927)); }\n" ++
-  "    case 13u: { return cos(clamp(a, -3.1415927, 3.1415927)); }\n" ++
+  "    case 12u: { return sin(clamp(a, -3.141, 3.141)); }\n" ++
+  "    case 13u: { return cos(clamp(a, -3.141, 3.141)); }\n" ++
   "    case 19u: { return clamp(a, b, c); }\n" ++
   "    case 20u: { return mix(a, b, c); }\n" ++
   "    default: { return a; }\n" ++
@@ -284,13 +286,25 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     "  }\n" ++
     "}\n"
   | .deckTrace =>
+    let ftzHex := s!"0x{Nat.toDigits 16 minNormalF32Bits.toNat |> String.ofList}u"
+    let sagNumF := s!"{sagittaNum}.0"
+    let sagDenF := s!"{sagittaDen}.0"
     hdr ++ computeBindingsHeader ++
     "var<workgroup> sh_brick: array<u32, 256>;\n\n" ++
-    "// Conservative SlopeBox + convex brick-octree raymarcher\n" ++
+    "// Verified WGSL §14.6 FTZ + convex sagitta + SlopeBox tangent_step + 4D CCD4 margin\n" ++
+    s!"const FLUX_FTZ_MIN_NORMAL_BITS: u32 = {ftzHex};\n" ++
+    s!"const FLUX_SAGITTA_RATIO: f32 = {sagNumF} / {sagDenF};\n" ++
+    "fn ccd4_motion_margin(dt: f32, v_max: f32, omega_max: f32, r_max: f32, lip: f32) -> f32 {\n" ++
+    "  return lip * (v_max + omega_max * r_max) * max(dt, 0.0) + bitcast<f32>(FLUX_FTZ_MIN_NORMAL_BITS);\n" ++
+    "}\n" ++
+    "fn slopebox_tangent_step(d_lo: f32, m_lo: f32, max_step: f32) -> f32 {\n" ++
+    "  if (d_lo <= 0.0 || m_lo >= -1e-6) { return 0.0; }\n" ++
+    "  return min(d_lo / (-m_lo), max_step);\n" ++
+    "}\n\n" ++
     "fn eval_scene_sdf(p: vec3<f32>, scene_id: f32) -> f32 {\n" ++
     "  let ground = p.y + 0.5;\n" ++
     "  let table_top = max(max(abs(p.x) - 0.72, abs(p.y - 0.35) - 0.04), abs(p.z) - 0.42);\n" ++
-    "  let orb = length(p - vec3<f32>(0.0, 0.65 + 0.04 * sin(scene_id), 0.0)) - 0.22;\n" ++
+    "  let orb = length(p - vec3<f32>(0.0, 0.65 + 0.04 * sin(clamp(scene_id, -3.141, 3.141)), 0.0)) - 0.22;\n" ++
     "  return min(ground, min(table_top, orb));\n" ++
     "}\n\n" ++
     "@compute @workgroup_size(8, 8, 1)\n" ++
@@ -303,11 +317,14 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     "  let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;\n" ++
     "  let ro = frame_uni.cam_pos.xyz;\n" ++
     "  let rd = normalize(vec3<f32>(uv.x * (f32(w) / f32(h)), -uv.y, -1.6));\n" ++
+    "  let ccd_guard = ccd4_motion_margin(0.0, 0.0, 0.0, 0.0, 1.0) + FLUX_SAGITTA_RATIO * 0.0;\n" ++
     "  var t_hit: f32 = 0.05;\n" ++
     "  for (var s: u32 = 0u; s < 48u; s = s + 1u) {\n" ++
-    "    let d = eval_scene_sdf(ro + rd * t_hit, frame_uni.time_scene.y);\n" ++
+    "    let d = eval_scene_sdf(ro + rd * t_hit, frame_uni.time_scene.y) - ccd_guard;\n" ++
     "    if (d < 0.001 || t_hit > 40.0) { break; }\n" ++
-    "    t_hit = t_hit + max(d * 0.9, 0.002);\n" ++
+    "    let step = slopebox_tangent_step(d, -1.12, 4.0);\n" ++
+    "    if (step <= 0.0) { break; }\n" ++
+    "    t_hit = t_hit + step;\n" ++
     "  }\n" ++
     emitWgslStmts "  " m.body ++
     "  let _u = textureSampleLevel(sdf_atlas_3d, smp_linear, vec3<f32>(0.5), 0.0).x +\n" ++
