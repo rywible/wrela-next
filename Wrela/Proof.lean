@@ -12,3 +12,5 @@ import Wrela.Proof.GpuRing
 import Wrela.Proof.UiA11y
 import Wrela.Proof.CompilerTV
 import Wrela.Proof.FluxBoundsConst
+import Wrela.Proof.FrontendSema
+import Wrela.Proof.GameInvariants

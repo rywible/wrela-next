@@ -12,11 +12,12 @@
 use kit::materials::{BASALT, LIMESTONE, MARBLE}
 use engine::matter::substance::Substance
 use engine::matter::verify::prove_field_facts
+use kit::shapes::masonry::{ashlar_block, ashlar_drum}
 use kit::substances::pbr::{basalt, glazed, metal, stone}
 use std::cmp::Eq
 use std::field::{
     Material, Physical, material_into,
-    Bound, Field, FieldFacts, Surface, box_distance, cylinder_distance, meets, wave_sin,
+    Bound, Field, FieldFacts, Surface, meets, wave_sin,
 }
 use std::hash::StateHash
 
@@ -27,24 +28,24 @@ fn sd_bastion_wall(p: vec3, zc: f32, hw: f32, ht: f32, hz: f32, gate_hw: f32, ga
     let q = vec3(abs(p.x), p.y, p.z)
     let side_hw = max(0.5 * (hw - gate_hw), 0.5)
     let side_cx = gate_hw + side_hw
-    let d_wing = box_distance(
+    let d_wing = ashlar_block(
         q,
         vec3(side_cx, 0.5 * ht, zc),
         vec3(side_hw, 0.5 * ht, hz),
     )
     let lintel_h = max(0.5 * (ht - gate_h), 0.4)
-    let d_lintel = box_distance(
+    let d_lintel = ashlar_block(
         p,
         vec3(0.0, gate_h + lintel_h, zc),
         vec3(gate_hw + 0.6, lintel_h, hz + 0.15),
     )
     // Flanking square gate piers and outer watch buttresses (folded symmetrically via `q`).
-    let d_pier_in = box_distance(
+    let d_pier_in = ashlar_block(
         q,
         vec3(gate_hw + 0.9, 0.54 * ht, zc),
         vec3(0.95, 0.54 * ht, hz + 0.55),
     )
-    let d_pier_out = box_distance(
+    let d_pier_out = ashlar_block(
         q,
         vec3(hw * 0.62, 0.58 * ht, zc),
         vec3(1.5, 0.58 * ht, hz + 0.85),
@@ -67,7 +68,7 @@ impl Surface for Citadel {
     @budget(work: 1024)
     fn distance(self, p: vec3) -> f32 {
         // 100 m × 100 m stepped terrace floor (`x in [-50, 50]`, `z in [-86, 14]`).
-        var d = box_distance(p, vec3(0.0, -0.4, -36.0), vec3(50.0, 0.4, 50.0))
+        var d = ashlar_block(p, vec3(0.0, -0.4, -36.0), vec3(50.0, 0.4, 50.0))
 
         // 1. Massive foreground gatehouse bastion (`z = 5.5 m`): frames a central 4.4 m × 4.6 m
         //    portal while solidly occluding the deep cloister halls and crowds behind it.
@@ -97,7 +98,7 @@ impl Surface for Citadel {
 
         // 3. Cloister side walls closing the 84 m × 92 m perimeter.
         let ax = abs(p.x)
-        let d_side = box_distance(vec3(ax, p.y, p.z), vec3(42.0, 4.5, -36.0), vec3(1.1, 4.5, 44.0))
+        let d_side = ashlar_block(vec3(ax, p.y, p.z), vec3(42.0, 4.5, -36.0), vec3(1.1, 4.5, 44.0))
         d = min(d, d_side)
 
         // 4. Periodic interior colonnade pillars across every cloister bay (1-Lipschitz folded
@@ -108,11 +109,11 @@ impl Surface for Citadel {
         // distance 5 m apart on its two sides, which no mesh of a distance can hold: the hole
         // audit's eye above it drew 7 pixels of its cut face as sky.)
         let rep_z = clamp(round((p.z + 3.0) * 0.1) * 10.0 - 3.0, -63.0, -3.0)
-        let d_col = cylinder_distance(p, vec2(rep_x, rep_z), y_lo: 0.0, y_hi: 7.4, r: 0.65)
+        let d_col = ashlar_drum(p, vec2(rep_x, rep_z), y_lo: 0.0, y_hi: 7.4, r: 0.65)
         d = min(d, d_col)
 
         // 5. Central sanctuary plinth visible through the gatehouse axis.
-        let d_sanct = box_distance(p, vec3(0.0, 1.1, -22.0), vec3(2.8, 1.1, 2.8))
+        let d_sanct = ashlar_block(p, vec3(0.0, 1.1, -22.0), vec3(2.8, 1.1, 2.8))
         min(d, d_sanct)
     }
 
@@ -189,9 +190,9 @@ impl Surface for MarbleColumn {
     fn distance(self, p: vec3) -> f32 {
         let lp = vec3(p.x - self.centre_x, p.y, p.z - self.centre_z)
         // Square moulded plinth (`y in [0.0, 0.52]`).
-        let d_plinth = box_distance(lp, vec3(0.0, 0.26, 0.0), vec3(0.95, 0.26, 0.95))
+        let d_plinth = ashlar_block(lp, vec3(0.0, 0.26, 0.0), vec3(0.95, 0.26, 0.95))
         // Square abacus capital (`y in [3.70, 4.16]`).
-        let d_cap = box_distance(lp, vec3(0.0, 3.93, 0.0), vec3(0.92, 0.23, 0.92))
+        let d_cap = ashlar_block(lp, vec3(0.0, 3.93, 0.0), vec3(0.92, 0.23, 0.92))
         // Subtle 12-flute cylindrical shaft (`y in [0.46, 3.76]`, `r = 0.68 m`), evaluated via
         // complex 12th power of `(lp.x, lp.z) / max(r, 0.62)` so there is no `atan2` `1/r`
         // gradient singularity at the column axis.
@@ -203,7 +204,7 @@ impl Surface for MarbleColumn {
         let dr = r - (0.68 - flute)
         let dy = max(lp.y - 3.76, 0.46 - lp.y)
         // Past the side and an end at once, the rim; else the nearer: they meet where the lesser
-        // is 0 (`std::field::cylinder_distance`, with a fluted radius).
+        // is 0 (`kit::shapes::masonry::ashlar_drum`, with a fluted radius).
         let d_shaft = if meets(min(dr, dy)) { length(vec2(dr, dy)) } else { max(dr, dy) }
         min(min(d_plinth, d_cap), d_shaft)
     }

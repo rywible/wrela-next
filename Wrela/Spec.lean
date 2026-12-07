@@ -12,3 +12,5 @@ import Wrela.Spec.GpuRing
 import Wrela.Spec.UiA11y
 import Wrela.Spec.CompilerTV
 import Wrela.Spec.FluxBoundsConst
+import Wrela.Spec.FrontendSema
+import Wrela.Spec.GameInvariants

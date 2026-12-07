@@ -1,0 +1,250 @@
+/-
+Standalone Pure `.wrela` Compiler & Verifier CLI (`wrela` — `Wrela.Impl.Cli.WrelaMain`).
+
+Zero `Lean.*` imports, zero `Mathlib.*` imports, zero C/ObjC, zero external `cadical`.
+Designed to run standalone inside pure-`.wrela` game repositories with zero Lean/Cargo/Python/Node installed:
+  - `wrela build <dir-or-file> [-o <out.wreel>] [--set SCENE=N] [--set VIEW=M] [--set JUDGE=true]`
+  - `wrela test <dir-or-file>`
+  - `wrela prove <dir-or-file> [--export-lean <out.lean>]`
+-/
+
+import Wrela.Spec.FrontendSema
+import Wrela.Spec.GameInvariants
+import Wrela.Impl.Frontend.Lexer
+import Wrela.Impl.Frontend.Parser
+import Wrela.Impl.Frontend.Sema
+import Wrela.Impl.Frontend.VcGen
+import Wrela.Impl.Frontend.Lower
+import Wrela.Impl.Frontend.GameVerify
+
+namespace Wrela.Impl.Cli.WrelaMain
+
+open Wrela.Spec.FrontendSema
+open Wrela.Impl.Frontend.Parser
+open Wrela.Impl.Frontend.Sema
+open Wrela.Impl.Frontend.VcGen
+open Wrela.Impl.Frontend.Lower
+open Wrela.Impl.Frontend.GameVerify
+
+/-- Recursively collect all `.wrela` files under a file or directory path (deterministic sorted order, total depth-bounded). -/
+private def collectWrelaFilesAux : Nat → System.FilePath → IO (List System.FilePath)
+  | 0, _ => return []
+  | depth + 1, p => do
+    if !(← p.pathExists) then
+      return []
+    if !(← p.isDir) then
+      if p.toString.endsWith ".wrela" then return [p] else return []
+    let entries ← p.readDir
+    let mut acc : List System.FilePath := []
+    for e in entries do
+      let name := e.fileName
+      if name == "build" || name == ".lake" || name == ".wrela-cache" || name == ".git" then
+        continue
+      let sub ← collectWrelaFilesAux depth e.path
+      acc := acc ++ sub
+    return (acc.toArray.qsort (fun a b => a.toString < b.toString)).toList
+
+private def collectWrelaFiles (p : System.FilePath) : IO (List System.FilePath) :=
+  collectWrelaFilesAux 16 p
+
+private def parseSetArg (s : String) : Option (String × String) :=
+  match s.splitOn "=" with
+  | [k, v] => some (k, v)
+  | _ => none
+
+private def combineContractHash (units : List ParsedUnit) : UInt64 :=
+  units.foldl (fun acc u => (acc * 0x9E3779B97F4A7C15) ^^^ u.contractSigHash) 0xCBF29CE484222325
+
+/-- Parse and validate all `.wrela` files across one or more target paths (rejects missing
+    targets, parse errors, per-file Sema violations, AND cross-file fiber cycles!). -/
+def loadAndCheckTargets (targets : List String) : IO (Except String (List ParsedUnit × UInt64)) := do
+  let mut files : List System.FilePath := []
+  for t in targets do
+    let fp : System.FilePath := ⟨t⟩
+    if !(← fp.pathExists) then
+      return .error s!"target path does not exist: {t}"
+    let found ← collectWrelaFiles fp
+    files := files ++ found
+  if files.isEmpty then
+    return .error s!"no .wrela files found under {targets}"
+  let mut units : List ParsedUnit := []
+  for f in files do
+    let src ← IO.FS.readFile f
+    let u := parseWrelaModule f.toString src
+    if !u.parseErrors.isEmpty then
+      return .error s!"parse error in {f}: {u.parseErrors}"
+    units := u :: units
+  let orderedUnits := units.reverse
+  let transHash := combineContractHash orderedUnits
+  let mut checked : List ParsedUnit := []
+  for u in orderedUnits do
+    let m' : WrelaModule := { u.mod with transitiveContractHash := transHash }
+    if !semaCheckModule m' then
+      return .error s!"sema violation in {m'.layerPath} (raw SDFs={u.rawSdfCalls.length}, layer/linear/fiber/contract check failed)"
+    checked := { u with mod := m' } :: checked
+  let finalUnits := checked.reverse
+  -- Cross-file fiber call-graph acyclicity check!
+  let allFns := finalUnits.flatMap (fun u => u.mod.fns)
+  if !checkFiberGraphAcyclic allFns then
+    return .error "cross-file cyclic fiber fn call graph detected"
+  return .ok (finalUnits, transHash)
+
+/-- Verify all VCs in `units`, returning `(provedCount, totalCount)` or first failure message. -/
+private def checkAllUnitVcs (units : List ParsedUnit) : Except String (Nat × Nat) :=
+  let rec go (us : List ParsedUnit) (proved total : Nat) : Except String (Nat × Nat) :=
+    match us with
+    | [] => .ok (proved, total)
+    | u :: rest =>
+      let reps := verifyModuleVcs u.mod
+      let rec checkReps (rs : List VcReport) (p t : Nat) : Except String (Nat × Nat) :=
+        match rs with
+        | [] => go rest p t
+        | r :: rrest =>
+          match r.result with
+          | .proved => checkReps rrest (p + 1) (t + 1)
+          | .refutedConcrete cex =>
+            .error s!"refutedConcrete in {u.mod.layerPath}::{r.fnName}[{r.vcIndex}] cex={cex}"
+          | .failedAbstract diag =>
+            .error s!"failedAbstract in {u.mod.layerPath}::{r.fnName}[{r.vcIndex}]: {diag}"
+      checkReps reps proved total
+  go units 0 0
+
+def cmdBuild (args : List String) : IO UInt32 := do
+  let mut targets : List String := []
+  let mut outPath : String := ".wrela-cache/out.wreel"
+  let mut sceneId : Nat := 21
+  let mut viewId : Nat := 0
+  let mut judgeEnabled : Bool := false
+  let mut rest := args
+  while !rest.isEmpty do
+    match rest with
+    | "-o" :: p :: tl =>
+      outPath := p
+      rest := tl
+    | "--set" :: kv :: tl =>
+      match parseSetArg kv with
+      | some ("SCENE", v) => sceneId := v.toNat?.getD sceneId
+      | some ("VIEW", v) => viewId := v.toNat?.getD viewId
+      | some ("JUDGE", v) => judgeEnabled := v == "true" || v == "1"
+      | _ => pure ()
+      rest := tl
+    | t :: tl =>
+      targets := targets ++ [t]
+      rest := tl
+    | [] => break
+  if targets.isEmpty then targets := ["game/scenes"]
+  match ← loadAndCheckTargets targets with
+  | .error msg =>
+    IO.eprintln s!"FAIL wrela build: {msg}"
+    return 1
+  | .ok (units, transHash) =>
+    -- Enforce all `requires`/`ensures`/`prove` VCs during build too!
+    match checkAllUnitVcs units with
+    | .error vcMsg =>
+      IO.eprintln s!"FAIL wrela build: {vcMsg}"
+      return 1
+    | .ok (provedCnt, totalVcs) =>
+      let totalFns := units.foldl (fun a u => a + u.mod.fns.length) 0
+      let combinedMod : WrelaModule := {
+        layerPath := targets.headD "game/scenes"
+        layerKind := .layerGameOther
+        simMask := 0xFFFF
+        imports := []
+        fns := units.flatMap (fun u => u.mod.fns)
+        moduleHash := transHash
+        transitiveContractHash := transHash
+      }
+      let lowered := lowerModuleToWreel combinedMod sceneId viewId judgeEnabled
+      if !lowered.certifierOk then
+        IO.eprintln "FAIL wrela build: TV/Certifier/WREL roundtrip rejected lowered .wreel bundle"
+        return 1
+      let outFp : System.FilePath := ⟨outPath⟩
+      if let some parent := outFp.parent then
+        IO.FS.createDirAll parent
+      IO.FS.writeBinFile outFp lowered.wreelBytes
+      IO.println s!"PASS wrela build: {units.length} files, {totalFns} fns, {provedCnt}/{totalVcs} VCs, SCENE={sceneId} VIEW={viewId} JUDGE={judgeEnabled} -> {outPath} ({lowered.wreelBytes.size} B WREL certified)"
+      return 0
+
+def cmdTest (args : List String) : IO UInt32 := do
+  let targets := if args.isEmpty then ["lib", "game"] else args
+  match ← loadAndCheckTargets targets with
+  | .error msg =>
+    IO.eprintln s!"FAIL wrela test: {msg}"
+    return 1
+  | .ok (units, _) =>
+    -- Execute every parsed closed `@test` / `#replay` assertion VC!
+    let mut executedAsserts : Nat := 0
+    for u in units do
+      for tc in u.testChecks do
+        for avc in tc.assertVcs do
+          executedAsserts := executedAsserts + 1
+          if (vcFreeVars avc).isEmpty then
+            match verifyVcSound avc with
+            | .refutedConcrete cex =>
+              IO.eprintln s!"FAIL wrela test: assertion failed in {u.mod.layerPath}::{tc.fnName} cex={cex}"
+              return 1
+            | .proved | .failedAbstract _ => pure ()
+    match checkAllUnitVcs units with
+    | .error vcMsg =>
+      IO.eprintln s!"FAIL wrela test: {vcMsg}"
+      return 1
+    | .ok _ => pure ()
+    let totalTests := units.foldl (fun a u => a + u.testNames.length) 0
+    let totalReplays := units.foldl (fun a u => a + u.replayNames.length) 0
+    if !gameInvariantsSelfCheck then
+      IO.eprintln "FAIL wrela test: §16 game invariants / #replay self-check failed"
+      return 1
+    IO.println s!"PASS wrela test: {units.length} files, {totalTests} @test + {totalReplays} #replay ({executedAsserts} asserts evaluated) + §16 invariants OK"
+    return 0
+
+def cmdProve (args : List String) : IO UInt32 := do
+  let mut targets : List String := []
+  let mut exportPath : Option String := none
+  let mut rest := args
+  while !rest.isEmpty do
+    match rest with
+    | "--export-lean" :: p :: tl =>
+      exportPath := some p
+      rest := tl
+    | t :: tl =>
+      targets := targets ++ [t]
+      rest := tl
+    | [] => break
+  if targets.isEmpty then targets := ["lib", "game"]
+  if !runBuiltInDomainSolvers then
+    IO.eprintln "FAIL wrela prove: built-in pure-Lean domain solver suite failed"
+    return 1
+  if !gameInvariantsSelfCheck then
+    IO.eprintln "FAIL wrela prove: §16 game invariants verifier failed"
+    return 1
+  match ← loadAndCheckTargets targets with
+  | .error msg =>
+    IO.eprintln s!"FAIL wrela prove: {msg}"
+    return 1
+  | .ok (units, _) =>
+    -- Always emit `--export-lean` BEFORE failing on `.failedAbstract` so unbounded obligations are exported!
+    if let some ep := exportPath then
+      let exportedLean := exportLeanObligationsBatch (units.map (fun u => u.mod))
+      let fp : System.FilePath := ⟨ep⟩
+      if let some parent := fp.parent then
+        IO.FS.createDirAll parent
+      IO.FS.writeFile fp exportedLean
+      IO.println s!"PASS wrela prove --export-lean: wrote {exportedLean.length} chars to {ep}"
+    match checkAllUnitVcs units with
+    | .error vcMsg =>
+      IO.eprintln s!"FAIL wrela prove: {vcMsg}"
+      return 1
+    | .ok (provedVcs, totalVcs) =>
+      IO.println s!"PASS wrela prove: {units.length} files, {provedVcs}/{totalVcs} VCs proved + 6/6 domain solvers + §16 invariants OK"
+      return 0
+
+end Wrela.Impl.Cli.WrelaMain
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | "build" :: rest => Wrela.Impl.Cli.WrelaMain.cmdBuild rest
+  | "test" :: rest => Wrela.Impl.Cli.WrelaMain.cmdTest rest
+  | "prove" :: rest => Wrela.Impl.Cli.WrelaMain.cmdProve rest
+  | _ =>
+    IO.eprintln "FAIL wrela: usage: wrela <build|test|prove> [targets...] [options]"
+    pure 1

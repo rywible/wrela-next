@@ -219,6 +219,70 @@ def cmdProveMath : IO UInt32 := do
   IO.println "PASS prove --math: leaf proofs/ built with 0 sorry & 0 custom axioms (Theory -> Spec <- Impl)"
   pure 0
 
+/-- Stage 5 gate: `wrela-daemon --bench`, `leanchecker-paranoid` on `Wrela.Proof.FrontendSema`,
+    negative exploit rejection checks, and the isolated **Zero-Lean Game Repo Smoke Test**
+    (copies `lib/` + `game/` into a clean temp dir with `PATH=/usr/bin:/bin` — zero `lean`,
+    `lake`, `cargo`, `python3`, or `node` — and runs standalone `wrela build` / `test` / `prove`). -/
+def runStage5Checks : IO UInt32 := do
+  -- 1. Zero-`Lean.*` `wrela-daemon` incremental & transitive contract invalidation check
+  let (dCode, dOut, dErr) ← runCmd ".lake/build/bin/wrela-daemon" #["--bench"]
+  if dCode != 0 then
+    IO.eprintln s!"FAIL stage5-daemon:\n{dOut}\n{dErr}"
+    return 1
+  IO.println dOut.trimAscii.toString
+  -- 2. Independent Pure-Kernel check (`leanchecker-paranoid`) on `Wrela.Proof.FrontendSema`
+  let (lcCode, lcOut, lcErr) ← runCmd "lake" #["env", "leanchecker-paranoid", "Wrela.Proof.FrontendSema"]
+  if lcCode != 0 then
+    IO.eprintln s!"FAIL stage5-leanchecker (Wrela.Proof.FrontendSema):\n{lcOut}\n{lcErr}"
+    return 1
+  -- 3. Isolated Zero-Lean Game Repo Smoke Test (`PATH=/usr/bin:/bin`, zero lean/lake/cargo/python3/node)
+  let cwd ← IO.currentDir
+  let wrelaBin := (cwd / ".lake" / "build" / "bin" / "wrela").toString
+  let smokeDir := cwd / ".wrela-cache" / "zero-lean-smoke"
+  let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-rf", smokeDir.toString] }
+  IO.FS.createDirAll smokeDir
+  let (cpCode, cpOut, cpErr) ← runCmd "/bin/cp" #["-R", "lib", "game", smokeDir.toString]
+  if cpCode != 0 then
+    IO.eprintln s!"FAIL stage5-zero-lean-smoke copy:\n{cpOut}\n{cpErr}"
+    return 1
+  let strippedEnv : Array (String × Option String) := #[("PATH", some "/usr/bin:/bin")]
+  let runIsolated (wArgs : Array String) : IO (UInt32 × String × String) := do
+    let out ← IO.Process.output {
+      cmd := wrelaBin, args := wArgs, cwd := some smokeDir, env := strippedEnv
+    }
+    pure (out.exitCode, out.stdout, out.stderr)
+  let (b1, bo1, be1) ← runIsolated #["build", "game/scenes", "-o", "out.wreel", "--set", "SCENE=21", "--set", "VIEW=0", "--set", "JUDGE=true"]
+  if b1 != 0 then
+    IO.eprintln s!"FAIL stage5-zero-lean-smoke build:\n{bo1}\n{be1}"
+    return 1
+  let (t1, to1, te1) ← runIsolated #["test", "lib", "game"]
+  if t1 != 0 then
+    IO.eprintln s!"FAIL stage5-zero-lean-smoke test:\n{to1}\n{te1}"
+    return 1
+  let (p1, po1, pe1) ← runIsolated #["prove", "lib", "game"]
+  if p1 != 0 then
+    IO.eprintln s!"FAIL stage5-zero-lean-smoke prove:\n{po1}\n{pe1}"
+    return 1
+  -- 4. Verify negative rejection in isolated repo (all known soundness/Sema exploits MUST fail!)
+  let negDir := smokeDir / "neg_test"
+  IO.FS.createDirAll negDir
+  let assertRejects (fileName content : String) (subcmd : String) (targetRel : String) (label : String) : IO Bool := do
+    IO.FS.writeFile (smokeDir / targetRel) content
+    let (rc, _, _) ← runIsolated #[subcmd, targetRel]
+    let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-f", (smokeDir / targetRel).toString] }
+    if rc == 0 then
+      IO.eprintln s!"FAIL stage5-zero-lean-smoke: negative exploit '{label}' ({fileName}) was NOT rejected!"
+      return false
+    return true
+  if !(← assertRejects "bad_vc" "prove bad { 1 > 2 }\n" "prove" "neg_test/bad_vc.wrela" "1 > 2") then return 1
+  if !(← assertRejects "bad_lia_var0" "prove bad { 17 <= x ==> x <= -999 }\n" "prove" "neg_test/bad_lia.wrela" "LIA var 0 collision") then return 1
+  if !(← assertRejects "bad_sub_assoc" "prove bad { 10 - 3 - 2 == 9 }\n" "prove" "neg_test/bad_sub.wrela" "left-assoc sub") then return 1
+  if !(← assertRejects "bad_f32_vc" "pub fn bad(x: f32) -> f32 ensures x == x decreases 1 { x }\n" "prove" "neg_test/bad_f32.wrela" "raw f32 param in VC") then return 1
+  if !(← assertRejects "bad_loop_tok" "pub fn bad(tok: MemToken) { for i in 0..4 { use_tok(tok) } }\n" "build" "neg_test/bad_tok.wrela" "in-loop linear token") then return 1
+  if !(← assertRejects "bad_gpu_sdf" "use std::{gpu}\npub fn x() -> f32 { box_distance(0) }\n" "build" "game/world/_bad_sdf_check.wrela" "raw SDF + use std::{gpu} in game/world/") then return 1
+  IO.println s!"PASS stage5-zero-lean-smoke: isolated PATH=/usr/bin:/bin wrela build/test/prove OK + 6/6 negative exploits rejected"
+  pure 0
+
 def cmdCheck (uncached : Bool) : IO UInt32 := do
   let stage ← readActiveStage
   let (bCode, bOut, bErr) ← runCmd "lake" #["build"]
@@ -261,6 +325,10 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
       return 1
     let pm ← cmdProveMath
     if pm != 0 then return pm
+  -- Stage 5+: Pure `.wrela` frontend, `wrela-daemon`, §16 invariants, and Zero-Lean Game Repo Smoke Test
+  if stage >= 5 then
+    let s5 ← runStage5Checks
+    if s5 != 0 then return s5
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
