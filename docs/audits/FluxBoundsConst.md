@@ -19,5 +19,5 @@
   3. Hardened `cmdProveMath` `#print axioms` parser to reject any axiom outside `["propext", "Classical.choice", "Quot.sound"]`.
 
 ## Sign-Offs
-- Independent Red-Team Auditor 1 (`2e26378d-c45f-4da1-943b-ea43ebe514e0`): `REVIEWER_SIGNOFF: PASS (0 exploits)`
-- Independent Red-Team Auditor 2 (`f6526eee-336e-4d14-9f00-4147dbbe720f`): `REVIEWER_SIGNOFF: PASS (0 exploits)`
+REVIEWER_SIGNOFF: PASS (0 exploits) — Independent Red-Team Auditor #1 (`2e26378d-c45f-4da1-943b-ea43ebe514e0`)
+REVIEWER_SIGNOFF: PASS (0 exploits) — Independent Red-Team Auditor #2 (`f6526eee-336e-4d14-9f00-4147dbbe720f`)
