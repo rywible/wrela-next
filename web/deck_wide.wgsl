@@ -48,41 +48,84 @@ fn flux_wrap_pi(a: f32) -> f32 {
 
 fn flux_step_alu(op: u32, a: f32, b: f32, c: f32) -> f32 {
   switch (op) {
-    case 0u: { return a; }
+    case 0u: { return flux_safe_f32(a); }
     case 1u: { return flux_safe_f32(a + b); }
     case 2u: { return flux_safe_f32(a - b); }
     case 3u: { return flux_safe_f32(a * b); }
     case 4u: { return select(0.0, flux_safe_f32(a / b), abs(b) > 1e-30); }
     case 5u: { return flux_safe_f32(a * b + c); }
-    case 6u: { return select(b, a, a < b); }
-    case 7u: { return select(b, a, a > b); }
-    case 8u: { return abs(a); }
+    case 6u: { return flux_safe_f32(select(b, a, a < b)); }
+    case 7u: { return flux_safe_f32(select(b, a, a > b)); }
+    case 8u: { return flux_safe_f32(abs(a)); }
     case 9u: { return flux_safe_f32(-a); }
-    case 10u: { return sqrt(max(a, 0.0)); }
-    case 11u: { return inverseSqrt(max(a, 1e-12)); }
-    case 12u: { return sin(flux_wrap_pi(a)); }
-    case 13u: { return cos(flux_wrap_pi(a)); }
-    case 14u: { return exp2(clamp(a, -64.0, 64.0)); }
-    case 15u: { return log2(max(a, 1e-12)); }
-    case 16u: { return floor(a); }
-    case 17u: { return ceil(a); }
-    case 18u: { return fract(a); }
-    case 19u: { return clamp(a, b, c); }
-    case 20u: { return mix(a, b, c); }
-    case 21u: { return step(a, b); }
-    case 22u: { return smoothstep(a, b, c); }
-    case 27u: { return select(b, a, c != 0.0); }
+    case 10u: { return flux_safe_f32(sqrt(max(a, 0.0))); }
+    case 11u: { return flux_safe_f32(inverseSqrt(max(a, 1e-12))); }
+    case 12u: { return flux_safe_f32(sin(flux_wrap_pi(a))); }
+    case 13u: { return flux_safe_f32(cos(flux_wrap_pi(a))); }
+    case 14u: { return flux_safe_f32(exp2(clamp(a, -64.0, 64.0))); }
+    case 15u: { return flux_safe_f32(log2(max(a, 1e-12))); }
+    case 16u: { return flux_safe_f32(floor(a)); }
+    case 17u: { return flux_safe_f32(ceil(a)); }
+    case 18u: { return flux_safe_f32(fract(a)); }
+    case 19u: { return flux_safe_f32(clamp(a, b, c)); }
+    case 20u: { return flux_safe_f32(mix(a, b, c)); }
+    case 21u: { return flux_safe_f32(step(a, b)); }
+    case 22u: { return flux_safe_f32(smoothstep(a, b, c)); }
+    case 27u: { return flux_safe_f32(select(b, a, c != 0.0)); }
     case 28u: { return select(0.0, 1.0, a < b); }
     case 29u: { return select(0.0, 1.0, a <= b); }
     case 30u: { return select(0.0, 1.0, a == b); }
-    case 31u: { return a; }
-    default: { return a; }
+    case 31u: { return flux_safe_f32(a); }
+    default: { return flux_safe_f32(a); }
   }
 }
 
 var<workgroup> sh_prog: array<u32, 256>;
 var<workgroup> sh_prog_len: u32;
 var<workgroup> sh_wide: array<vec4<f32>, 256>; // 4,096 B; total <= 16,384 B
+
+fn flux_lane_get(v: vec4<u32>, c: u32) -> f32 {
+  let u = select(select(v.x, v.y, c == 1u), select(v.z, v.w, c == 3u), c >= 2u);
+  return flux_safe_f32(bitcast<f32>(u));
+}
+
+fn flux_lane_set(v: vec4<u32>, c: u32, u: u32) -> vec4<u32> {
+  return vec4<u32>(select(v.x, u, c == 0u), select(v.y, u, c == 1u), select(v.z, u, c == 2u), select(v.w, u, c == 3u));
+}
+
+fn flux_exec_prog(n_ops: u32, init_a: f32, init_b: f32, init_acc: f32) -> f32 {
+  var regs: array<vec4<u32>, 9>;
+  regs[0] = vec4<u32>(bitcast<u32>(flux_safe_f32(init_a)), bitcast<u32>(flux_safe_f32(init_b)), bitcast<u32>(flux_safe_f32(init_acc)), 0u);
+  var acc: f32 = flux_safe_f32(init_acc);
+  for (var pc: u32 = 0u; pc < n_ops; pc = pc + 1u) {
+    let w = sh_prog[pc];
+    let op = w & 0x7Fu;
+    let dst = (w >> 7u) & 0x3Fu;
+    let ra = (w >> 13u) & 0x3Fu;
+    let rb = (w >> 19u) & 0x3Fu;
+    let rc = (w >> 25u) & 0x3Fu;
+    let exact = ((w >> 31u) & 1u) != 0u;
+    let va = flux_lane_get(regs[(ra >> 2u) & 7u], ra & 3u);
+    let vb = flux_lane_get(regs[(rb >> 2u) & 7u], rb & 3u);
+    let vc = flux_lane_get(regs[(rc >> 2u) & 7u], rc & 3u);
+    var res: f32 = acc;
+    if (op == 32u) {
+      let idx12 = (rc << 6u) | rb;
+      res = select(0.0, flux_safe_f32(bitcast<f32>(ro_slab[idx12 & 0x3FFFu])), exact);
+      let dv = (dst >> 2u) & 7u;
+      regs[dv] = flux_lane_set(regs[dv], dst & 3u, bitcast<u32>(res));
+    } else if (op == 50u) {
+      res = va;
+      regs[8] = vec4<u32>(bitcast<u32>(res), regs[8].y, regs[8].z, regs[8].w);
+    } else if (op != 0u) {
+      res = flux_step_alu(op, va, vb, vc);
+      let dv = (dst >> 2u) & 7u;
+      regs[dv] = flux_lane_set(regs[dv], dst & 3u, bitcast<u32>(res));
+    }
+    acc = res;
+  }
+  return acc;
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -102,8 +145,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
   workgroupBarrier();
   let prog_n = workgroupUniformLoad(&sh_prog_len);
   if (in_bounds) {
-    acc = flux_step_alu(sh_prog[0u] & 0x7Fu, a, b, acc);
-    acc = flux_step_alu(sh_prog[min(1u, prog_n - 1u)] & 0x7Fu, acc, b, a);
+    acc = flux_exec_prog(prog_n, a, b, acc);
   }
   workgroupBarrier();
   if (in_bounds) {

@@ -36,7 +36,7 @@ struct DispatchUbo {
 
 var<workgroup> sh_brick: array<u32, 256>;
 
-// Verified WGSL §14.6 FTZ + convex sagitta + SlopeBox tangent_step + 4D CCD4 margin
+// Verified WGSL sec 14.6 FTZ + convex sagitta + SlopeBox tangent_step + 4D CCD4 margin
 const FLUX_FTZ_MIN_NORMAL_BITS: u32 = 0x800000u;
 const FLUX_SAGITTA_RATIO: f32 = 867.0 / 1000.0;
 fn ccd4_motion_margin(dt: f32, v_max: f32, omega_max: f32, r_max: f32, lip: f32) -> f32 {

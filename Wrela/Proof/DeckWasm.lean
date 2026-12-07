@@ -142,13 +142,11 @@ theorem undoRing_disjoint_from_sim :
 private theorem deckWasm_header_ok : hasWasmMagic emitDeckWasmBytes = true := rfl
 
 private theorem deckWasm_budget_ok : emitDeckWasmBytes.length ≤ maxDeckWasmRawBytes := by
-  unfold emitDeckWasmBytes
-  rw [List.length_append, List.length_flatten]
-  have h1 : deckWasmMagic.length = 8 := rfl
-  have h2 : (emitDeckWasmSections.map List.length).sum ≤ 81900 := by
-    set_option maxRecDepth 32768 in decide
-  unfold maxDeckWasmRawBytes
-  omega
+  unfold emitDeckWasmBytes Wrela.Spec.WasmSemantics.encodeWasmModule
+  simp only [List.length_append, List.length_cons, List.length_nil,
+    Wrela.Spec.WasmSemantics.encWasmSection, Wrela.Spec.WasmSemantics.encWasmVec,
+    List.length_flatten, List.map_map]
+  set_option maxRecDepth 65536 in decide
 
 theorem verifiedDeckWasmWitness : VerifiedDeckWasm emittedDeckWasmImpl := {
   emitEvalExact := evalWasmBytes_emitDeckStream

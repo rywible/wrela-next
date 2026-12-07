@@ -58,7 +58,20 @@ function runDeckWasmSelfTest(exports) {
   exports.deck_sim_rewind();
   if (exports.deck_sim_read32(0) !== 0 || exports.deck_sim_hash_lo() !== hPreOvLo || exports.deck_sim_hash_hi() !== hPreOvHi) throw new Error('depth-4 overflow rewind corrupted SIM/hash');
   exports.deck_sim_rewind(); exports.deck_sim_rewind(); exports.deck_sim_rewind();
-  return { ok: true, hSeqLo: hSeqLo.toString(), hSeqHi: hSeqHi.toString(), lruCycles: 10000 };
+  const pView = new DataView(exports.memory.buffer);
+  pView.setUint32(0x40000, (64 | (1 << 7) | (19 << 19)) >>> 0, true);
+  pView.setUint32(0x40004, (64 | (2 << 7) | (23 << 19)) >>> 0, true);
+  pView.setUint32(0x40008, (7  | (0 << 7) | (1 << 13) | (2 << 19)) >>> 0, true);
+  pView.setUint32(0x4000C, (4  | (0 << 7) | (0 << 13)) >>> 0, true);
+  pView.setUint32(0x40010, 100, true);
+  pView.setUint32(0x44300, 0, true); pView.setUint32(0x44304, 0, true); pView.setUint32(0x44308, 0, true);
+  if (exports.deck_phase_run(5, 32) !== 1) throw new Error('deck_phase_run failed');
+  if (pView.getUint32(0x44000, true) !== 42 || pView.getBigUint64(0x44100, true) !== 42n) throw new Error('deck_phase_run reg mismatch');
+  if (pView.getUint32(0x44300, true) !== 4 || pView.getUint32(0x44304, true) !== 1 || pView.getUint32(0x44308, true) !== 0) throw new Error('deck_phase_run state mismatch');
+  pView.setUint32(0x40000, 1, true);
+  pView.setUint32(0x44300, 0, true); pView.setUint32(0x44304, 0, true); pView.setUint32(0x44308, 0, true);
+  if (exports.deck_phase_run(1, 8) !== 0 || pView.getUint32(0x44308, true) !== 1) throw new Error('deck_phase_run trap failed');
+  return { ok: true, hSeqLo: hSeqLo.toString(), hSeqHi: hSeqHi.toString(), lruCycles: 10000, phaseVmOk: true };
 }
 
 async function runModal16SelfTest() {

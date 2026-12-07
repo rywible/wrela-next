@@ -22,3 +22,15 @@ import Wrela.Proof.LowerRefinementIsa
 import Wrela.Proof.LowerRefinementRvsdg
 import Wrela.Proof.LowerRefinementCoreExpr
 import Wrela.Proof.LowerRefinement
+import Wrela.Proof.WasmSemanticsCodec
+import Wrela.Proof.WasmSemanticsCore
+import Wrela.Proof.WasmSemanticsSim
+import Wrela.Proof.WasmSemanticsTick
+import Wrela.Proof.WasmSemanticsRollback
+import Wrela.Proof.WasmSemanticsPhase
+import Wrela.Proof.WasmSemantics
+import Wrela.Proof.WgslSemanticsChunk
+import Wrela.Proof.WgslSemanticsParts
+import Wrela.Proof.WgslSemanticsMain
+import Wrela.Proof.WgslSemanticsTrace
+import Wrela.Proof.WgslSemantics

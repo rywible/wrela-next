@@ -10,6 +10,10 @@ import Std.Async.TCP
 import Wrela.Impl.Cli.BrowserServer
 import Wrela.Impl.Cli.ImageTools
 import Wrela.Impl.Cli.SimPerf
+import Wrela.Impl.Deck.EmitWasm
+import Wrela.Impl.Wgsl.EmitWgsl
+import Wrela.Spec.WasmSemantics
+import Wrela.Spec.WgslSemantics
 
 namespace Wrela.Impl.Cli.LayersAndGate
 
@@ -18,6 +22,10 @@ open Std.Net
 open Wrela.Impl.Cli.BrowserServer
 open Wrela.Impl.Cli.ImageTools
 open Wrela.Impl.Cli.SimPerf
+open Wrela.Impl.Deck.EmitWasm
+open Wrela.Impl.Wgsl.EmitWgsl
+open Wrela.Spec.WasmSemantics
+open Wrela.Spec.WgslSemantics
 
 private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String × String) := do
   let out ← IO.Process.output { cmd := cmd, args := args }
@@ -472,8 +480,90 @@ def cmdMutantCheck : IO UInt32 := do
       s!"pub fn big(x: i64) -> i64 \{ {hugeBody} return x; }\n") then return 1
   if !(← assertCoreLowerKillsAfterVerify "core_lower_empty_module"
       "// comment-only empty module\n") then return 1
+  -- 66-73. Stage D Verified WASM/WGSL VM-Emitter Refinement: 2 positive controls + 8 negative mutants
+  -- Positive 15: real emitted `deck.wasm` & `modal16.wasm` decode, validate, and `deck_phase_run` executes a 2-op PhaseIsa program (`movI r1, 42; halt`).
+  let deckBytes := runtimeWasmEmitterImpl.deckWasmBytes
+  let modalBytes := runtimeWasmEmitterImpl.modal16WasmBytes
+  match decodeWasmModule deckBytes, decodeWasmModule modalBytes with
+  | some dm, some mm =>
+    if !validateWasmModule dm || !validateWasmModule mm then
+      IO.eprintln "FAIL positive-control stageD_wasm_pos: emitted deck.wasm/modal16.wasm failed validateWasmModule!"
+      return 1
+  | _, _ =>
+    IO.eprintln "FAIL positive-control stageD_wasm_pos: emitted deck.wasm/modal16.wasm failed decodeWasmModule!"
+    return 1
+  let phaseMem0 : WasmMem := emptyWasmMem 16
+  -- Encode `constI13 r1, 42` (`op=64 | rd=1<<7 | imm13=42<<19`) + `retOp` (`op=100`) into `wasmMemPhaseProgBase`
+  let wMov42 : BitVec 32 := 64#32 ||| (1#32 <<< 7) ||| (42#32 <<< 19)
+  let wHalt : BitVec 32 := 100#32
+  let phaseMem1 :=
+    match wasmWriteU32LE phaseMem0 wasmMemPhaseProgBase wMov42 with
+    | some m1 => (wasmWriteU32LE m1 (wasmMemPhaseProgBase + 4) wHalt).getD phaseMem0
+    | none => phaseMem0
+  match evalWasmBytesCall deckBytes "deck_phase_run" [.vI32 2#32, .vI32 8#32] phaseMem1 8000 with
+  | .ok vals mOut =>
+    if vals != [.vI32 1#32] || wasmReadU32LE mOut (wasmMemPhaseReg32Base + 4) != some 42#32 then
+      IO.eprintln "FAIL positive-control stageD_wasm_pos: deck_phase_run did not halt cleanly with r1 = 42!"
+      return 1
+  | .trap =>
+    IO.eprintln "FAIL positive-control stageD_wasm_pos: deck_phase_run trapped on valid program!"
+    return 1
+  | .outOfFuel =>
+    IO.eprintln "FAIL positive-control stageD_wasm_pos: deck_phase_run ran out of fuel on valid program!"
+    return 1
+  -- Positive 16: all 8 real emitted WGSL modules pass `checkEmittedWgslSource`.
+  for m in allDeckModuleSpecs do
+    if !checkEmittedWgslSource m (runtimeWgslEmitterImpl.emitSource m) then
+      IO.eprintln s!"FAIL positive-control stageD_wgsl_pos: checkEmittedWgslSource failed on {m.id.filename}!"
+      return 1
+  -- Mutant 66: corrupt byte 0 (WASM magic) of `deck.wasm`
+  let badMagicBytes := match deckBytes with | _ :: rest => ((0x01 : UInt8)) :: rest | [] => []
+  if (decodeWasmModule badMagicBytes).isSome then
+    IO.eprintln "FAIL mutant-kill stageD_wasm_bad_magic: corrupted WASM magic SURVIVED decodeWasmModule!"
+    return 1
+  -- Mutant 67: truncate `deck.wasm` by 1 byte
+  let truncBytes := deckBytes.dropLast
+  if (decodeWasmModule truncBytes).isSome then
+    IO.eprintln "FAIL mutant-kill stageD_wasm_truncated: truncated deck.wasm SURVIVED decodeWasmModule!"
+    return 1
+  -- Mutant 68: unassigned PhaseIsa opcode (code 63) traps in `deck_phase_run` (returns 0 and sets trap flag = 1)
+  let phaseMemBad := (wasmWriteU32LE phaseMem0 wasmMemPhaseProgBase 63#32).getD phaseMem0
+  match evalWasmBytesCall deckBytes "deck_phase_run" [.vI32 1#32, .vI32 4#32] phaseMemBad 4000 with
+  | .ok vals mTrap =>
+    if vals != [.vI32 0#32] || wasmReadU32LE mTrap (wasmMemPhaseStateBase + 8) != some 1#32 then
+      IO.eprintln "FAIL mutant-kill stageD_wasm_phase_bad_opcode: trap flag not set on unassigned opcode 63!"
+      return 1
+  | .trap =>
+    IO.eprintln "FAIL mutant-kill stageD_wasm_phase_bad_opcode: unexpected WASM trap on unassigned opcode 63!"
+    return 1
+  | .outOfFuel =>
+    IO.eprintln "FAIL mutant-kill stageD_wasm_phase_bad_opcode: out of fuel on unassigned opcode 63!"
+    return 1
+  -- Mutants 69-73: WGSL structural / safety mutants on real emitted `deck_tile.wgsl`
+  let tileSpec := deckModuleSpec .deckTile
+  let tileSrc := runtimeWgslEmitterImpl.emitSource tileSpec
+  let tileNoBarrier := tileSrc.replace "workgroupBarrier();" "// barrier removed"
+  if checkEmittedWgslSource tileSpec tileNoBarrier then
+    IO.eprintln "FAIL mutant-kill stageD_wgsl_missing_barrier: removed workgroupBarrier SURVIVED checkEmittedWgslSource!"
+    return 1
+  let tileEnable := tileSrc.replace "@compute" "enable f16;\n@compute"
+  if checkEmittedWgslSource tileSpec tileEnable then
+    IO.eprintln "FAIL mutant-kill stageD_wgsl_injected_enable: injected `enable f16;` SURVIVED checkEmittedWgslSource!"
+    return 1
+  let tileRoWrite := tileSrc.replace "pong_out_slab[pix] =" "ro_slab[0u] = 1u;\n    pong_out_slab[pix] ="
+  if checkEmittedWgslSource tileSpec tileRoWrite then
+    IO.eprintln "FAIL mutant-kill stageD_wgsl_ro_slab_write: injected write to ro_slab SURVIVED checkEmittedWgslSource!"
+    return 1
+  let tileSramOvf := tileSrc.replace "array<vec4<f32>, 324>" "array<vec4<f32>, 4096>"
+  if checkEmittedWgslSource tileSpec tileSramOvf then
+    IO.eprintln "FAIL mutant-kill stageD_wgsl_sram_overflow: >16 KiB workgroup SRAM SURVIVED checkEmittedWgslSource!"
+    return 1
+  let tileNoFlux := tileSrc.replace "flux_exec_prog(prog_n," "flux_noop_prog(prog_n,"
+  if checkEmittedWgslSource tileSpec tileNoFlux then
+    IO.eprintln "FAIL mutant-kill stageD_wgsl_missing_flux_exec: corrupted flux_exec_prog call SURVIVED checkEmittedWgslSource!"
+    return 1
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
-  IO.println "PASS mutant-kill: 65/65 negative mutants killed (+ 14/14 positive controls PASS)"
+  IO.println "PASS mutant-kill: 73/73 negative mutants killed (+ 16/16 positive controls PASS)"
   pure 0
 
 /-- `w test [pkg ...]`: runs `layers` + pure-`.wrela` CPU `test` & `prove` with zero GPU use. -/

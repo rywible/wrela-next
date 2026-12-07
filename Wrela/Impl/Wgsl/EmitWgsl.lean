@@ -14,17 +14,19 @@ from `WgslIR` with:
 -/
 
 import Wrela.Spec.WgslVm
+import Wrela.Spec.WgslSemantics
 import Wrela.Spec.FluxBoundsConst
 import Wrela.Spec.SpatialBvh
 
 namespace Wrela.Impl.Wgsl.EmitWgsl
 
 open Wrela.Spec.WgslVm
+open Wrela.Spec.WgslSemantics
 open Wrela.Spec.FluxBoundsConst
 open Wrela.Spec.SpatialBvh
 
 /-- Emits the canonical Core WebGPU 1.0 2-group compute bindings header shared across all compute tiers. -/
-private def computeBindingsHeader : String :=
+def computeBindingsHeader : String :=
   "struct FrameUni {\n" ++
   "  resolution: vec4<f32>,\n" ++
   "  cam_pos: vec4<f32>,\n" ++
@@ -56,7 +58,7 @@ private def computeBindingsHeader : String :=
   "@group(1) @binding(3) var<uniform> dispatch_ubo: DispatchUbo;\n\n"
 
 /-- Core `FLUX` NaN-free ALU helper shared by VM shader tiers (`FtzRel`-consistent). -/
-private def fluxAluHelper : String :=
+def fluxAluHelper : String :=
   "fn flux_safe_f32(x: f32) -> f32 {\n" ++
   "  let b = bitcast<u32>(x);\n" ++
   "  if ((b & 0x7F800000u) == 0x7F800000u) { return 0.0; }\n" ++
@@ -69,36 +71,80 @@ private def fluxAluHelper : String :=
   "}\n\n" ++
   "fn flux_step_alu(op: u32, a: f32, b: f32, c: f32) -> f32 {\n" ++
   "  switch (op) {\n" ++
-  "    case 0u: { return a; }\n" ++
+  "    case 0u: { return flux_safe_f32(a); }\n" ++
   "    case 1u: { return flux_safe_f32(a + b); }\n" ++
   "    case 2u: { return flux_safe_f32(a - b); }\n" ++
   "    case 3u: { return flux_safe_f32(a * b); }\n" ++
   "    case 4u: { return select(0.0, flux_safe_f32(a / b), abs(b) > 1e-30); }\n" ++
   "    case 5u: { return flux_safe_f32(a * b + c); }\n" ++
-  "    case 6u: { return select(b, a, a < b); }\n" ++
-  "    case 7u: { return select(b, a, a > b); }\n" ++
-  "    case 8u: { return abs(a); }\n" ++
+  "    case 6u: { return flux_safe_f32(select(b, a, a < b)); }\n" ++
+  "    case 7u: { return flux_safe_f32(select(b, a, a > b)); }\n" ++
+  "    case 8u: { return flux_safe_f32(abs(a)); }\n" ++
   "    case 9u: { return flux_safe_f32(-a); }\n" ++
-  "    case 10u: { return sqrt(max(a, 0.0)); }\n" ++
-  "    case 11u: { return inverseSqrt(max(a, 1e-12)); }\n" ++
-  "    case 12u: { return sin(flux_wrap_pi(a)); }\n" ++
-  "    case 13u: { return cos(flux_wrap_pi(a)); }\n" ++
-  "    case 14u: { return exp2(clamp(a, -64.0, 64.0)); }\n" ++
-  "    case 15u: { return log2(max(a, 1e-12)); }\n" ++
-  "    case 16u: { return floor(a); }\n" ++
-  "    case 17u: { return ceil(a); }\n" ++
-  "    case 18u: { return fract(a); }\n" ++
-  "    case 19u: { return clamp(a, b, c); }\n" ++
-  "    case 20u: { return mix(a, b, c); }\n" ++
-  "    case 21u: { return step(a, b); }\n" ++
-  "    case 22u: { return smoothstep(a, b, c); }\n" ++
-  "    case 27u: { return select(b, a, c != 0.0); }\n" ++
+  "    case 10u: { return flux_safe_f32(sqrt(max(a, 0.0))); }\n" ++
+  "    case 11u: { return flux_safe_f32(inverseSqrt(max(a, 1e-12))); }\n" ++
+  "    case 12u: { return flux_safe_f32(sin(flux_wrap_pi(a))); }\n" ++
+  "    case 13u: { return flux_safe_f32(cos(flux_wrap_pi(a))); }\n" ++
+  "    case 14u: { return flux_safe_f32(exp2(clamp(a, -64.0, 64.0))); }\n" ++
+  "    case 15u: { return flux_safe_f32(log2(max(a, 1e-12))); }\n" ++
+  "    case 16u: { return flux_safe_f32(floor(a)); }\n" ++
+  "    case 17u: { return flux_safe_f32(ceil(a)); }\n" ++
+  "    case 18u: { return flux_safe_f32(fract(a)); }\n" ++
+  "    case 19u: { return flux_safe_f32(clamp(a, b, c)); }\n" ++
+  "    case 20u: { return flux_safe_f32(mix(a, b, c)); }\n" ++
+  "    case 21u: { return flux_safe_f32(step(a, b)); }\n" ++
+  "    case 22u: { return flux_safe_f32(smoothstep(a, b, c)); }\n" ++
+  "    case 27u: { return flux_safe_f32(select(b, a, c != 0.0)); }\n" ++
   "    case 28u: { return select(0.0, 1.0, a < b); }\n" ++
   "    case 29u: { return select(0.0, 1.0, a <= b); }\n" ++
   "    case 30u: { return select(0.0, 1.0, a == b); }\n" ++
-  "    case 31u: { return a; }\n" ++
-  "    default: { return a; }\n" ++
+  "    case 31u: { return flux_safe_f32(a); }\n" ++
+  "    default: { return flux_safe_f32(a); }\n" ++
   "  }\n" ++
+  "}\n\n"
+
+/-- Core `FLUX` bytecode interpreter loop shared by `deck_tile` and `deck_wide` tiers,
+    executing `sh_prog[0..n_ops)` over the `9 x vec4u` register file (`regs[0..7]` + `regs[8].x`). -/
+def fluxExecProgHelper : String :=
+  "fn flux_lane_get(v: vec4<u32>, c: u32) -> f32 {\n" ++
+  "  let u = select(select(v.x, v.y, c == 1u), select(v.z, v.w, c == 3u), c >= 2u);\n" ++
+  "  return flux_safe_f32(bitcast<f32>(u));\n" ++
+  "}\n\n" ++
+  "fn flux_lane_set(v: vec4<u32>, c: u32, u: u32) -> vec4<u32> {\n" ++
+  "  return vec4<u32>(select(v.x, u, c == 0u), select(v.y, u, c == 1u), select(v.z, u, c == 2u), select(v.w, u, c == 3u));\n" ++
+  "}\n\n" ++
+  "fn flux_exec_prog(n_ops: u32, init_a: f32, init_b: f32, init_acc: f32) -> f32 {\n" ++
+  "  var regs: array<vec4<u32>, 9>;\n" ++
+  "  regs[0] = vec4<u32>(bitcast<u32>(flux_safe_f32(init_a)), bitcast<u32>(flux_safe_f32(init_b)), bitcast<u32>(flux_safe_f32(init_acc)), 0u);\n" ++
+  "  var acc: f32 = flux_safe_f32(init_acc);\n" ++
+  "  for (var pc: u32 = 0u; pc < n_ops; pc = pc + 1u) {\n" ++
+  "    let w = sh_prog[pc];\n" ++
+  "    let op = w & 0x7Fu;\n" ++
+  "    let dst = (w >> 7u) & 0x3Fu;\n" ++
+  "    let ra = (w >> 13u) & 0x3Fu;\n" ++
+  "    let rb = (w >> 19u) & 0x3Fu;\n" ++
+  "    let rc = (w >> 25u) & 0x3Fu;\n" ++
+  "    let exact = ((w >> 31u) & 1u) != 0u;\n" ++
+  "    let va = flux_lane_get(regs[(ra >> 2u) & 7u], ra & 3u);\n" ++
+  "    let vb = flux_lane_get(regs[(rb >> 2u) & 7u], rb & 3u);\n" ++
+  "    let vc = flux_lane_get(regs[(rc >> 2u) & 7u], rc & 3u);\n" ++
+  "    var res: f32 = acc;\n" ++
+  "    if (op == 32u) {\n" ++
+  "      let idx12 = (rc << 6u) | rb;\n" ++
+  "      res = select(0.0, flux_safe_f32(bitcast<f32>(ro_slab[idx12 & 0x3FFFu])), exact);\n" ++
+  "      let dv = (dst >> 2u) & 7u;\n" ++
+  "      regs[dv] = flux_lane_set(regs[dv], dst & 3u, bitcast<u32>(res));\n" ++
+  "    } else if (op == 50u) {\n" ++
+  "      res = va;\n" ++
+  "      regs[8] = vec4<u32>(bitcast<u32>(res), regs[8].y, regs[8].z, regs[8].w);\n" ++
+  "    } else if (op != 0u) {\n" ++
+  "      res = flux_step_alu(op, va, vb, vc);\n" ++
+  "      let dv = (dst >> 2u) & 7u;\n" ++
+  "      regs[dv] = flux_lane_set(regs[dv], dst & 3u, bitcast<u32>(res));\n" ++
+  "    }\n" ++
+  "    acc = res;\n" ++
+  "  }\n" ++
+  "  return acc;\n" ++
   "}\n\n"
 
 /-- Renders a typed `WgslIR` statement list to indented WGSL source (`0` wildcards on `WgslIR`). -/
@@ -123,8 +169,13 @@ def emitWgslStmts (indent : String) : List WgslIR → String
       | .divergentLoop bound body =>
         indent ++ "for (var _d: u32 = 0u; _d < " ++ toString bound ++ "u; _d = _d + 1u) {\n" ++
         emitWgslStmts (indent ++ "  ") body ++ indent ++ "}\n"
-      | .storageWrite _ idxExpr valExpr =>
-        indent ++ "pong_out_slab[" ++ idxExpr ++ "] = " ++ valExpr ++ ";\n"
+      | .storageWrite slabId idxExpr valExpr =>
+        let slabName :=
+          if slabId == 0 then "ro_slab"
+          else if slabId == 1 then "ping_in_slab"
+          else if slabId == 2 then "pong_out_slab"
+          else "atomic_slab"
+        indent ++ slabName ++ "[" ++ idxExpr ++ "] = " ++ valExpr ++ ";\n"
       | .returnStmt expr =>
         indent ++ "return " ++ expr ++ ";\n"
     cur ++ emitWgslStmts indent rest
@@ -154,8 +205,7 @@ def deckModuleSpec : WgslModuleId → WgslModuleSpec
         .workgroupBarrier,
         .workgroupLoad "prog_n" "sh_prog_len",
         .divergentIf "in_bounds" [
-          .assignVar "acc" "flux_step_alu(sh_prog[0u] & 0x7Fu, a, b, acc)",
-          .assignVar "acc" "flux_step_alu(sh_prog[min(1u, prog_n - 1u)] & 0x7Fu, acc, b, a)"
+          .assignVar "acc" "flux_exec_prog(prog_n, a, b, acc)"
         ] [],
         .workgroupBarrier,
         .divergentIf "in_bounds" [.storageWrite 2 "pix" "pack4x8unorm(vec4<f32>(acc, acc, acc, 1.0))"] []
@@ -170,8 +220,7 @@ def deckModuleSpec : WgslModuleId → WgslModuleSpec
         .workgroupBarrier,
         .workgroupLoad "prog_n" "sh_prog_len",
         .divergentIf "in_bounds" [
-          .assignVar "acc" "flux_step_alu(sh_prog[0u] & 0x7Fu, a, b, acc)",
-          .assignVar "acc" "flux_step_alu(sh_prog[min(1u, prog_n - 1u)] & 0x7Fu, acc, b, a)"
+          .assignVar "acc" "flux_exec_prog(prog_n, a, b, acc)"
         ] [],
         .workgroupBarrier,
         .divergentIf "in_bounds" [.storageWrite 2 "pix" "bitcast<u32>(acc)"] []
@@ -182,7 +231,13 @@ def deckModuleSpec : WgslModuleId → WgslModuleSpec
       filteredTextureCount := 3, unfilterableR32FloatCount := 0, storageTextureCount := 0,
       workgroupSramBytes := 0, regFileVec4Count := 4, usesShProgUniformLoad := false,
       readSlabs := [0, 1], writeSlabs := [2],
-      body := [.storageWrite 2 "0u" "max(1u, dispatch_ubo.tile_x)"]
+      body := [
+        .divergentIf "gid.x == 0u" [
+          .storageWrite 2 "0u" "max(1u, dispatch_ubo.tile_x)",
+          .storageWrite 2 "1u" "max(1u, dispatch_ubo.tile_y)",
+          .storageWrite 2 "2u" "1u"
+        ] []
+      ]
     }
   | .deckTrace => {
       id := .deckTrace, bindGroupCount := 2, storageBufferCount := 4,
@@ -246,6 +301,7 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     "var<workgroup> sh_prog: array<u32, 256>;\n" ++
     "var<workgroup> sh_prog_len: u32;\n" ++
     "var<workgroup> sh_tile: array<vec4<f32>, 324>; // 18x18 halo (5,184 B; total <= 16,384 B)\n\n" ++
+    fluxExecProgHelper ++
     "@compute @workgroup_size(8, 8, 1)\n" ++
     "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n" ++
     "  if (lid == 0u) { sh_prog_len = max(1u, min(dispatch_ubo.prog_len, 256u)); }\n" ++
@@ -276,6 +332,7 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     "var<workgroup> sh_prog: array<u32, 256>;\n" ++
     "var<workgroup> sh_prog_len: u32;\n" ++
     "var<workgroup> sh_wide: array<vec4<f32>, 256>; // 4,096 B; total <= 16,384 B\n\n" ++
+    fluxExecProgHelper ++
     "@compute @workgroup_size(8, 8, 1)\n" ++
     "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n" ++
     "  if (lid == 0u) { sh_prog_len = max(1u, min(dispatch_ubo.prog_len, 256u)); }\n" ++
@@ -302,11 +359,7 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     hdr ++ computeBindingsHeader ++
     "@compute @workgroup_size(64, 1, 1)\n" ++
     "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n" ++
-    "  if (gid.x == 0u) {\n" ++
-    emitWgslStmts "    " m.body ++
-    "    pong_out_slab[1u] = max(1u, dispatch_ubo.tile_y);\n" ++
-    "    pong_out_slab[2u] = 1u;\n" ++
-    "  }\n" ++
+    emitWgslStmts "  " m.body ++
     "  let _s = textureSampleLevel(sdf_atlas_3d, smp_linear, vec3<f32>(0.5), 0.0).x +\n" ++
     "           textureSampleLevel(mat_atlas_3d, smp_linear, vec3<f32>(0.5), 0.0).x +\n" ++
     "           textureSampleLevel(bilinear_2d_array, smp_linear, vec2<f32>(0.5), 0i, 0.0).x;\n" ++
@@ -320,7 +373,7 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     let sagDenF := s!"{sagittaDen}.0"
     hdr ++ computeBindingsHeader ++
     "var<workgroup> sh_brick: array<u32, 256>;\n\n" ++
-    "// Verified WGSL §14.6 FTZ + convex sagitta + SlopeBox tangent_step + 4D CCD4 margin\n" ++
+    "// Verified WGSL sec 14.6 FTZ + convex sagitta + SlopeBox tangent_step + 4D CCD4 margin\n" ++
     s!"const FLUX_FTZ_MIN_NORMAL_BITS: u32 = {ftzHex};\n" ++
     s!"const FLUX_SAGITTA_RATIO: f32 = {sagNumF} / {sagDenF};\n" ++
     "fn ccd4_motion_margin(dt: f32, v_max: f32, omega_max: f32, r_max: f32, lip: f32) -> f32 {\n" ++
@@ -431,6 +484,12 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
 /-- Emits complete, `naga`-valid Core WebGPU 1.0 WGSL source for any of the `8` fixed `DECK` modules. -/
 def emitWgslSource (m : WgslModuleSpec) : String :=
   "// @generated by wrela-lean" ++ emitWgslBody m
+
+/-- Production `WgslEmitterImpl` bound directly to `allDeckModuleSpecs` and `emitWgslSource`. -/
+def runtimeWgslEmitterImpl : WgslEmitterImpl := {
+  modules := allDeckModuleSpecs
+  emitSource := emitWgslSource
+}
 
 /-- Production `SpatialBvhImpl` paired with `EmitWgsl`'s `deck_trace.wgsl` / `deck_visbuf.wgsl` traversal pipelines. -/
 def runtimeSpatialBvhImpl : SpatialBvhImpl := {

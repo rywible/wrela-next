@@ -462,6 +462,9 @@ def runChromiumCheck (sceneId viewId : Nat) (outPng? : Option String) (perfMode 
     if (rep.splitOn "\"crossBoundaryOk\":true").length <= 1 then
       IO.eprintln s!"FAIL chromium cross-boundary DeckOracle<->V8<->Dawn check failed:\n{rep}"
       return 1
+    if (rep.splitOn "\"phaseVmOk\":true").length <= 1 then
+      IO.eprintln s!"FAIL chromium deck_phase_run V8 self-test missing phaseVmOk=true:\n{rep}"
+      return 1
     if (rep.splitOn "\"workletReady\":true").length <= 1 then
       IO.eprintln s!"FAIL chromium AudioWorklet script not verified:\n{rep}"
       return 1
