@@ -384,8 +384,25 @@ def cmdMutantCheck : IO UInt32 := do
   if !hasStdGpuUse "use std::{\n  gpu\n}\n" then
     IO.eprintln "FAIL mutant-kill: multi-line `use std::{ gpu }` bypass SURVIVED!"
     return 1
+  -- 39-45. Stage A Certified WrelaCore Lexer/Parser positive control + 7 negative syntax mutants
+  let corePosSrc := "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 ensures result >= 0 { let y = x + 1; return y; }\n"
+  if !(← assertWrelaPasses "core_pos" "core-parse" corePosSrc) then return 1
+  if !(← assertWrelaKills "core_illegal_char" "core-parse"
+      "pub fn f() -> i64 { return @1; }\n") then return 1
+  if !(← assertWrelaKills "core_unclosed_comment" "core-parse"
+      "/* unclosed comment\n") then return 1
+  if !(← assertWrelaKills "core_glued_int_ident" "core-parse"
+      "pub fn f(x: i64) -> i64 ensures 0ensures { return x; }\n") then return 1
+  if !(← assertWrelaKills "core_missing_rbrace" "core-parse"
+      "pub fn f(x: i64) -> i64 { return x;\n") then return 1
+  if !(← assertWrelaKills "core_dangling_op" "core-parse"
+      "pub fn f(x: i64) -> i64 { return 1 + ; }\n") then return 1
+  if !(← assertWrelaKills "core_empty_parens" "core-parse"
+      "pub fn f(x: i64) -> i64 { return (); }\n") then return 1
+  if !(← assertWrelaKills "core_trailing_garbage" "core-parse"
+      "pub fn f(x: i64) -> i64 { return x; } let z = 1;\n") then return 1
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
-  IO.println "PASS mutant-kill: 38/38 negative mutants killed (+ 4/4 positive controls PASS)"
+  IO.println "PASS mutant-kill: 45/45 negative mutants killed (+ 5/5 positive controls PASS)"
   pure 0
 
 /-- `w test [pkg ...]`: runs `layers` + pure-`.wrela` CPU `test` & `prove` with zero GPU use. -/

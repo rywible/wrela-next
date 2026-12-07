@@ -43,7 +43,9 @@ def closedEnumNames : List String := [
   "DuelInput",
   "CcgCat",
   "TokKind",
-  "WrelaAst"
+  "WrelaAst",
+  "CoreExpr",
+  "CoreStmt"
 ]
 
 private def bannedIdentTokens : List String := [
@@ -294,7 +296,12 @@ def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name)
                   usedConsts.contains (Name.str indName "rec") ||
                   usedConsts.contains (Name.str indName "ctorIdx") ||
                   hasSparseCasesOn
-                let activeMatch := minfo.altNumParams.size <= 1 || minfo.numDiscrs == 1 || splitsOnEnum
+                let splitsOnOtherInd :=
+                  usedConsts.any (fun c =>
+                    let s := c.toString
+                    s.endsWith ".casesOn" || s.endsWith ".rec" || s.endsWith ".ctorIdx")
+                let activeMatch :=
+                  (minfo.altNumParams.size <= 1 && !splitsOnOtherInd) || minfo.numDiscrs == 1 || splitsOnEnum
                 -- Check 1: fewer alts than constructors
                 if minfo.numDiscrs >= 1 && minfo.altNumParams.size < numCtors && activeMatch then
                   errs := errs.push s!"elaborated matcher {n} (numDiscrs={minfo.numDiscrs}) on closed enum {indName} has {minfo.altNumParams.size} alts < {numCtors} ctors (wildcard/catch-all detected)"

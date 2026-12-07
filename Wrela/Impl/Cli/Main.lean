@@ -248,11 +248,12 @@ def runStage5Checks : IO UInt32 := do
     IO.eprintln s!"FAIL stage5-daemon:\n{dOut}\n{dErr}"
     return 1
   IO.println dOut.trimAscii.toString
-  -- 2. Independent Pure-Kernel check (`leanchecker-paranoid`) on `Wrela.Proof.FrontendSema`
-  let (lcCode, lcOut, lcErr) ← runCmd "lake" #["env", "leanchecker-paranoid", "Wrela.Proof.FrontendSema"]
-  if lcCode != 0 then
-    IO.eprintln s!"FAIL stage5-leanchecker (Wrela.Proof.FrontendSema):\n{lcOut}\n{lcErr}"
-    return 1
+  -- 2. Independent Pure-Kernel check (`leanchecker-paranoid`) on `Wrela.Proof.FrontendSema` & `Wrela.Proof.Grammar`
+  for modName in #["Wrela.Proof.FrontendSema", "Wrela.Proof.Grammar"] do
+    let (lcCode, lcOut, lcErr) ← runCmd "lake" #["env", "leanchecker-paranoid", modName]
+    if lcCode != 0 then
+      IO.eprintln s!"FAIL stage5-leanchecker ({modName}):\n{lcOut}\n{lcErr}"
+      return 1
   -- 3. Isolated Zero-Lean Game Repo Smoke Test (`PATH=/usr/bin:/bin`, zero lean/lake/cargo/python3/node)
   let cwd ← IO.currentDir
   let wrelaBin := (cwd / ".lake" / "build" / "bin" / "wrela").toString
@@ -457,7 +458,7 @@ def cmdGate : IO UInt32 := do
   if sRc != 0 then return sRc
   let gRc ← checkGateMarks
   if gRc != 0 then return gRc
-  IO.println "PASS w gate (uncached nanoda_bin + 38/38 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
+  IO.println "PASS w gate (uncached nanoda_bin + 45/45 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
   pure 0
 
 def cmdStatus : IO UInt32 := do

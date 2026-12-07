@@ -34,19 +34,16 @@ private def projectRoots : List Name := [
 
 private def pureKernelSpecPrefix : Name := `Wrela.Spec
 
-/-- Modules in `Wrela.Proof.*` that MUST stay strictly Pure-Kernel Tier (zero `bv_decide` axioms,
-    independently checked by `leanchecker-paranoid` AND `nanoda_bin`). -/
-private def pureKernelProofModules : List String := [
-  "Wrela.Proof.Certifier",
-  "Wrela.Proof.SimRollback",
-  "Wrela.Proof.GpuRing",
-  "Wrela.Proof.UiA11y",
-  "Wrela.Proof.AudioRing",
-  "Wrela.Proof.FrontendSema",
-  "Wrela.Proof.GameInvariants",
-  "Wrela.Proof.WgslVm",
-  "Wrela.Proof.CompilerTV",
-  "Wrela.Proof.FluxBoundsConst"
+/-- Closed allowlist of `Wrela.Proof.*` modules permitted to use Verified-SAT (`bv_decide` /
+    `Lean.ofReduceBool`). Every other `Wrela.Proof.*` module (including all Stage A-E proofs!)
+    is fail-closed Pure-Kernel Tier: zero `bv_decide` axioms, independently checked by BOTH
+    `leanchecker-paranoid` AND `nanoda_bin`. -/
+private def verifiedSatProofModules : List String := [
+  "Wrela.Proof.FluxIsa",
+  "Wrela.Proof.PhaseIsa",
+  "Wrela.Proof.CryptoWreel",
+  "Wrela.Proof.SpatialBvh",
+  "Wrela.Proof.DeckWasm"
 ]
 
 /-- Executables whose `transImports` must contain zero `Lean.*` and zero `Mathlib.*` module roots. -/
@@ -59,10 +56,10 @@ private def zeroLeanEntryModules : List String := [
 
 private def isPureKernelModule (modStr : String) : Bool :=
   modStr.startsWith "Wrela.Spec." || modStr == "Wrela.Spec" ||
-  pureKernelProofModules.contains modStr
+  (modStr.startsWith "Wrela.Proof." && !verifiedSatProofModules.contains modStr)
 
 private def isVerifiedSatModule (modStr : String) : Bool :=
-  modStr.startsWith "Wrela.Proof." && !pureKernelProofModules.contains modStr
+  verifiedSatProofModules.contains modStr
 
 /-- Recursively lists files with a given extension under `dir` (bounded fuel, zero `partial`). -/
 private def walkFilesAux (fuel : Nat) (dir : System.FilePath) (ext : String) : IO (Array System.FilePath) := do
@@ -585,7 +582,7 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
     return 1
   -- 3. Load combined zero-Lean library environment (`level := .private`; all module extensions inspected via `getModuleEntries` & `modData.entries`)
   let env ← Lean.importModules libImports {} (loadExts := false) (level := .private)
-  -- 4. Spec lock & witness_reject checks + Proof-to-Impl structural binding (imports + actual symbol use + 15/15 Verified* instantiation!)
+  -- 4. Spec lock & witness_reject checks + Proof-to-Impl structural binding (imports + actual symbol use + 100% Verified* instantiation!)
   errs := errs ++ (← auditSpecLock env)
   let mut verifiedInstantiated : NameSet := {}
   for m in builtMods do

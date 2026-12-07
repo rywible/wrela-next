@@ -6,12 +6,14 @@ Designed to run standalone inside pure-`.wrela` game repositories with zero Lean
   - `wrela build <dir-or-file> [-o <out.wreel>] [--set SCENE=N] [--set VIEW=M] [--set JUDGE=true]`
   - `wrela test <dir-or-file>`
   - `wrela prove <dir-or-file> [--export-lean <out.lean>]`
+  - `wrela core-parse <file.wrela>`
 -/
 
 import Wrela.Spec.FrontendSema
 import Wrela.Spec.GameInvariants
 import Wrela.Impl.Frontend.Lexer
 import Wrela.Impl.Frontend.Parser
+import Wrela.Impl.Frontend.CoreParser
 import Wrela.Impl.Frontend.Sema
 import Wrela.Impl.Frontend.VcGen
 import Wrela.Impl.Frontend.Lower
@@ -271,6 +273,25 @@ def cmdProve (args : List String) : IO UInt32 := do
       IO.println s!"PASS wrela prove: {units.length} files, {provedVcs}/{totalVcs} VCs proved + 6/6 domain solvers + §16 invariants OK"
       return 0
 
+def cmdCoreParse (args : List String) : IO UInt32 := do
+  match args with
+  | [path] =>
+    let fp : System.FilePath := ⟨path⟩
+    if !(← fp.pathExists) || (← fp.isDir) then
+      IO.eprintln s!"FAIL wrela core-parse: file not found or is a directory: {path}"
+      return 1
+    let src ← IO.FS.readFile fp
+    match Wrela.Impl.Frontend.CoreParser.parseCoreSource src with
+    | .ok ast =>
+      IO.println s!"PASS wrela core-parse: {ast.fns.length} certified WrelaCore fn(s) parsed from {path}"
+      return 0
+    | .error err =>
+      IO.eprintln s!"FAIL wrela core-parse: {err}"
+      return 1
+  | _ =>
+    IO.eprintln "FAIL wrela core-parse: usage: wrela core-parse <file.wrela>"
+    return 1
+
 end Wrela.Impl.Cli.WrelaMain
 
 def main (args : List String) : IO UInt32 := do
@@ -278,6 +299,7 @@ def main (args : List String) : IO UInt32 := do
   | "build" :: rest => Wrela.Impl.Cli.WrelaMain.cmdBuild rest
   | "test" :: rest => Wrela.Impl.Cli.WrelaMain.cmdTest rest
   | "prove" :: rest => Wrela.Impl.Cli.WrelaMain.cmdProve rest
+  | "core-parse" :: rest => Wrela.Impl.Cli.WrelaMain.cmdCoreParse rest
   | _ =>
-    IO.eprintln "FAIL wrela: usage: wrela <build|test|prove> [targets...] [options]"
+    IO.eprintln "FAIL wrela: usage: wrela <build|test|prove|core-parse> [targets...] [options]"
     pure 1
