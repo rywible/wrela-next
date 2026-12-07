@@ -54,8 +54,8 @@ fn flux_step_alu(op: u32, a: f32, b: f32, c: f32) -> f32 {
     case 9u: { return flux_safe_f32(-a); }
     case 10u: { return sqrt(max(a, 0.0)); }
     case 11u: { return inverseSqrt(max(a, 1e-12)); }
-    case 12u: { return sin(clamp(a, -3.1415927, 3.1415927)); }
-    case 13u: { return cos(clamp(a, -3.1415927, 3.1415927)); }
+    case 12u: { return sin(clamp(a, -3.141, 3.141)); }
+    case 13u: { return cos(clamp(a, -3.141, 3.141)); }
     case 19u: { return clamp(a, b, c); }
     case 20u: { return mix(a, b, c); }
     default: { return a; }

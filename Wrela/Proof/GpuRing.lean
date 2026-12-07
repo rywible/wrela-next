@@ -133,6 +133,60 @@ theorem stepRingCmd_implies_beltSandbox (s : GpuRingState) (cmd : RingCmd) (s' :
   · cases henc : s.encoderOpen
     · rw [henc] at h; simp at h
     · rw [henc] at h; simp at h; cases h; dsimp only at hgt; omega
+  · split at h
+    · cases h
+    · cases h; dsimp only at hgt; omega
+  · split at h
+    · cases h
+    · cases h; dsimp only at hgt; omega
+
+theorem stepRingCmd_implies_slabSandbox (s : GpuRingState) (cmd : RingCmd) (s' : GpuRingState)
+    (h : stepRingCmd s cmd = some s') (hop : cmd.op = .copySlabToTex3d) :
+    SandboxContained s.slabCapacity cmd.srcOffset cmd.uploadBytes := by
+  unfold SandboxContained
+  unfold stepRingCmd at h
+  dsimp only at h
+  rw [hop] at h
+  cases hs : slabsSafe cmd
+  · rw [hs] at h; simp at h
+  cases ha : (cmd.uboOffset % minUniformOffsetAlign == 0)
+  · rw [hs, ha] at h; simp at h
+  cases hb : decide (cmd.uboOffset + dispatchUboBytes ≤ s.uboCapacity)
+  · rw [hs, ha, hb] at h; simp at h
+  cases hbv : (decide (s.beltOffset ≤ s.beltCapacity) && s.beltOffset % copyBufferAlign == 0)
+  · rw [hs, ha, hb, hbv] at h; simp at h
+  cases hw : (!cmd.usesDirectWriteBuffer)
+  · rw [hs, ha, hb, hbv, hw] at h; simp at h
+  rw [hs, ha, hb, hbv, hw] at h
+  simp only [Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte] at h
+  cases hpos : decide (cmd.uploadBytes > 0)
+  · rw [hpos] at h; simp at h
+  cases hfit : decide (cmd.srcOffset + cmd.uploadBytes ≤ s.slabCapacity)
+  · rw [hpos, hfit] at h; simp at h
+  · exact ⟨of_decide_eq_true hpos, of_decide_eq_true hfit⟩
+
+theorem stepRingCmd_implies_indSandbox (s : GpuRingState) (cmd : RingCmd) (s' : GpuRingState)
+    (h : stepRingCmd s cmd = some s') (hop : cmd.op = .dispatchIndirect) :
+    SandboxContained s.slabCapacity cmd.srcOffset indirectDispatchBytes := by
+  unfold SandboxContained
+  unfold stepRingCmd at h
+  dsimp only at h
+  rw [hop] at h
+  cases hs : slabsSafe cmd
+  · rw [hs] at h; simp at h
+  cases ha : (cmd.uboOffset % minUniformOffsetAlign == 0)
+  · rw [hs, ha] at h; simp at h
+  cases hb : decide (cmd.uboOffset + dispatchUboBytes ≤ s.uboCapacity)
+  · rw [hs, ha, hb] at h; simp at h
+  cases hbv : (decide (s.beltOffset ≤ s.beltCapacity) && s.beltOffset % copyBufferAlign == 0)
+  · rw [hs, ha, hb, hbv] at h; simp at h
+  cases hw : (!cmd.usesDirectWriteBuffer)
+  · rw [hs, ha, hb, hbv, hw] at h; simp at h
+  rw [hs, ha, hb, hbv, hw] at h
+  simp only [Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte] at h
+  cases hfit : decide (cmd.srcOffset + indirectDispatchBytes ≤ s.slabCapacity)
+  · rw [hfit] at h; simp at h
+  · exact ⟨by decide, of_decide_eq_true hfit⟩
 
 theorem ringExec_halts : ∀ (cmds : List RingCmd) (s : GpuRingState),
     WcetHalts ringExecStep (cmds.length + 1) { ring := s, rem := cmds, ok := true } := by
@@ -178,6 +232,8 @@ theorem verifiedGpuRingWitness : VerifiedGpuRing emittedGpuRingImpl := {
   acceptedNoVramAlias := stepRingCmd_implies_noVramAlias
   acceptedUboSandbox := stepRingCmd_implies_uboSandbox
   acceptedBeltSandbox := stepRingCmd_implies_beltSandbox
+  acceptedSlabSandbox := stepRingCmd_implies_slabSandbox
+  acceptedIndSandbox := stepRingCmd_implies_indSandbox
   execHalts := fun s cmds => ringExec_halts cmds s
   obsExact := fun _ _ => rfl
   obsDet := fun _ _ => rfl

@@ -106,7 +106,7 @@ export async function bootWrela() {
 
       const roSlab = device.createBuffer({ size: 65536, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       const pingSlab = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const pongSlab = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+      const pongSlab = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT });
       const atomicSlab = device.createBuffer({ size: 1024, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       const uploadBelt = device.createBuffer({ size: UPLOAD_BELT_CAP, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
       const frameUniBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -186,6 +186,11 @@ export async function bootWrela() {
         p.setPipeline(pipe); p.setBindGroup(0, bg0); p.setBindGroup(1, bg1, [dynOff]);
         p.dispatchWorkgroups(gx, gy, gz); p.end();
       }
+      function runIndirectComputePass(enc, pipe, indBuf, indOff, dynOff) {
+        const p = enc.beginComputePass();
+        p.setPipeline(pipe); p.setBindGroup(0, bg0); p.setBindGroup(1, bg1, [dynOff]);
+        p.dispatchWorkgroupsIndirect(indBuf, indOff); p.end();
+      }
       function runVisbufPass(enc, tex, pipe) {
         const p = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
         p.setPipeline(pipe); p.draw(3, 1, 0, 0); p.end();
@@ -205,6 +210,7 @@ export async function bootWrela() {
         const off = MEM_GPU_RING_BASE + i * 32;
         const op = view.getUint8(off);
         const slotArg = view.getUint8(off + 1);
+        const arg0 = view.getUint32(off + 24, true);
 switch (op) {
 case 0: {
   // RingOp.nop
@@ -274,6 +280,18 @@ break;
 }
 case 12: {
   runPresentPass(encoder, ctx, pipelines.present, presentBindGroup);
+break;
+}
+case 13: {
+  const slabOff = arg0 & ~3;
+  if (slabOff + 4096 <= pongSlab.size) {
+    encoder.copyBufferToTexture({ buffer: pongSlab, offset: slabOff, bytesPerRow: 256, rowsPerImage: 4 }, { texture: tex3dA }, [4, 4, 4]);
+  }
+break;
+}
+case 14: {
+  const indOff = arg0 & ~3;
+  if (indOff + 12 <= pongSlab.size) runIndirectComputePass(encoder, pipelines.trace, pongSlab, indOff, activeUboOff);
 break;
 }
 default: {

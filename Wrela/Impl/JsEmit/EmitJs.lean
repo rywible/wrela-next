@@ -122,11 +122,11 @@ def class_ (name extendsClause : String) (body : JsCode Unit) : JsCode Unit :=
   let ext := if extendsClause.isEmpty then "" else " extends " ++ extendsClause
   ⟨"export class " ++ name ++ ext ++ " {\n" ++ body.src ++ "}\n"⟩
 
-/-- Stages the `13/13` `RingOp` switch inside `executeGpuRing`:
+/-- Stages the `15/15` `RingOp` switch inside `executeGpuRing`:
     - Zero mid-encoder `queue.writeBuffer`
     - Monotonic bounded `upload_belt` copy
     - Distinct `nextUboOff` / `activeUboOff` so `dispatch*` binds the slot just populated by `setFrameUbo`
-    - Real `renderVisbuf`, real `copyBufToTex3d` (`bytesPerRow = 256`), double-buffered `MAP_READ`. -/
+    - Real `renderVisbuf`, `copyBufToTex3d`, GPU-local `copySlabToTex3d`, `dispatchIndirect`, double-buffered `MAP_READ`. -/
 private def stageRingOpSwitch : JsCode Unit :=
   let beltCap := toString hostBootCfg.uploadBeltCapacity
   let uboCap := toString hostBootCfg.uboRingCapacity
@@ -154,6 +154,10 @@ private def stageRingOpSwitch : JsCode Unit :=
     | .dispatchWide    => (codeStr, jsStmt "  runComputePass(encoder, pipelines.wide, 80, 45, 1, activeUboOff);")
     | .dispatchAdmin   => (codeStr, jsStmt "  runComputePass(encoder, pipelines.admin, 1, 1, 1, activeUboOff);")
     | .dispatchTrace   => (codeStr, jsStmt "  runComputePass(encoder, pipelines.trace, 80, 45, 1, activeUboOff);")
+    | .dispatchIndirect => (codeStr, jsSeq [
+        jsStmt "  const indOff = arg0 & ~3;",
+        jsStmt "  if (indOff + 12 <= pongSlab.size) runIndirectComputePass(encoder, pipelines.trace, pongSlab, indOff, activeUboOff);"
+      ])
     | .renderVisbuf    => (codeStr, jsSeq [
         jsStmt "  runVisbufPass(encoder, visbufTex, pipelines.visbuf);",
         jsStmt "  stats.visbufPasses += 1;"
@@ -162,6 +166,12 @@ private def stageRingOpSwitch : JsCode Unit :=
         jsStmt ("  if (beltOff + 4096 <= " ++ beltCap ++ ") {"),
         jsStmt "    encoder.copyBufferToTexture({ buffer: uploadBelt, offset: beltOff, bytesPerRow: 256, rowsPerImage: 4 }, { texture: tex3dA }, [4, 4, 4]);",
         jsStmt "    beltOff += 4096;",
+        jsStmt "  }"
+      ])
+    | .copySlabToTex3d => (codeStr, jsSeq [
+        jsStmt "  const slabOff = arg0 & ~3;",
+        jsStmt "  if (slabOff + 4096 <= pongSlab.size) {",
+        jsStmt "    encoder.copyBufferToTexture({ buffer: pongSlab, offset: slabOff, bytesPerRow: 256, rowsPerImage: 4 }, { texture: tex3dA }, [4, 4, 4]);",
         jsStmt "  }"
       ])
     | .readbackAsync   => (codeStr, jsSeq [
@@ -288,7 +298,7 @@ def emitHostJs : String :=
     jsStmt "",
     jsStmt "      const roSlab = device.createBuffer({ size: 65536, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });",
     jsStmt "      const pingSlab = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });",
-    jsStmt "      const pongSlab = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });",
+    jsStmt "      const pongSlab = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT });",
     jsStmt "      const atomicSlab = device.createBuffer({ size: 1024, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });",
     jsStmt "      const uploadBelt = device.createBuffer({ size: UPLOAD_BELT_CAP, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });",
     jsStmt "      const frameUniBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });",
@@ -368,6 +378,11 @@ def emitHostJs : String :=
     jsStmt "        p.setPipeline(pipe); p.setBindGroup(0, bg0); p.setBindGroup(1, bg1, [dynOff]);",
     jsStmt "        p.dispatchWorkgroups(gx, gy, gz); p.end();",
     jsStmt "      }",
+    jsStmt "      function runIndirectComputePass(enc, pipe, indBuf, indOff, dynOff) {",
+    jsStmt "        const p = enc.beginComputePass();",
+    jsStmt "        p.setPipeline(pipe); p.setBindGroup(0, bg0); p.setBindGroup(1, bg1, [dynOff]);",
+    jsStmt "        p.dispatchWorkgroupsIndirect(indBuf, indOff); p.end();",
+    jsStmt "      }",
     jsStmt "      function runVisbufPass(enc, tex, pipe) {",
     jsStmt "        const p = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });",
     jsStmt "        p.setPipeline(pipe); p.draw(3, 1, 0, 0); p.end();",
@@ -387,6 +402,7 @@ def emitHostJs : String :=
     jsStmt "        const off = MEM_GPU_RING_BASE + i * 32;",
     jsStmt "        const op = view.getUint8(off);",
     jsStmt "        const slotArg = view.getUint8(off + 1);",
+    jsStmt "        const arg0 = view.getUint32(off + 24, true);",
     stageRingOpSwitch,
     jsStmt "      }",
     jsStmt "      let fbReadBuf = null;",

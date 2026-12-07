@@ -55,22 +55,219 @@ theorem sim_rewind_satisfies_genesis {Val : Type} (f : Nat → Val → BitVec 12
   simp only [rewindUndo] at h
   exact ⟨h, congrArg (fun m => foldHash f m n) h⟩
 
+/-- `clearBitsByList` clears every tracked bit and leaves already-false bits false. -/
+theorem clearBitsByList_false_of_tracked (bm : Nat → Bool) (ls : List Nat)
+    (ht : ∀ i, bm i = true → i ∈ ls) (i : Nat) :
+    clearBitsByList bm ls i = false := by
+  induction ls generalizing bm with
+  | nil =>
+    cases h : bm i with
+    | false => exact h
+    | true => exact absurd (ht i h) (by simp)
+  | cons x xs ih =>
+    unfold clearBitsByList
+    apply ih (setBit bm x false)
+    intro j hj
+    unfold setBit at hj
+    by_cases hje : j = x
+    · subst hje; simp at hj
+    · have hne : (j == x) = false := beq_false_of_ne hje
+      rw [hne] at hj
+      simp only [Bool.false_eq_true, ↓reduceIte] at hj
+      have hmem := ht j hj
+      cases List.mem_cons.mp hmem with
+      | inl heq => exact absurd heq hje
+      | inr htail => exact htail
+
+theorem simWellFormed_clearBitsZero {Val : Type} (s : TransactionalSim Val) (hwf : SimWellFormed s) :
+    (∀ i, clearBitsByList s.gateBitmap s.gateSetLines i = false) ∧
+    (∀ i, clearBitsByList s.cowSavedBitmap s.cowSetLines i = false) :=
+  ⟨clearBitsByList_false_of_tracked s.gateBitmap s.gateSetLines hwf.gateTracked,
+   clearBitsByList_false_of_tracked s.cowSavedBitmap s.cowSetLines hwf.cowTracked⟩
+
+/-- Helper: overwriting a line that is already recorded in an undo log does not change `rewindUndo`. -/
+theorem rewindUndo_writeLine_of_mem {Val : Type} (us : List (UndoEntry Val)) (m : SimMem Val)
+    (idx : Nat) (v : Val) (hmem : ∃ u ∈ us, u.line = idx) :
+    rewindUndo us (writeLine m idx v) = rewindUndo us m := by
+  induction us generalizing m with
+  | nil =>
+    rcases hmem with ⟨_, h, _⟩
+    cases h
+  | cons u us ih =>
+    unfold rewindUndo
+    by_cases hline : u.line = idx
+    · have happ : applyUndo (writeLine m idx v) u = applyUndo m u := by
+        funext j
+        unfold applyUndo writeLine
+        by_cases hj : j = u.line
+        · subst hj; simp
+        · have hne1 : (j == u.line) = false := beq_false_of_ne hj
+          have hne2 : (j == idx) = false := beq_false_of_ne (by rw [← hline]; exact hj)
+          simp [hne1, hne2]
+      rw [happ]
+    · have happ : applyUndo (writeLine m idx v) u = writeLine (applyUndo m u) idx v := by
+        funext j
+        unfold applyUndo writeLine
+        by_cases hj1 : j = u.line
+        · subst hj1
+          have hne2 : (u.line == idx) = false := beq_false_of_ne hline
+          simp [hne2]
+        · have hne1 : (j == u.line) = false := beq_false_of_ne hj1
+          by_cases hj2 : j = idx
+          · subst hj2; simp [hne1]
+          · have hne2 : (j == idx) = false := beq_false_of_ne hj2
+            simp [hne1, hne2]
+      rw [happ]
+      apply ih (applyUndo m u)
+      rcases hmem with ⟨u', hu', hu'line⟩
+      cases List.mem_cons.mp hu' with
+      | inl heq =>
+        subst heq
+        exact absurd hu'line hline
+      | inr htail => exact ⟨u', htail, hu'line⟩
+
+/-- Inductive invariant for non-overflowing undo-log writes after `simMark`. -/
+private structure UndoLogInv {Val : Type} (m0 : SimMem Val) (base : Nat) (s : TransactionalSim Val) : Prop where
+  topFrame : ∃ rest, s.markFrames = { undoBase := base, preMarkSnapshot := none } :: rest
+  baseLe : base ≤ s.undoStack.length
+  rewindEq : rewindUndo (s.undoStack.take (s.undoStack.length - base)) s.mem = m0
+  gateImpliesCow : ∀ i, s.gateBitmap i = true → s.cowSavedBitmap i = true
+  cowInPopped : ∀ i, s.cowSavedBitmap i = true → ∃ u ∈ s.undoStack.take (s.undoStack.length - base), u.line = i
+
+private theorem simWriteLine_preserves_undoInv {Val : Type} (m0 : SimMem Val) (base : Nat)
+    (s : TransactionalSim Val) (idx : Nat) (v : Val)
+    (hinv : UndoLogInv m0 base s) (hroom : s.undoStack.length < s.undoCap) :
+    UndoLogInv m0 base (simWriteLine s idx v) ∧
+    (simWriteLine s idx v).undoStack.length ≤ s.undoStack.length + 1 := by
+  unfold simWriteLine
+  by_cases hge : idx ≥ s.nLines
+  · simp only [hge, ↓reduceIte]
+    exact ⟨hinv, Nat.le_succ _⟩
+  · simp only [hge, ↓reduceIte]
+    by_cases hg : s.gateBitmap idx = true
+    · simp only [hg, ↓reduceIte]
+      have hcow : s.cowSavedBitmap idx = true := hinv.gateImpliesCow idx hg
+      refine ⟨{
+        topFrame := hinv.topFrame
+        baseLe := hinv.baseLe
+        rewindEq := by
+          dsimp only
+          rw [rewindUndo_writeLine_of_mem _ s.mem idx v (hinv.cowInPopped idx hcow)]
+          exact hinv.rewindEq
+        gateImpliesCow := hinv.gateImpliesCow
+        cowInPopped := hinv.cowInPopped
+      }, Nat.le_succ _⟩
+    · have hgf : s.gateBitmap idx = false := Bool.eq_false_iff.mpr hg
+      simp only [hgf, Bool.false_eq_true, ↓reduceIte]
+      rcases hinv.topFrame with ⟨rest, hmf⟩
+      have hne : s.markFrames.isEmpty = false := by rw [hmf]; rfl
+      simp only [hne, Bool.false_eq_true, ↓reduceIte]
+      by_cases hcow : s.cowSavedBitmap idx = true
+      · simp only [hcow, ↓reduceIte]
+        refine ⟨{
+          topFrame := ⟨rest, hmf⟩
+          baseLe := hinv.baseLe
+          rewindEq := by
+            dsimp only
+            rw [rewindUndo_writeLine_of_mem _ s.mem idx v (hinv.cowInPopped idx hcow)]
+            exact hinv.rewindEq
+          gateImpliesCow := by
+            intro j hj
+            dsimp only at hj ⊢
+            unfold setBit at hj
+            by_cases hje : j = idx
+            · subst hje; exact hcow
+            · have hnej : (j == idx) = false := beq_false_of_ne hje
+              rw [hnej] at hj
+              simp only [Bool.false_eq_true, ↓reduceIte] at hj
+              exact hinv.gateImpliesCow j hj
+          cowInPopped := hinv.cowInPopped
+        }, Nat.le_succ _⟩
+      · have hcowf : s.cowSavedBitmap idx = false := Bool.eq_false_iff.mpr hcow
+        simp only [hcowf, Bool.false_eq_true, ↓reduceIte, hroom]
+        have hsub : (s.undoStack.length + 1) - base = (s.undoStack.length - base) + 1 := by
+          have := hinv.baseLe; omega
+        refine ⟨{
+          topFrame := ⟨rest, hmf⟩
+          baseLe := by dsimp only; rw [List.length_cons]; have := hinv.baseLe; omega
+          rewindEq := by
+            dsimp only
+            rw [List.length_cons, hsub, List.take_succ_cons]
+            unfold rewindUndo
+            rw [write_then_rewind_exact]
+            exact hinv.rewindEq
+          gateImpliesCow := by
+            intro j hj
+            dsimp only at hj ⊢
+            unfold setBit at hj ⊢
+            by_cases hje : j = idx
+            · subst hje; simp
+            · have hnej : (j == idx) = false := beq_false_of_ne hje
+              rw [hnej] at hj ⊢
+              simp only [Bool.false_eq_true, ↓reduceIte] at hj ⊢
+              exact hinv.gateImpliesCow j hj
+          cowInPopped := by
+            intro j hj
+            dsimp only at hj ⊢
+            rw [List.length_cons, hsub, List.take_succ_cons]
+            unfold setBit at hj
+            by_cases hje : j = idx
+            · subst hje
+              exact ⟨⟨j, s.mem j⟩, List.mem_cons_self, rfl⟩
+            · have hnej : (j == idx) = false := beq_false_of_ne hje
+              rw [hnej] at hj
+              simp only [Bool.false_eq_true, ↓reduceIte] at hj
+              rcases hinv.cowInPopped j hj with ⟨u, hu, hul⟩
+              exact ⟨u, List.mem_cons_of_mem _ hu, hul⟩
+        }, by exact Nat.le_refl _⟩
+
+private theorem simWriteLine_undoCap {Val : Type} (s : TransactionalSim Val) (idx : Nat) (v : Val) :
+    (simWriteLine s idx v).undoCap = s.undoCap := by
+  unfold simWriteLine
+  by_cases hge : idx ≥ s.nLines
+  · simp [hge]
+  · simp only [hge, ↓reduceIte]
+    by_cases hg : s.gateBitmap idx = true
+    · simp [hg]
+    · simp [hg]
+
+private theorem simDeltaDecSim_preserves_undoInv {Val : Type} (m0 : SimMem Val) (base : Nat)
+    (ws : List (Nat × Val)) (s : TransactionalSim Val)
+    (hinv : UndoLogInv m0 base s) (hcap : s.undoStack.length + ws.length ≤ s.undoCap) :
+    UndoLogInv m0 base (simDeltaDecSim ws s) := by
+  induction ws generalizing s with
+  | nil => exact hinv
+  | cons w ws ih =>
+    have hroom : s.undoStack.length < s.undoCap := by simp at hcap; omega
+    have ⟨hinv1, hlen1⟩ := simWriteLine_preserves_undoInv m0 base s w.1 w.2 hinv hroom
+    have hcap1 : (simWriteLine s w.1 w.2).undoStack.length + ws.length ≤ (simWriteLine s w.1 w.2).undoCap := by
+      rw [simWriteLine_undoCap]
+      simp at hcap
+      omega
+    exact ih (simWriteLine s w.1 w.2) hinv1 hcap1
+
 /-- Helper: `simWriteLine` preserves the top frame's `preMarkSnapshot` whenever already `some snap`. -/
 theorem simWriteLine_preserves_top_snap {Val : Type} (s : TransactionalSim Val) (idx : Nat) (v : Val)
     (base : Nat) (snap : SimMem Val) (rest : List (MarkFrame Val))
     (hm : s.markFrames = { undoBase := base, preMarkSnapshot := some snap } :: rest) :
     ∃ rest', (simWriteLine s idx v).markFrames = { undoBase := base, preMarkSnapshot := some snap } :: rest' := by
   unfold simWriteLine
-  split
-  · exact ⟨rest, hm⟩
-  · split
-    · exact ⟨rest, hm⟩
-    · dsimp only
-      split
-      · exact ⟨rest, hm⟩
-      · split
-        · exact ⟨rest, hm⟩
-        · rw [hm]
+  by_cases hge : idx ≥ s.nLines
+  · simp only [hge, ↓reduceIte]; exact ⟨rest, hm⟩
+  · simp only [hge, ↓reduceIte]
+    by_cases hg : s.gateBitmap idx = true
+    · simp only [hg, ↓reduceIte]; exact ⟨rest, hm⟩
+    · have hgf : s.gateBitmap idx = false := Bool.eq_false_iff.mpr hg
+      have hne : s.markFrames.isEmpty = false := by rw [hm]; rfl
+      simp only [hgf, hne, Bool.false_eq_true, ↓reduceIte]
+      by_cases hcow : s.cowSavedBitmap idx = true
+      · simp only [hcow, ↓reduceIte]; exact ⟨rest, hm⟩
+      · have hcowf : s.cowSavedBitmap idx = false := Bool.eq_false_iff.mpr hcow
+        simp only [hcowf, Bool.false_eq_true, ↓reduceIte]
+        by_cases hlt : s.undoStack.length < s.undoCap
+        · simp only [hlt, ↓reduceIte]; exact ⟨rest, hm⟩
+        · simp only [hlt, ↓reduceIte]
+          rw [hm]
           exact ⟨_, rfl⟩
 
 theorem simDeltaDecSim_preserves_top_snap {Val : Type} (ws : List (Nat × Val)) (s : TransactionalSim Val)
@@ -85,12 +282,12 @@ theorem simDeltaDecSim_preserves_top_snap {Val : Type} (ws : List (Nat × Val)) 
     rcases simWriteLine_preserves_top_snap s w.1 w.2 base snap rest hm with ⟨r1, hr1⟩
     exact ih (simWriteLine s w.1 w.2) r1 hr1
 
-/-- Exact snapshot-fallback rewind on `TransactionalSim`: whenever `undoStack.length + nLines > undoCap`,
+/-- Exact snapshot-fallback rewind on `TransactionalSim`: whenever `¬(undoStack.length < undoCap)`,
     `simRewind` after any arbitrary sequence of `simDeltaDecSim` writes restores the EXACT pre-mark
     `s0.mem` (satisfying `Genesis.RewindExact` at arbitrary mark nesting depth!). -/
 theorem simRewind_snapshot_exact {Val : Type} (f : Nat → Val → BitVec 128)
     (ws : List (Nat × Val)) (s0 : TransactionalSim Val)
-    (hover : ¬(s0.undoStack.length + s0.nLines ≤ s0.undoCap)) :
+    (hover : ¬(s0.undoStack.length < s0.undoCap)) :
     ∀ m, (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem = s0.mem ∧
     foldHash f (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem s0.nLines = foldHash f s0.mem s0.nLines := by
   intro m
@@ -103,6 +300,47 @@ theorem simRewind_snapshot_exact {Val : Type} (f : Nat → Val → BitVec 128)
     dsimp only
     rw [hr']
   exact ⟨hmem, congrArg (fun x => foldHash f x s0.nLines) hmem⟩
+
+/-- Exact normal undo-log rewind on `TransactionalSim`: whenever `SimWellFormed s0` and
+    `s0.undoStack.length + ws.length ≤ s0.undoCap`, `simRewind` restores the EXACT pre-mark
+    `s0.mem` (with `O(written_lines)` bitmap clears and zero eager snapshot cliff!). -/
+theorem simRewind_undo_exact {Val : Type} (f : Nat → Val → BitVec 128)
+    (ws : List (Nat × Val)) (s0 : TransactionalSim Val)
+    (hwf : SimWellFormed s0) (hcap : s0.undoStack.length + ws.length ≤ s0.undoCap) :
+    RewindExact (fun m => foldHash f m s0.nLines)
+      (fun m => (simDeltaDecSim ws (simMark { s0 with mem := m })).mem)
+      (fun m => (simRewind { simDeltaDecSim ws (simMark s0) with mem := m }).mem)
+      s0.mem := by
+  unfold RewindExact
+  by_cases hlt : s0.undoStack.length < s0.undoCap
+  · have hgate0 : ∀ i, (simMark s0).gateBitmap i = false :=
+      (simWellFormed_clearBitsZero s0 hwf).1
+    have hcow0 : ∀ i, (simMark s0).cowSavedBitmap i = false :=
+      (simWellFormed_clearBitsZero s0 hwf).2
+    have hinv0 : UndoLogInv s0.mem s0.undoStack.length (simMark s0) := {
+      topFrame := ⟨s0.markFrames, by simp [simMark, hlt]⟩
+      baseLe := Nat.le_refl _
+      rewindEq := by
+        simp [simMark, rewindUndo]
+      gateImpliesCow := by
+        intro i hi
+        rw [hgate0 i] at hi
+        cases hi
+      cowInPopped := by
+        intro i hi
+        rw [hcow0 i] at hi
+        cases hi
+    }
+    have hinvEnd := simDeltaDecSim_preserves_undoInv s0.mem s0.undoStack.length ws (simMark s0) hinv0 hcap
+    rcases hinvEnd.topFrame with ⟨rest, hmf⟩
+    have hmem : (simRewind { simDeltaDecSim ws (simMark s0) with
+        mem := (simDeltaDecSim ws (simMark s0)).mem }).mem = s0.mem := by
+      unfold simRewind
+      dsimp only
+      rw [hmf]
+      exact hinvEnd.rewindEq
+    exact ⟨hmem, congrArg (fun x => foldHash f x s0.nLines) hmem⟩
+  · exact simRewind_snapshot_exact f ws s0 hlt _
 
 theorem phiNorm_zero {Val : Type} (phi : Nat → Val → BitVec 128) (zeroVal : Val) (i : Nat) :
     phiNorm phi zeroVal i zeroVal = 0#128 := by
@@ -182,7 +420,10 @@ def refSimRollbackImpl : SimRollbackImpl (BitVec 32) := {
 theorem verifiedSimRollbackWitness : VerifiedSimRollback refSimRollbackImpl := {
   layoutValid := by decide
   coldHashZero := foldHash_cold_zero refSimRollbackImpl.phi refSimRollbackImpl.zeroVal 64
-  rewindExact := by
+  clearBitsZero := simWellFormed_clearBitsZero
+  rewindUndoExact := fun ws s0 hwf hcap =>
+    simRewind_undo_exact (phiNorm refSimRollbackImpl.phi refSimRollbackImpl.zeroVal) ws s0 hwf hcap
+  rewindSnapshotExact := by
     intro ws s0 hover
     unfold RewindExact
     exact simRewind_snapshot_exact (phiNorm refSimRollbackImpl.phi refSimRollbackImpl.zeroVal) ws s0 hover _
