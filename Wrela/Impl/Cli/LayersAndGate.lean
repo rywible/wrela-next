@@ -444,8 +444,36 @@ def cmdMutantCheck : IO UInt32 := do
       "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n >= 0 { let n = n - 1; } return n; }\n") then return 1
   if !(← assertCoreVerifyKills "core_verify_field_calls_fiber"
       "fiber fn g(x: i64) -> i64 { return x; }\nfield fn f(x: i64) -> i64 { return g(x); }\n") then return 1
+  -- 60-65. Stage C Verified Lowering Refinement (`core-lower`): 4 positive controls + 6 negative mutants
+  -- Every Stage C lowering-rejection mutant MUST first pass Stage B `core-verify` (proving Stage C kill, never a syntax/sema/Stage B error!).
+  let assertCoreLowerKillsAfterVerify := fun (label : String) (src : String) => do
+    if !(← assertWrelaPasses s!"{label}_verifies" "core-verify" src) then return false
+    assertWrelaKills label "core-lower" src
+  if !(← assertWrelaPasses "core_lower_pos_clamp" "core-lower"
+      "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 && x <= 1000000 ensures result >= 0 { let y = x + 1; return y; }\n") then return 1
+  if !(← assertWrelaPasses "core_lower_pos_while" "core-lower"
+      "pub fn loop_k(n: i64) -> i64 requires 0 <= n && n <= 100 ensures result == 0 { while (n > 0) invariant n >= 0 { n = n - 1; } return n; }\n") then return 1
+  if !(← assertWrelaPasses "core_lower_pos_branch" "core-lower"
+      "pub fn branch_ok(x: i64) -> i64 requires 0 <= x && x <= 1000000 { if (x > 5) { return x - 5; } else { return x + 5; } }\n") then return 1
+  if !(← assertWrelaPasses "core_lower_pos_bool" "core-lower"
+      "pub fn bool_ok(a: bool, b: bool) -> bool { let c = (a && !b) || (a == b); return c; }\n") then return 1
+  if !(← assertWrelaPasses "core_lower_bad_stageb_parses" "core-parse"
+      "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n") then return 1
+  if !(← assertWrelaKills "core_lower_bad_stageb" "core-lower"
+      "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n") then return 1
+  if !(← assertCoreLowerKillsAfterVerify "core_lower_rec_call"
+      "pub fn countdown_k(x: i64) -> i64 requires 0 <= x && x <= 100 ensures result == 0 decreases x { if (x == 0) { return 0; } else { return countdown_k(x - 1); } }\n") then return 1
+  if !(← assertCoreLowerKillsAfterVerify "core_lower_cross_call"
+      "field fn f(x: i64) -> i64 { return x; }\nfiber fn r(x: i64) -> i64 { return f(x); }\n") then return 1
+  if !(← assertCoreLowerKillsAfterVerify "core_lower_f32_param"
+      "pub fn idf(x: f32) -> f32 { return x; }\n") then return 1
+  let hugeBody := String.intercalate " " ((List.range 28).map (fun i => s!"let v{i} = 0;"))
+  if !(← assertCoreLowerKillsAfterVerify "core_lower_oversized_body"
+      s!"pub fn big(x: i64) -> i64 \{ {hugeBody} return x; }\n") then return 1
+  if !(← assertCoreLowerKillsAfterVerify "core_lower_empty_module"
+      "// comment-only empty module\n") then return 1
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
-  IO.println "PASS mutant-kill: 59/59 negative mutants killed (+ 10/10 positive controls PASS)"
+  IO.println "PASS mutant-kill: 65/65 negative mutants killed (+ 14/14 positive controls PASS)"
   pure 0
 
 /-- `w test [pkg ...]`: runs `layers` + pure-`.wrela` CPU `test` & `prove` with zero GPU use. -/

@@ -143,17 +143,49 @@ private theorem trunc7_encodeFluxWord_nonMacro (op : Wrela.Spec.FluxIsa.FluxOp)
   | loadEnv | loadParam | storeOut | skipIfGt | skipIfLe | loopBegin | loopEnd | extOp =>
     exact trunc7_pack_pure _ dst ra rb rc ex
 
-/-- Structural Impl binding: every `FluxExpr` lowered by `Lower.compileFluxExprToWords` produces
-    a non-empty list of spec-decodable `FluxInst` words (Pure-Kernel, zero `bv_decide`). -/
-theorem lower_compileFluxExpr_decodable (fe : Wrela.Spec.CompilerTV.FluxExpr) (r : BitVec 6) :
-    (compileFluxExprToWords fe r).all (fun w => (Wrela.Spec.FluxIsa.decodeFluxWord w).isSome) = true := by
+private theorem decodeFluxWord_encode_nonMacro (op : Wrela.Spec.FluxIsa.FluxOp)
+    (dst ra rb rc : BitVec 6) (ex : Bool) (hNonMacro : op ≠ .macroCall) :
+    (Wrela.Spec.FluxIsa.decodeFluxWord (Wrela.Spec.FluxIsa.encodeFluxWord
+      { op := op, dst := dst, ra := ra, rb := rb, rc := rc, exact := ex })).isSome = true := by
+  unfold Wrela.Spec.FluxIsa.decodeFluxWord
+  rw [trunc7_encodeFluxWord_nonMacro op hNonMacro]
+  dsimp only
+  rw [Wrela.Spec.FluxIsa.fluxOp_ofCode_code]; rfl
+
+private theorem compileFluxExprRec_decodable (acc : Wrela.Spec.CompilerTV.AccuracyClass)
+    (fe : Wrela.Spec.CompilerTV.FluxExpr) :
+    ∀ (varMap : List Nat) (dst : Nat) (pool : List Int),
+      (compileFluxExprRec acc varMap dst fe pool).1.all
+        (fun w => (Wrela.Spec.FluxIsa.decodeFluxWord w).isSome) = true := by
   induction fe with
-  | const _ | var _ | add _ _ | sub _ _ | mul _ _ | fma _ _ _ | neg _ | min _ _ | max _ _ | select _ _ _ =>
-    simp only [compileFluxExprToWords, List.all_cons, List.all_nil, Bool.and_true,
-      Wrela.Spec.FluxIsa.decodeFluxWord]
-    repeat rw [trunc7_encodeFluxWord_nonMacro _ (by decide)]
-    all_goals rfl
-  | letShare _ body _ ih =>
-    simpa [compileFluxExprToWords] using ih
+  | const v =>
+    intro varMap dst pool
+    simp [compileFluxExprRec, decodeFluxWord_encode_nonMacro]
+  | var i =>
+    intro varMap dst pool
+    simp [compileFluxExprRec, decodeFluxWord_encode_nonMacro]
+  | neg a iha =>
+    intro varMap dst pool
+    simp [compileFluxExprRec, iha, decodeFluxWord_encode_nonMacro]
+  | add a b iha ihb | sub a b iha ihb | mul a b iha ihb | min a b iha ihb | max a b iha ihb =>
+    intro varMap dst pool
+    simp [compileFluxExprRec, iha, ihb, decodeFluxWord_encode_nonMacro]
+  | fma a b c iha ihb ihc =>
+    intro varMap dst pool
+    cases acc <;> simp [compileFluxExprRec, iha, ihb, ihc, decodeFluxWord_encode_nonMacro]
+  | select c t f ihc iht ihf =>
+    intro varMap dst pool
+    simp [compileFluxExprRec, iht, ihf, ihc, decodeFluxWord_encode_nonMacro]
+  | letShare bound body ihb ihbody =>
+    intro varMap dst pool
+    simp [compileFluxExprRec, ihb, ihbody, decodeFluxWord_encode_nonMacro]
+
+/-- Structural Impl binding: every `FluxExpr` lowered by `Lower.compileFluxExprRec` produces
+    spec-decodable `FluxInst` words (Pure-Kernel, zero `bv_decide`). -/
+theorem lower_compileFluxExpr_decodable (acc : Wrela.Spec.CompilerTV.AccuracyClass)
+    (fe : Wrela.Spec.CompilerTV.FluxExpr) (r : BitVec 6) (pool : List Int) :
+    (compileFluxExprRec acc [0, 1, 2, 3, 4, 5, 6, 7] r.toNat fe pool).1.all
+      (fun w => (Wrela.Spec.FluxIsa.decodeFluxWord w).isSome) = true :=
+  compileFluxExprRec_decodable acc fe [0, 1, 2, 3, 4, 5, 6, 7] r.toNat pool
 
 end Wrela.Proof.Certifier

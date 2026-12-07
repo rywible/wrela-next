@@ -8,6 +8,7 @@ Designed to run standalone inside pure-`.wrela` game repositories with zero Lean
   - `wrela prove <dir-or-file> [--export-lean <out.lean>]`
   - `wrela core-parse <file.wrela>`
   - `wrela core-verify <file.wrela>`
+  - `wrela core-lower <file.wrela>`
 -/
 
 import Wrela.Spec.FrontendSema
@@ -317,6 +318,39 @@ def cmdCoreVerify (args : List String) : IO UInt32 := do
     IO.eprintln "FAIL wrela core-verify: usage: wrela core-verify <file.wrela>"
     return 1
 
+def cmdCoreLower (args : List String) : IO UInt32 := do
+  match args with
+  | [path] =>
+    let fp : System.FilePath := ⟨path⟩
+    if !(← fp.pathExists) || (← fp.isDir) then
+      IO.eprintln s!"FAIL wrela core-lower: file not found or is a directory: {path}"
+      return 1
+    let src ← IO.FS.readFile fp
+    match Wrela.Impl.Frontend.CoreParser.parseCoreSource src with
+    | .error err =>
+      IO.eprintln s!"FAIL wrela core-lower: parse error: {err}"
+      return 1
+    | .ok ast =>
+      if !Wrela.Impl.Frontend.CoreVerify.runtimeCoreVerifierImpl.verifyProg ast then
+        IO.eprintln s!"FAIL wrela core-lower: Stage B verification failed for {path}"
+        return 1
+      let mut totalWords : Nat := 0
+      for fn in ast.fns do
+        match Wrela.Impl.Frontend.Lower.runtimeLowerImpl.lowerCoreFn fn with
+        | none =>
+          IO.eprintln s!"FAIL wrela core-lower: Stage C lowering rejected fn '{fn.name}' in {path}"
+          return 1
+        | some ws =>
+          totalWords := totalWords + ws.length
+      if ast.fns.isEmpty || totalWords == 0 then
+        IO.eprintln s!"FAIL wrela core-lower: empty module (0 functions / 0 words) in {path}"
+        return 1
+      IO.println s!"PASS wrela core-lower: {ast.fns.length} fn(s) lowered to {totalWords} Stage 0-certified PhaseIsa words in {path}"
+      return 0
+  | _ =>
+    IO.eprintln "FAIL wrela core-lower: usage: wrela core-lower <file.wrela>"
+    return 1
+
 end Wrela.Impl.Cli.WrelaMain
 
 def main (args : List String) : IO UInt32 := do
@@ -326,6 +360,7 @@ def main (args : List String) : IO UInt32 := do
   | "prove" :: rest => Wrela.Impl.Cli.WrelaMain.cmdProve rest
   | "core-parse" :: rest => Wrela.Impl.Cli.WrelaMain.cmdCoreParse rest
   | "core-verify" :: rest => Wrela.Impl.Cli.WrelaMain.cmdCoreVerify rest
+  | "core-lower" :: rest => Wrela.Impl.Cli.WrelaMain.cmdCoreLower rest
   | _ =>
-    IO.eprintln "FAIL wrela: usage: wrela <build|test|prove|core-parse|core-verify> [targets...] [options]"
+    IO.eprintln "FAIL wrela: usage: wrela <build|test|prove|core-parse|core-verify|core-lower> [targets...] [options]"
     pure 1
