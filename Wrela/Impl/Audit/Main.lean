@@ -50,7 +50,7 @@ private def zeroLeanEntryModules : List String := [
   "Wrela.Impl.Cli.Main",
   "Wrela.Impl.Cli.WrelaMain",
   "Wrela.Impl.Daemon.Main",
-  "Wrela.Impl.Isa.DeckOracle"
+  "Wrela.Impl.Isa.DeckOracleMain"
 ]
 
 private def isPureKernelModule (modStr : String) : Bool :=
@@ -163,7 +163,7 @@ private def auditDepsAndFiles : IO (Array String) := do
         let bs ← IO.FS.readBinFile f
         if bs.size >= 2 && bs.get! 0 == 0x23 && bs.get! 1 == 0x21 then
           errs := errs.push s!"banned shebang script in git: {f}"
-  -- If leaf `proofs/lake-manifest.json` exists, verify its toolchain, options, and pinned entries
+  -- If leaf `proofs/lake-manifest.json` exists, verify its toolchain, `[leanOptions]`, and pinned entries
   if ← System.FilePath.pathExists "proofs/lake-manifest.json" then
     if !(← System.FilePath.pathExists "proofs/lean-toolchain") then
       errs := errs.push "missing proofs/lean-toolchain"
@@ -171,6 +171,14 @@ private def auditDepsAndFiles : IO (Array String) := do
       let ptc := (← IO.FS.readFile "proofs/lean-toolchain").trimAscii.toString
       if ptc != tc then
         errs := errs.push s!"proofs/lean-toolchain `{ptc}` != root `{tc}`"
+    if !(← System.FilePath.pathExists "proofs/lakefile.toml") then
+      errs := errs.push "missing proofs/lakefile.toml"
+    else
+      let plakeSrc ← IO.FS.readFile "proofs/lakefile.toml"
+      let reqOpts := ["warningAsError = true", "autoImplicit = false", "relaxedAutoImplicit = false"]
+      for opt in reqOpts do
+        if (plakeSrc.splitOn opt).length <= 1 then
+          errs := errs.push s!"proofs/lakefile.toml missing required [leanOptions] `{opt}`"
     let manifestRaw ← IO.FS.readFile "proofs/lake-manifest.json"
     let manifestHash := sha256String manifestRaw
     match depsJson.getObjVal? "proofs_manifest_sha256" with
@@ -228,17 +236,38 @@ private def auditSpecLock (env : Environment) : IO (Array String) := do
           lockedSpecMods := lockedSpecMods.push (modNameFromPath pathStr)
       | .error _ => errs := errs.push s!"bad sha256 string for locked spec {pathStr}"
   | _ => errs := errs.push "tools/spec-lock.json missing `locked_specs` object"
-  -- Verify cumulative `witness_reject_*` declarations exist in compiled environment
+  -- Verify cumulative `witness_reject_*` declarations:
+  -- 1. Every pinned entry in `tools/spec-lock.json` exists in compiled `env`
+  -- 2. Auto-discover EVERY `witness_reject_*` theorem in `Wrela.Spec.*` and enforce
+  --    `pinnedCount == discoveredCount` (anti-vacuity floor: zero unpinned negative witnesses!)
+  let mut pinnedRejects : Array String := #[]
   match j.getObjVal? "witness_rejects" with
   | .ok (.arr xs) =>
     for item in xs do
       match item.getStr? with
       | .ok cname =>
+        pinnedRejects := pinnedRejects.push cname
         let nm := strToName cname
         if !(env.contains nm) then
           errs := errs.push s!"missing locked negative witness in environment: {cname}"
-      | .error _ => pure ()
-  | _ => pure ()
+      | .error _ => errs := errs.push "invalid non-string entry in tools/spec-lock.json witness_rejects"
+  | _ => errs := errs.push "tools/spec-lock.json missing `witness_rejects` array"
+  let mut discoveredRejects : Array String := #[]
+  for modStr in lockedSpecMods do
+    let mName := strToName modStr
+    if let some idx := env.getModuleIdx? mName then
+      let modData := env.header.moduleData[idx.toNat]!
+      for cName in modData.constNames do
+        match cName with
+        | .str _ base =>
+          if base.startsWith "witness_reject_" then
+            let fullStr := cName.toString
+            discoveredRejects := discoveredRejects.push fullStr
+            if !pinnedRejects.contains fullStr then
+              errs := errs.push s!"unpinned negative witness in {modStr}: `{fullStr}` missing from tools/spec-lock.json"
+        | _ => pure ()
+  if pinnedRejects.size != discoveredRejects.size then
+    errs := errs.push s!"anti-vacuity witness_reject_* mismatch: pinned={pinnedRejects.size} != discovered={discoveredRejects.size}"
   -- Check no mixed commit touching locked specs + Impl/Proof in working tree or staging
   let (_, diffOut, _) ← runProc "git" #["diff", "--name-only", "HEAD"]
   let (_, cachedOut, _) ← runProc "git" #["diff", "--cached", "--name-only"]
@@ -334,17 +363,30 @@ private def isCompilerCtorIdxImplBy (env : Environment) (cName : Name) (implName
   | _ => false
 
 /-- Checks structural kernel invariants on all project constants (Rule 3). -/
-private def auditKernelConstants (env : Environment) : IO (Array String) := do
+private def auditKernelConstants (env : Environment) (roots : List Name := projectRoots) : IO (Array String) := do
   let mut errs : Array String := #[]
   let mut verifiedSatChecked : NameSet := {}
   for idx in [:env.header.moduleNames.size] do
     let modName := env.header.moduleNames[idx]!
     let modStr := modName.toString
-    if !(projectRoots.contains modName.getRoot) then
+    if !(roots.contains modName.getRoot) then
       continue
     let modData := env.header.moduleData[idx]!
     let isPK := isPureKernelModule modStr
     let isVS := isVerifiedSatModule modStr
+    -- Directly inspect `.olean` / `.olean.private` module extension entries (zero `unsafe`,
+    -- catches `@[extern]`, `@[csimp]`, `@[init]`, `@[builtin_init]` even with `loadExts := false`!)
+    for (extName, arr) in modData.entries do
+      if !arr.isEmpty then
+        if extName == Lean.externAttr.ext.name then
+          errs := errs.push s!"{modStr}: @[extern] extension has {arr.size} forbidden entries (Rule 3)"
+        else if extName == Lean.Compiler.CSimp.ext.ext.name then
+          errs := errs.push s!"{modStr}: @[csimp] extension has {arr.size} forbidden entries (Rule 3)"
+        else if extName == Lean.regularInitAttr.ext.name || extName == Lean.builtinInitAttr.ext.name then
+          errs := errs.push s!"{modStr}: @[init] extension `{extName}` has {arr.size} forbidden entries (Rule 3)"
+    let csimpModEntries := Lean.Compiler.CSimp.ext.ext.getModuleEntries env idx
+    if !csimpModEntries.isEmpty then
+      errs := errs.push s!"{modStr}: @[csimp] getModuleEntries has {csimpModEntries.size} forbidden entries (Rule 3)"
     for cName in modData.constNames do
       if isCompilerCodegenStub env cName then
         continue
@@ -397,17 +439,14 @@ private def auditKernelConstants (env : Environment) : IO (Array String) := do
                       errs := errs.push s!"{modStr}: `{cName}` uses unknown non-standard axiom `{axName}`"
   pure errs
 
-/-- Computes a cache key over `(moduleName, transitive-import .olean SHA-256)` for `nanoda_bin`. -/
+/-- Computes a cache key over `(moduleName, ALL Wrela Spec/Impl/Proof .olean + .olean.private SHA-256)`. -/
 private def computeModuleCacheKey (modStr : String) : IO String := do
   let mut acc := modStr ++ "\n"
-  let oleanFiles ← walkFilesAux 16 ".lake/build/lib/lean/Wrela/Spec" ".olean"
+  let oleanFiles ← walkFilesAux 16 ".lake/build/lib/lean/Wrela" ".olean"
   for f in oleanFiles do
     acc := acc ++ f.toString ++ ":" ++ (← sha256File f) ++ "\n"
-  let privFiles ← walkFilesAux 16 ".lake/build/lib/lean/Wrela/Spec" ".private"
+  let privFiles ← walkFilesAux 16 ".lake/build/lib/lean/Wrela" ".private"
   for f in privFiles do
-    acc := acc ++ f.toString ++ ":" ++ (← sha256File f) ++ "\n"
-  let proofOleans ← walkFilesAux 16 ".lake/build/lib/lean/Wrela/Proof" ".olean"
-  for f in proofOleans do
     acc := acc ++ f.toString ++ ":" ++ (← sha256File f) ++ "\n"
   pure (sha256String acc)
 
@@ -487,10 +526,29 @@ private def checkSpecSubcommand (modStr : String) : IO UInt32 := do
       IO.eprintln s!"FAIL: {e}"
     pure 1
 
+/-- Audits an isolated compiled mutant module in `extraOleanDir` using the exact same
+    `loadExts := true` kernel attribute & elaborated matcher auditor (for `w check --mutants`). -/
+private def auditMutantSubcommand (modStr extraOleanDir : String) : IO UInt32 := do
+  let sysroot ← Lean.findSysroot
+  Lean.initSearchPath sysroot [extraOleanDir, ".lake/build/lib/lean"]
+  let modName := strToName modStr
+  let env ← Lean.importModules #[{ module := modName }] {} (loadExts := false) (level := .private)
+  let mutRoots : List Name := [modName.getRoot]
+  let kErrs ← auditKernelConstants env mutRoots
+  let mErrs := auditElaboratedMatchers env mutRoots false
+  let errs := kErrs ++ mErrs
+  if errs.isEmpty then
+    IO.println s!"PASS mutant-audit {modStr}"
+    pure 0
+  else
+    for e in errs do
+      IO.eprintln s!"FAIL: {e}"
+    pure 1
+
 /-- Returns true if a module defines a top-level executable `main` and should be imported
     individually to avoid top-level `main` symbol collisions across executables. -/
 private def isExeEntryModule (modStr : String) : Bool :=
-  modStr.endsWith ".Main" || modStr.endsWith "Main" || modStr == "Wrela.Impl.Isa.DeckOracle"
+  modStr.endsWith ".Main" || modStr.endsWith "Main" || modStr == "Wrela.Impl.Daemon"
 
 /-- Full structural kernel, zero-leak, spec-lock, CST/IR exhaustiveness, and `nanoda_bin` audit. -/
 private def runFullAudit (uncached : Bool) : IO UInt32 := do
@@ -516,20 +574,35 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
         exeMods := exeMods.push m
       else
         libImports := libImports.push { module := strToName m }
+    else
+      errs := errs.push s!"unbuilt Lean module under Wrela/: {f} (missing {olean})"
   if builtMods.isEmpty then
     IO.eprintln "FAIL: no compiled Wrela .olean modules found under .lake/build/lib/lean/"
     return 1
-  -- 3. Load combined zero-Lean library environment with `level := .private`
+  -- 3. Load combined zero-Lean library environment (`level := .private`; all module extensions inspected via `getModuleEntries` & `modData.entries`)
   let env ← Lean.importModules libImports {} (loadExts := false) (level := .private)
-  -- 4. Spec lock & witness_reject checks
+  -- 4. Spec lock & witness_reject checks + Proof-to-Impl structural binding
   errs := errs ++ (← auditSpecLock env)
+  for m in builtMods do
+    if m.startsWith "Wrela.Proof." then
+      let mName := strToName m
+      if let some idx := env.getModuleIdx? mName then
+        let modData := env.header.moduleData[idx.toNat]!
+        let hasImplImport := modData.imports.any fun imp =>
+          imp.module.toString.startsWith "Wrela.Impl."
+        if !hasImplImport then
+          errs := errs.push s!"Proof-to-Impl binding violation: {m} imports zero Wrela.Impl.* modules (disconnected toy proof)"
   -- 5 & 6. Kernel constant & Verified-SAT audit + zero `Lean`/`Mathlib` roots on exe entries
-  let mut satKeyAcc := "kernel-all\n"
+  let mut satKeyAcc := "kernel-all-v2\n"
   for m in builtMods do
     if !m.startsWith "Wrela.Impl.Audit" && !isExeEntryModule m then
-      let olean := ".lake/build/lib/lean/" ++ String.intercalate "/" (m.splitOn ".") ++ ".olean"
+      let base := ".lake/build/lib/lean/" ++ String.intercalate "/" (m.splitOn ".")
+      let olean := base ++ ".olean"
+      let priv := base ++ ".olean.private"
       if ← System.FilePath.pathExists olean then
         satKeyAcc := satKeyAcc ++ m ++ ":" ++ (← sha256File olean) ++ "\n"
+      if ← System.FilePath.pathExists priv then
+        satKeyAcc := satKeyAcc ++ m ++ ".priv:" ++ (← sha256File priv) ++ "\n"
   let satCacheFile : System.FilePath := ".wrela-cache/nanoda/sat-" ++ sha256String satKeyAcc ++ ".ok"
   if uncached || !(← satCacheFile.pathExists) then
     let kErrs ← auditKernelConstants env
@@ -538,13 +611,14 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
       IO.FS.createDirAll ".wrela-cache/nanoda"
       IO.FS.writeFile satCacheFile "ok\n"
   for em in exeMods do
-    let emOlean := ".lake/build/lib/lean/" ++ String.intercalate "/" (em.splitOn ".") ++ ".olean"
-    let emHash ← sha256File emOlean
-    let emCache : System.FilePath := ".wrela-cache/nanoda/exe-" ++ em ++ "-" ++ emHash ++ ".ok"
+    let emBase := ".lake/build/lib/lean/" ++ String.intercalate "/" (em.splitOn ".")
+    let emHash ← sha256File (emBase ++ ".olean")
+    let emPrivHash ← if ← System.FilePath.pathExists (emBase ++ ".olean.private") then sha256File (emBase ++ ".olean.private") else pure "none"
+    let emCache : System.FilePath := ".wrela-cache/nanoda/exe-" ++ em ++ "-" ++ sha256String (emHash ++ ":" ++ emPrivHash) ++ ".ok"
     if uncached || !(← emCache.pathExists) then
       let eEnv ← Lean.importModules #[{ module := strToName em }] {} (loadExts := false) (level := .private)
       let mut eErrs ← auditKernelConstants eEnv
-      eErrs := eErrs ++ auditElaboratedMatchers eEnv projectRoots
+      eErrs := eErrs ++ auditElaboratedMatchers eEnv projectRoots false
       if zeroLeanEntryModules.contains em then
         for imp in eEnv.header.moduleNames do
           let r := imp.getRoot
@@ -554,18 +628,20 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
       if eErrs.isEmpty then
         IO.FS.createDirAll ".wrela-cache/nanoda"
         IO.FS.writeFile emCache "ok\n"
-  -- Audit `Wrela.Impl.Audit.*` (cached by `.olean` SHA-256 unless `--uncached`)
-  let mut auditKeyAcc := "audit-self\n"
+  -- Audit `Wrela.Impl.Audit.*` (cached by `.olean` + `.olean.private` SHA-256 unless `--uncached`)
+  let mut auditKeyAcc := "audit-self-v2\n"
   for am in auditMods do
-    let olean := ".lake/build/lib/lean/" ++ String.intercalate "/" (am.splitOn ".") ++ ".olean"
-    if ← System.FilePath.pathExists olean then
-      auditKeyAcc := auditKeyAcc ++ am ++ ":" ++ (← sha256File olean) ++ "\n"
+    let base := ".lake/build/lib/lean/" ++ String.intercalate "/" (am.splitOn ".")
+    if ← System.FilePath.pathExists (base ++ ".olean") then
+      auditKeyAcc := auditKeyAcc ++ am ++ ":" ++ (← sha256File (base ++ ".olean")) ++ "\n"
+    if ← System.FilePath.pathExists (base ++ ".olean.private") then
+      auditKeyAcc := auditKeyAcc ++ am ++ ".priv:" ++ (← sha256File (base ++ ".olean.private")) ++ "\n"
   let auditCacheFile : System.FilePath := ".wrela-cache/nanoda/self-" ++ sha256String auditKeyAcc ++ ".ok"
   if uncached || !(← auditCacheFile.pathExists) then
     if auditMods.contains "Wrela.Impl.Audit.Main" then
       let aEnv ← Lean.importModules #[{ module := `Wrela.Impl.Audit.Main }] {} (loadExts := false) (level := .private)
       let aErrs ← auditKernelConstants aEnv
-      let mErrs := auditElaboratedMatchers aEnv projectRoots
+      let mErrs := auditElaboratedMatchers aEnv projectRoots false
       errs := errs ++ aErrs ++ mErrs
       if aErrs.isEmpty && mErrs.isEmpty then
         IO.FS.createDirAll ".wrela-cache/nanoda"
@@ -610,6 +686,7 @@ def main (args : List String) : IO UInt32 :=
   | ["--uncached"] => Wrela.Impl.Audit.Main.runFullAudit true
   | ["--export-mod", modStr] => Wrela.Impl.Audit.Main.exportModSubcommand modStr
   | ["--check-spec", modStr] => Wrela.Impl.Audit.Main.checkSpecSubcommand modStr
+  | ["--audit-mutant", modStr, extraDir] => Wrela.Impl.Audit.Main.auditMutantSubcommand modStr extraDir
   | ["--sha256", pathStr] => do
     let h ← Wrela.Impl.Audit.Sha256.sha256File pathStr
     IO.println h

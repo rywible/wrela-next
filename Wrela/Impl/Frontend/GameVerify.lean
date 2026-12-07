@@ -65,4 +65,53 @@ def gameInvariantsSelfCheck : Bool :=
   cipherOk && cipherBad && counterOk && counterSelfBad && counterBad &&
   uiOk && uiTrapBad && uiBad && s3Cyk && s3Bfs && s3Egraph
 
+/-- Extract an integer `const NAME: T = VALUE` declaration from a Pure `.wrela` source string. -/
+private def extractConstNat? (src constName : String) : Option Nat :=
+  let needle := "const " ++ constName ++ ":"
+  match src.splitOn needle with
+  | _ :: rest :: _ =>
+    match rest.splitOn "=" with
+    | _ :: rhs :: _ =>
+      let tok := (rhs.trimAsciiStart.toString.takeWhile Char.isDigit).toString
+      tok.toNat?
+    | _ => none
+  | _ => none
+
+/-- Verifies REAL §16 game contracts extracted directly from `game/rules/*.wrela` and `game/ui/*.wrela`
+    (when present in the target workspace) in addition to the canonical positive+negative test suite! -/
+def verifyGameFilesInRepo : IO Bool := do
+  let impl := runtimeGameInvariantsImpl
+  let mut ok := gameInvariantsSelfCheck
+  let duelFp : System.FilePath := ⟨"game/rules/parry_duel.wrela"⟩
+  if ← duelFp.pathExists then
+    let src ← IO.FS.readFile duelFp
+    match extractConstNat? src "PARRY_WINDOW_TICKS",
+          extractConstNat? src "INPUT_LATENCY_TICKS",
+          extractConstNat? src "COOLDOWN_TICKS" with
+    | some win, some lat, some cd =>
+      let cfg : ParryDuelConfig := { windowTicks := win, inputLatencyTicks := lat, cooldownTicks := cd, castTicks := 4 }
+      if !impl.checkParryLiveness cfg then
+        ok := false
+    | _, _, _ => ok := false
+  let wbFp : System.FilePath := ⟨"game/rules/spell_workbench.wrela"⟩
+  if ← wbFp.pathExists then
+    let src ← IO.FS.readFile wbFp
+    match extractConstNat? src "CIPHER_DOMAIN_SIZE",
+          extractConstNat? src "CIPHER_MULT",
+          extractConstNat? src "MAX_COUNTER_HOPS" with
+    | some dom, some mult, some hops =>
+      let inv := (List.range dom).find? (fun k => (mult * k) % dom == 1) |>.getD 0
+      let cipher : SeasonCipherParams := { modulus := dom, mult := mult, invMult := inv, addend := 7 }
+      if !impl.checkCipherBijective cipher then ok := false
+      if !impl.checkCounterReach { canonicalCounterGraph with maxHops := hops } then ok := false
+    | _, _, _ => ok := false
+  let shellFp : System.FilePath := ⟨"game/ui/shell.wrela"⟩
+  if ← shellFp.pathExists then
+    let src ← IO.FS.readFile shellFp
+    match extractConstNat? src "SHELL_NODE_MIN", extractConstNat? src "SHELL_NODE_MAX" with
+    | some lo, some hi =>
+      if !(lo <= hi && impl.checkUiReach canonicalUiGraph) then ok := false
+    | _, _ => ok := false
+  pure ok
+
 end Wrela.Impl.Frontend.GameVerify

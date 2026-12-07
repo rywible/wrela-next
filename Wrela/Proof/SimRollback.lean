@@ -11,11 +11,13 @@ Proves:
 -/
 
 import Wrela.Spec.SimRollback
+import Wrela.Impl.Deck.EmitWasm
 
 namespace Wrela.Proof.SimRollback
 
 open Wrela.Spec.Genesis
 open Wrela.Spec.SimRollback
+open Wrela.Impl.Deck.EmitWasm
 
 theorem write_then_rewind_exact {Val : Type} (mem : SimMem Val) (idx : Nat) (newVal : Val) :
     applyUndo (writeLine mem idx newVal) ⟨idx, mem idx⟩ = mem := by
@@ -428,5 +430,16 @@ theorem verifiedSimRollbackWitness : VerifiedSimRollback refSimRollbackImpl := {
     unfold RewindExact
     exact simRewind_snapshot_exact (phiNorm refSimRollbackImpl.phi refSimRollbackImpl.zeroVal) ws s0 hover _
 }
+
+/-- Structural Impl binding: `EmitWasm`'s fixed 1 MiB WASM memory map keeps the mark stack,
+    LRU table, gate bitmap, undo ring, SIM image, and 64 KiB snapshot fallback strictly disjoint. -/
+theorem emitWasm_rollback_layout_disjoint :
+    256 + memMarkStackCap * 4 ≤ memLruGenBase ∧
+    memLruGenBase + 4096 ≤ memGateBmBase ∧
+    memGateBmBase + 4096 ≤ memUndoRingBase ∧
+    memUndoRingBase + memUndoRingCap * 8 ≤ memSimBase ∧
+    memSimBase + 65536 ≤ memSnapBase ∧
+    memSnapBase + 65536 ≤ 1048576 := by
+  decide
 
 end Wrela.Proof.SimRollback

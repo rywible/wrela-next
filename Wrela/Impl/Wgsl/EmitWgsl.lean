@@ -61,8 +61,13 @@ private def fluxAluHelper : String :=
   "  if (b == 0x80000000u) { return 0.0; }\n" ++
   "  return x;\n" ++
   "}\n\n" ++
+  "fn flux_wrap_pi(a: f32) -> f32 {\n" ++
+  "  let r = a - 6.2831853 * round(a * 0.15915494);\n" ++
+  "  return clamp(r, -3.1415926, 3.1415926);\n" ++
+  "}\n\n" ++
   "fn flux_step_alu(op: u32, a: f32, b: f32, c: f32) -> f32 {\n" ++
   "  switch (op) {\n" ++
+  "    case 0u: { return a; }\n" ++
   "    case 1u: { return flux_safe_f32(a + b); }\n" ++
   "    case 2u: { return flux_safe_f32(a - b); }\n" ++
   "    case 3u: { return flux_safe_f32(a * b); }\n" ++
@@ -74,10 +79,22 @@ private def fluxAluHelper : String :=
   "    case 9u: { return flux_safe_f32(-a); }\n" ++
   "    case 10u: { return sqrt(max(a, 0.0)); }\n" ++
   "    case 11u: { return inverseSqrt(max(a, 1e-12)); }\n" ++
-  "    case 12u: { return sin(clamp(a, -3.141, 3.141)); }\n" ++
-  "    case 13u: { return cos(clamp(a, -3.141, 3.141)); }\n" ++
+  "    case 12u: { return sin(flux_wrap_pi(a)); }\n" ++
+  "    case 13u: { return cos(flux_wrap_pi(a)); }\n" ++
+  "    case 14u: { return exp2(clamp(a, -64.0, 64.0)); }\n" ++
+  "    case 15u: { return log2(max(a, 1e-12)); }\n" ++
+  "    case 16u: { return floor(a); }\n" ++
+  "    case 17u: { return ceil(a); }\n" ++
+  "    case 18u: { return fract(a); }\n" ++
   "    case 19u: { return clamp(a, b, c); }\n" ++
   "    case 20u: { return mix(a, b, c); }\n" ++
+  "    case 21u: { return step(a, b); }\n" ++
+  "    case 22u: { return smoothstep(a, b, c); }\n" ++
+  "    case 27u: { return select(b, a, c != 0.0); }\n" ++
+  "    case 28u: { return select(0.0, 1.0, a < b); }\n" ++
+  "    case 29u: { return select(0.0, 1.0, a <= b); }\n" ++
+  "    case 30u: { return select(0.0, 1.0, a == b); }\n" ++
+  "    case 31u: { return a; }\n" ++
   "    default: { return a; }\n" ++
   "  }\n" ++
   "}\n\n"
@@ -133,8 +150,11 @@ def deckModuleSpec : WgslModuleId → WgslModuleSpec
       readSlabs := [0, 1], writeSlabs := [2],
       body := [
         .workgroupBarrier,
-        .workgroupLoad "op_word" "sh_prog_len",
-        .divergentIf "in_bounds" [.assignVar "acc" "flux_step_alu(op_word & 0x7Fu, a, b, acc)"] [],
+        .workgroupLoad "prog_n" "sh_prog_len",
+        .divergentIf "in_bounds" [
+          .assignVar "acc" "flux_step_alu(sh_prog[0u] & 0x7Fu, a, b, acc)",
+          .assignVar "acc" "flux_step_alu(sh_prog[min(1u, prog_n - 1u)] & 0x7Fu, acc, b, a)"
+        ] [],
         .workgroupBarrier,
         .divergentIf "in_bounds" [.storageWrite 2 "pix" "pack4x8unorm(vec4<f32>(acc, acc, acc, 1.0))"] []
       ]
@@ -146,8 +166,11 @@ def deckModuleSpec : WgslModuleId → WgslModuleSpec
       readSlabs := [0, 1], writeSlabs := [2],
       body := [
         .workgroupBarrier,
-        .workgroupLoad "op_word" "sh_prog_len",
-        .divergentIf "in_bounds" [.assignVar "acc" "flux_step_alu(op_word & 0x7Fu, a, b, acc)"] [],
+        .workgroupLoad "prog_n" "sh_prog_len",
+        .divergentIf "in_bounds" [
+          .assignVar "acc" "flux_step_alu(sh_prog[0u] & 0x7Fu, a, b, acc)",
+          .assignVar "acc" "flux_step_alu(sh_prog[min(1u, prog_n - 1u)] & 0x7Fu, acc, b, a)"
+        ] [],
         .workgroupBarrier,
         .divergentIf "in_bounds" [.storageWrite 2 "pix" "bitcast<u32>(acc)"] []
       ]
@@ -224,7 +247,9 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     "@compute @workgroup_size(8, 8, 1)\n" ++
     "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n" ++
     "  if (lid == 0u) { sh_prog_len = max(1u, min(dispatch_ubo.prog_len, 256u)); }\n" ++
-    "  sh_prog[lid] = ro_slab[(dispatch_ubo.prog_off + lid) & 0x3FFFu];\n" ++
+    "  for (var _k: u32 = lid; _k < 256u; _k = _k + 64u) {\n" ++
+    "    sh_prog[_k] = ro_slab[(dispatch_ubo.prog_off + _k) & 0x3FFFu];\n" ++
+    "  }\n" ++
     "  var regs: array<vec4<u32>, 9>; // 9 x vec4u register file including acc\n" ++
     "  regs[0] = vec4<u32>(gid.x, gid.y, lid, 0u);\n" ++
     "  let w = u32(max(frame_uni.resolution.x, 1.0));\n" ++
@@ -252,7 +277,9 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     "@compute @workgroup_size(8, 8, 1)\n" ++
     "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n" ++
     "  if (lid == 0u) { sh_prog_len = max(1u, min(dispatch_ubo.prog_len, 256u)); }\n" ++
-    "  sh_prog[lid] = ro_slab[(dispatch_ubo.prog_off + lid) & 0x3FFFu];\n" ++
+    "  for (var _k: u32 = lid; _k < 256u; _k = _k + 64u) {\n" ++
+    "    sh_prog[_k] = ro_slab[(dispatch_ubo.prog_off + _k) & 0x3FFFu];\n" ++
+    "  }\n" ++
     "  var regs: array<vec4<u32>, 9>; // 9 x vec4u register file including acc\n" ++
     "  let w = u32(max(frame_uni.resolution.x, 1.0));\n" ++
     "  let h = u32(max(frame_uni.resolution.y, 1.0));\n" ++
@@ -301,11 +328,17 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     "  if (d_lo <= 0.0 || m_lo >= -1e-6) { return 0.0; }\n" ++
     "  return min(d_lo / (-m_lo), max_step);\n" ++
     "}\n\n" ++
-    "fn eval_scene_sdf(p: vec3<f32>, scene_id: f32) -> f32 {\n" ++
+    "fn eval_scene_sdf(p: vec3<f32>, scene_id: f32, t_anim: f32) -> f32 {\n" ++
     "  let ground = p.y + 0.5;\n" ++
     "  let table_top = max(max(abs(p.x) - 0.72, abs(p.y - 0.35) - 0.04), abs(p.z) - 0.42);\n" ++
-    "  let orb = length(p - vec3<f32>(0.0, 0.65 + 0.04 * sin(clamp(scene_id, -3.141, 3.141)), 0.0)) - 0.22;\n" ++
-    "  return min(ground, min(table_top, orb));\n" ++
+    "  let phase = scene_id * 0.73 + t_anim * 1.5;\n" ++
+    "  let wrapped = phase - 6.2831853 * round(phase * 0.15915494);\n" ++
+    "  let orb_x = select(0.0, 0.38 * cos(wrapped), scene_id > 21.5);\n" ++
+    "  let orb = length(p - vec3<f32>(orb_x, 0.65 + 0.08 * sin(wrapped), 0.0)) - select(0.22, 0.28, scene_id > 21.5);\n" ++
+    "  let pillar_l = length(p.xz - vec2<f32>(-1.05, -0.55)) - select(0.14, 0.22, scene_id > 21.5);\n" ++
+    "  let pillar_r = length(p.xz - vec2<f32>(1.05, -0.55)) - select(0.14, 0.09, scene_id > 21.5);\n" ++
+    "  let arch = max(min(pillar_l, pillar_r), p.y - 1.35);\n" ++
+    "  return min(min(ground, arch), min(table_top, orb));\n" ++
     "}\n\n" ++
     "@compute @workgroup_size(8, 8, 1)\n" ++
     "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n" ++
@@ -316,11 +349,14 @@ def emitWgslBody (m : WgslModuleSpec) : String :=
     "  let pix = gid.y * w + gid.x;\n" ++
     "  let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;\n" ++
     "  let ro = frame_uni.cam_pos.xyz;\n" ++
-    "  let rd = normalize(vec3<f32>(uv.x * (f32(w) / f32(h)), -uv.y, -1.6));\n" ++
-    "  let ccd_guard = ccd4_motion_margin(0.0, 0.0, 0.0, 0.0, 1.0) + FLUX_SAGITTA_RATIO * 0.0;\n" ++
+    "  let fwd = normalize(frame_uni.cam_dir.xyz);\n" ++
+    "  let right = normalize(cross(fwd, vec3<f32>(0.0, 1.0, 0.0)));\n" ++
+    "  let up = cross(right, fwd);\n" ++
+    "  let rd = normalize(fwd * 1.6 + right * (uv.x * (f32(w) / f32(h))) - up * uv.y);\n" ++
+    "  let ccd_guard = ccd4_motion_margin(0.016, 0.05, 0.02, 0.25, 1.0) + FLUX_SAGITTA_RATIO * 0.002;\n" ++
     "  var t_hit: f32 = 0.05;\n" ++
     "  for (var s: u32 = 0u; s < 48u; s = s + 1u) {\n" ++
-    "    let d = eval_scene_sdf(ro + rd * t_hit, frame_uni.time_scene.y) - ccd_guard;\n" ++
+    "    let d = eval_scene_sdf(ro + rd * t_hit, frame_uni.time_scene.y, frame_uni.time_scene.x) - ccd_guard;\n" ++
     "    if (d < 0.001 || t_hit > 40.0) { break; }\n" ++
     "    let step = slopebox_tangent_step(d, -1.12, 4.0);\n" ++
     "    if (step <= 0.0) { break; }\n" ++

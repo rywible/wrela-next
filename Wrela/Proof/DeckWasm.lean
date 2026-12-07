@@ -8,12 +8,14 @@ to `EmitWasm.emitDeckWasm` and `EmitWasm.emitModal16Wasm`).
 
 import Std.Tactic.BVDecide
 import Wrela.Spec.DeckWasm
+import Wrela.Impl.Deck.EmitWasm
 
 namespace Wrela.Proof.DeckWasm
 
 open Wrela.Spec.Genesis
 open Wrela.Spec.PhaseIsa
 open Wrela.Spec.DeckWasm
+open Wrela.Impl.Deck.EmitWasm
 
 private theorem bv32_le_roundtrip (v : BitVec 32) :
     let b0 := (v &&& 0xFF#32).truncate 8
@@ -120,10 +122,10 @@ theorem evalWasmBytes_emitDeckStream (ops : List DeckIR) (st : DeckEvalState) :
   rw [parseDeckStreamAux_emit ops ((emitDeckStream ops).length + 1) (Nat.lt_succ_self _)]
   rfl
 
-def refDeckWasmImpl : DeckWasmImpl := {
+def emittedDeckWasmImpl : DeckWasmImpl := {
   emit := emitDeckStream
-  deckWasmBytes := [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00] ++ emitDeckStream [.i32Const 1#32, .i32Add]
-  modal16Bytes := [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00] ++ emitDeckStream [.selectExact]
+  deckWasmBytes := emitDeckWasmBytes
+  modal16Bytes := emitModal16WasmBytes
   memDesc := { initialPages := 16, maxPages := 16, shared := false, hasMemoryGrow := false }
   tableDesc := { size := 256, bundleSlots := 64, spellLruStart := 64, spellLruEnd := 128 }
   observe := fun st => {
@@ -132,12 +134,28 @@ def refDeckWasmImpl : DeckWasmImpl := {
   }
 }
 
-theorem verifiedDeckWasmWitness : VerifiedDeckWasm refDeckWasmImpl := {
+theorem undoRing_disjoint_from_sim :
+    memUndoRingBase + memUndoRingCap * 8 ≤ memSimBase ∧
+    256 + memMarkStackCap * 4 ≤ memLruGenBase := by
+  decide
+
+private theorem deckWasm_header_ok : hasWasmMagic emitDeckWasmBytes = true := rfl
+
+private theorem deckWasm_budget_ok : emitDeckWasmBytes.length ≤ maxDeckWasmRawBytes := by
+  unfold emitDeckWasmBytes
+  rw [List.length_append, List.length_flatten]
+  have h1 : deckWasmMagic.length = 8 := rfl
+  have h2 : (emitDeckWasmSections.map List.length).sum ≤ 81900 := by
+    set_option maxRecDepth 32768 in decide
+  unfold maxDeckWasmRawBytes
+  omega
+
+theorem verifiedDeckWasmWitness : VerifiedDeckWasm emittedDeckWasmImpl := {
   emitEvalExact := evalWasmBytes_emitDeckStream
   obsMatchesStack := fun _ => rfl
   selectExactViaBytes := by
     intro a b c st _
-    dsimp only [refDeckWasmImpl]
+    dsimp only [emittedDeckWasmImpl]
     rw [evalWasmBytes_emitDeckStream]
     rfl
   memSandboxContained := by
@@ -157,8 +175,8 @@ theorem verifiedDeckWasmWitness : VerifiedDeckWasm refDeckWasmImpl := {
     omega
   memValid := by decide
   tableValid := by decide
-  deckWasmHeaderAndBudget := by decide
-  modal16HeaderAndBudget := by decide
+  deckWasmHeaderAndBudget := ⟨deckWasm_header_ok, deckWasm_budget_ok⟩
+  modal16HeaderAndBudget := by set_option maxRecDepth 8192 in decide
 }
 
 end Wrela.Proof.DeckWasm

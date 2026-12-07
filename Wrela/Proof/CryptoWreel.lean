@@ -8,10 +8,12 @@ uniqueness `parseWreel bs = some b → serializeWreel b = bs ∧ b.wellFormed = 
 
 import Std.Tactic.BVDecide
 import Wrela.Spec.CryptoWreel
+import Wrela.Impl.Frontend.Lower
 
 namespace Wrela.Proof.CryptoWreel
 
 open Wrela.Spec.CryptoWreel
+open Wrela.Impl.Frontend.Lower
 
 private theorem le32_roundtrip_bv (v : BitVec 32) :
     let b0 := (v &&& 0xFF#32).truncate 8
@@ -161,5 +163,10 @@ theorem parsePacket_serializePacket (p : WirePacket) (hwf : p.wellFormed = true)
   have h' : encSection p.payload = encSection p.payload ++ [] := by simp
   rw [h', decSection_encSection maxWirePacketBytes _ _ hwf hmax]; dsimp only
   simp
+
+/-- Structural Impl binding: `Lower.u32ToLeBytes` agrees byte-for-byte with `CryptoWreel.encU32LE`
+    for every 32-bit instruction word emitted into a certified `.wreel` bundle. -/
+theorem lower_u32ToLeBytes_eq_encU32LE (v : UInt32) :
+    u32ToLeBytes v.toBitVec = encU32LE v := rfl
 
 end Wrela.Proof.CryptoWreel

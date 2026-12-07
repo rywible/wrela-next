@@ -47,11 +47,17 @@ fn slopebox_tangent_step(d_lo: f32, m_lo: f32, max_step: f32) -> f32 {
   return min(d_lo / (-m_lo), max_step);
 }
 
-fn eval_scene_sdf(p: vec3<f32>, scene_id: f32) -> f32 {
+fn eval_scene_sdf(p: vec3<f32>, scene_id: f32, t_anim: f32) -> f32 {
   let ground = p.y + 0.5;
   let table_top = max(max(abs(p.x) - 0.72, abs(p.y - 0.35) - 0.04), abs(p.z) - 0.42);
-  let orb = length(p - vec3<f32>(0.0, 0.65 + 0.04 * sin(clamp(scene_id, -3.141, 3.141)), 0.0)) - 0.22;
-  return min(ground, min(table_top, orb));
+  let phase = scene_id * 0.73 + t_anim * 1.5;
+  let wrapped = phase - 6.2831853 * round(phase * 0.15915494);
+  let orb_x = select(0.0, 0.38 * cos(wrapped), scene_id > 21.5);
+  let orb = length(p - vec3<f32>(orb_x, 0.65 + 0.08 * sin(wrapped), 0.0)) - select(0.22, 0.28, scene_id > 21.5);
+  let pillar_l = length(p.xz - vec2<f32>(-1.05, -0.55)) - select(0.14, 0.22, scene_id > 21.5);
+  let pillar_r = length(p.xz - vec2<f32>(1.05, -0.55)) - select(0.14, 0.09, scene_id > 21.5);
+  let arch = max(min(pillar_l, pillar_r), p.y - 1.35);
+  return min(min(ground, arch), min(table_top, orb));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -63,11 +69,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
   let pix = gid.y * w + gid.x;
   let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;
   let ro = frame_uni.cam_pos.xyz;
-  let rd = normalize(vec3<f32>(uv.x * (f32(w) / f32(h)), -uv.y, -1.6));
-  let ccd_guard = ccd4_motion_margin(0.0, 0.0, 0.0, 0.0, 1.0) + FLUX_SAGITTA_RATIO * 0.0;
+  let fwd = normalize(frame_uni.cam_dir.xyz);
+  let right = normalize(cross(fwd, vec3<f32>(0.0, 1.0, 0.0)));
+  let up = cross(right, fwd);
+  let rd = normalize(fwd * 1.6 + right * (uv.x * (f32(w) / f32(h))) - up * uv.y);
+  let ccd_guard = ccd4_motion_margin(0.016, 0.05, 0.02, 0.25, 1.0) + FLUX_SAGITTA_RATIO * 0.002;
   var t_hit: f32 = 0.05;
   for (var s: u32 = 0u; s < 48u; s = s + 1u) {
-    let d = eval_scene_sdf(ro + rd * t_hit, frame_uni.time_scene.y) - ccd_guard;
+    let d = eval_scene_sdf(ro + rd * t_hit, frame_uni.time_scene.y, frame_uni.time_scene.x) - ccd_guard;
     if (d < 0.001 || t_hit > 40.0) { break; }
     let step = slopebox_tangent_step(d, -1.12, 4.0);
     if (step <= 0.0) { break; }

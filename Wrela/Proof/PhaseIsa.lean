@@ -10,11 +10,13 @@ and 32-bit & 64-bit trap-free `DIV`/`REM`.
 
 import Std.Tactic.BVDecide
 import Wrela.Spec.PhaseIsa
+import Wrela.Impl.Isa.DeckOracle
 
 namespace Wrela.Proof.PhaseIsa
 
 open Wrela.Spec.Genesis
 open Wrela.Spec.PhaseIsa
+open Wrela.Impl.Isa.DeckOracle
 
 theorem sandbox_u8_bv (base off mask : BitVec 32) (hm : isValidRegionMask mask = true) :
     sandboxAddr base off mask 0xFFFFFFFF#32 ≤ mask := by
@@ -126,5 +128,14 @@ theorem verifiedPhaseIsaWitness : VerifiedPhaseIsa refPhaseMachine := {
   divS64TrapFree := fun a => ⟨by simp [refPhaseMachine, trapFreeDivS64], by decide⟩
   remS64TrapFree := fun a => ⟨by simp [refPhaseMachine, trapFreeRemS64], by decide⟩
 }
+
+/-- Structural Impl binding: `DeckOracle.stepPhaseOp` executes all trap-free signed/unsigned
+    32-bit and 64-bit DIV/REM ops without ever halting (`halted = s.halted`) and advances `pc`. -/
+theorem oracle_phase_divrem_never_halts (w : BitVec 32) (s : PhaseVmState) :
+    (stepPhaseOp .i32DivS w s).halted = s.halted ∧
+    (stepPhaseOp .i32RemS w s).halted = s.halted ∧
+    (stepPhaseOp .i64DivS w s).halted = s.halted ∧
+    (stepPhaseOp .i64RemS w s).halted = s.halted := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
 
 end Wrela.Proof.PhaseIsa

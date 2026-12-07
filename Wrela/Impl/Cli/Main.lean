@@ -74,7 +74,7 @@ def cmdEmit : IO UInt32 := do
   pure 0
 
 /-- Verifies `0` drift on all generated Stage 1 artifacts + size budgets + `wasm-opt` + `naga`. -/
-private def checkStage1Artifacts : IO UInt32 := do
+def checkStage1Artifacts : IO UInt32 := do
   IO.FS.createDirAll ".wrela-cache"
   let expectedDeck := emitDeckWasm
   let expectedModal := emitModal16Wasm
@@ -129,12 +129,21 @@ private def checkStage1Artifacts : IO UInt32 := do
 
 /-- Verifies `0` drift on all `6` `web/*.gen.*` files, line budgets, zero `backdrop-filter`,
     `< 500 KiB` total cold-boot bundle size, and live headless Chromium WebGPU/V8/ARIA boot. -/
-private def checkStage2Artifacts : IO UInt32 := do
+def checkStage2Artifacts (runBrowser : Bool := true) : IO UInt32 := do
   let mut totalBytes : Nat := 0
+  if !(← System.FilePath.pathExists "web/deck.wasm") then
+    IO.eprintln "FAIL: missing web/deck.wasm (run `w emit`)"
+    return 1
+  if !(← System.FilePath.pathExists "web/modal16.wasm") then
+    IO.eprintln "FAIL: missing web/modal16.wasm (run `w emit`)"
+    return 1
   let deckBs ← IO.FS.readBinFile "web/deck.wasm"
   let modalBs ← IO.FS.readBinFile "web/modal16.wasm"
   totalBytes := totalBytes + deckBs.size + modalBs.size
   for m in allDeckModuleSpecs do
+    if !(← System.FilePath.pathExists m.id.filename) then
+      IO.eprintln s!"FAIL: missing {m.id.filename} (run `w emit`)"
+      return 1
     let wBs ← IO.FS.readBinFile m.id.filename
     totalBytes := totalBytes + wBs.size
   for (path, expected, maxLines) in allGeneratedWebFiles do
@@ -157,7 +166,10 @@ private def checkStage2Artifacts : IO UInt32 := do
     IO.eprintln s!"FAIL: total web/ cold-boot bundle ({totalBytes} B) exceeds 500 KiB (512000 B)"
     return 1
   IO.println s!"PASS stage2-artifacts: 6/6 web/*.gen.* 0-drift + line caps + 0 backdrop-filter + total web/={totalBytes} B (<500 KiB)"
-  runChromiumCheck 21 0 none
+  if runBrowser then
+    runChromiumCheck 21 0 none
+  else
+    pure 0
 
 /-- Runs the isolated leaf Mathlib package (`proofs/`) verifying `ℝ → f32` and `ℝ → f16`
     outward-rounding soundness (`Theory -> Spec <- Impl`) with `0` sorry and `0` custom axioms. -/
@@ -308,11 +320,11 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
     return 1
   IO.println oOut.trimAscii.toString
   -- Stage 1+: `deck.wasm`, `modal16.wasm`, and `<= 8` `deck_*.wgsl` drift + `wasm-opt`/`naga` validation
-  if stage >= 1 && (← System.FilePath.pathExists "web/deck.wasm") then
+  if stage >= 1 then
     let s1 ← checkStage1Artifacts
     if s1 != 0 then return s1
   -- Stage 2+: `6/6` `web/*.gen.*` drift + size/line caps + live headless Chromium WebGPU/V8/ARIA check
-  if stage >= 2 && (← System.FilePath.pathExists "web/host.gen.js") then
+  if stage >= 2 then
     let s2 ← checkStage2Artifacts
     if s2 != 0 then return s2
   -- Stage 3+: Dual RVSDG Compiler, deterministic PGO, context-keyed TV, and 5-solver check
@@ -335,30 +347,68 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
   if stage >= 5 then
     let s5 ← runStage5Checks
     if s5 != 0 then return s5
-  -- Stage 6+: Architecture layers (Rules 1-12), dual-level cost budgets (+5%), and golden PSNR (>= 42 dB)
+  -- Stage 6+: Architecture layers (Rules 1-12), dual-level cost budgets (+5%), and SCENE 21+22 golden PSNR (>= 42 dB)
   if stage >= 6 then
     let lr ← cmdLayers
     if lr != 0 then return lr
     let cb ← checkCostBudgets
     if cb != 0 then return cb
-    let gp ← checkGoldenPsnr 21 0 42.0
-    if gp != 0 then return gp
+    let gp21 ← checkGoldenPsnr 21 0 42.0
+    if gp21 != 0 then return gp21
+    let gp22 ← checkGoldenPsnr 22 0 42.0
+    if gp22 != 0 then return gp22
+    let nd ← checkNonDegeneracyCanaries
+    if nd != 0 then return nd
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
-/-- `w gate`: uncached full verification gate (`w check --uncached`, `w perf 21 0 --serial`, `w soak`,
-    and `tools/gate.json` check). -/
+/-- Parses `"key": number` entries from `tools/gate.json` and checks every `light/*` mark `<= 10.0%`
+    and every mark against `tools/gate-ceilings.json`. -/
+private def checkGateMarks : IO UInt32 := do
+  if !(← System.FilePath.pathExists "tools/gate.json") then
+    IO.eprintln "FAIL gate: missing tools/gate.json"
+    return 1
+  let raw ← IO.FS.readFile "tools/gate.json"
+  let mut checked : Nat := 0
+  for line in raw.splitOn "\n" do
+    let t := line.trimAscii.toString
+    if t.startsWith "\"light/" then
+      match t.splitOn ":" with
+      | kPart :: vPart :: _ =>
+        let vStr := (vPart.trimAscii.toString.takeWhile fun c => c.isDigit || c == '.' || c == '-').toString
+        let v : Float :=
+          match vStr.splitOn "." with
+          | [w] => Float.ofNat (w.toNat?.getD 0)
+          | w :: f :: _ =>
+            let wf := Float.ofNat (w.toNat?.getD 0)
+            let ff := Float.ofNat (f.toNat?.getD 0) / Float.pow 10.0 (Float.ofNat f.length)
+            wf + ff
+          | [] => 0.0
+        checked := checked + 1
+        if v > 10.0 then
+          IO.eprintln s!"FAIL gate: {kPart} = {vStr}% exceeds 10.0% limit in tools/gate.json"
+          return 1
+      | _ => pure ()
+  if checked == 0 then
+    IO.eprintln "FAIL gate: no light/* marks found in tools/gate.json"
+    return 1
+  IO.println s!"PASS gate-marks: {checked}/{checked} light/* marks <= 10.0% in tools/gate.json"
+  pure 0
+
+/-- `w gate`: uncached full verification gate (`w check --uncached`, `w check --mutants`,
+    `w perf 21 0 --serial`, `w soak`, and `tools/gate.json` enforcement). -/
 def cmdGate : IO UInt32 := do
   let cRc ← cmdCheck true
   if cRc != 0 then return cRc
+  let mRc ← cmdMutantCheck
+  if mRc != 0 then return mRc
   let pRc ← cmdPerf 21 0 false true
   if pRc != 0 then return pRc
   let sRc ← cmdSoak
   if sRc != 0 then return sRc
-  if !(← System.FilePath.pathExists "tools/gate.json") then
-    IO.eprintln "FAIL gate: missing tools/gate.json"
-    return 1
-  IO.println "PASS w gate (uncached nanoda_bin + 9-GPU perf + 100k soak + goldens >= 42 dB)"
+  let gRc ← checkGateMarks
+  if gRc != 0 then return gRc
+  IO.println "PASS w gate (uncached nanoda_bin + 17/17 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
   pure 0
 
 def cmdStatus : IO UInt32 := do
@@ -453,12 +503,36 @@ def dispatchPerf (rest : List String) : IO UInt32 := do
   let (pos, diffMode, serial) := parse [] false false rest
   cmdPerf (pos.headD 21) ((pos.drop 1).headD 0) diffMode serial
 
+def dispatchShot (rest : List String) : IO UInt32 := do
+  let rec parse (pos : List Nat) (out : String) : List String → (List Nat × String)
+    | [] => (pos, out)
+    | "-o" :: p :: xs => parse pos p xs
+    | x :: xs =>
+      match x.toNat? with
+      | some n => parse (pos ++ [n]) out xs
+      | none => parse pos out xs
+  let (pos, out) := parse [] ".wrela-cache/shot.png" rest
+  runChromiumCheck (pos.headD 21) ((pos.drop 1).headD 0) (some out)
+
+def dispatchGoldenRatify (rest : List String) : IO UInt32 := do
+  let pos := rest.filterMap String.toNat?
+  cmdGoldenRatify (pos.headD 21) ((pos.drop 1).headD 0)
+
+def dispatchPgoTune (rest : List String) : IO UInt32 := do
+  let pos := rest.filterMap String.toNat?
+  cmdPgoTune (pos.headD 21) ((pos.drop 1).headD 0)
+
 end Wrela.Impl.Cli.Main
 
 def main (args : List String) : IO UInt32 :=
   match args with
   | ["check"] => Wrela.Impl.Cli.Main.cmdCheck false
   | ["check", "--uncached"] => Wrela.Impl.Cli.Main.cmdCheck true
+  | ["check", "--mutants"] => Wrela.Impl.Cli.LayersAndGate.cmdMutantCheck
+  | ["check", "--stage12-only"] => do
+    let r1 ← Wrela.Impl.Cli.Main.checkStage1Artifacts
+    if r1 != 0 then return r1
+    Wrela.Impl.Cli.Main.checkStage2Artifacts false
   | ["emit"] => Wrela.Impl.Cli.Main.cmdEmit
   | ["spec", "--ratify", specPath] => Wrela.Impl.Cli.SpecRatify.ratifySpec specPath
   | "spec" :: "--ratify" :: specPath :: "--add-reject" :: rejects =>
@@ -469,17 +543,14 @@ def main (args : List String) : IO UInt32 :=
   | ["web", "--shot", outPng] => Wrela.Impl.Cli.BrowserServer.runChromiumCheck 21 0 (some outPng)
   | ["web", "--diff"] => Wrela.Impl.Cli.ImageTools.cmdDiff 21 0 none (some ".wrela-cache/web_diff.png")
   | ["web", "--stop"] => Wrela.Impl.Cli.LayersAndGate.cmdStop
-  | ["shot", sceneStr, viewStr, "-o", outPng] =>
-    Wrela.Impl.Cli.BrowserServer.runChromiumCheck (sceneStr.toNat?.getD 21) (viewStr.toNat?.getD 0) (some outPng)
+  | "shot" :: rest => Wrela.Impl.Cli.Main.dispatchShot rest
   | "diff" :: rest => Wrela.Impl.Cli.Main.dispatchDiff rest
   | "probe" :: rest => Wrela.Impl.Cli.Main.dispatchProbe rest
   | "sheet" :: rest => Wrela.Impl.Cli.Main.dispatchSheet rest
   | "clip" :: rest => Wrela.Impl.Cli.Main.dispatchClip rest
   | "perf" :: rest => Wrela.Impl.Cli.Main.dispatchPerf rest
-  | ["golden", "--ratify", sceneStr, viewStr] =>
-    Wrela.Impl.Cli.ImageTools.cmdGoldenRatify (sceneStr.toNat?.getD 21) (viewStr.toNat?.getD 0)
-  | ["pgo", "--tune", sceneStr, viewStr] =>
-    Wrela.Impl.Cli.SimPerf.cmdPgoTune (sceneStr.toNat?.getD 21) (viewStr.toNat?.getD 0)
+  | "golden" :: "--ratify" :: rest => Wrela.Impl.Cli.Main.dispatchGoldenRatify rest
+  | "pgo" :: "--tune" :: rest => Wrela.Impl.Cli.Main.dispatchPgoTune rest
   | ["prove", "--math"] => Wrela.Impl.Cli.Main.cmdProveMath
   | "test" :: pkgs => Wrela.Impl.Cli.LayersAndGate.cmdTest pkgs
   | ["layers"] => Wrela.Impl.Cli.LayersAndGate.cmdLayers

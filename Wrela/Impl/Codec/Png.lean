@@ -120,18 +120,19 @@ private structure BitReader where
   data : ByteArray
   bitPos : Nat
 
-private def BitReader.readBits (r : BitReader) (n : Nat) : Nat × BitReader :=
-  Id.run do
-    let mut acc : Nat := 0
-    let mut pos := r.bitPos
-    for i in [:n] do
-      let byteIdx := pos / 8
-      let bitIdx := pos % 8
-      let b := if byteIdx < r.data.size then (r.data.get! byteIdx).toNat else 0
-      let bit := (b >>> bitIdx) &&& 1
-      acc := acc ||| (bit <<< i)
-      pos := pos + 1
-    pure (acc, { r with bitPos := pos })
+private def BitReader.readBits? (r : BitReader) (n : Nat) : Except String (Nat × BitReader) := do
+  if r.bitPos + n > r.data.size * 8 then
+    throw "DEFLATE bitstream EOF"
+  let mut acc : Nat := 0
+  let mut pos := r.bitPos
+  for i in [:n] do
+    let byteIdx := pos / 8
+    let bitIdx := pos % 8
+    let b := (r.data.get! byteIdx).toNat
+    let bit := (b >>> bitIdx) &&& 1
+    acc := acc ||| (bit <<< i)
+    pos := pos + 1
+  pure (acc, { r with bitPos := pos })
 
 private def BitReader.alignByte (r : BitReader) : BitReader :=
   let rem := r.bitPos % 8
@@ -161,26 +162,25 @@ private def buildHuff (lens : Array Nat) : HuffTable :=
         offs := offs.set! l (p + 1)
     pure { counts, symbols := syms }
 
-private def decodeHuff (r : BitReader) (h : HuffTable) : Except String (Nat × BitReader) :=
-  Id.run do
-    let mut code : Nat := 0
-    let mut first : Nat := 0
-    let mut idx : Nat := 0
-    let mut cur := r
-    for len in [1:16] do
-      let (bit, nxt) := cur.readBits 1
-      cur := nxt
-      code := (code <<< 1) ||| bit
-      let c := h.counts[len]!
-      if code < first + c then
-        let symIdx := idx + (code - first)
-        if symIdx < h.symbols.size then
-          return .ok (h.symbols[symIdx]!, cur)
-        else
-          return .error "huffman symbol out of range"
-      idx := idx + c
-      first := (first + c) <<< 1
-    return .error "invalid huffman code"
+private def decodeHuff (r : BitReader) (h : HuffTable) : Except String (Nat × BitReader) := do
+  let mut code : Nat := 0
+  let mut first : Nat := 0
+  let mut idx : Nat := 0
+  let mut cur := r
+  for len in [1:16] do
+    let (bit, nxt) ← cur.readBits? 1
+    cur := nxt
+    code := (code <<< 1) ||| bit
+    let c := h.counts[len]!
+    if code < first + c then
+      let symIdx := idx + (code - first)
+      if symIdx < h.symbols.size then
+        return (h.symbols[symIdx]!, cur)
+      else
+        throw "huffman symbol out of range"
+    idx := idx + c
+    first := (first + c) <<< 1
+  throw "invalid huffman code"
 
 private def fixedLitLenTable : HuffTable :=
   Id.run do
@@ -225,44 +225,46 @@ def zlibInflate (z : ByteArray) (maxOut : Nat := 16777216) : Except String ByteA
     throw "zlib header FCHECK failed"
   if (flg &&& 0x20) != 0 then
     throw "zlib preset dictionary unsupported"
-  let mut r : BitReader := { data := z, bitPos := 16 }
+  let payloadEnd := z.size - 4
+  let payloadData := z.extract 0 payloadEnd
+  let mut r : BitReader := { data := payloadData, bitPos := 16 }
   let mut out : ByteArray := ByteArray.empty
   let mut done := false
   let maxBlocks := 65536
   for _ in [:maxBlocks] do
     if done then break
-    let (bfinal, r1) := r.readBits 1
-    let (btype, r2) := r1.readBits 2
+    let (bfinal, r1) ← r.readBits? 1
+    let (btype, r2) ← r1.readBits? 2
     r := r2
     if btype == 0 then
       let ra := r.alignByte
       let byteOff := ra.bitPos / 8
-      if byteOff + 4 > z.size then
+      if byteOff + 4 > payloadEnd then
         throw "truncated stored DEFLATE block"
-      let len := (z.get! byteOff).toNat ||| ((z.get! (byteOff + 1)).toNat <<< 8)
-      let nlen := (z.get! (byteOff + 2)).toNat ||| ((z.get! (byteOff + 3)).toNat <<< 8)
+      let len := (payloadData.get! byteOff).toNat ||| ((payloadData.get! (byteOff + 1)).toNat <<< 8)
+      let nlen := (payloadData.get! (byteOff + 2)).toNat ||| ((payloadData.get! (byteOff + 3)).toNat <<< 8)
       if ((len ^^^ nlen) &&& 0xFFFF) != 0xFFFF then
         throw "stored DEFLATE LEN/NLEN mismatch"
       let dataStart := byteOff + 4
-      if dataStart + len > z.size || out.size + len > maxOut then
+      if dataStart + len > payloadEnd || out.size + len > maxOut then
         throw "stored DEFLATE block out of bounds"
-      out := out ++ z.extract dataStart (dataStart + len)
+      out := out ++ payloadData.extract dataStart (dataStart + len)
       r := { ra with bitPos := (dataStart + len) * 8 }
     else if btype == 1 || btype == 2 then
       let (litTbl, distTbl, rTbl) ←
         if btype == 1 then
           pure (fixedLitLenTable, fixedDistTable, r)
         else
-          let (hlitRaw, rA) := r.readBits 5
-          let (hdistRaw, rB) := rA.readBits 5
-          let (hclenRaw, rC) := rB.readBits 4
+          let (hlitRaw, rA) ← r.readBits? 5
+          let (hdistRaw, rB) ← rA.readBits? 5
+          let (hclenRaw, rC) ← rB.readBits? 4
           let hlit := hlitRaw + 257
           let hdist := hdistRaw + 1
           let hclen := hclenRaw + 4
           let mut clLens : Array Nat := Array.replicate 19 0
           let mut rCur := rC
           for i in [:hclen] do
-            let (v, rNext) := rCur.readBits 3
+            let (v, rNext) ← rCur.readBits? 3
             rCur := rNext
             clLens := clLens.set! clOrder[i]! v
           let clTbl := buildHuff clLens
@@ -275,23 +277,26 @@ def zlibInflate (z : ByteArray) (maxOut : Nat := 16777216) : Except String ByteA
             if sym < 16 then
               allLens := allLens.push sym
             else if sym == 16 then
-              let (rep, rN2) := rCur.readBits 2
+              let (rep, rN2) ← rCur.readBits? 2
               rCur := rN2
-              let prev := if allLens.size > 0 then allLens[allLens.size - 1]! else 0
+              if allLens.isEmpty then throw "invalid repeat-previous length at start"
+              let prev := allLens[allLens.size - 1]!
               for _ in [:rep + 3] do
                 if allLens.size < totalLens then allLens := allLens.push prev
             else if sym == 17 then
-              let (rep, rN2) := rCur.readBits 3
+              let (rep, rN2) ← rCur.readBits? 3
               rCur := rN2
               for _ in [:rep + 3] do
                 if allLens.size < totalLens then allLens := allLens.push 0
             else if sym == 18 then
-              let (rep, rN2) := rCur.readBits 7
+              let (rep, rN2) ← rCur.readBits? 7
               rCur := rN2
               for _ in [:rep + 11] do
                 if allLens.size < totalLens then allLens := allLens.push 0
             else
               throw "invalid dynamic code length symbol"
+          if allLens.size < totalLens then
+            throw "incomplete dynamic Huffman code length table"
           pure (buildHuff (allLens.extract 0 hlit), buildHuff (allLens.extract hlit totalLens), rCur)
       r := rTbl
       let mut blockDone := false
@@ -307,11 +312,11 @@ def zlibInflate (z : ByteArray) (maxOut : Nat := 16777216) : Except String ByteA
         else
           let li := sym - 257
           if li >= lenBaseTable.size then throw "invalid DEFLATE length symbol"
-          let (le, rL) := r.readBits lenExtraTable[li]!
+          let (le, rL) ← r.readBits? lenExtraTable[li]!
           let matchLen := lenBaseTable[li]! + le
           let (dsym, rD) ← decodeHuff rL distTbl
           if dsym >= distBaseTable.size then throw "invalid DEFLATE distance symbol"
-          let (de, rD2) := rD.readBits distExtraTable[dsym]!
+          let (de, rD2) ← rD.readBits? distExtraTable[dsym]!
           r := rD2
           let dist := distBaseTable[dsym]! + de
           if dist == 0 || dist > out.size || out.size + matchLen > maxOut then
@@ -319,11 +324,15 @@ def zlibInflate (z : ByteArray) (maxOut : Nat := 16777216) : Except String ByteA
           for _ in [:matchLen] do
             let b := out.get! (out.size - dist)
             out := out.push b
+      if !blockDone then
+        throw "unterminated DEFLATE Huffman block"
     else
       throw "reserved DEFLATE block type 3"
     if bfinal == 1 then
       done := true
-  let expectedAdler := readBe32 z (z.size - 4)
+  if !done then
+    throw "DEFLATE stream ended before final block"
+  let expectedAdler := readBe32 z payloadEnd
   if adler32 out != expectedAdler then
     throw "zlib Adler-32 checksum mismatch"
   pure out
@@ -362,18 +371,26 @@ def decodePng (bs : ByteArray) : Except String RgbaImage := do
     let crcOff := dataStart + chunkLen
     if crcOff + 4 > bs.size then
       throw "truncated PNG chunk"
-    let tag := String.fromUTF8! (bs.extract tagStart dataStart)
+    let tag ←
+      match String.fromUTF8? (bs.extract tagStart dataStart) with
+      | some s => pure s
+      | none => throw "invalid non-UTF-8 PNG chunk tag"
     let payload := bs.extract dataStart crcOff
     let storedCrc := readBe32 bs crcOff
     let calcCrc := crc32 (bs.extract tagStart crcOff)
     if storedCrc != calcCrc then
       throw s!"PNG CRC-32 mismatch in chunk {tag}"
     if tag == "IHDR" then
-      if payload.size < 13 then throw "truncated IHDR"
+      if payload.size != 13 then throw "invalid IHDR length"
       width := (readBe32 payload 0).toNat
       height := (readBe32 payload 4).toNat
       bitDepth := (payload.get! 8).toNat
       colorType := (payload.get! 9).toNat
+      let compMethod := (payload.get! 10).toNat
+      let filterMethod := (payload.get! 11).toNat
+      let interlaceMethod := (payload.get! 12).toNat
+      if compMethod != 0 || filterMethod != 0 || interlaceMethod != 0 then
+        throw s!"unsupported PNG IHDR compression={compMethod}/filter={filterMethod}/interlace={interlaceMethod}"
       sawIhdr := true
     else if tag == "IDAT" then
       idat := idat ++ payload
@@ -394,6 +411,8 @@ def decodePng (bs : ByteArray) : Except String RgbaImage := do
   for y in [:height] do
     let rowBase := y * (stride + 1)
     let ftype := (raw.get! rowBase).toNat
+    if ftype > 4 then
+      throw s!"invalid PNG scanline filter type {ftype}"
     let mut curRow : Array UInt8 := Array.replicate stride 0
     for x in [:stride] do
       let rawByte := (raw.get! (rowBase + 1 + x)).toNat
@@ -444,6 +463,12 @@ structure DiffReport where
 /-- Builds a 3-panel visual diff (`[ref | cur | 8x amplified heatmap]`) with PSNR, MAE, % changed, and bbox. -/
 def diffHeatmap (refImg curImg : RgbaImage) : DiffReport :=
   let (psnrDb, mae) := compareImages refImg curImg
+  let refOk := refImg.width > 0 && refImg.height > 0 && refImg.pixels.size >= refImg.width * refImg.height * 4
+  let curOk := curImg.width > 0 && curImg.height > 0 && curImg.pixels.size >= curImg.width * curImg.height * 4
+  if !refOk || !curOk then
+    { psnrDb := 0.0, mae := 255.0, pctChanged := 100.0, bbox := (0, 0, 0, 0),
+      panel3 := { width := 1, height := 1, pixels := ByteArray.mk #[255, 0, 0, 255] } }
+  else
   let w := min refImg.width curImg.width
   let h := min refImg.height curImg.height
   Id.run do
@@ -511,6 +536,9 @@ private def fmt2 (x : Float) : String :=
     edge RMS, and 5×5 local luma std). -/
 def probeImage (img : RgbaImage) (atPt? : Option (Nat × Nat) := none)
     (box? : Option (Nat × Nat × Nat × Nat) := none) : String :=
+  if img.width == 0 || img.height == 0 || img.pixels.size < img.width * img.height * 4 then
+    "probe invalid-image (empty or truncated pixel buffer)"
+  else
   Id.run do
     let (x0, y0, bw, bh) :=
       match box? with

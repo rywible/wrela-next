@@ -100,6 +100,17 @@ default: {
     }
     this.nodeCount = this.nodes.size;
   }
+  removeNode(id) {
+    const el = this.nodes.get(id);
+    if (el) { el.remove(); this.nodes.delete(id); this.nodeCount = this.nodes.size; }
+  }
+  routeGamepad(dir) {
+    const els = Array.from(this.nodes.values()).filter((e) => typeof e.focus === 'function');
+    if (els.length === 0) return;
+    const idx = els.indexOf(document.activeElement);
+    const next = (idx + (dir < 0 ? els.length - 1 : 1)) % els.length;
+    els[next].focus();
+  }
   closeModal() {
     if (this.trappedIds.length === 0) return;
     this.trappedIds = [];

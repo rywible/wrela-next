@@ -161,22 +161,27 @@ def verify (pubKey msg sig : ByteArray) : Bool :=
         encodePoint lhs == encodePoint rhs
       | _, _ => false
 
-private def hexByte (c1 c2 : Char) : UInt8 :=
-  let d (c : Char) : Nat :=
-    if '0' <= c && c <= '9' then c.toNat - '0'.toNat
-    else if 'a' <= c && c <= 'f' then 10 + c.toNat - 'a'.toNat
-    else if 'A' <= c && c <= 'F' then 10 + c.toNat - 'A'.toNat
-    else 0
-  UInt8.ofNat (d c1 * 16 + d c2)
+private def hexNibble? (c : Char) : Option Nat :=
+  if '0' <= c && c <= '9' then some (c.toNat - '0'.toNat)
+  else if 'a' <= c && c <= 'f' then some (10 + c.toNat - 'a'.toNat)
+  else if 'A' <= c && c <= 'F' then some (10 + c.toNat - 'A'.toNat)
+  else none
+
+/-- Strict hex decoder: rejects odd-length strings and any non-hex character! -/
+def fromHex? (s : String) : Option ByteArray :=
+  let rec go : List Char → ByteArray → Option ByteArray
+    | [], acc => some acc
+    | [_], _ => none
+    | a :: b :: rest, acc =>
+      match hexNibble? a, hexNibble? b with
+      | some hi, some lo => go rest (acc.push (UInt8.ofNat (hi * 16 + lo)))
+      | _, _ => none
+  go s.toList ByteArray.empty
 
 def fromHex (s : String) : ByteArray :=
-  let cs := s.toList
-  let rec go : List Char → ByteArray → ByteArray
-    | a :: b :: rest, acc => go rest (acc.push (hexByte a b))
-    | _, acc => acc
-  go cs ByteArray.empty
+  (fromHex? s).getD ByteArray.empty
 
-/-- RFC 8032 Section 7.1 Test Vector 1 (empty message) + forged-signature rejection test. -/
+/-- RFC 8032 Section 7.1 Test Vector 1 (empty message) + forged-signature & invalid-hex rejection tests. -/
 def selfTest : Bool :=
   let seed := fromHex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
   let expectedPub := "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
@@ -186,6 +191,8 @@ def selfTest : Bool :=
   let pub := publicKeyFromSeed seed
   let sig := sign seed ByteArray.empty
   let forged := sig.set! 0 (sig.get! 0 ^^^ 0x01)
+  (fromHex? "zz").isNone &&
+  (fromHex? "abc").isNone &&
   toHex pub == expectedPub &&
   toHex sig == expectedSig &&
   verify pub ByteArray.empty sig &&

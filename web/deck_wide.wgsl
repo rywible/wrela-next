@@ -41,8 +41,14 @@ fn flux_safe_f32(x: f32) -> f32 {
   return x;
 }
 
+fn flux_wrap_pi(a: f32) -> f32 {
+  let r = a - 6.2831853 * round(a * 0.15915494);
+  return clamp(r, -3.1415926, 3.1415926);
+}
+
 fn flux_step_alu(op: u32, a: f32, b: f32, c: f32) -> f32 {
   switch (op) {
+    case 0u: { return a; }
     case 1u: { return flux_safe_f32(a + b); }
     case 2u: { return flux_safe_f32(a - b); }
     case 3u: { return flux_safe_f32(a * b); }
@@ -54,10 +60,22 @@ fn flux_step_alu(op: u32, a: f32, b: f32, c: f32) -> f32 {
     case 9u: { return flux_safe_f32(-a); }
     case 10u: { return sqrt(max(a, 0.0)); }
     case 11u: { return inverseSqrt(max(a, 1e-12)); }
-    case 12u: { return sin(clamp(a, -3.141, 3.141)); }
-    case 13u: { return cos(clamp(a, -3.141, 3.141)); }
+    case 12u: { return sin(flux_wrap_pi(a)); }
+    case 13u: { return cos(flux_wrap_pi(a)); }
+    case 14u: { return exp2(clamp(a, -64.0, 64.0)); }
+    case 15u: { return log2(max(a, 1e-12)); }
+    case 16u: { return floor(a); }
+    case 17u: { return ceil(a); }
+    case 18u: { return fract(a); }
     case 19u: { return clamp(a, b, c); }
     case 20u: { return mix(a, b, c); }
+    case 21u: { return step(a, b); }
+    case 22u: { return smoothstep(a, b, c); }
+    case 27u: { return select(b, a, c != 0.0); }
+    case 28u: { return select(0.0, 1.0, a < b); }
+    case 29u: { return select(0.0, 1.0, a <= b); }
+    case 30u: { return select(0.0, 1.0, a == b); }
+    case 31u: { return a; }
     default: { return a; }
   }
 }
@@ -69,7 +87,9 @@ var<workgroup> sh_wide: array<vec4<f32>, 256>; // 4,096 B; total <= 16,384 B
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   if (lid == 0u) { sh_prog_len = max(1u, min(dispatch_ubo.prog_len, 256u)); }
-  sh_prog[lid] = ro_slab[(dispatch_ubo.prog_off + lid) & 0x3FFFu];
+  for (var _k: u32 = lid; _k < 256u; _k = _k + 64u) {
+    sh_prog[_k] = ro_slab[(dispatch_ubo.prog_off + _k) & 0x3FFFu];
+  }
   var regs: array<vec4<u32>, 9>; // 9 x vec4u register file including acc
   let w = u32(max(frame_uni.resolution.x, 1.0));
   let h = u32(max(frame_uni.resolution.y, 1.0));
@@ -80,9 +100,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
   var acc: f32 = bitcast<f32>(ping_in_slab[pix & 0x3FFFu]);
   sh_wide[lid] = vec4<f32>(a, b, acc, 1.0);
   workgroupBarrier();
-  let op_word = workgroupUniformLoad(&sh_prog_len);
+  let prog_n = workgroupUniformLoad(&sh_prog_len);
   if (in_bounds) {
-    acc = flux_step_alu(op_word & 0x7Fu, a, b, acc);
+    acc = flux_step_alu(sh_prog[0u] & 0x7Fu, a, b, acc);
+    acc = flux_step_alu(sh_prog[min(1u, prog_n - 1u)] & 0x7Fu, acc, b, a);
   }
   workgroupBarrier();
   if (in_bounds) {

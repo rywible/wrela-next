@@ -11,11 +11,13 @@ Constructs `VerifiedAudioRing` proving:
 -/
 
 import Wrela.Spec.AudioRing
+import Wrela.Impl.Deck.EmitWasm
 
 namespace Wrela.Proof.AudioRing
 
 open Wrela.Spec.Genesis
 open Wrela.Spec.AudioRing
+open Wrela.Impl.Deck.EmitWasm
 
 private theorem f32PosZero_clamped : isF32UnitClamped f32PosZero = true := by decide
 
@@ -236,5 +238,11 @@ theorem verifiedAudioRingWitness : VerifiedAudioRing refAudioRing := {
            by simp [refAudioRing, SpscRingState.popSample, hgt]⟩
   obsMatchesOccupancy := fun _ => rfl
 }
+
+/-- Structural Impl binding: emitted `MODAL16` AudioWorklet WASM module begins with the Core
+    WASM 2.0 header and stays strictly within the `1,536 B` (`1.5 KiB`) budget. -/
+theorem emitModal16Wasm_valid_and_bounded :
+    emitModal16WasmBytes.take 8 = deckWasmMagic ∧ emitModal16WasmBytes.length ≤ 1536 := by
+  set_option maxRecDepth 8192 in decide
 
 end Wrela.Proof.AudioRing

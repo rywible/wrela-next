@@ -8,12 +8,14 @@ lowering refinement, `WcetHalts`, soundness of `.proved` and `.refutedConcrete c
 
 import Wrela.Spec.FrontendSema
 import Wrela.Impl.Frontend.Sema
+import Wrela.Impl.Frontend.VcGen
 
 namespace Wrela.Proof.FrontendSema
 
 open Wrela.Spec.Genesis
 open Wrela.Spec.FrontendSema
 open Wrela.Impl.Frontend.Sema
+open Wrela.Impl.Frontend.VcGen
 
 private theorem freeVars_bin_split (xs ys : List Nat)
     (h : (xs ++ ys.filter (fun y => !xs.contains y)).isEmpty = true) :
@@ -304,5 +306,241 @@ theorem verifiedFrontendSemaWitness : VerifiedFrontendSema runtimeFrontendImpl :
   obsExact := fun _ => rfl
   obsDet := fun _ => rfl
 }
+
+/-- Valuation mapping shifted LIA difference variable indices (`0` = zero origin, `id + 1` =
+    user variable `id`) back to the `VcExpr` environment `env`. -/
+def evalLiaVar (env : List (Nat × Int)) : Nat → Int
+  | 0 => 0
+  | n + 1 => lookupEnv env n
+
+/-- Exact Pure-Kernel soundness & completeness of `VcGen.vcToLiaDiff?`: every extracted
+    difference constraint `(u, v, c)` is logically equivalent to `evalVc vc env = true`
+    under the shifted valuation `evalLiaVar` (preventing any collision with LIA var `0`). -/
+theorem vcToLiaDiff_sound (vc : VcExpr) (u v : Nat) (c : Int)
+    (h : vcToLiaDiff? vc = some (u, v, c)) (env : List (Nat × Int)) :
+    evalVc vc env = true ↔ evalLiaVar env u - evalLiaVar env v ≤ c := by
+  cases vc with
+  | le a b =>
+    unfold vcToLiaDiff? at h
+    dsimp only at h
+    cases a with
+    | var ia =>
+      cases b with
+      | var ib =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl⟩
+        simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+      | litInt kb =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl⟩
+        simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+      | add ba bb =>
+        cases ba with
+        | var ib =>
+          cases bb with
+          | litInt kb =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | var _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litInt kb =>
+          cases bb with
+          | var ib =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litBool _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+        | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+      | sub ba bb =>
+        cases ba with
+        | var ib =>
+          cases bb with
+          | litInt kb =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | var _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+        | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+      | litBool _ | mulConst _ _ | eq _ _ | le _ _
+      | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+    | litInt ka =>
+      cases b with
+      | var ib =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl⟩
+        simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+      | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+      | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+    | add aa ab =>
+      cases b with
+      | var ib =>
+        cases aa with
+        | var ia =>
+          cases ab with
+          | litInt ka =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | var _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litInt ka =>
+          cases ab with
+          | var ia =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litBool _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+        | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+      | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+      | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+    | sub aa ab =>
+      cases aa with
+      | var ia =>
+        cases ab with
+        | var ib =>
+          cases b with
+          | litInt kb =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | var _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litInt ka =>
+          cases b with
+          | var ib =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litInt kb =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litBool _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+        | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+      | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+      | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+    | litBool _ | mulConst _ _ | eq _ _ | le _ _
+    | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+  | lt a b =>
+    unfold vcToLiaDiff? at h
+    dsimp only at h
+    cases a with
+    | var ia =>
+      cases b with
+      | var ib =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl⟩
+        simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+      | litInt kb =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl⟩
+        simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+      | add ba bb =>
+        cases ba with
+        | var ib =>
+          cases bb with
+          | litInt kb =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | var _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litInt kb =>
+          cases bb with
+          | var ib =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litBool _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+        | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+      | sub ba bb =>
+        cases ba with
+        | var ib =>
+          cases bb with
+          | litInt kb =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | var _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+        | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+      | litBool _ | mulConst _ _ | eq _ _ | le _ _
+      | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+    | litInt ka =>
+      cases b with
+      | var ib =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl⟩
+        simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+      | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+      | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+    | add aa ab =>
+      cases b with
+      | var ib =>
+        cases aa with
+        | var ia =>
+          cases ab with
+          | litInt ka =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | var _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litInt ka =>
+          cases ab with
+          | var ia =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litBool _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+        | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+      | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+      | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+    | sub aa ab =>
+      cases aa with
+      | var ia =>
+        cases ab with
+        | var ib =>
+          cases b with
+          | litInt kb =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | var _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litInt ka =>
+          cases b with
+          | var ib =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litInt kb =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl⟩
+            simp only [evalVc, decide_eq_true_eq]; simp [evalVcInt, evalLiaVar]; try (constructor <;> intro h' <;> omega)
+          | litBool _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+          | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+        | litBool _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+        | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+      | litBool _ | litInt _ | add _ _ | sub _ _ | mulConst _ _ | eq _ _ | le _ _
+      | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+    | litBool _ | mulConst _ _ | eq _ _ | le _ _
+    | lt _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
+  | litBool _ | litInt _ | var _ | add _ _ | sub _ _ | mulConst _ _
+  | eq _ _ | not _ | and _ _ | or _ _ | implies _ _ | modNat _ _ => cases h
 
 end Wrela.Proof.FrontendSema

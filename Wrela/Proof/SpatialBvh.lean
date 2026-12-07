@@ -7,11 +7,13 @@ Verified-SAT Tier (`bv_decide` on 30-bit Morton bit-interleaving disjointness & 
 
 import Std.Tactic.BVDecide
 import Wrela.Spec.SpatialBvh
+import Wrela.Impl.Wgsl.EmitWgsl
 
 namespace Wrela.Proof.SpatialBvh
 
 open Wrela.Spec.Genesis
 open Wrela.Spec.SpatialBvh
+open Wrela.Impl.Wgsl.EmitWgsl
 
 theorem morton3D_channels_disjoint (x y z : BitVec 32) :
     ((expandBits10 x <<< 2) &&& (expandBits10 y <<< 1) = 0#32) ∧
@@ -40,5 +42,12 @@ theorem verifiedSpatialBvhWitness : VerifiedSpatialBvh refSpatialBvh := {
   complete := bvhQuery_complete
   sound := bvhQuery_sound
 }
+
+/-- Structural Impl binding: both LBVH/visibility WGSL pipelines (`deck_trace.wgsl`, `deck_visbuf.wgsl`)
+    exist in the fixed `EmitWgsl.allDeckModuleSpecs` table and satisfy the `16 KiB` SRAM budget. -/
+theorem bvh_wgsl_modules_present_and_bounded :
+    allDeckModuleSpecs.any (fun m => m.id == .deckTrace && m.workgroupSramBytes ≤ 16384) = true ∧
+    allDeckModuleSpecs.any (fun m => m.id == .deckVisbuf && m.workgroupSramBytes ≤ 16384) = true := by
+  decide
 
 end Wrela.Proof.SpatialBvh

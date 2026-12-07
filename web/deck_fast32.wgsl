@@ -41,8 +41,14 @@ fn flux_safe_f32(x: f32) -> f32 {
   return x;
 }
 
+fn flux_wrap_pi(a: f32) -> f32 {
+  let r = a - 6.2831853 * round(a * 0.15915494);
+  return clamp(r, -3.1415926, 3.1415926);
+}
+
 fn flux_step_alu(op: u32, a: f32, b: f32, c: f32) -> f32 {
   switch (op) {
+    case 0u: { return a; }
     case 1u: { return flux_safe_f32(a + b); }
     case 2u: { return flux_safe_f32(a - b); }
     case 3u: { return flux_safe_f32(a * b); }
@@ -54,10 +60,22 @@ fn flux_step_alu(op: u32, a: f32, b: f32, c: f32) -> f32 {
     case 9u: { return flux_safe_f32(-a); }
     case 10u: { return sqrt(max(a, 0.0)); }
     case 11u: { return inverseSqrt(max(a, 1e-12)); }
-    case 12u: { return sin(clamp(a, -3.141, 3.141)); }
-    case 13u: { return cos(clamp(a, -3.141, 3.141)); }
+    case 12u: { return sin(flux_wrap_pi(a)); }
+    case 13u: { return cos(flux_wrap_pi(a)); }
+    case 14u: { return exp2(clamp(a, -64.0, 64.0)); }
+    case 15u: { return log2(max(a, 1e-12)); }
+    case 16u: { return floor(a); }
+    case 17u: { return ceil(a); }
+    case 18u: { return fract(a); }
     case 19u: { return clamp(a, b, c); }
     case 20u: { return mix(a, b, c); }
+    case 21u: { return step(a, b); }
+    case 22u: { return smoothstep(a, b, c); }
+    case 27u: { return select(b, a, c != 0.0); }
+    case 28u: { return select(0.0, 1.0, a < b); }
+    case 29u: { return select(0.0, 1.0, a <= b); }
+    case 30u: { return select(0.0, 1.0, a == b); }
+    case 31u: { return a; }
     default: { return a; }
   }
 }

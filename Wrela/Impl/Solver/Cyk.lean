@@ -69,25 +69,49 @@ def countDerivations (g : CnfGrammar) (tokens : List Nat) : Nat :=
         chart := chart.setIfInBounds (len - 1) row
       pure (getCount (getCell chart (n - 1) 0) g.startSym)
 
-private def allStringsOfLen (alphabet : List Nat) : Nat → List (List Nat)
-  | 0 => [[]]
-  | k + 1 =>
-    let shorter := allStringsOfLen alphabet k
-    alphabet.flatMap (fun tok => shorter.map (fun s => tok :: s))
+/-- 3-way CYK unambiguity verdict: NEVER conflates budget exhaustion with `unambiguous`! -/
+inductive CykCheckResult where
+  | unambiguous
+  | ambiguous (cex : List Nat)
+  | budgetExhausted (checked : Nat)
+  deriving DecidableEq, BEq
 
-/-- Checks whether `g` is unambiguous on strings of length `1..maxLen` over `alphabet`
-    (capped at `maxChecks` strings for deterministic termination).
-    Returns `none` if unambiguous, or `some ambigTokens` as a concrete counterexample! -/
+/-- Lazily enumerates strings of length `len` over `alphabet` in base-`|alphabet|` odometer order
+    (zero exponential memory allocation!) and returns 3-way `CykCheckResult`. -/
 def findAmbiguousInput (g : CnfGrammar) (alphabet : List Nat) (maxLen : Nat)
-    (maxChecks : Nat := 4096) : Option (List Nat) :=
-  Id.run do
-    let mut checked : Nat := 0
-    for len in [1 : maxLen + 1] do
-      for s in allStringsOfLen alphabet len do
-        if checked >= maxChecks then return none
-        checked := checked + 1
-        if countDerivations g s >= 2 then
-          return some s
-    return none
+    (maxChecks : Nat := 4096) : CykCheckResult :=
+  let alph := alphabet.toArray
+  if alph.isEmpty then .unambiguous
+  else
+    Id.run do
+      let mut checked : Nat := 0
+      let base := alph.size
+      for len in [1 : maxLen + 1] do
+        let mut digits : Array Nat := Array.replicate len 0
+        let mut hasMore := true
+        for _ in [:maxChecks + 1] do
+          if !hasMore then break
+          if checked >= maxChecks then
+            return .budgetExhausted checked
+          let mut str : List Nat := []
+          for idx in [:len] do
+            str := str ++ [alph[digits[idx]!]!]
+          checked := checked + 1
+          if countDerivations g str >= 2 then
+            return .ambiguous str
+          -- Increment base-`base` odometer
+          let mut pos := len
+          let mut carry := true
+          for _ in [:len] do
+            if !carry then break
+            pos := pos - 1
+            let nxt := digits[pos]! + 1
+            if nxt < base then
+              digits := digits.set! pos nxt
+              carry := false
+            else
+              digits := digits.set! pos 0
+          if carry then hasMore := false
+      return .unambiguous
 
 end Wrela.Impl.Solver.Cyk

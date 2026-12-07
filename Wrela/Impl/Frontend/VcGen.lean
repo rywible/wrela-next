@@ -38,7 +38,7 @@ structure VcReport where
     SOUNDNESS INVARIANT: ALL user variables `.var id` are shifted to `id + 1` (`≥ 1`), and LIA
     variable `0` is reserved EXCLUSIVELY as the constant zero reference (`x_0 = 0`), preventing
     any collision with `.var 0`! Zero wildcards on `VcExpr`. -/
-private def vcToLiaDiff? (vc : VcExpr) : Option (Nat × Nat × Int) :=
+def vcToLiaDiff? (vc : VcExpr) : Option (Nat × Nat × Int) :=
   let handlePair (strict : Bool) (lhs rhs : VcExpr) : Option (Nat × Nat × Int) :=
     let delta : Int := if strict then -1 else 0
     match lhs with
@@ -60,7 +60,16 @@ private def vcToLiaDiff? (vc : VcExpr) : Option (Nat × Nat × Int) :=
           | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
         | .litBool _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
         | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-      | .litBool _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
+      | .sub a b =>
+        match a with
+        | .var v =>
+          match b with
+          | .litInt k => some (u + 1, v + 1, -k + delta)
+          | .litBool _ | .var _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
+          | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
+        | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
+        | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
+      | .litBool _ | .mulConst _ _ | .eq _ _ | .le _ _
       | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
     | .litInt k =>
       match rhs with
@@ -85,7 +94,26 @@ private def vcToLiaDiff? (vc : VcExpr) : Option (Nat × Nat × Int) :=
         | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
       | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
       | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-    | .litBool _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
+    | .sub a b =>
+      match a with
+      | .var u =>
+        match b with
+        | .var v =>
+          match rhs with
+          | .litInt k => some (u + 1, v + 1, k + delta)
+          | .litBool _ | .var _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
+          | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
+        | .litInt k =>
+          match rhs with
+          | .var v => some (u + 1, v + 1, k + delta)
+          | .litInt c => some (u + 1, 0, c + k + delta)
+          | .litBool _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
+          | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
+        | .litBool _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
+        | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
+      | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
+      | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
+    | .litBool _ | .mulConst _ _ | .eq _ _ | .le _ _
     | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
   match vc with
   | .le a b => handlePair false a b
@@ -97,7 +125,7 @@ private def flattenAndHyps : VcExpr → Option (List LiaConstraint)
   | .and a b =>
     match flattenAndHyps a, flattenAndHyps b with
     | some ha, some hb => some (ha ++ hb)
-    | _, _ => none
+    | some _, none | none, some _ | none, none => none
   | .le a b => (vcToLiaDiff? (.le a b)).map (fun (u, v, c) => [LiaConstraint.diff u v c])
   | .lt a b => (vcToLiaDiff? (.lt a b)).map (fun (u, v, c) => [LiaConstraint.diff u v c])
   | .litBool _ | .litInt _ | .var _ | .add _ _ | .sub _ _ | .mulConst _ _
@@ -109,7 +137,7 @@ private def tryProveViaLia (vc : VcExpr) : Bool :=
   | .implies hyp concl =>
     match flattenAndHyps hyp, vcToLiaDiff? concl with
     | some hs, some (u, v, c) => proveDiffImplication 256 hs u v c
-    | _, _ => false
+    | some _, none | none, some _ | none, none => false
   | .le a b =>
     match vcToLiaDiff? (.le a b) with
     | some (u, v, c) => proveDiffImplication 256 [] u v c
@@ -121,70 +149,75 @@ private def tryProveViaLia (vc : VcExpr) : Bool :=
   | .litBool _ | .litInt _ | .var _ | .add _ _ | .sub _ _ | .mulConst _ _
   | .eq _ _ | .not _ | .and _ _ | .or _ _ | .modNat _ _ => false
 
-/-- Try to prove a propositional VC valid by negating it into CNF and running
-    `CdclLrat.solveSatVerified` (verified by Lean's proven `Std.Tactic.BVDecide.LRAT.check`!). -/
-private def propNegToCnf? : VcExpr → Option CnfFormula
-  | .or lhs rhs =>
-    match lhs with
-    | .var a =>
-      match rhs with
-      | .not inner =>
-        match inner with
-        | .var b => if a == b then some [[Int.ofNat (a + 1)], [-(Int.ofNat (a + 1))]] else none
-        | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-        | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-      | .litBool _ | .litInt _ | .var _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _
-      | .le _ _ | .lt _ _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-    | .not inner =>
-      match inner with
-      | .var a =>
-        match rhs with
-        | .var b => if a == b then some [[Int.ofNat (a + 1)], [-(Int.ofNat (a + 1))]] else none
-        | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-        | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-      | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-      | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-    | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-    | .lt _ _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-  | .implies lhs rhs =>
-    match lhs with
-    | .var a =>
-      match rhs with
-      | .var b => if a == b then some [[Int.ofNat (a + 1)], [-(Int.ofNat (a + 1))]] else none
-      | .or r1 r2 =>
-        match r1 with
-        | .var b =>
-          match r2 with
-          | .var c =>
-            if a == b || a == c then
-              some [[Int.ofNat (a + 1)], [-(Int.ofNat (b + 1))], [-(Int.ofNat (c + 1))]]
-            else none
-          | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-          | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-        | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-        | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-      | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-      | .lt _ _ | .not _ | .and _ _ | .implies _ _ | .modNat _ _ => none
-    | .and l1 l2 =>
-      match l1 with
-      | .var a =>
-        match l2 with
-        | .var b =>
-          match rhs with
-          | .var c =>
-            if a == c || b == c then
-              some [[Int.ofNat (a + 1)], [Int.ofNat (b + 1)], [-(Int.ofNat (c + 1))]]
-            else none
-          | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-          | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-        | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-        | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-      | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-      | .lt _ _ | .not _ | .and _ _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-    | .litBool _ | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .eq _ _ | .le _ _
-    | .lt _ _ | .not _ | .or _ _ | .implies _ _ | .modNat _ _ => none
-  | .litBool _ | .litInt _ | .var _ | .add _ _ | .sub _ _ | .mulConst _ _
-  | .eq _ _ | .le _ _ | .lt _ _ | .not _ | .and _ _ | .modNat _ _ => none
+/-- Computes the maximum variable ID referenced in a `VcExpr` so Tseitin auxiliary variables
+    start strictly above all user variable IDs (`nextAux = maxVar + 2`). Zero wildcards! -/
+private def maxVarId : VcExpr → Nat
+  | .var id => id + 1
+  | .litBool _ | .litInt _ => 0
+  | .not a | .mulConst _ a | .modNat a _ => maxVarId a
+  | .add a b | .sub a b | .eq a b | .le a b | .lt a b | .and a b | .or a b | .implies a b =>
+    max (maxVarId a) (maxVarId b)
+
+/-- General Tseitin CNF encoder for arbitrary propositional `VcExpr` (`.litBool`, `.var`, `.not`,
+    `.and`, `.or`, `.implies`, `.eq`). Returns `(rootLit, clauses, nextVar)` with zero wildcards. -/
+private def tseitinEncode (e : VcExpr) (nextV : Nat) : Option (Int × CnfFormula × Nat) :=
+  match e with
+  | .var a => some (Int.ofNat (a + 1), [], nextV)
+  | .litBool b =>
+    let v := Int.ofNat nextV
+    some (v, if b then [[v]] else [[-v]], nextV + 1)
+  | .not a =>
+    match tseitinEncode a nextV with
+    | none => none
+    | some (la, ca, nv) => some (-la, ca, nv)
+  | .and a b =>
+    match tseitinEncode a nextV with
+    | none => none
+    | some (la, ca, nv1) =>
+      match tseitinEncode b nv1 with
+      | none => none
+      | some (lb, cb, nv2) =>
+        let v := Int.ofNat nv2
+        -- v <-> (la ∧ lb): (¬v ∨ la) ∧ (¬v ∨ lb) ∧ (v ∨ ¬la ∨ ¬lb)
+        some (v, ca ++ cb ++ [[-v, la], [-v, lb], [v, -la, -lb]], nv2 + 1)
+  | .or a b =>
+    match tseitinEncode a nextV with
+    | none => none
+    | some (la, ca, nv1) =>
+      match tseitinEncode b nv1 with
+      | none => none
+      | some (lb, cb, nv2) =>
+        let v := Int.ofNat nv2
+        -- v <-> (la ∨ lb): (¬v ∨ la ∨ lb) ∧ (v ∨ ¬la) ∧ (v ∨ ¬lb)
+        some (v, ca ++ cb ++ [[-v, la, lb], [v, -la], [v, -lb]], nv2 + 1)
+  | .implies a b =>
+    match tseitinEncode a nextV with
+    | none => none
+    | some (la, ca, nv1) =>
+      match tseitinEncode b nv1 with
+      | none => none
+      | some (lb, cb, nv2) =>
+        let v := Int.ofNat nv2
+        -- v <-> (¬la ∨ lb): (¬v ∨ ¬la ∨ lb) ∧ (v ∨ la) ∧ (v ∨ ¬lb)
+        some (v, ca ++ cb ++ [[-v, -la, lb], [v, la], [v, -lb]], nv2 + 1)
+  | .eq a b =>
+    match tseitinEncode a nextV with
+    | none => none
+    | some (la, ca, nv1) =>
+      match tseitinEncode b nv1 with
+      | none => none
+      | some (lb, cb, nv2) =>
+        let v := Int.ofNat nv2
+        -- v <-> (la <-> lb)
+        some (v, ca ++ cb ++ [[-v, -la, lb], [-v, la, -lb], [v, la, lb], [v, -la, -lb]], nv2 + 1)
+  | .litInt _ | .add _ _ | .sub _ _ | .mulConst _ _ | .le _ _ | .lt _ _ | .modNat _ _ => none
+
+/-- Negate an arbitrary propositional `VcExpr` into equisatisfiable Tseitin CNF for `CdclLrat`. -/
+private def propNegToCnf? (vc : VcExpr) : Option CnfFormula :=
+  let startAux := maxVarId vc + 1
+  match tseitinEncode vc startAux with
+  | none => none
+  | some (rootLit, clauses, _) => some ([-rootLit] :: clauses)
 
 private def tryProveViaCdclLrat (vc : VcExpr) : Bool :=
   match propNegToCnf? vc with
@@ -277,9 +310,12 @@ def exportLeanObligationsBatch (mods : List WrelaModule) : String :=
         let defName := s!"ob_{mIdx}_{modPrefix}_{sanitizeIdent f.name}_{idx}"
         a ++
         s!"def {defName} : VcExpr :=\n  {renderVcExprLean vc}\n\n" ++
-        s!"theorem prove_{defName} (env : List (Nat × Int)) :\n" ++
-        s!"    evalVc {defName} env = true := by\n" ++
-        s!"  simp [{defName}, evalVc, evalVcInt]\n\n"
+        s!"def obligation_{defName} : Prop :=\n" ++
+        s!"  ∀ env : List (Nat × Int), evalVc {defName} env = true\n\n" ++
+        (if (vcFreeVars vc).isEmpty then
+          s!"theorem prove_{defName} : obligation_{defName} := by\n" ++
+          s!"  intro env; simp only [{defName}, evalVc, evalVcInt]; decide\n\n"
+        else "")
       ) acc2) acc) ""
   header ++ body
 

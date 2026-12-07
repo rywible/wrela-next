@@ -7,11 +7,13 @@ macro expansion bisimulation & early-clobber preservation.
 -/
 
 import Wrela.Spec.Certifier
+import Wrela.Impl.Frontend.Lower
 
 namespace Wrela.Proof.Certifier
 
 open Wrela.Spec.Genesis
 open Wrela.Spec.Certifier
+open Wrela.Impl.Frontend.Lower
 
 abbrev RegFile := Nat → UInt32
 
@@ -118,5 +120,54 @@ theorem verifiedCertifierWitness : VerifiedCertifier refCertifier := {
       simp only [Bool.and_eq_true] at hpp
       exact hpp.1
 }
+
+private theorem trunc7_pack_pure (c : BitVec 7) (dst ra rb rc : BitVec 6) (ex : Bool) :
+    (c.zeroExtend 32 |||
+      (dst.zeroExtend 32 <<< 7) |||
+      (ra.zeroExtend 32 <<< 13) |||
+      (rb.zeroExtend 32 <<< 19) |||
+      (rc.zeroExtend 32 <<< 25) |||
+      (if ex then 1#32 <<< 31 else 0#32)).truncate 7 = c := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h32 : i < 32 := by omega
+  have h7 : i < 7 := hi
+  have h13 : i < 13 := by omega
+  have h19 : i < 19 := by omega
+  have h25 : i < 25 := by omega
+  have hex : (if ex = true then (1#32 <<< 31) else 0#32).getLsbD i = false := by
+    cases ex
+    · simp
+    · match i with
+      | 0 | 1 | 2 | 3 | 4 | 5 | 6 => rfl
+      | _ + 7 => omega
+  simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_or,
+    BitVec.getLsbD_shiftLeft, h7, h32, h13, h19, h25, hex,
+    decide_true, Bool.true_and, Bool.not_true, Bool.false_and, Bool.or_false]
+
+private theorem trunc7_encodeFluxWord_nonMacro (op : Wrela.Spec.FluxIsa.FluxOp)
+    (hnm : op ≠ .macroCall) (dst ra rb rc : BitVec 6) (ex : Bool) :
+    (Wrela.Spec.FluxIsa.encodeFluxWord
+      { op := op, dst := dst, ra := ra, rb := rb, rc := rc, exact := ex }).truncate 7 = op.code := by
+  cases op with
+  | macroCall => exact absurd rfl hnm
+  | nop | add | sub | mul | div | fma | min | max | abs | neg | sqrt | rsqrt
+  | sin | cos | exp2 | log2 | floor | ceil | fract | clamp | mix | step | smoothstep
+  | dot3 | cross3 | length3 | norm3 | select | cmpLt | cmpLe | cmpEq | mov | constF12
+  | loadEnv | loadParam | storeOut | skipIfGt | skipIfLe | loopBegin | loopEnd | extOp =>
+    exact trunc7_pack_pure _ dst ra rb rc ex
+
+/-- Structural Impl binding: every `FluxExpr` lowered by `Lower.compileFluxExprToWords` produces
+    a non-empty list of spec-decodable `FluxInst` words (Pure-Kernel, zero `bv_decide`). -/
+theorem lower_compileFluxExpr_decodable (fe : Wrela.Spec.CompilerTV.FluxExpr) (r : BitVec 6) :
+    (compileFluxExprToWords fe r).all (fun w => (Wrela.Spec.FluxIsa.decodeFluxWord w).isSome) = true := by
+  induction fe with
+  | const _ | var _ | add _ _ | sub _ _ | mul _ _ | fma _ _ _ | neg _ | min _ _ | max _ _ | select _ _ _ =>
+    simp only [compileFluxExprToWords, List.all_cons, List.all_nil, Bool.and_true,
+      Wrela.Spec.FluxIsa.decodeFluxWord]
+    repeat rw [trunc7_encodeFluxWord_nonMacro _ (by decide)]
+    all_goals rfl
+  | letShare _ body _ ih =>
+    simpa [compileFluxExprToWords] using ih
 
 end Wrela.Proof.Certifier

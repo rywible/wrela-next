@@ -134,17 +134,23 @@ def runStage3SelfCheck : Except String String := do
   let badDec : AlgTerm := .sub (.rotr (.xor (.var 0) (.const 0x11111111#32)) 7) (.const 0x9E3779B9#32)
   if proveBijection 16 enc badDec then throw "E-Graph invertibility accepted broken cipher"
 
-  -- 8. CYK chart DP unambiguity + duplicate-rule immunity
+  -- 8. CYK chart DP unambiguity + duplicate-rule immunity + explicit budgetExhausted check
   let dupUnambigG : CnfGrammar := {
     startSym := 0, lexRules := [(1, 10), (1, 10), (2, 20)], binRules := [(0, 1, 2), (0, 1, 2)]
   }
-  if (findAmbiguousInput dupUnambigG [10, 20] 3).isSome then
-    throw "CYK false ambiguity on deduplicated grammar"
+  match findAmbiguousInput dupUnambigG [10, 20] 3 with
+  | .unambiguous => pure ()
+  | .ambiguous _ | .budgetExhausted _ => throw "CYK false ambiguity on deduplicated grammar"
   let ambigG : CnfGrammar := {
     startSym := 0, lexRules := [(0, 10)], binRules := [(0, 0, 0)]
   }
-  if findAmbiguousInput ambigG [10] 3 != some [10, 10, 10] then
-    throw "CYK failed concrete counterexample [10, 10, 10]"
+  match findAmbiguousInput ambigG [10] 3 with
+  | .ambiguous [10, 10, 10] => pure ()
+  | .ambiguous _ | .unambiguous | .budgetExhausted _ => throw "CYK failed concrete counterexample [10, 10, 10]"
+  -- Verify budget exhaustion NEVER silently passes as `.unambiguous`!
+  match findAmbiguousInput dupUnambigG [10, 20] 4 2 with
+  | .budgetExhausted _ => pure ()
+  | .unambiguous | .ambiguous _ => throw "CYK silently returned unambiguous on budget exhaustion"
 
   -- 9. BFS reachability with duplicate adjacency keys
   let spellGraph : AdjGraph := [(1, [2]), (1, [3]), (2, [4]), (3, [5]), (4, [1]), (5, [])]

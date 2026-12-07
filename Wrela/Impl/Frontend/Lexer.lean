@@ -112,17 +112,17 @@ private def scanLineComment (cs : List Char) (line : Nat) : List Char × Nat :=
   | '\n' :: rest => (rest, line + 1)
   | _ :: rest => scanLineComment rest line
 
-private def scanBlockComment (cs : List Char) (line : Nat) : List Char × Nat :=
+private def scanBlockComment (cs : List Char) (line : Nat) : List Char × Nat × Bool :=
   match cs with
-  | [] => ([], line)
-  | '*' :: '/' :: rest => (rest, line)
+  | [] => ([], line, false)
+  | '*' :: '/' :: rest => (rest, line, true)
   | '\n' :: rest => scanBlockComment rest (line + 1)
   | _ :: rest => scanBlockComment rest line
 
-private def scanStringLit (cs : List Char) (acc : List Char) (line : Nat) : String × List Char × Nat :=
+private def scanStringLit (cs : List Char) (acc : List Char) (line : Nat) : String × List Char × Nat × Bool :=
   match cs with
-  | [] => (String.ofList acc.reverse, [], line)
-  | '"' :: rest => (String.ofList acc.reverse, rest, line)
+  | [] => (String.ofList acc.reverse, [], line, false)
+  | '"' :: rest => (String.ofList acc.reverse, rest, line, true)
   | '\\' :: '\n' :: rest => scanStringLit rest ('\n' :: acc) (line + 1)
   | '\\' :: c :: rest => scanStringLit rest (c :: acc) line
   | '\n' :: rest => scanStringLit rest ('\n' :: acc) (line + 1)
@@ -163,46 +163,53 @@ private def scanSciExp (cs : List Char) : Option (String × List Char) :=
     else none
   | _ => none
 
-private def lexAux (fuel : Nat) (cs : List Char) (line : Nat) (acc : List Token) : List Token :=
+private def lexAux (fuel : Nat) (cs : List Char) (line : Nat) (acc : List Token)
+    (errs : List String) : List Token × List String :=
   match fuel, cs with
-  | 0, _ => acc.reverse
-  | _, [] => acc.reverse
+  | 0, _ => (acc.reverse, errs.reverse)
+  | _, [] => (acc.reverse, errs.reverse)
   | fuel + 1, c :: rest =>
     if c == '\n' then
-      lexAux fuel rest (line + 1) acc
+      lexAux fuel rest (line + 1) acc errs
     else if c == ' ' || c == '\t' || c == '\r' then
-      lexAux fuel rest line acc
+      lexAux fuel rest line acc errs
     else if c == '/' then
       match rest with
       | '/' :: r2 =>
         let (after, line') := scanLineComment r2 line
-        lexAux fuel after line' acc
+        lexAux fuel after line' acc errs
       | '*' :: r2 =>
-        let (after, line') := scanBlockComment r2 line
-        lexAux fuel after line' acc
-      | _ => lexAux fuel rest line ({ kind := .sym "/", line } :: acc)
+        let (after, line', closed) := scanBlockComment r2 line
+        let errs' := if closed then errs else s!"unclosed block comment at line {line}" :: errs
+        lexAux fuel after line' acc errs'
+      | _ => lexAux fuel rest line ({ kind := .sym "/", line } :: acc) errs
     else if c == '"' then
-      let (s, after, line') := scanStringLit rest [] line
-      lexAux fuel after line' ({ kind := .strLit s, line } :: acc)
+      let (s, after, line', closed) := scanStringLit rest [] line
+      let errs' := if closed then errs else s!"unclosed string literal at line {line}" :: errs
+      lexAux fuel after line' ({ kind := .strLit s, line } :: acc) errs'
     else if c == '@' then
       let (w, after) := takeWhileChars isIdentCont rest []
       let tk := if w == "test" then .attrTest else .ident ("@" ++ w)
-      lexAux fuel after line ({ kind := tk, line } :: acc)
+      lexAux fuel after line ({ kind := tk, line } :: acc) errs
     else if c == '#' then
       let (w, after) := takeWhileChars isIdentCont rest []
       let tk := if w == "replay" then .attrReplay else .ident ("#" ++ w)
-      lexAux fuel after line ({ kind := tk, line } :: acc)
+      lexAux fuel after line ({ kind := tk, line } :: acc) errs
     else if isIdentStart c then
       let (w, after) := takeWhileChars isIdentCont (c :: rest) []
-      lexAux fuel after line ({ kind := classifyWord w, line } :: acc)
+      lexAux fuel after line ({ kind := classifyWord w, line } :: acc) errs
     else if c == '0' then
       match rest with
       | 'x' :: r2 | 'X' :: r2 =>
         let (hexPart, afterHex) := takeWhileChars (fun ch => isHexDigit ch || ch == '_') r2 []
-        lexAux fuel afterHex line ({ kind := .intLit (Int.ofNat (parseHexChars hexPart)) .dimless, line } :: acc)
+        let hasDig := hexPart.toList.any isHexDigit
+        let errs' := if hasDig then errs else s!"empty hex literal at line {line}" :: errs
+        lexAux fuel afterHex line ({ kind := .intLit (Int.ofNat (parseHexChars hexPart)) .dimless, line } :: acc) errs'
       | 'b' :: r2 | 'B' :: r2 =>
         let (binPart, afterBin) := takeWhileChars (fun ch => ch == '0' || ch == '1' || ch == '_') r2 []
-        lexAux fuel afterBin line ({ kind := .intLit (Int.ofNat (parseBinChars binPart)) .dimless, line } :: acc)
+        let hasDig := binPart.toList.any (fun ch => ch == '0' || ch == '1')
+        let errs' := if hasDig then errs else s!"empty binary literal at line {line}" :: errs
+        lexAux fuel afterBin line ({ kind := .intLit (Int.ofNat (parseBinChars binPart)) .dimless, line } :: acc) errs'
       | _ =>
         let (intPart, afterInt) := takeWhileChars (fun ch => ch.isDigit || ch == '_') (c :: rest) []
         match afterInt with
@@ -214,18 +221,18 @@ private def lexAux (fuel : Nat) (cs : List Char) (line : Nat) (acc : List Token)
               | some (expStr, rem) => (intPart ++ "." ++ fracPart ++ expStr, rem)
               | none => (intPart ++ "." ++ fracPart, afterFrac)
             let (suf, afterSuf) := takeWhileChars isIdentStart afterSci []
-            lexAux fuel afterSuf line ({ kind := .floatLit rawNum (parseUnitSuffix suf), line } :: acc)
+            lexAux fuel afterSuf line ({ kind := .floatLit rawNum (parseUnitSuffix suf), line } :: acc) errs
           else
             let (suf, afterSuf) := takeWhileChars isIdentStart afterInt []
-            lexAux fuel afterSuf line ({ kind := .intLit (Int.ofNat (parseNatChars intPart)) (parseUnitSuffix suf), line } :: acc)
+            lexAux fuel afterSuf line ({ kind := .intLit (Int.ofNat (parseNatChars intPart)) (parseUnitSuffix suf), line } :: acc) errs
         | _ =>
           match scanSciExp afterInt with
           | some (expStr, rem) =>
             let (suf, afterSuf) := takeWhileChars isIdentStart rem []
-            lexAux fuel afterSuf line ({ kind := .floatLit (intPart ++ expStr) (parseUnitSuffix suf), line } :: acc)
+            lexAux fuel afterSuf line ({ kind := .floatLit (intPart ++ expStr) (parseUnitSuffix suf), line } :: acc) errs
           | none =>
             let (suf, afterSuf) := takeWhileChars isIdentStart afterInt []
-            lexAux fuel afterSuf line ({ kind := .intLit (Int.ofNat (parseNatChars intPart)) (parseUnitSuffix suf), line } :: acc)
+            lexAux fuel afterSuf line ({ kind := .intLit (Int.ofNat (parseNatChars intPart)) (parseUnitSuffix suf), line } :: acc) errs
     else if c.isDigit then
       let (intPart, afterInt) := takeWhileChars (fun ch => ch.isDigit || ch == '_') (c :: rest) []
       match afterInt with
@@ -237,38 +244,42 @@ private def lexAux (fuel : Nat) (cs : List Char) (line : Nat) (acc : List Token)
             | some (expStr, rem) => (intPart ++ "." ++ fracPart ++ expStr, rem)
             | none => (intPart ++ "." ++ fracPart, afterFrac)
           let (suf, afterSuf) := takeWhileChars isIdentStart afterSci []
-          lexAux fuel afterSuf line ({ kind := .floatLit rawNum (parseUnitSuffix suf), line } :: acc)
+          lexAux fuel afterSuf line ({ kind := .floatLit rawNum (parseUnitSuffix suf), line } :: acc) errs
         else
           let (suf, afterSuf) := takeWhileChars isIdentStart afterInt []
-          lexAux fuel afterSuf line ({ kind := .intLit (Int.ofNat (parseNatChars intPart)) (parseUnitSuffix suf), line } :: acc)
+          lexAux fuel afterSuf line ({ kind := .intLit (Int.ofNat (parseNatChars intPart)) (parseUnitSuffix suf), line } :: acc) errs
       | _ =>
         match scanSciExp afterInt with
         | some (expStr, rem) =>
           let (suf, afterSuf) := takeWhileChars isIdentStart rem []
-          lexAux fuel afterSuf line ({ kind := .floatLit (intPart ++ expStr) (parseUnitSuffix suf), line } :: acc)
+          lexAux fuel afterSuf line ({ kind := .floatLit (intPart ++ expStr) (parseUnitSuffix suf), line } :: acc) errs
         | none =>
           let (suf, afterSuf) := takeWhileChars isIdentStart afterInt []
-          lexAux fuel afterSuf line ({ kind := .intLit (Int.ofNat (parseNatChars intPart)) (parseUnitSuffix suf), line } :: acc)
+          lexAux fuel afterSuf line ({ kind := .intLit (Int.ofNat (parseNatChars intPart)) (parseUnitSuffix suf), line } :: acc) errs
     else
       match c, rest with
-      | ':', ':' :: r2 => lexAux fuel r2 line ({ kind := .sym "::", line } :: acc)
-      | '-', '>' :: r2 => lexAux fuel r2 line ({ kind := .sym "->", line } :: acc)
-      | '=', '=' :: '>' :: r3 => lexAux fuel r3 line ({ kind := .sym "==>", line } :: acc)
-      | '=', '>' :: r2 => lexAux fuel r2 line ({ kind := .sym "=>", line } :: acc)
-      | '=', '=' :: r2 => lexAux fuel r2 line ({ kind := .sym "==", line } :: acc)
-      | '!', '=' :: r2 => lexAux fuel r2 line ({ kind := .sym "!=", line } :: acc)
-      | '<', '=' :: r2 => lexAux fuel r2 line ({ kind := .sym "<=", line } :: acc)
-      | '>', '=' :: r2 => lexAux fuel r2 line ({ kind := .sym ">=", line } :: acc)
-      | '&', '&' :: r2 => lexAux fuel r2 line ({ kind := .sym "&&", line } :: acc)
-      | '|', '|' :: r2 => lexAux fuel r2 line ({ kind := .sym "||", line } :: acc)
-      | '<', '<' :: r2 => lexAux fuel r2 line ({ kind := .sym "<<", line } :: acc)
-      | '>', '>' :: r2 => lexAux fuel r2 line ({ kind := .sym ">>", line } :: acc)
-      | '.', '.' :: r2 => lexAux fuel r2 line ({ kind := .sym "..", line } :: acc)
-      | _, _ => lexAux fuel rest line ({ kind := .sym (String.singleton c), line } :: acc)
+      | ':', ':' :: r2 => lexAux fuel r2 line ({ kind := .sym "::", line } :: acc) errs
+      | '-', '>' :: r2 => lexAux fuel r2 line ({ kind := .sym "->", line } :: acc) errs
+      | '=', '=' :: '>' :: r3 => lexAux fuel r3 line ({ kind := .sym "==>", line } :: acc) errs
+      | '=', '>' :: r2 => lexAux fuel r2 line ({ kind := .sym "=>", line } :: acc) errs
+      | '=', '=' :: r2 => lexAux fuel r2 line ({ kind := .sym "==", line } :: acc) errs
+      | '!', '=' :: r2 => lexAux fuel r2 line ({ kind := .sym "!=", line } :: acc) errs
+      | '<', '=' :: r2 => lexAux fuel r2 line ({ kind := .sym "<=", line } :: acc) errs
+      | '>', '=' :: r2 => lexAux fuel r2 line ({ kind := .sym ">=", line } :: acc) errs
+      | '&', '&' :: r2 => lexAux fuel r2 line ({ kind := .sym "&&", line } :: acc) errs
+      | '|', '|' :: r2 => lexAux fuel r2 line ({ kind := .sym "||", line } :: acc) errs
+      | '<', '<' :: r2 => lexAux fuel r2 line ({ kind := .sym "<<", line } :: acc) errs
+      | '>', '>' :: r2 => lexAux fuel r2 line ({ kind := .sym ">>", line } :: acc) errs
+      | '.', '.' :: r2 => lexAux fuel r2 line ({ kind := .sym "..", line } :: acc) errs
+      | _, _ => lexAux fuel rest line ({ kind := .sym (String.singleton c), line } :: acc) errs
+
+/-- Tokenize Pure `.wrela` source text, reporting unclosed comments/strings and empty hex/bin literals. -/
+def lexWrelaChecked (src : String) : List Token × List String :=
+  let cs := src.toList
+  lexAux (cs.length + 1) cs 1 [] []
 
 /-- Tokenize Pure `.wrela` source text into a token stream. -/
 def lexWrela (src : String) : List Token :=
-  let cs := src.toList
-  lexAux (cs.length + 1) cs 1 []
+  (lexWrelaChecked src).1
 
 end Wrela.Impl.Frontend.Lexer

@@ -32,12 +32,20 @@ private def fmt2 (x : Float) : String :=
   s!"{sign}{whole}.{fracStr}"
 
 /-- Captures a live 640×360 RGBA frame from headless Chromium Dawn WebGPU. -/
-def captureFrame (scene view : Nat) (frameIdx : Nat := 0) : IO (Except String RgbaImage) := do
-  match ← runChromiumSession scene view true false 15000 frameIdx with
+def captureFrame (scene view : Nat) (frameIdx : Nat := 0)
+    (canaryLabel? : Option String := none) : IO (Except String RgbaImage) := do
+  match ← runChromiumSession scene view true false 15000 frameIdx canaryLabel? canaryLabel?.isSome with
   | .error e => pure (.error e)
-  | .ok (rep, rgba?) =>
+  | .ok (rep, rgba?, ax?) =>
     if (rep.splitOn "\"ok\":true").length <= 1 then
       return .error s!"chromium reported error: {rep}"
+    if let some cLbl := canaryLabel? then
+      match ax? with
+      | some axStr =>
+        if axStr.startsWith "CDP_ERROR:" || (axStr.splitOn cLbl).length <= 1 then
+          return .error s!"CDP Accessibility.getFullAXTree missing canary label '{cLbl}'"
+      | none =>
+        return .error s!"CDP Accessibility.getFullAXTree missing for canary '{cLbl}'"
     match rgba? with
     | none => pure (.error "GPU framebuffer readback missing")
     | some rgba =>
@@ -46,6 +54,43 @@ def captureFrame (scene view : Nat) (frameIdx : Nat := 0) : IO (Except String Rg
         pure (.error s!"unexpected RGBA size {rgba.size} (expected {expected})")
       else
         pure (.ok { width := 640, height := 360, pixels := rgba })
+
+/-- Non-Degeneracy & Canary Sensitivity Gate (Owner Steer §1.2):
+    1. `SCENE 21` vs `SCENE 22` goldens are visibly distinct (`PSNR < 35 dB`, distinct bytes).
+    2. `view 0` vs `view 1` and `frame 0` vs `frame 8` differ measurably (`MAE > 0.005`).
+    3. Synthetic canary (`CANARY_LABEL_42`) changes GPU pixels (`MAE > 0.005`) AND appears in
+       Chromium's real CDP `Accessibility.getFullAXTree`! -/
+def checkNonDegeneracyCanaries : IO UInt32 := do
+  let g21Bytes ← IO.FS.readBinFile (goldenPathFor 21 0)
+  let g22Bytes ← IO.FS.readBinFile (goldenPathFor 22 0)
+  if g21Bytes == g22Bytes then
+    IO.eprintln "FAIL non-degeneracy: scene21_v0.png and scene22_v0.png are bit-identical!"
+    return 1
+  let g21 ← match decodePng g21Bytes with | .ok i => pure i | .error e => IO.eprintln s!"FAIL decode g21: {e}"; return 1
+  let g22 ← match decodePng g22Bytes with | .ok i => pure i | .error e => IO.eprintln s!"FAIL decode g22: {e}"; return 1
+  let (psnr2122, _) := compareImages g21 g22
+  if psnr2122 >= 35.0 then
+    IO.eprintln s!"FAIL non-degeneracy: SCENE 21 vs SCENE 22 PSNR={fmt2 psnr2122} dB (>= 35.0 dB)"
+    return 1
+  let fV0 ← match ← captureFrame 21 0 0 with | .ok i => pure i | .error e => IO.eprintln s!"FAIL canary v0: {e}"; return 1
+  let fV1 ← match ← captureFrame 21 1 0 with | .ok i => pure i | .error e => IO.eprintln s!"FAIL canary v1: {e}"; return 1
+  let (_, maeView) := compareImages fV0 fV1
+  if maeView <= 0.005 then
+    IO.eprintln s!"FAIL non-degeneracy: view 0 vs view 1 MAE={fmt2 maeView} (<= 0.005)"
+    return 1
+  let fT8 ← match ← captureFrame 21 0 8 with | .ok i => pure i | .error e => IO.eprintln s!"FAIL canary f8: {e}"; return 1
+  let (_, maeFrame) := compareImages fV0 fT8
+  if maeFrame <= 0.005 then
+    IO.eprintln s!"FAIL non-degeneracy: frame 0 vs frame 8 MAE={fmt2 maeFrame} (<= 0.005)"
+    return 1
+  let fCanary ← match ← captureFrame 21 0 0 (some "CANARY_LABEL_42") with
+    | .ok i => pure i | .error e => IO.eprintln s!"FAIL canary CDP/GPU: {e}"; return 1
+  let (_, maeCanary) := compareImages fV0 fCanary
+  if maeCanary <= 0.005 then
+    IO.eprintln s!"FAIL non-degeneracy: canary GPU pixel MAE={fmt2 maeCanary} (<= 0.005)"
+    return 1
+  IO.println s!"PASS non-degeneracy: S21-vs-S22 PSNR={fmt2 psnr2122} dB (<35), view MAE={fmt2 maeView}, frame MAE={fmt2 maeFrame}, canary MAE={fmt2 maeCanary} + CDP AXTree 'CANARY_LABEL_42' OK"
+  pure 0
 
 /-- `w golden --ratify <scene> <view>`: captures settled WebGPU frame and updates `tools/goldens/`. -/
 def cmdGoldenRatify (scene view : Nat) : IO UInt32 := do

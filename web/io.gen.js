@@ -20,4 +20,6 @@ export class WrelaIO {
     }
     return false;
   }
+  connectSocket(url) { return typeof WebSocket !== 'undefined' ? new WebSocket(url) : null; }
+  openIdb(name) { return typeof indexedDB !== 'undefined' ? indexedDB.open(name, 1) : null; }
 }

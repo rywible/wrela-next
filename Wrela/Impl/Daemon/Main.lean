@@ -104,6 +104,54 @@ def runBench : IO UInt32 := do
   IO.println s!"PASS wrela-daemon --bench: cold={coldMs}ms warm_hit={warmMs}ms (<30ms) real_contract_invalidation={invalMs}ms (hits={st3.hits} misses={st3.misses})"
   return 0
 
+private def handleDaemonClient (client : Std.Async.TCP.Socket.Client)
+    (stRef : IO.Ref DaemonState) (contractMapRef : IO.Ref (List (String × UInt64))) : IO Bool := do
+  let data? ← client.recv? 4096 |>.block
+  let req :=
+    match data? with
+    | some b => (String.fromUTF8? b).getD ""
+    | none => ""
+  let trimmed := req.trimAscii.toString
+  if trimmed == "STOP" then
+    let _ ← client.send ("OK STOP\n".toUTF8) |>.block
+    let _ ← client.shutdown.block
+    return false
+  else if trimmed == "STATS" then
+    let st ← stRef.get
+    let _ ← client.send (s!"OK HITS={st.hits} MISSES={st.misses} ENTRIES={st.vcCache.length}\n".toUTF8) |>.block
+  else if trimmed.startsWith "VERIFY " then
+    let path := (trimmed.drop 7).toString.trimAscii.toString
+    let fp : System.FilePath := ⟨path⟩
+    if ← fp.pathExists then
+      let src ← IO.FS.readFile fp
+      let cMap ← contractMapRef.get
+      let transHash : UInt64 :=
+        (src.splitOn "\n").foldl (fun acc line =>
+          let t := line.trimAscii.toString
+          if t.startsWith "use " then
+            let imp := (t.drop 4).toString.trimAscii.toString.replace "::" "/"
+            match cMap.find? (fun (k, _) => (k.splitOn imp).length > 1 || (imp.splitOn ((k.splitOn ".").headD k)).length > 1) with
+            | some (_, h) => (acc ^^^ h) * 0x100000001B3
+            | none => acc
+          else acc) 0
+      let u := parseWrelaModule path src transHash
+      let cMap' := (path, u.contractSigHash) :: cMap.filter (fun (k, _) => k != path)
+      contractMapRef.set cMap'
+      if !u.parseErrors.isEmpty then
+        let _ ← client.send (s!"FAIL PARSE {u.parseErrors}\n".toUTF8) |>.block
+      else
+        let st ← stRef.get
+        let (st', ok, hit) := incrementalVerify st u.mod
+        stRef.set st'
+        let status := if ok then "OK" else "FAIL"
+        let _ ← client.send (s!"{status} HIT={hit} PATH={path}\n".toUTF8) |>.block
+    else
+      let _ ← client.send (s!"FAIL NOT_FOUND {path}\n".toUTF8) |>.block
+  else
+    let _ ← client.send ("OK PONG\n".toUTF8) |>.block
+  let _ ← client.shutdown.block
+  return true
+
 /-- Persistent stateful localhost TCP daemon serving `VERIFY <path>`, `STATS`, `PING`, and `STOP`
     with safe UTF-8 decoding (`0` `panic!`) and transitive-contract-keyed VC caching. -/
 def serveLoop (port : UInt16) : IO UInt32 := do
@@ -113,40 +161,24 @@ def serveLoop (port : UInt16) : IO UInt32 := do
   let bound ← srv.getSockName
   IO.println s!"wrela-daemon listening on 127.0.0.1:{bound.port}"
   let stRef ← IO.mkRef ({ vcCache := [], hits := 0, misses := 0 } : DaemonState)
+  let contractMapRef ← IO.mkRef ([] : List (String × UInt64))
   let mut running := true
   while running do
-    let client ← srv.accept.block
-    let data? ← client.recv? 4096 |>.block
-    let req :=
-      match data? with
-      | some b => (String.fromUTF8? b).getD ""
-      | none => ""
-    let trimmed := req.trimAscii.toString
-    if trimmed == "STOP" then
-      client.send ("OK STOP\n".toUTF8) |>.block
-      running := false
-    else if trimmed == "STATS" then
-      let st ← stRef.get
-      client.send (s!"OK HITS={st.hits} MISSES={st.misses} ENTRIES={st.vcCache.length}\n".toUTF8) |>.block
-    else if trimmed.startsWith "VERIFY " then
-      let path := (trimmed.drop 7).toString.trimAscii.toString
-      let fp : System.FilePath := ⟨path⟩
-      if ← fp.pathExists then
-        let src ← IO.FS.readFile fp
-        let u := parseWrelaModule path src
-        if !u.parseErrors.isEmpty then
-          client.send (s!"FAIL PARSE {u.parseErrors}\n".toUTF8) |>.block
-        else
-          let st ← stRef.get
-          let (st', ok, hit) := incrementalVerify st u.mod
-          stRef.set st'
-          let status := if ok then "OK" else "FAIL"
-          client.send (s!"{status} HIT={hit} PATH={path}\n".toUTF8) |>.block
-      else
-        client.send (s!"FAIL NOT_FOUND {path}\n".toUTF8) |>.block
-    else
-      client.send ("OK PONG\n".toUTF8) |>.block
-    client.shutdown.block
+    let client? : Option Std.Async.TCP.Socket.Client ←
+      try
+        let c ← srv.accept.block
+        pure (some c)
+      catch _ =>
+        pure none
+    match client? with
+    | none => pure ()
+    | some client =>
+      let keepGoing ←
+        try
+          handleDaemonClient client stRef contractMapRef
+        catch _ =>
+          pure true
+      running := keepGoing
   return 0
 
 end Wrela.Impl.Daemon.Main

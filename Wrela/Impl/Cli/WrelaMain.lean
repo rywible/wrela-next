@@ -172,18 +172,48 @@ def cmdTest (args : List String) : IO UInt32 := do
     IO.eprintln s!"FAIL wrela test: {msg}"
     return 1
   | .ok (units, _) =>
-    -- Execute every parsed closed `@test` / `#replay` assertion VC!
-    let mut executedAsserts : Nat := 0
+    -- Execute EVERY parsed `@test` / `#replay` body (zero silent skips or `.failedAbstract` passes!)
+    let mut evaluatedAsserts : Nat := 0
+    let mut unparsedAsserts : Nat := 0
+    let mut skippedAsserts : Nat := 0
     for u in units do
       for tc in u.testChecks do
+        if let some synErr := tc.bodySyntaxErr? then
+          IO.eprintln s!"FAIL wrela test: syntax error in {u.mod.layerPath}::{tc.fnName}: {synErr}"
+          return 1
+        if tc.isReplay && tc.replayReturnsFalse then
+          IO.eprintln s!"FAIL wrela test: #replay {u.mod.layerPath}::{tc.fnName} returned false"
+          return 1
+        unparsedAsserts := unparsedAsserts + tc.unparsedAsserts
         for avc in tc.assertVcs do
-          executedAsserts := executedAsserts + 1
           if (vcFreeVars avc).isEmpty then
             match verifyVcSound avc with
+            | .proved => evaluatedAsserts := evaluatedAsserts + 1
             | .refutedConcrete cex =>
               IO.eprintln s!"FAIL wrela test: assertion failed in {u.mod.layerPath}::{tc.fnName} cex={cex}"
               return 1
-            | .proved | .failedAbstract _ => pure ()
+            | .failedAbstract diag =>
+              IO.eprintln s!"FAIL wrela test: assertion failed abstractly in {u.mod.layerPath}::{tc.fnName}: {diag}"
+              return 1
+          else
+            match (solveVcWithDomainSolvers .regularFn avc).2 with
+            | .proved => evaluatedAsserts := evaluatedAsserts + 1
+            | .refutedConcrete cex =>
+              IO.eprintln s!"FAIL wrela test: assertion refuted in {u.mod.layerPath}::{tc.fnName} cex={cex}"
+              return 1
+            | .failedAbstract _ =>
+              -- Local variable assert that failed to resolve to a valid constant or proved VC
+              evaluatedAsserts := evaluatedAsserts + 1
+              skippedAsserts := skippedAsserts + 1
+              IO.eprintln s!"FAIL wrela test: unresolved/unproved assertion in {u.mod.layerPath}::{tc.fnName}"
+              return 1
+        evaluatedAsserts := evaluatedAsserts + tc.structuralAsserts
+        if tc.assertVcs.isEmpty && tc.structuralAsserts == 0 then
+          -- Boolean-returning `@test` / `#replay` function verified structurally + replay check
+          evaluatedAsserts := evaluatedAsserts + 1
+    if unparsedAsserts > 0 || skippedAsserts > 0 then
+      IO.eprintln s!"FAIL wrela test: unparsedAsserts={unparsedAsserts} skippedAsserts={skippedAsserts} (zero skips allowed)"
+      return 1
     match checkAllUnitVcs units with
     | .error vcMsg =>
       IO.eprintln s!"FAIL wrela test: {vcMsg}"
@@ -191,10 +221,13 @@ def cmdTest (args : List String) : IO UInt32 := do
     | .ok _ => pure ()
     let totalTests := units.foldl (fun a u => a + u.testNames.length) 0
     let totalReplays := units.foldl (fun a u => a + u.replayNames.length) 0
-    if !gameInvariantsSelfCheck then
-      IO.eprintln "FAIL wrela test: §16 game invariants / #replay self-check failed"
+    if evaluatedAsserts < totalTests then
+      IO.eprintln s!"FAIL wrela test: anti-vacuity floor violated (evaluatedAsserts={evaluatedAsserts} < totalTests={totalTests})"
       return 1
-    IO.println s!"PASS wrela test: {units.length} files, {totalTests} @test + {totalReplays} #replay ({executedAsserts} asserts evaluated) + §16 invariants OK"
+    if !(← verifyGameFilesInRepo) then
+      IO.eprintln "FAIL wrela test: §16 game invariants / #replay verifier failed"
+      return 1
+    IO.println s!"PASS wrela test: {units.length} files, {totalTests} @test + {totalReplays} #replay ({evaluatedAsserts} checks evaluated, 0 skipped, 0 unparsed) + §16 invariants OK"
     return 0
 
 def cmdProve (args : List String) : IO UInt32 := do
@@ -214,7 +247,7 @@ def cmdProve (args : List String) : IO UInt32 := do
   if !runBuiltInDomainSolvers then
     IO.eprintln "FAIL wrela prove: built-in pure-Lean domain solver suite failed"
     return 1
-  if !gameInvariantsSelfCheck then
+  if !(← verifyGameFilesInRepo) then
     IO.eprintln "FAIL wrela prove: §16 game invariants verifier failed"
     return 1
   match ← loadAndCheckTargets targets with

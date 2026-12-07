@@ -112,17 +112,35 @@ private def checkCstWildcards (fuel : Nat) (stx : Syntax) (path : String) (acc :
       args.foldl (fun a child => checkCstWildcards f child path a) acc'
     | _ => acc
 
-/-- Counts non-test lines of a `.lean` or `.wrela` file (stopping before `@test` / `#[cfg(test)]`). -/
+/-- Counts non-test lines of a `.lean` or `.wrela` file. Tracks brace depth inside `@test` blocks
+    so `@test` placed near the top of a file only excludes that test block, never the whole file! -/
 def countNonTestLines (src : String) : Nat :=
   let lines := src.splitOn "\n"
   Id.run do
     let mut count : Nat := 0
     let mut inTest := false
+    let mut testDepth : Int := 0
+    let mut sawOpenBrace := false
     for line in lines do
       let t := line.trimAsciiStart.toString
-      if t.startsWith "@test" || t.startsWith "#[cfg(test)]" then
+      if !inTest && (t.startsWith "@test" || t.startsWith "#[cfg(test)]") then
         inTest := true
-      if !inTest then
+        testDepth := 0
+        sawOpenBrace := false
+      if inTest then
+        let mut opens : Int := 0
+        let mut closes : Int := 0
+        for c in line.toList do
+          if c == '{' then
+            opens := opens + 1
+            sawOpenBrace := true
+          else if c == '}' then
+            closes := closes + 1
+        testDepth := testDepth + opens - closes
+        if sawOpenBrace && testDepth <= 0 then
+          inTest := false
+          sawOpenBrace := false
+      else
         count := count + 1
     pure count
 
@@ -168,8 +186,8 @@ def auditLeanSource (env : Environment) (path : System.FilePath) (maxLines : Nat
         -- Check whether a match expression in this command matches a closed enum with wildcard `_`
         let cmdStr := cmd.prettyPrint.pretty
         let hasClosedRef := closedEnumNames.any (fun nm => containsSubstr cmdStr nm)
-        if hasClosedRef && (containsSubstr cmdStr "| _ =>") then
-          errs := errs.push s!"{pathStr}: wildcard `| _ =>` in command referencing closed enum"
+        if hasClosedRef && (containsSubstr cmdStr "| _ =>" || containsSubstr cmdStr "| _, _ =>") then
+          errs := errs.push s!"{pathStr}: wildcard `| _ =>` / `| _, _ =>` in command referencing closed enum"
   pure errs
 
 /-- Returns `true` if `n` lives in namespace `Wrela.Spec.*` (so ANY renamed/versioned closed
@@ -180,12 +198,16 @@ private def isSpecNamespace (n : Name) : Bool :=
 
 /-- Inspects elaborated `Matcher` declarations in `.olean.private` for any `Wrela.*` module:
     dynamically discovers EVERY closed inductive (`numCtors >= 2`) under `Wrela.Spec.*` plus
-    `closedEnumNames` (`DeckIR`, `WgslIR`, `TokKind`, etc.) and requires `numAlts == numCtors`
-    (zero collapsed wildcard / catch-all variable arms!). -/
-def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name) : Array String :=
+    `closedEnumNames` (`DeckIR`, `WgslIR`, `TokKind`, etc.) and requires `numAlts >= numCtors`
+    for ALL `numDiscrs >= 1` (zero single- OR multi-discriminant wildcard collapses!).
+    Anti-vacuity floor: fails if `requireNonZero == true` and `matchersScanned == 0`! -/
+def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name)
+    (requireNonZero : Bool := true) : Array String :=
   Id.run do
     let mut errs : Array String := #[]
-    -- Dynamically discover EVERY closed inductive (`numCtors >= 2`) in `Wrela.Spec.*` plus `closedEnumNames`
+    let mut matchersScanned : Nat := 0
+    -- Dynamically discover EVERY non-recursive closed enum (`numCtors >= 2 && !isRec`) in
+    -- `Wrela.Spec.*` plus explicit `closedEnumNames` (`DeckIR`, `WgslIR`, `VcExpr`, `TokKind`, etc.)
     let mut closedInductives : Std.HashMap Name Nat := {}
     for (n, info) in env.constants.map₁.toList do
       match info with
@@ -193,35 +215,65 @@ def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name) : 
         if ind.numCtors >= 2 then
           match n with
           | .str _ base =>
-            if isSpecNamespace n || closedEnumNames.contains base then
+            if (isSpecNamespace n && !ind.isRec) || closedEnumNames.contains base then
               closedInductives := closedInductives.insert n ind.numCtors
           | _ => pure ()
       | _ => pure ()
-    for (n, info) in env.constants.map₁.toList do
-      let root := n.getRoot
-      if projectPrefixes.contains root then
-        match Lean.Meta.getMatcherInfoCore? env n with
-        | some minfo =>
-          -- Inspect the matcher type to see if any discriminant has type of a closed enum
-          let rec inspectType (fuel : Nat) (ty : Expr) (discIdx : Nat) : List Name :=
-            match fuel, ty with
-            | 0, _ => []
-            | f + 1, .forallE _ dom body _ =>
-              let hits :=
-                match dom.getAppFn with
-                | .const indName _ =>
-                  if closedInductives.contains indName then [indName] else []
-                | _ => []
-              hits ++ inspectType f body (discIdx + 1)
-            | _, _ => []
-          let matchedEnums := inspectType 64 info.type 0
-          for indName in matchedEnums do
-            if let some numCtors := closedInductives[indName]? then
-              -- If a single-discriminant matcher over `indName` has fewer alts than constructors,
-              -- a wildcard or variable catch-all arm collapsed constructors!
-              if minfo.numDiscrs == 1 && minfo.altNumParams.size < numCtors then
-                errs := errs.push s!"elaborated matcher {n} on closed enum {indName} has {minfo.altNumParams.size} alts < {numCtors} ctors (wildcard/catch-all detected)"
-        | none => pure ()
+    -- Walk EVERY project module's `Match.Extension.extension` `.olean` / `.olean.private` entries directly
+    -- (works with zero `unsafe enableInitializersExecution`, scanning 100% of elaborated matchers!)
+    for idx in [:env.header.moduleNames.size] do
+      let modName := env.header.moduleNames[idx]!
+      if projectPrefixes.contains modName.getRoot then
+        let entries := Lean.Meta.Match.Extension.extension.getModuleEntries env idx
+        for entry in entries do
+          let n := entry.name
+          let minfo := entry.info
+          matchersScanned := matchersScanned + 1
+          if let some info := env.find? n then
+            -- Inspect ONLY the matcher's discriminant parameter types (at positions
+            -- `[minfo.numParams + 1 .. minfo.numParams + 1 + minfo.numDiscrs)`, i.e., after
+            -- type params + motive, BEFORE the alternative branch types!).
+            let rec inspectDiscrs (fuel : Nat) (ty : Expr) (argIdx : Nat) : List Name :=
+              match fuel, ty with
+              | 0, _ => []
+              | f + 1, .forallE _ dom body _ =>
+                let discStart := minfo.numParams + 1
+                let discEnd := discStart + minfo.numDiscrs
+                if argIdx >= discEnd then
+                  []
+                else
+                  let hits :=
+                    if argIdx >= discStart then
+                      match dom.getAppFn with
+                      | .const indName _ =>
+                        if closedInductives.contains indName then [indName] else []
+                      | _ => []
+                    else []
+                  hits ++ inspectDiscrs f body (argIdx + 1)
+              | _, _ => []
+            let matchedEnums := inspectDiscrs 64 info.type 0
+            let usedConsts : NameSet :=
+              match info.value? with
+              | some v => v.getUsedConstantsAsSet
+              | none => {}
+            for indName in matchedEnums do
+              if let some numCtors := closedInductives[indName]? then
+                let hasSparseCasesOn :=
+                  usedConsts.any (fun c => containsSubstr c.toString "_sparseCasesOn")
+                let splitsOnEnum :=
+                  usedConsts.contains (Name.str indName "casesOn") ||
+                  usedConsts.contains (Name.str indName "rec") ||
+                  usedConsts.contains (Name.str indName "ctorIdx") ||
+                  hasSparseCasesOn
+                -- Catch:
+                -- (1) Any 1-alt catch-all (`match a, b with | _, _ => ...`) on a closed enum
+                -- (2) Any single-discriminant match with `alts < numCtors`
+                -- (3) Any multi-discriminant match that splits on `indName` with `alts < numCtors`
+                if minfo.numDiscrs >= 1 && minfo.altNumParams.size < numCtors &&
+                   (minfo.altNumParams.size <= 1 || minfo.numDiscrs == 1 || splitsOnEnum) then
+                  errs := errs.push s!"elaborated matcher {n} (numDiscrs={minfo.numDiscrs}) on closed enum {indName} has {minfo.altNumParams.size} alts < {numCtors} ctors (wildcard/catch-all detected)"
+    if requireNonZero && matchersScanned == 0 then
+      errs := errs.push "anti-vacuity failure: auditElaboratedMatchers scanned 0 matchers"
     pure errs
 
 end Wrela.Impl.Audit.SyntaxAudit

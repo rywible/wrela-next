@@ -75,7 +75,7 @@ private def readFullHttpRequest (client : TCP.Socket.Client) : IO (Option (Strin
         match findHeaderEnd buf with
         | some he =>
           hdrEnd? := some he
-          let hdrStr := String.fromUTF8! (buf.extract 0 he)
+          let hdrStr := (String.fromUTF8? (buf.extract 0 he)).getD ""
           contentLen := parseContentLength hdrStr
         | none => pure ()
       match hdrEnd? with
@@ -86,10 +86,16 @@ private def readFullHttpRequest (client : TCP.Socket.Client) : IO (Option (Strin
   match hdrEnd? with
   | none => pure none
   | some he =>
-    let hdrStr := String.fromUTF8! (buf.extract 0 he)
+    let hdrStr := (String.fromUTF8? (buf.extract 0 he)).getD ""
     let (method, path) := parseMethodAndPath hdrStr
     let body := buf.extract he (min buf.size (he + contentLen))
     pure (some (method, path, body))
+
+private def isSafeRelPath (rel : String) : Bool :=
+  if rel.isEmpty || rel.contains '\\' || rel.contains '\x00' then false
+  else
+    let segs := rel.splitOn "/"
+    segs.all (fun s => s != ".." && s != "." && !s.isEmpty)
 
 private structure ServerCallbacks where
   reportRef : IO.Ref (Option String)
@@ -105,7 +111,10 @@ private def handleHttpConn (client : TCP.Socket.Client) (webRoot : System.FilePa
     let resp ←
       if method == "POST" && rel == "/__wrela_report" then
         match cb? with
-        | some cb => cb.reportRef.set (some (String.fromUTF8! reqBody))
+        | some cb =>
+          match String.fromUTF8? reqBody with
+          | some s => cb.reportRef.set (some s)
+          | none => pure ()
         | none => pure ()
         let msg := "ok"
         pure ((
@@ -124,7 +133,7 @@ private def handleHttpConn (client : TCP.Socket.Client) (webRoot : System.FilePa
       else
         let cleanRel := if rel.startsWith "/" then (rel.drop 1).toString else rel
         let fullPath := webRoot / cleanRel
-        if cleanRel.contains '.' && !cleanRel.startsWith ".." && (← fullPath.pathExists) then
+        if isSafeRelPath cleanRel && cleanRel.contains '.' && (← fullPath.pathExists) then
           let body ← IO.FS.readBinFile fullPath
           let hdr :=
             "HTTP/1.1 200 OK\r\n" ++
@@ -221,31 +230,165 @@ def serveWebForeground (port : UInt16 := 8080) (maxReqs : Nat := 100000) : IO UI
       break
   pure 0
 
+/-- Queries Chromium's real CDP endpoint (`GET /json` -> RFC 6455 WebSocket upgrade ->
+    `Accessibility.getFullAXTree`) purely in Lean over `Std.Async.TCP` (zero Node/Python!). -/
+private def fetchCdpAxTree (cdpPort : UInt16) : IO (Except String String) := do
+  -- 1. HTTP GET /json to discover page WebSocket path
+  let c1 ← TCP.Socket.Client.mk
+  try
+    let _ ← (c1.connect (SocketAddress.v4 { addr := IPv4Addr.ofParts 127 0 0 1, port := cdpPort })).block
+    let req := s!"GET /json HTTP/1.1\r\nHost: 127.0.0.1:{cdpPort}\r\nConnection: close\r\n\r\n"
+    let _ ← (c1.send req.toUTF8).block
+    let mut raw : ByteArray := ByteArray.empty
+    let mut hdrEnd? : Option Nat := none
+    let mut contentLen : Nat := 0
+    for _ in [:64] do
+      match ← (c1.recv? 16384).block with
+      | none => break
+      | some chunk =>
+        if chunk.isEmpty then break
+        raw := raw ++ chunk
+        if hdrEnd?.isNone then
+          match findHeaderEnd raw with
+          | some he =>
+            hdrEnd? := some he
+            let hdrStr := (String.fromUTF8? (raw.extract 0 he)).getD ""
+            contentLen := parseContentLength hdrStr
+          | none => pure ()
+        match hdrEnd? with
+        | some he =>
+          if contentLen > 0 && raw.size >= he + contentLen then
+            break
+        | none => pure ()
+    let _ ← c1.shutdown.block
+    let jsonStr := (String.fromUTF8? raw).getD ""
+    let wsPath :=
+      match jsonStr.splitOn "\"webSocketDebuggerUrl\"" with
+      | _ :: afterKey :: _ =>
+        match afterKey.splitOn "/devtools/page/" with
+        | _ :: idRest :: _ =>
+          let pageId := (idRest.takeWhile (· != '"')).toString
+          s!"/devtools/page/{pageId}"
+        | _ => ""
+      | _ => ""
+    if wsPath.isEmpty then
+      return .error s!"CDP /json missing webSocketDebuggerUrl (got {jsonStr.length} B)"
+    -- 2. RFC 6455 WebSocket handshake + masked text frame `Accessibility.getFullAXTree`
+    let c2 ← TCP.Socket.Client.mk
+    let _ ← (c2.connect (SocketAddress.v4 { addr := IPv4Addr.ofParts 127 0 0 1, port := cdpPort })).block
+    let wsReq :=
+      s!"GET {wsPath} HTTP/1.1\r\n" ++
+      s!"Host: 127.0.0.1:{cdpPort}\r\n" ++
+      "Upgrade: websocket\r\n" ++
+      "Connection: Upgrade\r\n" ++
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+      "Sec-WebSocket-Version: 13\r\n\r\n"
+    let _ ← (c2.send wsReq.toUTF8).block
+    -- Read HTTP 101 Switching Protocols response
+    let mut hsBuf : ByteArray := ByteArray.empty
+    for _ in [:32] do
+      match ← (c2.recv? 4096).block with
+      | none => break
+      | some ch =>
+        if ch.isEmpty then break
+        hsBuf := hsBuf ++ ch
+        if (findHeaderEnd hsBuf).isSome then break
+    let hsStr := (String.fromUTF8? hsBuf).getD ""
+    if (hsStr.splitOn "101").length <= 1 then
+      let _ ← c2.shutdown.block
+      return .error s!"CDP WebSocket upgrade failed: {hsStr}"
+    -- Send masked RFC 6455 text frame (mask key = 0x11, 0x22, 0x33, 0x44)
+    let payload := "{\"id\":1,\"method\":\"Accessibility.getFullAXTree\"}".toUTF8
+    let mask : Array UInt8 := #[0x11, 0x22, 0x33, 0x44]
+    let mut frame := ByteArray.empty
+    frame := frame.push 0x81 -- FIN + text opcode
+    frame := frame.push (UInt8.ofNat (0x80 ||| payload.size))
+    for m in mask do frame := frame.push m
+    for i in [:payload.size] do
+      frame := frame.push (payload.get! i ^^^ mask[i % 4]!)
+    let _ ← (c2.send frame).block
+    -- Read complete RFC 6455 unmasked server frame using frame header length
+    let mut wsResp : ByteArray := ByteArray.empty
+    for _ in [:256] do
+      let frameReady :=
+        if wsResp.size < 2 then false
+        else
+          let len7 := (wsResp.get! 1).toNat &&& 0x7F
+          if len7 < 126 then
+            wsResp.size >= 2 + len7
+          else if len7 == 126 then
+            if wsResp.size < 4 then false
+            else
+              let plen := ((wsResp.get! 2).toNat <<< 8) ||| (wsResp.get! 3).toNat
+              wsResp.size >= 4 + plen
+          else
+            if wsResp.size < 10 then false
+            else
+              let plen :=
+                ((wsResp.get! 6).toNat <<< 24) ||| ((wsResp.get! 7).toNat <<< 16) |||
+                ((wsResp.get! 8).toNat <<< 8) ||| (wsResp.get! 9).toNat
+              wsResp.size >= 10 + plen
+      if frameReady then break
+      match ← (c2.recv? 65536).block with
+      | none => break
+      | some ch =>
+        if ch.isEmpty then break
+        wsResp := wsResp ++ ch
+    let _ ← c2.shutdown.block
+    -- Extract exact WebSocket frame payload (2, 4, or 10 byte header)
+    let (bodyStart, bodyEnd) :=
+      if wsResp.size < 2 then (0, wsResp.size)
+      else
+        let len7 := (wsResp.get! 1).toNat &&& 0x7F
+        if len7 < 126 then
+          (2, min wsResp.size (2 + len7))
+        else if len7 == 126 && wsResp.size >= 4 then
+          let plen := ((wsResp.get! 2).toNat <<< 8) ||| (wsResp.get! 3).toNat
+          (4, min wsResp.size (4 + plen))
+        else if wsResp.size >= 10 then
+          let plen :=
+            ((wsResp.get! 6).toNat <<< 24) ||| ((wsResp.get! 7).toNat <<< 16) |||
+            ((wsResp.get! 8).toNat <<< 8) ||| (wsResp.get! 9).toNat
+          (10, min wsResp.size (10 + plen))
+        else (0, wsResp.size)
+    let axJson := (String.fromUTF8? (wsResp.extract bodyStart bodyEnd)).getD ""
+    if (axJson.splitOn "\"nodes\"").length <= 1 then
+      return .error s!"CDP Accessibility.getFullAXTree returned invalid payload ({axJson.length} B)"
+    pure (.ok axJson)
+  catch e =>
+    pure (.error s!"CDP TCP error: {e}")
+
 /-- Drives headless Chrome against the pure-Lean COOP/COEP server, waits up to `timeoutMs` for
-    `POST /__wrela_report` (and optional `POST /__wrela_rgba`), cleanly kills Chrome, and shuts
+    `POST /__wrela_report` (and optional `POST /__wrela_rgba`), queries real CDP
+    `Accessibility.getFullAXTree` when `queryCdpAx := true`, cleanly kills Chrome, and shuts
     down the TCP accept loop before returning. -/
 def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : Bool := false)
-    (timeoutMs : Nat := 15000) (frameIdx : Nat := 0) : IO (Except String (String × Option ByteArray)) := do
+    (timeoutMs : Nat := 15000) (frameIdx : Nat := 0) (canaryLabel? : Option String := none)
+    (queryCdpAx : Bool := false) : IO (Except String (String × Option ByteArray × Option String)) := do
   let some chrome ← findChromiumBin
     | return .error "Chromium/Google Chrome not found on this host"
   let reportRef ← IO.mkRef (none : Option String)
   let rgbaRef ← IO.mkRef (none : Option ByteArray)
   let cb : ServerCallbacks := { reportRef, rgbaRef }
   let (port, stopServer) ← spawnCoopServer 0 256 (some cb)
+  let cdpPort : UInt16 := if port < 55000 then port + 4000 else port - 4000
   let res ←
     try
       let perfFlag := if perfMode then "&perf=1" else ""
       let shotFlag := if captureRgba then "&shot=1" else ""
       let frameFlag := if frameIdx > 0 then s!"&frame={frameIdx}" else ""
-      let url := s!"http://127.0.0.1:{port}/index.gen.html?scene={sceneId}&view={viewId}&report=1{shotFlag}{perfFlag}{frameFlag}"
+      let canaryFlag := match canaryLabel? with | some c => s!"&canary={c}" | none => ""
+      let url := s!"http://127.0.0.1:{port}/index.gen.html?scene={sceneId}&view={viewId}&report=1{shotFlag}{perfFlag}{frameFlag}{canaryFlag}"
       let mut args : Array String := #[
         "--headless=new",
         "--no-sandbox",
         "--disable-gpu-sandbox",
         "--enable-unsafe-webgpu",
-        "--window-size=640,480",
-        "--remote-debugging-port=0"
+        "--window-size=640,480"
       ]
+      if queryCdpAx then
+        args := args.push s!"--remote-debugging-port={cdpPort}"
+        args := args.push "--remote-allow-origins=*"
       if System.Platform.isOSX then
         args := args.push "--use-angle=metal"
       else
@@ -276,7 +419,15 @@ def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : B
             pure (Except.error s!"headless Chromium timed out after {timeoutMs} ms waiting for /__wrela_report")
           | some rep =>
             let rgba ← rgbaRef.get
-            pure (Except.ok (rep, rgba))
+            let ax? ←
+              if queryCdpAx then
+                match ← fetchCdpAxTree cdpPort with
+                | .ok axJson => pure (some axJson)
+                | .error e =>
+                  -- Return error via outer path by keeping none and flagging below
+                  pure (some s!"CDP_ERROR:{e}")
+              else pure none
+            pure (Except.ok (rep, rgba, ax?))
         finally
           try
             child.kill
@@ -289,26 +440,53 @@ def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : B
   pure res
 
 /-- Runs headless Chromium against the pure-Lean COOP/COEP server to verify live V8 `deck.wasm`,
-    `modal16.wasm`, Core WebGPU 1.0 `deck_*.wgsl` compilation & render, `UI_COMMIT` ARIA DOM,
-    and optionally captures a live PNG screenshot to `outPng?`. -/
-def runChromiumCheck (sceneId viewId : Nat) (outPng? : Option String) (perfMode : Bool := false) : IO UInt32 := do
-  match ← runChromiumSession sceneId viewId outPng?.isSome perfMode with
+    `modal16.wasm`, Core WebGPU 1.0 `deck_*.wgsl` compilation & render (with `pushErrorScope`),
+    real CDP `Accessibility.getFullAXTree`, cross-boundary oracle parity, and optional PNG shot. -/
+def runChromiumCheck (sceneId viewId : Nat) (outPng? : Option String) (perfMode : Bool := false)
+    (canaryLabel? : Option String := none) : IO UInt32 := do
+  let checkAx := outPng?.isNone || canaryLabel?.isSome
+  match ← runChromiumSession sceneId viewId outPng?.isSome perfMode 15000 0 canaryLabel? checkAx with
   | .error msg =>
     IO.eprintln s!"FAIL chromium: {msg}"
     return 1
-  | .ok (rep, rgba?) =>
+  | .ok (rep, rgba?, ax?) =>
     if (rep.splitOn "\"ok\":true").length <= 1 then
       IO.eprintln s!"FAIL chromium boot reported error:\n{rep}"
       return 1
     if (rep.splitOn "\"lruCycles\":10000").length <= 1 then
       IO.eprintln s!"FAIL chromium deck.wasm self-test missing lruCycles=10000:\n{rep}"
       return 1
-    if (rep.splitOn "\"label\":\"Parry Stance\"").length <= 1 ||
-       (rep.splitOn "\"role\":\"button\"").length <= 1 ||
-       (rep.splitOn "\"role\":\"textbox\"").length <= 1 ||
-       (rep.splitOn "\"role\":\"slider\"").length <= 1 then
-      IO.eprintln s!"FAIL chromium UI_COMMIT ARIA tree missing required roles/labels:\n{rep}"
+    if (rep.splitOn "\"crossBoundaryOk\":true").length <= 1 then
+      IO.eprintln s!"FAIL chromium cross-boundary DeckOracle<->V8<->Dawn check failed:\n{rep}"
       return 1
+    if (rep.splitOn "\"workletReady\":true").length <= 1 then
+      IO.eprintln s!"FAIL chromium AudioWorklet script not verified:\n{rep}"
+      return 1
+    if (rep.splitOn "\"gpuErrors\":0").length <= 1 then
+      IO.eprintln s!"FAIL chromium WebGPU validation errors detected:\n{rep}"
+      return 1
+    if (rep.splitOn "\"visbufPasses\":1").length <= 1 then
+      IO.eprintln s!"FAIL chromium renderVisbuf pass did not execute:\n{rep}"
+      return 1
+    if checkAx then
+      match ax? with
+      | none =>
+        IO.eprintln "FAIL chromium CDP Accessibility.getFullAXTree missing"
+        return 1
+      | some axStr =>
+        if axStr.startsWith "CDP_ERROR:" then
+          IO.eprintln s!"FAIL chromium CDP {axStr}"
+          return 1
+        if (axStr.splitOn "\"button\"").length <= 1 ||
+           (axStr.splitOn "\"textbox\"").length <= 1 ||
+           (axStr.splitOn "\"slider\"").length <= 1 ||
+           (axStr.splitOn "\"status\"").length <= 1 then
+          IO.eprintln s!"FAIL chromium CDP Accessibility.getFullAXTree missing required ARIA roles"
+          return 1
+        if let some cLbl := canaryLabel? then
+          if (axStr.splitOn cLbl).length <= 1 then
+            IO.eprintln s!"FAIL chromium CDP Accessibility.getFullAXTree missing canary label '{cLbl}'"
+            return 1
     let gpuCompiled := (rep.splitOn "\"wgslCompiled\":8").length > 1
     let gpuRendered := (rep.splitOn "\"rendered\":true").length > 1
     if !gpuCompiled || !gpuRendered then
@@ -335,7 +513,7 @@ def runChromiumCheck (sceneId viewId : Nat) (outPng? : Option String) (perfMode 
           IO.eprintln s!"FAIL invalid PNG header written to {pngPath}"
           return 1
     | none =>
-      IO.println s!"PASS web-check: headless Chromium V8 deck.wasm (10k LRU+rollback) + modal16.wasm + WebGPU 8/8 WGSL compiled+rendered + UI_COMMIT ARIA OK (scene={sceneId} view={viewId})"
+      IO.println s!"PASS web-check: headless Chromium V8 deck.wasm (10k LRU+canonical hash+cross-oracle) + modal16 + WebGPU 8/8 WGSL (visbuf+0 errors) + CDP Accessibility.getFullAXTree OK (scene={sceneId} view={viewId})"
       return 0
 
 end Wrela.Impl.Cli.BrowserServer
