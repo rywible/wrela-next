@@ -17,7 +17,8 @@ namespace Wrela.Impl.Audit.SyntaxAudit
 
 open Lean
 
-/-- Closed inductive enum basenames that MUST be matched exhaustively (`0` wildcards / catch-alls). -/
+/-- Closed inductive enum basenames audited at CST level in addition to dynamic discovery of
+    ALL closed `Wrela.Spec.*` inductives (`numCtors >= 2`) in `auditElaboratedMatchers`. -/
 def closedEnumNames : List String := [
   "GenesisLawId",
   "FluxOp",
@@ -26,6 +27,22 @@ def closedEnumNames : List String := [
   "UiOp",
   "DeckIR",
   "WgslIR",
+  "WgslFloatOp",
+  "RewriteRule",
+  "UnitKind",
+  "LayerKind",
+  "ImportTarget",
+  "WrelaTy",
+  "FnKind",
+  "RawSdfPrim",
+  "VcSolverKind",
+  "VerifyResult",
+  "VcExpr",
+  "Stmt",
+  "DuelPhase",
+  "DuelInput",
+  "CcgCat",
+  "TokKind",
   "WrelaAst"
 ]
 
@@ -155,22 +172,30 @@ def auditLeanSource (env : Environment) (path : System.FilePath) (maxLines : Nat
           errs := errs.push s!"{pathStr}: wildcard `| _ =>` in command referencing closed enum"
   pure errs
 
+/-- Returns `true` if `n` lives in namespace `Wrela.Spec.*` (so ANY renamed/versioned closed
+    spec enum is dynamically discovered and audited — zero hardcoded basename blind spots!). -/
+private def isSpecNamespace (n : Name) : Bool :=
+  let s := n.toString
+  s.startsWith "Wrela.Spec."
+
 /-- Inspects elaborated `Matcher` declarations in `.olean.private` for any `Wrela.*` module:
-    whenever a matcher scrutinizes one of the closed enums, requires `numAlts == numCtors`
+    dynamically discovers EVERY closed inductive (`numCtors >= 2`) under `Wrela.Spec.*` plus
+    `closedEnumNames` (`DeckIR`, `WgslIR`, `TokKind`, etc.) and requires `numAlts == numCtors`
     (zero collapsed wildcard / catch-all variable arms!). -/
 def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name) : Array String :=
   Id.run do
     let mut errs : Array String := #[]
-    -- Map full inductive name of every closed enum in `env` to its constructor count
+    -- Dynamically discover EVERY closed inductive (`numCtors >= 2`) in `Wrela.Spec.*` plus `closedEnumNames`
     let mut closedInductives : Std.HashMap Name Nat := {}
     for (n, info) in env.constants.map₁.toList do
       match info with
       | .inductInfo ind =>
-        match n with
-        | .str _ base =>
-          if closedEnumNames.contains base then
-            closedInductives := closedInductives.insert n ind.numCtors
-        | _ => pure ()
+        if ind.numCtors >= 2 then
+          match n with
+          | .str _ base =>
+            if isSpecNamespace n || closedEnumNames.contains base then
+              closedInductives := closedInductives.insert n ind.numCtors
+          | _ => pure ()
       | _ => pure ()
     for (n, info) in env.constants.map₁.toList do
       let root := n.getRoot

@@ -75,6 +75,93 @@ private def upsertLockedSpecJson (raw key val : String) : Except String String :
         else "\n    " ++ String.intercalate ",\n    " allEntries
       .ok (prefixPart ++ needle ++ formatted ++ "\n  }," ++ tail)
 
+/-- Removes `"<key>"` from the `"locked_specs"` JSON object of `tools/spec-lock.json`
+    (for owner-approved Greenfield Epoch retirement of superseded specs). -/
+private def removeLockedSpecJson (raw key : String) : Except String String :=
+  let needle := "\"locked_specs\": {"
+  let parts := raw.splitOn needle
+  if parts.length != 2 then
+    .error "tools/spec-lock.json missing canonical `\"locked_specs\": {` header"
+  else
+    let prefixPart := parts[0]!
+    let rest := parts[1]!
+    let closeParts := rest.splitOn "\n  },"
+    if closeParts.length < 2 then
+      .error "tools/spec-lock.json missing canonical `locked_specs` closing brace"
+    else
+      let body := closeParts[0]!
+      let tail := String.intercalate "\n  }," closeParts.tail!
+      let remainingLines :=
+        (body.splitOn "\n").filterMap fun l =>
+          let t := l.trimAscii.toString
+          if t.isEmpty then none
+          else
+            let clean := if t.endsWith "," then (t.dropEnd 1).toString else t
+            if clean.startsWith s!"\"{key}\":" then none else some clean
+      let formatted :=
+        if remainingLines.isEmpty then ""
+        else "\n    " ++ String.intercalate ",\n    " remainingLines
+      .ok (prefixPart ++ needle ++ formatted ++ "\n  }," ++ tail)
+
+/-- Appends new reject witness names into `"witness_rejects": [` of `tools/spec-lock.json`
+    (deduplicating existing entries). -/
+private def appendWitnessRejectsJson (raw : String) (extraRejects : List String) : Except String String :=
+  if extraRejects.isEmpty then .ok raw
+  else
+    let needle := "\"witness_rejects\": ["
+    let parts := raw.splitOn needle
+    if parts.length != 2 then
+      .error "tools/spec-lock.json missing canonical `\"witness_rejects\": [` header"
+    else
+      let prefixPart := parts[0]!
+      let rest := parts[1]!
+      let closeParts := rest.splitOn "\n  ]"
+      if closeParts.length < 2 then
+        .error "tools/spec-lock.json missing canonical `witness_rejects` closing bracket"
+      else
+        let body := closeParts[0]!
+        let tail := String.intercalate "\n  ]" closeParts.tail!
+        let existing :=
+          (body.splitOn "\n").filterMap fun l =>
+            let t := l.trimAscii.toString
+            if t.isEmpty then none
+            else
+              let clean := if t.endsWith "," then (t.dropEnd 1).toString else t
+              some clean
+        let added := extraRejects.filterMap fun r =>
+          let quoted := s!"\"{r}\""
+          if existing.contains quoted then none else some quoted
+        let allEntries := existing ++ added
+        let formatted :=
+          if allEntries.isEmpty then ""
+          else "\n    " ++ String.intercalate ",\n    " allEntries
+        .ok (prefixPart ++ needle ++ formatted ++ "\n  ]" ++ tail)
+
+/-- Executes `w spec --retire <Spec.lean>` (owner-approved Greenfield Epoch retirement). -/
+def retireSpec (specPath : String) : IO UInt32 := do
+  if immutablePaths.contains specPath then
+    IO.eprintln s!"FAIL: {specPath} is permanently immutable and cannot be retired"
+    return 1
+  if !specPath.startsWith "Wrela/Spec/" || !specPath.endsWith ".lean" then
+    IO.eprintln s!"FAIL: spec path must be Wrela/Spec/<Name>.lean (got {specPath})"
+    return 1
+  let (_, stOut, _) ← runCmd "git" #["status", "--porcelain"]
+  for line in stOut.splitOn "\n" do
+    if line.length >= 4 then
+      let f := (line.drop 3).trimAscii.toString
+      if f.startsWith "Wrela/Impl/" || f.startsWith "Wrela/Proof/" then
+        IO.eprintln s!"FAIL: spec retirement requires a spec-lock-only commit; dirty non-spec file: {f}"
+        return 1
+  let lockRaw ← IO.FS.readFile "tools/spec-lock.json"
+  let updated ← match removeLockedSpecJson lockRaw specPath with
+    | .ok s => pure s
+    | .error e =>
+      IO.eprintln s!"FAIL: {e}"
+      return 1
+  IO.FS.writeFile "tools/spec-lock.json" updated
+  IO.println s!"PASS retired {specPath} from tools/spec-lock.json"
+  pure 0
+
 /-- Executes `w spec --ratify <Spec.lean> [--add-reject <constName> ...]`. -/
 def ratifySpec (specPath : String) (extraRejects : List String := []) : IO UInt32 := do
   if immutablePaths.contains specPath then
@@ -117,14 +204,25 @@ def ratifySpec (specPath : String) (extraRejects : List String := []) : IO UInt3
     return 1
   let digest := hOut.trimAscii.toString
   let lockRaw ← IO.FS.readFile "tools/spec-lock.json"
-  let updated ← match upsertLockedSpecJson lockRaw specPath digest with
+  -- Verify every requested `--add-reject` witness exists in the spec before appending
+  let specSrc ← IO.FS.readFile specPath
+  for r in extraRejects do
+    let shortName := (r.splitOn ".").getLastD r
+    if (specSrc.splitOn s!"theorem {shortName}").length <= 1 then
+      IO.eprintln s!"FAIL: requested --add-reject witness '{r}' not found as `theorem {shortName}` in {specPath}"
+      return 1
+  let updated1 ← match upsertLockedSpecJson lockRaw specPath digest with
     | .ok s => pure s
     | .error e =>
       IO.eprintln s!"FAIL: {e}"
       return 1
-  let _ := extraRejects
+  let updated ← match appendWitnessRejectsJson updated1 extraRejects with
+    | .ok s => pure s
+    | .error e =>
+      IO.eprintln s!"FAIL: {e}"
+      return 1
   IO.FS.writeFile "tools/spec-lock.json" updated
-  IO.println s!"PASS ratified {specPath} ({digest})"
+  IO.println s!"PASS ratified {specPath} ({digest}, +{extraRejects.length} witness_rejects)"
   pure 0
 
 end Wrela.Impl.Cli.SpecRatify

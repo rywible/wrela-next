@@ -347,6 +347,9 @@ def main (args : List String) : IO UInt32 :=
   | ["check", "--uncached"] => Wrela.Impl.Cli.Main.cmdCheck true
   | ["emit"] => Wrela.Impl.Cli.Main.cmdEmit
   | ["spec", "--ratify", specPath] => Wrela.Impl.Cli.SpecRatify.ratifySpec specPath
+  | "spec" :: "--ratify" :: specPath :: "--add-reject" :: rejects =>
+    Wrela.Impl.Cli.SpecRatify.ratifySpec specPath rejects
+  | ["spec", "--retire", specPath] => Wrela.Impl.Cli.SpecRatify.retireSpec specPath
   | ["web", "--check"] => Wrela.Impl.Cli.BrowserServer.runChromiumCheck 21 0 none
   | ["web", "--serve"] => Wrela.Impl.Cli.BrowserServer.serveWebForeground 8080
   | ["web", "--shot", outPng] => Wrela.Impl.Cli.BrowserServer.runChromiumCheck 21 0 (some outPng)

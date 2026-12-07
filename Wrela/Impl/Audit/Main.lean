@@ -41,6 +41,7 @@ private def pureKernelProofModules : List String := [
   "Wrela.Proof.GpuRing",
   "Wrela.Proof.UiA11y",
   "Wrela.Proof.AudioRing",
+  "Wrela.Proof.FrontendSema",
   "Wrela.Proof.GameInvariants"
 ]
 
