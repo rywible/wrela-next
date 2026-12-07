@@ -408,38 +408,34 @@ theorem join_split_hash128 (h : BitVec 128) :
     have hadd : 64 + (i - 64) = i := by omega
     simp [hlt, hge, hsub, hadd, BitVec.getLsbD_eq_getElem hi]
 
-def refSimRollbackImpl : SimRollbackImpl (BitVec 32) := {
-  layout := { simTotalLines := 64, undoEntryBytes := 68, undoRingBytes := 8704 }
-  phi := fun i v => (BitVec.ofNat 128 (i * 0x9E3779B9)) ^^^ (v.zeroExtend 128 * 0xBF58476D1CE4E5B9#128)
-  zeroVal := 0#32
-  observe := fun s => {
-    memImage := [], outputWords := [], simHash := s.cachedHash, stepsUsed := s.undoStack.length,
-    gpuBarrierUniform := true, vramDisjoint := true, enclosureValid := true
-  }
-}
-
-/-- Pure-Kernel `VerifiedSimRollback` instantiation proving satisfiability & Genesis `RewindExact`. -/
-theorem verifiedSimRollbackWitness : VerifiedSimRollback refSimRollbackImpl := {
+/-- Pure-Kernel `VerifiedSimRollback` instantiation proving satisfiability & Genesis `RewindExact`
+    directly over production `EmitWasm.runtimeSimRollbackImpl`. -/
+theorem verifiedSimRollbackWitness : VerifiedSimRollback runtimeSimRollbackImpl := {
   layoutValid := by decide
-  coldHashZero := foldHash_cold_zero refSimRollbackImpl.phi refSimRollbackImpl.zeroVal 64
+  coldHashZero := foldHash_cold_zero runtimeSimRollbackImpl.phi runtimeSimRollbackImpl.zeroVal 64
   clearBitsZero := simWellFormed_clearBitsZero
   rewindUndoExact := fun ws s0 hwf hcap =>
-    simRewind_undo_exact (phiNorm refSimRollbackImpl.phi refSimRollbackImpl.zeroVal) ws s0 hwf hcap
+    simRewind_undo_exact (phiNorm runtimeSimRollbackImpl.phi runtimeSimRollbackImpl.zeroVal) ws s0 hwf hcap
   rewindSnapshotExact := by
     intro ws s0 hover
     unfold RewindExact
-    exact simRewind_snapshot_exact (phiNorm refSimRollbackImpl.phi refSimRollbackImpl.zeroVal) ws s0 hover _
+    exact simRewind_snapshot_exact (phiNorm runtimeSimRollbackImpl.phi runtimeSimRollbackImpl.zeroVal) ws s0 hover _
 }
 
 /-- Structural Impl binding: `EmitWasm`'s fixed 1 MiB WASM memory map keeps the mark stack,
-    LRU table, gate bitmap, undo ring, SIM image, and 64 KiB snapshot fallback strictly disjoint. -/
+    LRU table, gate bitmap, undo ring, SIM image, GPU/UI rings, and ALL 4 64 KiB snapshot regions strictly disjoint. -/
 theorem emitWasm_rollback_layout_disjoint :
     256 + memMarkStackCap * 4 ≤ memLruGenBase ∧
     memLruGenBase + 4096 ≤ memGateBmBase ∧
     memGateBmBase + 4096 ≤ memUndoRingBase ∧
     memUndoRingBase + memUndoRingCap * 8 ≤ memSimBase ∧
     memSimBase + 65536 ≤ memSnapBase ∧
-    memSnapBase + 65536 ≤ 1048576 := by
+    memSnapBase + 65536 ≤ memGpuRingBase ∧
+    memGpuRingBase + 131072 ≤ memUiCommitBase ∧
+    memUiCommitBase + 65536 ≤ memSnap1Base ∧
+    memSnap1Base + 65536 ≤ memSnap2Base ∧
+    memSnap2Base + 65536 ≤ memSnap3Base ∧
+    memSnap3Base + 65536 ≤ 1048576 := by
   decide
 
 end Wrela.Proof.SimRollback

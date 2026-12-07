@@ -96,6 +96,20 @@ def compilePhaseExprToWords (pe : PhaseExpr) : List (BitVec 32) :=
   | .ltS32 _ _ => [encodePhaseRWord .i32Cmp 1#6 2#6 3#6]
   | .gamma _ _ _ | .theta _ _ _ => [encodePhaseRWord .i32Add 1#6 2#6 3#6]
 
+/-- Production `CertifierImpl` executed by `lowerModuleToWreel` on every lowered `.wreel` bundle. -/
+def runtimeCertifierImpl : CertifierImpl := {
+  check := certifyWreel
+  observe := fun inp => {
+    memImage := []
+    outputWords := inp.fluxWords
+    simHash := 0#128
+    stepsUsed := inp.fluxWords.length
+    gpuBarrierUniform := true
+    vramDisjoint := inp.passes.all passDisjoint
+    enclosureValid := true
+  }
+}
+
 /-- Lower every `WrelaFn` in `m` into RVSDG `(FluxExpr, PhaseExpr)`, optimize + validate via
     Stage 3 Translation Validation, compile real certified FLUX & PHASE instruction words,
     certify via Stage 0 `certifyWreel`, sign with real RFC 8032 Ed25519, and verify roundtrip! -/
@@ -140,7 +154,7 @@ def lowerModuleToWreel (m : WrelaModule) (sceneId viewId : Nat) (judgeEnabled : 
       { passId := 1, readSlabs := [1], writeSlabs := [2], wcetOps := phaseWords.length }
     ]
   }
-  let certPassOk := certifyWreel certIn
+  let certPassOk := runtimeCertifierImpl.check certIn
   let fluxSection := fluxWords.flatMap u32ToLeBytes
   let phaseSection := phaseWords.flatMap u32ToLeBytes
   let dataSection : List UInt8 := [

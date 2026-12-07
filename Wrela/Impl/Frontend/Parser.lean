@@ -523,7 +523,16 @@ private def scanBodyStmts (bodyToks : List Token) (linMap : List (String × Nat)
             if invToks.isEmpty then (false, [], ["empty loop invariant clause"])
             else
               match parseVcWithTable vt (substConstToks constMap invToks) with
-              | .ok (ivc, _) => (true, [ivc], [])
+              | .ok (ivc, vtLoop) =>
+                let guardedVc : VcExpr :=
+                  match hdr with
+                  | { kind := .ident ivar, .. } :: _ :: { kind := .intLit lo _, .. } :: { kind := .sym "..", .. } :: { kind := .intLit hi _, .. } :: _ =>
+                    match vtLoop.entries.find? (fun (p : String × Nat) => p.1 == ivar) with
+                    | some (_, ivId) =>
+                      .implies (.and (.le (.litInt lo) (.var ivId)) (.lt (.var ivId) (.litInt hi))) ivc
+                    | none => ivc
+                  | _ => ivc
+                (true, [guardedVc], [])
               | .error e => (true, [], [s!"invalid loop invariant: {e}"])
         let tripBound :=
           match hdr with
@@ -543,7 +552,16 @@ private def scanBodyStmts (bodyToks : List Token) (linMap : List (String × Nat)
             if invToks.isEmpty then (false, [], ["empty loop invariant clause"])
             else
               match parseVcWithTable vt (substConstToks constMap invToks) with
-              | .ok (ivc, _) => (true, [ivc], [])
+              | .ok (ivc, vtLoop) =>
+                let guardedVc : VcExpr :=
+                  match hdr with
+                  | { kind := .ident ivar, .. } :: _ :: { kind := .intLit lo _, .. } :: { kind := .sym "..", .. } :: { kind := .intLit hi _, .. } :: _ =>
+                    match vtLoop.entries.find? (fun (p : String × Nat) => p.1 == ivar) with
+                    | some (_, ivId) =>
+                      .implies (.and (.le (.litInt lo) (.var ivId)) (.lt (.var ivId) (.litInt hi))) ivc
+                    | none => ivc
+                  | _ => ivc
+                (true, [guardedVc], [])
               | .error e => (true, [], [s!"invalid loop invariant: {e}"])
         let (bStmts, bSdfs, bAsserts, bErrs) := go fuel loopBody false false (nestedDepth + 1) [] [] [] []
         let acc' := .loopEnd :: (bStmts.reverse ++ (.loopHeader 65 hasInv :: acc))
@@ -654,15 +672,65 @@ private def bodyCallsSelf (fname : String) (toks : List Token) : Bool :=
     | [] => false
   go false toks
 
-/-- Returns true if a direct self-call `fname(arg)` passes the exact single identifier `decVar`
-    unchanged (catching trivial non-decreasing recursion `pub fn inf(x) decreases x { inf(x) }`). -/
-private def bodyHasUnchangedSelfCall (fname decVar : String) (toks : List Token) : Bool :=
-  let rec go (prevQual : Bool) : List Token → Bool
-    | { kind := .ident nm, .. } :: { kind := .sym "(", .. } :: { kind := .ident arg, .. } :: { kind := .sym ")", .. } :: rest =>
-      if !prevQual && nm == fname && arg == decVar then true else go false rest
-    | t :: rest => go (isSym t "." || isSym t "::") rest
+/-- Splits an argument token list at top-level commas. -/
+private def splitTopCommas (toks : List Token) : List (List Token) :=
+  let rec go (depth : Nat) (cur : List Token) (acc : List (List Token)) : List Token → List (List Token)
+    | [] =>
+      let last := cur.reverse
+      if last.isEmpty && acc.isEmpty then [] else (last :: acc).reverse
+    | t :: rest =>
+      if isSym t "(" || isSym t "[" || isSym t "{" then
+        go (depth + 1) (t :: cur) acc rest
+      else if isSym t ")" || isSym t "]" || isSym t "}" then
+        go (if depth > 0 then depth - 1 else 0) (t :: cur) acc rest
+      else if isSym t "," && depth == 0 then
+        go 0 [] (cur.reverse :: acc) rest
+      else
+        go depth (t :: cur) acc rest
+  go 0 [] [] toks
+
+/-- Returns true when argument tokens `arg` strictly decrease measure variable `dv`:
+    - When `isNegated = false` (e.g. `decreases x` or `decreases x + 0`): `arg` contains `dv - <pos>` or `dv / <pos>`
+    - When `isNegated = true` (e.g. `decreases MOST_DEPTH - depth`): `arg` contains `dv + <pos>` -/
+private def argStrictlyDecreases (dv : String) (isNegated : Bool) (arg : List Token) : Bool :=
+  let rec scan : List Token → Bool
+    | { kind := .ident nm, .. } :: { kind := .sym op, .. } :: { kind := .intLit k _, .. } :: _ =>
+      if nm == dv && k > 0 then
+        if isNegated then op == "+" else (op == "-" || op == "/")
+      else false
+    | { kind := .ident nm, .. } :: { kind := .sym op, .. } :: _ :: rest =>
+      if nm == dv && ((!isNegated && (op == "-" || op == "/")) || (isNegated && op == "+")) then
+        true
+      else scan rest
+    | _ :: rest => scan rest
     | [] => false
-  go false toks
+  scan arg
+
+/-- Checks whether EVERY call `targetName(...)` (not preceded by `.` or `::`) in `toks` strictly
+    decreases at least one variable in `decVars`. Returns `true` if ANY call fails to decrease! -/
+private def bodyHasNonDecreasingCall (targetName : String) (decVars : List String)
+    (decIsNegated : Bool) (toks : List Token) : Bool :=
+  let rec go (fuel : Nat) (prevQual : Bool) : List Token → Bool
+    | [] => false
+    | { kind := .ident nm, .. } :: { kind := .sym "(", .. } :: rest =>
+      match fuel with
+      | 0 => false
+      | f + 1 =>
+        let (argToks, afterP) := takeParenBlock rest
+        if !prevQual && nm == targetName then
+          let args := splitTopCommas argToks
+          let decreasesOk :=
+            !decVars.isEmpty &&
+            decVars.any (fun dv => args.any (argStrictlyDecreases dv decIsNegated))
+          if !decreasesOk then true
+          else go f false afterP
+        else
+          go f false rest
+    | t :: rest =>
+      match fuel with
+      | 0 => false
+      | f + 1 => go f (isSym t "." || isSym t "::") rest
+  go (toks.length + 1) false toks
 
 /-- Extracts trailing expression tokens after the last top-level `;` or `}` in `bodyToks`. -/
 private def extractTailExprToks (bodyToks : List Token) : List Token :=
@@ -690,10 +758,8 @@ private def extractTailExprToks (bodyToks : List Token) : List Token :=
     | .kwInvariant | .kwProve | .kwTrue | .kwFalse | .attrTest | .attrReplay
     | .ident _ | .intLit _ _ | .floatLit _ _ | .strLit _ | .sym _ => tail
 
-/-- Extracts ALL `return <expr>` expressions PLUS any trailing implicit-return tail expression
-    from a function body (closes both implicit-return `{ -999 }` AND multi-return bypasses!). -/
-private def extractBodyReturnVcs (vt : VarTable) (constMap : List (String × Int))
-    (bodyToks : List Token) : List VcExpr :=
+/-- Extracts ALL raw explicit `return <expr>` token slices from `bodyToks`. -/
+private def extractExplicitReturnToks (bodyToks : List Token) : List (List Token) :=
   let rec findAllRets (fuel : Nat) (acc : List (List Token)) : List Token → List (List Token)
     | [] => acc.reverse
     | { kind := .kwReturn, .. } :: rest =>
@@ -711,15 +777,67 @@ private def extractBodyReturnVcs (vt : VarTable) (constMap : List (String × Int
       match fuel with
       | 0 => acc.reverse
       | f + 1 => findAllRets f acc rest
-  let explicitRets := findAllRets (bodyToks.length + 1) [] bodyToks
-  let tailRet := extractTailExprToks bodyToks
-  let allRaw := if tailRet.isEmpty then explicitRets else explicitRets ++ [tailRet]
-  allRaw.filterMap fun rtoks =>
-    if rtoks.isEmpty then none
+  findAllRets (bodyToks.length + 1) [] bodyToks
+
+/-- Extracts trailing branch tail expressions even when a function ends with `if c { e1 } else { e2 }`. -/
+private def extractTailBranchExprs (fuel : Nat) (bodyToks : List Token) : List (List Token) :=
+  match fuel with
+  | 0 => []
+  | f + 1 =>
+    let directTail := extractTailExprToks bodyToks
+    if !directTail.isEmpty then [directTail]
     else
+      -- Locate the last top-level statement; if it starts with `if`, extract tails of all `{ ... }` blocks in that `if/else` chain!
+      let rec lastTopStmt (depth : Nat) (cur last : List Token) : List Token → List Token
+        | [] =>
+          let c := cur.reverse
+          if c.isEmpty then last else c
+        | t :: rest =>
+          if isSym t "{" || isSym t "(" || isSym t "[" then
+            lastTopStmt (depth + 1) (t :: cur) last rest
+          else if isSym t "}" || isSym t ")" || isSym t "]" then
+            let d' := if depth > 0 then depth - 1 else 0
+            if isSym t "}" && d' == 0 then
+              match rest with
+              | { kind := .kwElse, .. } :: _ => lastTopStmt 0 (t :: cur) last rest
+              | _ => lastTopStmt 0 [] (t :: cur).reverse rest
+            else lastTopStmt d' (t :: cur) last rest
+          else if isSym t ";" && depth == 0 then
+            lastTopStmt 0 [] cur.reverse rest
+          else
+            lastTopStmt depth (t :: cur) last rest
+      let lastStmt := lastTopStmt 0 [] [] bodyToks
+      match lastStmt with
+      | { kind := .kwIf, .. } :: rest =>
+        let rec collectIfBlocks (bfuel : Nat) (acc : List (List Token)) : List Token → List (List Token)
+          | [] => acc
+          | { kind := .sym "{", .. } :: r =>
+            match bfuel with
+            | 0 => acc
+            | bf + 1 =>
+              let (blk, afterB) := takeBraceBlock r
+              collectIfBlocks bf (acc ++ extractTailBranchExprs f blk) afterB
+          | _ :: r =>
+            match bfuel with
+            | 0 => acc
+            | bf + 1 => collectIfBlocks bf acc r
+        collectIfBlocks (rest.length + 1) [] rest
+      | _ => []
+
+/-- Extracts ALL `return <expr>` expressions PLUS trailing implicit-return tail expressions
+    (including `if/else` tail branches!), returning `(parsedVcs, unparsedCount)` so non-trivial
+    `ensures` can NEVER silently drop unparseable returns like `return x * x - 999`! -/
+private def extractBodyReturnVcs (vt : VarTable) (constMap : List (String × Int))
+    (bodyToks : List Token) : List VcExpr × Nat :=
+  let explicitRets := extractExplicitReturnToks bodyToks
+  let tailRets := extractTailBranchExprs 8 bodyToks
+  let allRaw := (explicitRets ++ tailRets).filter (fun r => !r.isEmpty)
+  allRaw.foldl
+    (fun (vcsAcc, badCnt) rtoks =>
       match parseVcWithTable vt (substConstToks constMap rtoks) with
-      | .ok (e, _) => some e
-      | .error _ => none
+      | .ok (e, _) => (vcsAcc ++ [e], badCnt)
+      | .error _ => (vcsAcc, badCnt + 1))
+    ([], 0)
 
 /-- Evaluates a closed integer `VcExpr` when possible (zero wildcards!). -/
 private def evalClosedInt? : VcExpr → Option Int
@@ -733,43 +851,110 @@ private def evalClosedInt? : VcExpr → Option Int
   | .litBool _ | .var _ | .eq _ _ | .le _ _ | .lt _ _ | .not _
   | .and _ _ | .or _ _ | .implies _ _ => none
 
-/-- Parses a simple float literal string (`"1.5"`, `"-2.0"`) into scaled integer micro-units
-    for exact constant comparison inside `@test assert(1.0 > 2.0)`. -/
-private def parseFloatMicro? (s : String) : Option Int :=
-  let neg := s.startsWith "-"
-  let body := if neg then (s.drop 1).toString else s
-  let parts := body.splitOn "."
-  match parts with
-  | [w] =>
-    w.toNat?.map fun wn => let v := Int.ofNat (wn * 1000000); if neg then -v else v
-  | [w, f] =>
-    match w.toNat?, f.toNat? with
-    | some wn, some fn =>
-      let fStr := if f.length <= 6 then f ++ String.ofList (List.replicate (6 - f.length) '0')
-                  else (f.take 6).toString
-      let fScaled := fStr.toNat?.getD fn
-      let v := Int.ofNat (wn * 1000000 + fScaled)
-      some (if neg then -v else v)
-    | _, _ => none
-  | _ => none
+/-- Parses a decimal/scientific float literal string (`"1.5"`, `"-2.0"`, `"1.0e5"`, `"1.0e-12"`) into `Float`. -/
+private def parseFloatLit? (s : String) : Option Float :=
+  let clean := String.ofList (s.toList.filter (fun c => c != '_'))
+  let lower := clean.toLower
+  let (mantStr, expOpt) : String × Option Int :=
+    match lower.splitOn "e" with
+    | [m] => (m, some 0)
+    | [m, eStr] =>
+      let eNeg := eStr.startsWith "-"
+      let eBody := if eNeg || eStr.startsWith "+" then (eStr.drop 1).toString else eStr
+      match eBody.toNat? with
+      | some en => (m, some (if eNeg then -(Int.ofNat en) else Int.ofNat en))
+      | none => (m, none)
+    | _ => (lower, none)
+  match expOpt with
+  | none => none
+  | some expVal =>
+    let neg := mantStr.startsWith "-"
+    let absStr := if neg || mantStr.startsWith "+" then (mantStr.drop 1).toString else mantStr
+    let magOpt : Option Float :=
+      match absStr.splitOn "." with
+      | [w] => w.toNat?.map Float.ofNat
+      | [w, f] =>
+        match w.toNat?, f.toNat? with
+        | some wn, some fn =>
+          some (Float.ofNat wn + Float.ofNat fn / Float.pow 10.0 (Float.ofNat f.length))
+        | _, _ => none
+      | _ => none
+    magOpt.map fun mag =>
+      let scaled :=
+        if expVal == 0 then mag
+        else if expVal > 0 then mag * Float.pow 10.0 (Float.ofNat expVal.toNat)
+        else mag / Float.pow 10.0 (Float.ofNat (-expVal).toNat)
+      if neg then -scaled else scaled
 
-/-- Evaluates a direct constant float comparison `a <op> b` (e.g. `1.0 > 2.0`). -/
-private def evalConstFloatCmp? (toks : List Token) : Option Bool :=
-  let readNum (ts : List Token) : Option (Int × List Token) :=
-    match ts with
-    | { kind := .sym "-", .. } :: { kind := .floatLit s _, .. } :: rest =>
-      (parseFloatMicro? ("-" ++ s)).map (·, rest)
-    | { kind := .sym "-", .. } :: { kind := .intLit n _, .. } :: rest =>
-      some (-n * 1000000, rest)
-    | { kind := .floatLit s _, .. } :: rest =>
-      (parseFloatMicro? s).map (·, rest)
-    | { kind := .intLit n _, .. } :: rest =>
-      some (n * 1000000, rest)
+-- Recursive-descent evaluator for constant float arithmetic expressions (`+`, `-`, `*`, `/`, unary `-`, parens, sci-notation).
+mutual
+private def parseFloatAtom (f : Nat) (ts : List Token) : Option (Float × List Token) :=
+  match f, ts with
+  | 0, _ => none
+  | f' + 1, { kind := .sym "-", .. } :: rest =>
+    match parseFloatAtom f' rest with
+    | some (v, r) => some (-v, r)
+    | none => none
+  | f' + 1, { kind := .sym "+", .. } :: rest => parseFloatAtom f' rest
+  | f' + 1, { kind := .sym "(", .. } :: rest =>
+    match parseFloatAdd f' rest with
+    | some (v, { kind := .sym ")", .. } :: r) => some (v, r)
     | _ => none
-  match readNum toks with
+  | _ + 1, { kind := .floatLit s _, .. } :: rest => (parseFloatLit? s).map (·, rest)
+  | _ + 1, { kind := .intLit n _, .. } :: rest =>
+    let v := if n < 0 then -(Float.ofNat (-n).toNat) else Float.ofNat n.toNat
+    some (v, rest)
+  | _, _ => none
+
+private def parseFloatMul (f : Nat) (ts : List Token) : Option (Float × List Token) :=
+  match f with
+  | 0 => none
+  | f' + 1 =>
+    match parseFloatAtom f' ts with
+    | none => none
+    | some (lhs, rem) => parseFloatMulTail f' f' lhs rem
+
+private def parseFloatMulTail (mf f' : Nat) (acc : Float) (r : List Token) : Option (Float × List Token) :=
+  match mf, r with
+  | 0, _ => some (acc, r)
+  | mf' + 1, { kind := .sym "*", .. } :: r2 =>
+    match parseFloatAtom f' r2 with
+    | some (rhs, r3) => parseFloatMulTail mf' f' (acc * rhs) r3
+    | none => none
+  | mf' + 1, { kind := .sym "/", .. } :: r2 =>
+    match parseFloatAtom f' r2 with
+    | some (rhs, r3) => if rhs == 0.0 then none else parseFloatMulTail mf' f' (acc / rhs) r3
+    | none => none
+  | _, _ => some (acc, r)
+
+private def parseFloatAdd (f : Nat) (ts : List Token) : Option (Float × List Token) :=
+  match f with
+  | 0 => none
+  | f' + 1 =>
+    match parseFloatMul f' ts with
+    | none => none
+    | some (lhs, rem) => parseFloatAddTail f' f' lhs rem
+
+private def parseFloatAddTail (af f' : Nat) (acc : Float) (r : List Token) : Option (Float × List Token) :=
+  match af, r with
+  | 0, _ => some (acc, r)
+  | af' + 1, { kind := .sym "+", .. } :: r2 =>
+    match parseFloatMul f' r2 with
+    | some (rhs, r3) => parseFloatAddTail af' f' (acc + rhs) r3
+    | none => none
+  | af' + 1, { kind := .sym "-", .. } :: r2 =>
+    match parseFloatMul f' r2 with
+    | some (rhs, r3) => parseFloatAddTail af' f' (acc - rhs) r3
+    | none => none
+  | _, _ => some (acc, r)
+end
+
+/-- Evaluates a constant float comparison (`1.0 + 1.0 > 5.0`, `1.0e5 < 2.0`, etc.). -/
+private def evalConstFloatCmp? (toks : List Token) : Option Bool :=
+  match parseFloatAdd (toks.length + 4) toks with
   | none => none
   | some (lhs, opTok :: rest) =>
-    match readNum rest with
+    match parseFloatAdd (rest.length + 4) rest with
     | some (rhs, []) =>
       if isSym opTok "<" then some (lhs < rhs)
       else if isSym opTok "<=" then some (lhs <= rhs)
@@ -810,7 +995,7 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
         return some "unclosed delimiter in @test body"
       return none
   -- 2. Scan local `let name = expr` / `var name = expr` bindings, match pattern bindings, and `assert(...)`
-  let rec go (fuel : Nat) (ts : List Token) (prevArrow : Bool) (patIdents : List String)
+  let rec go (fuel : Nat) (ts : List Token) (prevFallbackArm : Bool) (armsSeen : Nat) (patIdents : List String)
       (env : List (String × Int)) (rtLocals : List String)
       (vcs : List VcExpr) (structCnt unparsedCnt : Nat) :
       List (String × Int) × List VcExpr × Nat × Nat :=
@@ -826,7 +1011,7 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
         | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies | .kwInvariant | .kwProve
         | .kwTrue | .kwFalse | .attrTest | .attrReplay | .intLit _ _ | .floatLit _ _
         | .strLit _ | .sym _ => none
-      go fuel afterTup false [] env (newRt ++ rtLocals) vcs structCnt unparsedCnt
+      go fuel afterTup false armsSeen [] env (newRt ++ rtLocals) vcs structCnt unparsedCnt
     | fuel + 1, { kind := .kwLet, .. } :: { kind := .ident _, .. } :: { kind := .sym "(", .. } :: rest =>
       let (tupToks, afterTup) := takeParenBlock rest
       let newRt := tupToks.filterMap fun tk =>
@@ -837,16 +1022,16 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
         | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies | .kwInvariant | .kwProve
         | .kwTrue | .kwFalse | .attrTest | .attrReplay | .intLit _ _ | .floatLit _ _
         | .strLit _ | .sym _ => none
-      go fuel afterTup false [] env (newRt ++ rtLocals) vcs structCnt unparsedCnt
+      go fuel afterTup false armsSeen [] env (newRt ++ rtLocals) vcs structCnt unparsedCnt
     | fuel + 1, { kind := .kwLet, .. } :: { kind := .ident nm, .. } :: { kind := .sym ":", .. } :: rest =>
-      go fuel rest false [] env (nm :: rtLocals) vcs structCnt unparsedCnt
+      go fuel rest false armsSeen [] env (nm :: rtLocals) vcs structCnt unparsedCnt
     | fuel + 1, { kind := .kwLet, .. } :: { kind := .ident nm, .. } :: { kind := .sym "=", .. } :: rest =>
       let rec takeRhs (acc : List Token) : List Token → List Token × List Token
         | [] => (acc.reverse, [])
         | tk :: tl =>
           match tk.kind with
-          | .sym ";" | .kwLet | .kwVar | .kwIf | .kwFor | .kwWhile | .kwReturn => (acc.reverse, tk :: tl)
-          | .ident "assert" => (acc.reverse, tk :: tl)
+          | .sym ";" | .sym "=>" | .kwLet | .kwVar | .kwIf | .kwFor | .kwWhile | .kwReturn => (acc.reverse, tk :: tl)
+          | .ident "assert" | .ident "match" => (acc.reverse, tk :: tl)
           | .kwPub | .kwFn | .kwField | .kwFiber | .kwStruct | .kwEnum | .kwConst | .kwUse
           | .kwElse | .kwYield | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies
           | .kwInvariant | .kwProve | .kwTrue | .kwFalse | .attrTest | .attrReplay
@@ -883,14 +1068,14 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
             | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies | .kwInvariant | .kwProve
             | .kwTrue | .kwFalse | .attrTest | .attrReplay | .intLit _ _ | .strLit _ | .sym _ => false
           (env, if isRtExpr then nm :: rtLocals else rtLocals)
-      go fuel after false [] env' rt' vcs structCnt unparsedCnt
+      go fuel after false armsSeen [] env' rt' vcs structCnt unparsedCnt
     | fuel + 1, { kind := .kwVar, .. } :: { kind := .ident nm, .. } :: { kind := .sym "=", .. } :: rest =>
       let rec takeRhsV (acc : List Token) : List Token → List Token × List Token
         | [] => (acc.reverse, [])
         | tk :: tl =>
           match tk.kind with
-          | .sym ";" | .kwLet | .kwVar | .kwIf | .kwFor | .kwWhile | .kwReturn => (acc.reverse, tk :: tl)
-          | .ident "assert" => (acc.reverse, tk :: tl)
+          | .sym ";" | .sym "=>" | .kwLet | .kwVar | .kwIf | .kwFor | .kwWhile | .kwReturn => (acc.reverse, tk :: tl)
+          | .ident "assert" | .ident "match" => (acc.reverse, tk :: tl)
           | .kwPub | .kwFn | .kwField | .kwFiber | .kwStruct | .kwEnum | .kwConst | .kwUse
           | .kwElse | .kwYield | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies
           | .kwInvariant | .kwProve | .kwTrue | .kwFalse | .attrTest | .attrReplay
@@ -934,9 +1119,9 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
             | some v => ((nm, v) :: env, rtLocals)
             | none => (env, nm :: rtLocals)
           | .error _ => (env, nm :: rtLocals)
-      go fuel after false [] env' rt' vcs structCnt unparsedCnt
+      go fuel after false armsSeen [] env' rt' vcs structCnt unparsedCnt
     | fuel + 1, { kind := .kwVar, .. } :: { kind := .ident nm, .. } :: rest =>
-      go fuel rest false [] env (nm :: rtLocals) vcs structCnt unparsedCnt
+      go fuel rest false armsSeen [] env (nm :: rtLocals) vcs structCnt unparsedCnt
     | fuel + 1, { kind := .kwFor, .. } :: { kind := .sym "(", .. } :: rest =>
       let (tupToks, afterTup) := takeParenBlock rest
       let newRt := tupToks.filterMap fun tk =>
@@ -947,16 +1132,18 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
         | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies | .kwInvariant | .kwProve
         | .kwTrue | .kwFalse | .attrTest | .attrReplay | .intLit _ _ | .floatLit _ _
         | .strLit _ | .sym _ => none
-      go fuel afterTup false [] env (newRt ++ rtLocals) vcs structCnt unparsedCnt
+      go fuel afterTup false armsSeen [] env (newRt ++ rtLocals) vcs structCnt unparsedCnt
     | fuel + 1, { kind := .kwFor, .. } :: { kind := .ident nm, .. } :: rest =>
-      go fuel rest false [] env (nm :: rtLocals) vcs structCnt unparsedCnt
+      go fuel rest false armsSeen [] env (nm :: rtLocals) vcs structCnt unparsedCnt
     | fuel + 1, { kind := .ident "assert", .. } :: { kind := .sym "(", .. } :: rest =>
       let (argToks, afterCall) := takeParenBlock rest
       let condToks := takeBeforeTopComma argToks
       if condToks.isEmpty then
-        go fuel afterCall false [] env rtLocals vcs structCnt (unparsedCnt + 1)
-      else if prevArrow then
-        go fuel afterCall false [] env rtLocals vcs (structCnt + 1) unparsedCnt
+        go fuel afterCall false armsSeen [] env rtLocals vcs structCnt (unparsedCnt + 1)
+      else if prevFallbackArm && condToks.length == 1 && condToks.head?.map (·.kind) == some .kwFalse then
+        -- Unreachable constructor/fallback match-arm panic guard (after >=1 concrete arm);
+        -- single-arm `match 0 { _ => assert(false) }` has `armsSeen = 0` & `prevFallbackArm = false` -> REFUTED!
+        go fuel afterCall false armsSeen [] env rtLocals vcs (structCnt + 1) unparsedCnt
       else
         let subToks := substConstToks env condToks
         let usesRtLocal := subToks.any fun tk =>
@@ -970,15 +1157,15 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
         match parseVcWithTable { entries := [] } subToks with
         | .ok (avc, _) =>
           if usesRtLocal && !(collectVcVars avc).isEmpty then
-            go fuel afterCall false [] env rtLocals vcs (structCnt + 1) unparsedCnt
+            go fuel afterCall false armsSeen [] env rtLocals vcs (structCnt + 1) unparsedCnt
           else
-            go fuel afterCall false [] env rtLocals (avc :: vcs) structCnt unparsedCnt
+            go fuel afterCall false armsSeen [] env rtLocals (avc :: vcs) structCnt unparsedCnt
         | .error _ =>
           match evalConstFloatCmp? subToks with
           | some true =>
-            go fuel afterCall false [] env rtLocals (.litBool true :: vcs) structCnt unparsedCnt
+            go fuel afterCall false armsSeen [] env rtLocals (.litBool true :: vcs) structCnt unparsedCnt
           | some false =>
-            go fuel afterCall false [] env rtLocals (.litBool false :: vcs) structCnt unparsedCnt
+            go fuel afterCall false armsSeen [] env rtLocals (.litBool false :: vcs) structCnt unparsedCnt
           | none =>
             let hasCallOrField := condToks.any (fun tk => isSym tk "(" || isSym tk "." || isSym tk "::" || isSym tk "[")
             let hasFloat := condToks.any fun tk =>
@@ -997,14 +1184,20 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
                 isSym last "&&" || isSym last "||" || isSym last "="
               | [] => true
             if (hasCallOrField || hasFloat || usesRtLocal) && !lastBad then
-              go fuel afterCall false [] env rtLocals vcs (structCnt + 1) unparsedCnt
+              go fuel afterCall false armsSeen [] env rtLocals vcs (structCnt + 1) unparsedCnt
             else
-              go fuel afterCall false [] env rtLocals vcs structCnt (unparsedCnt + 1)
+              go fuel afterCall false armsSeen [] env rtLocals vcs structCnt (unparsedCnt + 1)
+    | fuel + 1, { kind := .ident "match", .. } :: rest =>
+      go fuel rest false 0 [] env rtLocals vcs structCnt unparsedCnt
     | fuel + 1, t :: rest =>
       if isSym t "=>" then
-        go fuel rest true [] env (patIdents ++ rtLocals) vcs structCnt unparsedCnt
+        let isCtorArm := patIdents.any fun nm =>
+          match nm.toList with
+          | c :: _ => c.isUpper
+          | [] => false
+        go fuel rest (isCtorArm || armsSeen > 0) (armsSeen + 1) [] env (patIdents ++ rtLocals) vcs structCnt unparsedCnt
       else if isSym t ";" then
-        go fuel rest false [] env rtLocals vcs structCnt unparsedCnt
+        go fuel rest false armsSeen [] env rtLocals vcs structCnt unparsedCnt
       else
         let pat' :=
           match t.kind with
@@ -1014,40 +1207,55 @@ private def analyzeTestBody (constMap : List (String × Int)) (isReplay : Bool) 
           | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies | .kwInvariant | .kwProve
           | .kwTrue | .kwFalse | .attrTest | .attrReplay | .intLit _ _ | .floatLit _ _
           | .strLit _ | .sym _ => patIdents
-        go fuel rest false pat' env rtLocals vcs structCnt unparsedCnt
-  let (finalEnv, vcs, structCnt, unparsedCnt) := go (bodyToks.length + 1) bodyToks false [] constMap [] [] 0 0
+        go fuel rest false armsSeen pat' env rtLocals vcs structCnt unparsedCnt
+  let (finalEnv, vcs, structCnt, unparsedCnt) := go (bodyToks.length + 1) bodyToks false 0 [] constMap [] [] 0 0
   let syntaxErr2? :=
     match syntaxErr? with
     | some e => some e
     | none =>
       if bodyToks.isEmpty then some "empty @test body with zero assertions or expressions"
       else none
-  -- 3. Check return value on BOTH `#replay` AND assert-free `@test` functions
-  let tailToks := extractTailExprToks bodyToks
-  let tailIsFalse :=
-    if tailToks.isEmpty then false
+  -- 3. Check ALL explicit `return <expr>` statements AND trailing return value on `#replay` / assert-free `@test`!
+  let exprEvaluatesFalse (etoks : List Token) : Bool :=
+    if etoks.isEmpty then false
     else
-      let subTail := substConstToks finalEnv tailToks
-      match parseVcWithTable { entries := [] } subTail with
+      let sub := substConstToks finalEnv etoks
+      match parseVcWithTable { entries := [] } sub with
       | .ok (bvc, _) => (collectVcVars bvc).isEmpty && evalVc bvc [] == false
-      | .error _ => evalConstFloatCmp? subTail == some false
+      | .error _ => evalConstFloatCmp? sub == some false
+  let explicitRetToks := extractExplicitReturnToks bodyToks
+  let anyExplicitFalse := explicitRetToks.any exprEvaluatesFalse
+  let tailToks := extractTailExprToks bodyToks
   let replayFalse :=
-    let rec hasDirectFalseRet : List Token → Bool
-      | { kind := .kwReturn, .. } :: { kind := .kwFalse, .. } :: _ => true
-      | _ :: r => hasDirectFalseRet r
-      | [] => false
-    if hasDirectFalseRet bodyToks then true
+    if anyExplicitFalse then true
     else if isReplay || (vcs.isEmpty && structCnt == 0) then
       match bodyToks.reverse with
       | { kind := .kwFalse, .. } :: _ => true
-      | _ => tailIsFalse
+      | _ => exprEvaluatesFalse tailToks
     else false
   (vcs, structCnt, unparsedCnt, syntaxErr2?, replayFalse)
 
+/-- Parsed contract clauses of a function declaration (preserving the updated `VarTable` so `result` IDs match!). -/
+private structure FnClauses where
+  vtOut        : VarTable
+  hasRequires  : Bool
+  hasEnsures   : Bool
+  hasProve     : Bool
+  hasDecreases : Bool
+  decHasVar    : Bool
+  decVars      : List String
+  decIsNegated : Bool
+  mods         : List Nat
+  reqs         : List VcExpr
+  enss         : List VcExpr
+  proves       : List VcExpr
+  clauseHash   : UInt64
+  errs         : List String
+  afterToks    : List Token
+
 /-- Parse contract clauses (`requires`, `ensures`, `decreases`, `modifies`, `prove`),
-    hashing ALL clause tokens into `clauseHash` and reporting ANY VC parse error in `errs`! -/
-private def parseFnClauses (vt : VarTable) (constMap : List (String × Int)) (toks : List Token) :
-    Bool × Bool × Bool × Bool × Bool × Option String × List Nat × List VcExpr × List VcExpr × List VcExpr × UInt64 × List String × List Token :=
+    returning updated `vtOut`, hashing ALL clause tokens, and resolving constants inside `decreases`! -/
+private def parseFnClauses (vt : VarTable) (constMap : List (String × Int)) (toks : List Token) : FnClauses :=
   let rec takeUntilClauseEnd (acc : List Token) : List Token → List Token × List Token
     | [] => (acc.reverse, [])
     | t :: rest =>
@@ -1060,59 +1268,64 @@ private def parseFnClauses (vt : VarTable) (constMap : List (String × Int)) (to
       | .intLit _ _ | .floatLit _ _ | .strLit _ | .sym _ =>
         takeUntilClauseEnd (t :: acc) rest
   let rec go (fuel : Nat) (ts : List Token) (vtCur : VarTable)
-      (hReq hEns hPrv hDec decHasVar : Bool) (decSingleVar : Option String) (mods : List Nat) (reqs enss proves : List VcExpr)
-      (chash : UInt64) (errs : List String) :
-      Bool × Bool × Bool × Bool × Bool × Option String × List Nat × List VcExpr × List VcExpr × List VcExpr × UInt64 × List String × List Token :=
+      (hReq hEns hPrv hDec decHasVar decNeg : Bool) (decVs : List String) (mods : List Nat)
+      (reqs enss proves : List VcExpr) (chash : UInt64) (errs : List String) : FnClauses :=
+    let finish (rem : List Token) : FnClauses := {
+      vtOut := vtCur, hasRequires := hReq, hasEnsures := hEns, hasProve := hPrv,
+      hasDecreases := hDec, decHasVar := decHasVar, decVars := decVs, decIsNegated := decNeg,
+      mods := mods, reqs := reqs.reverse, enss := enss.reverse, proves := proves.reverse,
+      clauseHash := chash, errs := errs.reverse, afterToks := rem
+    }
     match fuel, ts with
-    | 0, r =>
-      (hReq, hEns, hPrv, hDec, decHasVar, decSingleVar, mods, reqs.reverse, enss.reverse, proves.reverse, chash, errs.reverse, r)
-    | _, [] =>
-      (hReq, hEns, hPrv, hDec, decHasVar, decSingleVar, mods, reqs.reverse, enss.reverse, proves.reverse, chash, errs.reverse, [])
+    | 0, r => finish r
+    | _, [] => finish []
     | fuel + 1, t :: rest =>
       match t.kind with
       | .sym "{" | .sym "}" | .kwFn | .kwPub | .kwField | .kwFiber | .kwStruct | .kwEnum | .kwConst
-      | .attrTest | .attrReplay =>
-        (hReq, hEns, hPrv, hDec, decHasVar, decSingleVar, mods, reqs.reverse, enss.reverse, proves.reverse, chash, errs.reverse, t :: rest)
+      | .attrTest | .attrReplay => finish (t :: rest)
       | .kwRequires =>
         let (cl, after) := takeUntilClauseEnd [] rest
         let chash' := hashTokens (fnv64Str chash "req:") cl
         match parseVcWithTable vtCur (substConstToks constMap cl) with
-        | .ok (vc, vt') => go fuel after vt' true hEns hPrv hDec decHasVar decSingleVar mods (vc :: reqs) enss proves chash' errs
-        | .error e => go fuel after vtCur true hEns hPrv hDec decHasVar decSingleVar mods reqs enss proves chash' (e :: errs)
+        | .ok (vc, vt') => go fuel after vt' true hEns hPrv hDec decHasVar decNeg decVs mods (vc :: reqs) enss proves chash' errs
+        | .error e => go fuel after vtCur true hEns hPrv hDec decHasVar decNeg decVs mods reqs enss proves chash' (e :: errs)
       | .kwEnsures =>
         let (cl, after) := takeUntilClauseEnd [] rest
         let chash' := hashTokens (fnv64Str chash "ens:") cl
         match parseVcWithTable vtCur (substConstToks constMap cl) with
-        | .ok (vc, vt') => go fuel after vt' hReq true hPrv hDec decHasVar decSingleVar mods reqs (vc :: enss) proves chash' errs
-        | .error e => go fuel after vtCur hReq true hPrv hDec decHasVar decSingleVar mods reqs enss proves chash' (e :: errs)
+        | .ok (vc, vt') => go fuel after vt' hReq true hPrv hDec decHasVar decNeg decVs mods reqs (vc :: enss) proves chash' errs
+        | .error e => go fuel after vtCur hReq true hPrv hDec decHasVar decNeg decVs mods reqs enss proves chash' (e :: errs)
       | .kwProve =>
         let (cl, after) := takeUntilClauseEnd [] rest
         let chash' := hashTokens (fnv64Str chash "prv:") cl
         match parseVcWithTable vtCur (substConstToks constMap cl) with
-        | .ok (vc, vt') => go fuel after vt' hReq hEns true hDec decHasVar decSingleVar mods reqs enss (vc :: proves) chash' errs
-        | .error e => go fuel after vtCur hReq hEns true hDec decHasVar decSingleVar mods reqs enss proves chash' (e :: errs)
+        | .ok (vc, vt') => go fuel after vt' hReq hEns true hDec decHasVar decNeg decVs mods reqs enss (vc :: proves) chash' errs
+        | .error e => go fuel after vtCur hReq hEns true hDec decHasVar decNeg decVs mods reqs enss proves chash' (e :: errs)
       | .kwDecreases =>
         let (cl, after) := takeUntilClauseEnd [] rest
         let chash' := hashTokens (fnv64Str chash "dec:") cl
-        let hasIdent := cl.any fun tk =>
+        -- Substitute constants FIRST so `const K = 1; decreases K` is caught as constant!
+        let subCl := substConstToks constMap cl
+        let idents := subCl.filterMap fun tk =>
           match tk.kind with
-          | .ident _ => true
+          | .ident nm => some nm
           | .kwPub | .kwFn | .kwField | .kwFiber | .kwStruct | .kwEnum | .kwConst | .kwUse
           | .kwLet | .kwVar | .kwIf | .kwElse | .kwFor | .kwWhile | .kwReturn | .kwYield
           | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies | .kwInvariant | .kwProve
           | .kwTrue | .kwFalse | .attrTest | .attrReplay | .intLit _ _ | .floatLit _ _
-          | .strLit _ | .sym _ => false
-        let singleV : Option String :=
-          match cl with
-          | [{ kind := .ident nm, .. }] => some nm
-          | _ => decSingleVar
+          | .strLit _ | .sym _ => none
+        let rec hasNegIdent : List Token → Bool
+          | { kind := .sym "-", .. } :: { kind := .ident _, .. } :: _ => true
+          | _ :: r => hasNegIdent r
+          | [] => false
+        let isNeg := hasNegIdent subCl
         let errs' :=
           if cl.isEmpty then "empty decreases clause" :: errs
           else
-            match parseVcWithTable vtCur (substConstToks constMap cl) with
+            match parseVcWithTable vtCur subCl with
             | .ok _ => errs
             | .error e => (s!"invalid decreases measure: {e}") :: errs
-        go fuel after vtCur hReq hEns hPrv true (decHasVar || hasIdent) singleV mods reqs enss proves chash' errs'
+        go fuel after vtCur hReq hEns hPrv true (decHasVar || !idents.isEmpty) (decNeg || isNeg) (decVs ++ idents) mods reqs enss proves chash' errs'
       | .kwModifies =>
         let (cl, after) := takeUntilClauseEnd [] rest
         let chash' := hashTokens (fnv64Str chash "mod:") cl
@@ -1124,13 +1337,22 @@ private def parseFnClauses (vt : VarTable) (constMap : List (String × Int)) (to
           | .kwLet | .kwVar | .kwIf | .kwElse | .kwFor | .kwWhile | .kwReturn | .kwYield
           | .kwRequires | .kwEnsures | .kwDecreases | .kwModifies | .kwInvariant | .kwProve
           | .kwTrue | .kwFalse | .attrTest | .attrReplay | .floatLit _ _ | .strLit _ | .sym _ => none
-        go fuel after vtCur hReq hEns hPrv hDec decHasVar decSingleVar (mods ++ newSlots) reqs enss proves chash' errs
+        go fuel after vtCur hReq hEns hPrv hDec decHasVar decNeg decVs (mods ++ newSlots) reqs enss proves chash' errs
       | .kwUse | .kwLet | .kwVar | .kwIf | .kwElse | .kwFor | .kwWhile | .kwReturn | .kwYield
       | .kwInvariant | .kwTrue | .kwFalse | .ident _
       | .intLit _ _ | .floatLit _ _ | .strLit _ | .sym _ =>
         let chash' := fnv64Str chash (tokDebugStr t.kind)
-        go fuel rest vtCur hReq hEns hPrv hDec decHasVar decSingleVar mods reqs enss proves chash' errs
-  go (toks.length + 1) toks vt false false false false false none [] [] [] [] 0x517CC1B727220A95 []
+        go fuel rest vtCur hReq hEns hPrv hDec decHasVar decNeg decVs mods reqs enss proves chash' errs
+  go (toks.length + 1) toks vt false false false false false false [] [] [] [] [] 0x517CC1B727220A95 []
+
+/-- Metadata tracked per parsed function for cycle/termination verification. -/
+private structure ParsedFnRecMeta where
+  fn           : WrelaFn
+  isMethod     : Bool
+  hasNonConstD : Bool
+  decVars      : List String
+  decIsNegated : Bool
+  bodyToks     : List Token
 
 /-- Returns `true` when parameter token list starts with a receiver (`self`, `mut self`, `borrow self`). -/
 private def isSelfMethodParams : List Token → Bool
@@ -1139,9 +1361,10 @@ private def isSelfMethodParams : List Token → Bool
   | { kind := .ident "borrow", .. } :: { kind := .ident "self", .. } :: _ => true
   | _ => false
 
-/-- Detects mutual/self recursion cycles (`a -> ... -> a`) on free functions lacking a non-constant `decreases`. -/
-private def checkMutualRecursion (fnsOrd : List (WrelaFn × Bool × Bool)) : List String :=
-  let freeFns := fnsOrd.filter (fun p => !p.2.1)
+/-- Detects mutual/self recursion cycles (`a -> ... -> a`) on free functions lacking a strictly
+    decreasing non-constant `decreases` measure (catching `a(x) -> b(x) -> a(x)` too!). -/
+private def checkMutualRecursion (fnsOrd : List ParsedFnRecMeta) : List String :=
+  let freeFns := fnsOrd.filter (fun m => !m.isMethod)
   let calleesOf (f : WrelaFn) : List String :=
     f.body.filterMap fun s =>
       match s with
@@ -1149,22 +1372,27 @@ private def checkMutualRecursion (fnsOrd : List (WrelaFn × Bool × Bool)) : Lis
       | .nop | .yieldPoint | .loopHeader _ _ | .loopEnd | .bindScratch _
       | .releaseScratch _ | .useToken _ | .simWrite _ _ _ | .unitAdd _ _
       | .callRawSdf _ | .vcUseTy _ => none
-  let rec bfsCycle (start : String) (fuel : Nat) (visited queue : List String) : Bool :=
+  let rec bfsReaches (target : String) (fuel : Nat) (visited queue : List String) : Bool :=
     match fuel, queue with
     | 0, _ => false
     | _, [] => false
     | k + 1, cur :: rest =>
       let nexts :=
-        match freeFns.find? (fun p => p.1.name == cur) with
-        | some (fn, _, _) => calleesOf fn
+        match freeFns.find? (fun m => m.fn.name == cur) with
+        | some m => calleesOf m.fn
         | none => []
-      if nexts.contains start then true
+      if nexts.contains target then true
       else
         let fresh := nexts.filter (fun n => !visited.contains n)
-        bfsCycle start k (fresh ++ visited) (rest ++ fresh)
-  freeFns.filterMap fun (f, _, hasNonConstDec) =>
-    if !hasNonConstDec && bfsCycle f.name (freeFns.length + 1) [f.name] [f.name] then
-      some s!"recursive function '{f.name}' requires non-constant decreases measure"
+        bfsReaches target k (fresh ++ visited) (rest ++ fresh)
+  freeFns.filterMap fun m =>
+    if bfsReaches m.fn.name (freeFns.length + 1) [m.fn.name] [m.fn.name] then
+      let cycleCallees := (calleesOf m.fn).filter fun g =>
+        g == m.fn.name || bfsReaches m.fn.name (freeFns.length + 1) [g] [g]
+      let badCall := cycleCallees.any (fun g => bodyHasNonDecreasingCall g m.decVars m.decIsNegated m.bodyToks)
+      if !m.hasNonConstD || badCall then
+        some s!"recursive function '{m.fn.name}' requires strictly decreasing non-constant decreases measure"
+      else none
     else none
 
 def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash : UInt64 := 0) :
@@ -1173,51 +1401,66 @@ def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash
   let modHash := fnv64Str 0xCBF29CE484222325 src
   let parseFnDecl (kind : FnKind) (fname : String) (afterName : List Token)
       (constMap : List (String × Int)) (pendingTest pendingReplay : Bool) :
-      WrelaFn × Bool × Bool × UInt64 × List (String × Nat) × List String × Option ParsedTestCheck × List Token :=
+      ParsedFnRecMeta × UInt64 × List (String × Nat) × List String × Option ParsedTestCheck × List Token :=
     let afterGen := skipGenericParams afterName
     match afterGen with
     | { kind := .sym "(", .. } :: r2 =>
       let (ptoks, afterP) := takeParenBlock r2
       let isMethod := isSelfMethodParams ptoks
       let (params, linMap, f32Ids, vt) := parseParamList ptoks
-      let (hReq, hEns, hPrv, hDec, decHasVar, decSingleVar, mods, reqs, enss, proves, clHash, clErrs0, afterCl) :=
-        parseFnClauses vt constMap afterP
+      let cl := parseFnClauses vt constMap afterP
+      let vt' := cl.vtOut
       let (bodyToks, afterBody) :=
-        match afterCl with
+        match cl.afterToks with
         | { kind := .sym "{", .. } :: rb => takeBraceBlock rb
-        | _ => ([], afterCl)
-      let (stmts0, sdfs, invVcs, invErrs) := scanBodyStmts bodyToks linMap vt constMap
-      -- Bind EVERY explicit `return <expr>` AND any implicit tail return into `ensures` VCs!
-      let retVcs := extractBodyReturnVcs vt constMap bodyToks
+        | _ => ([], cl.afterToks)
+      let (stmts0, sdfs, invVcs, invErrs) := scanBodyStmts bodyToks linMap vt' constMap
+      -- Bind EVERY explicit `return <expr>` AND any implicit/if-else tail return into `ensures` VCs!
+      let (retVcs, unparsedRetCnt) := extractBodyReturnVcs vt' constMap bodyToks
       let reqConj : Option VcExpr :=
-        reqs.foldl (fun acc r => match acc with | none => some r | some a => some (.and a r)) none
-      let ensVcs : List VcExpr := enss.flatMap fun e =>
+        cl.reqs.foldl (fun acc r => match acc with | none => some r | some a => some (.and a r)) none
+      let hasNonTrivialEns := cl.enss.any (fun e => e != .litBool true)
+      let retParseErrs : List String :=
+        if hasNonTrivialEns && (unparsedRetCnt > 0 || retVcs.isEmpty) then
+          [s!"function '{fname}' has non-trivial ensures but {unparsedRetCnt} unparseable / {retVcs.length} parsed return expressions"]
+        else []
+      let resultId? : Option Nat := (vt'.entries.find? (fun p => p.1 == "result")).map Prod.snd
+      let ensVcs : List VcExpr := cl.enss.flatMap fun e =>
         let baseVc := match reqConj with | none => e | some p => .implies p e
-        if retVcs.isEmpty || e == .litBool true then [baseVc]
+        if e == .litBool true then [baseVc]
         else
-          let boundAll := retVcs.flatMap fun rvc =>
-            match vt.entries.find? (fun p => p.1 == "result") with
-            | some (_, rid) =>
-              let e' := substVcVar rid rvc e
-              [match reqConj with | none => e' | some p => .implies p e']
-            | none =>
+          match resultId? with
+          | some rid =>
+            if (collectVcVars e).contains rid then
+              -- Bind `result` across EVERY return expression (omit unbound `baseVc` so valid `ensures 0 <= result` PASSES!)
+              retVcs.map fun rvc =>
+                let e' := substVcVar rid rvc e
+                match reqConj with | none => e' | some p => .implies p e'
+            else
+              let boundAll := retVcs.flatMap fun rvc =>
+                match collectVcVars e with
+                | v0 :: _ =>
+                  let e' := substVcVar v0 rvc e
+                  [match reqConj with | none => e' | some p => .implies p e']
+                | [] => []
+              baseVc :: boundAll
+          | none =>
+            let boundAll := retVcs.flatMap fun rvc =>
               match collectVcVars e with
               | v0 :: _ =>
                 let e' := substVcVar v0 rvc e
                 [match reqConj with | none => e' | some p => .implies p e']
               | [] => []
-          baseVc :: boundAll
-      let vcs := ensVcs ++ proves ++ invVcs
-      -- Reject constant `decreases`, missing `decreases`, OR unchanged self-call `inf(x)` with `decreases x`!
+            baseVc :: boundAll
+      let vcs := ensVcs ++ cl.proves ++ invVcs
+      -- Reject constant `decreases`, missing `decreases`, OR non-decreasing self-calls!
       let isSelfRec := bodyCallsSelf fname bodyToks
-      let hasUnchangedSelfCall :=
-        match decSingleVar with
-        | some dv => bodyHasUnchangedSelfCall fname dv bodyToks
-        | none => false
-      let hasContract := hReq || hEns || hPrv || hDec || !vcs.isEmpty
-      let clErrs1 := clErrs0 ++ invErrs
+      let hasBadSelfCall :=
+        isSelfRec && bodyHasNonDecreasingCall fname cl.decVars cl.decIsNegated bodyToks
+      let hasContract := cl.hasRequires || cl.hasEnsures || cl.hasProve || cl.hasDecreases || !vcs.isEmpty
+      let clErrs1 := cl.errs ++ invErrs ++ retParseErrs
       let clErrs :=
-        if isSelfRec && hasContract && (!hDec || !decHasVar || hasUnchangedSelfCall) then
+        if isSelfRec && hasContract && (!cl.hasDecreases || !cl.decHasVar || hasBadSelfCall) then
           clErrs1 ++ [s!"recursive function '{fname}' requires strictly decreasing non-constant decreases measure"]
         else clErrs1
       let stmts :=
@@ -1229,17 +1472,23 @@ def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash
         kind := kind
         params := params
         linearTokenIds := linMap.map (fun p => p.2)
-        hasRequires := hReq
-        hasEnsures := hEns
-        hasProve := hPrv
-        hasDecreases := (hDec && (!isSelfRec || (decHasVar && !hasUnchangedSelfCall))) || (!isSelfRec && !hDec && !(hReq || hEns || hPrv || !vcs.isEmpty))
-        modifiesAddrs := mods
+        hasRequires := cl.hasRequires
+        hasEnsures := cl.hasEnsures
+        hasProve := cl.hasProve
+        hasDecreases := (cl.hasDecreases && (!isSelfRec || (cl.decHasVar && !hasBadSelfCall))) ||
+          (!isSelfRec && !cl.hasDecreases && !(cl.hasRequires || cl.hasEnsures || cl.hasProve || !vcs.isEmpty))
+        modifiesAddrs := cl.mods
         body := stmts
         vcs := vcs
       }
+      let fnMeta : ParsedFnRecMeta := {
+        fn := fnDecl, isMethod := isMethod,
+        hasNonConstD := cl.hasDecreases && cl.decHasVar && !hasBadSelfCall,
+        decVars := cl.decVars, decIsNegated := cl.decIsNegated, bodyToks := bodyToks
+      }
       let fnSigHash :=
-        if hReq || hEns || hPrv || !vcs.isEmpty || kind == .fieldFn || kind == .fiberFn then
-          hashTokens (fnv64Str (clHash ^^^ fnv64Str 0x10001 fname) fname) ptoks
+        if cl.hasRequires || cl.hasEnsures || cl.hasProve || !vcs.isEmpty || kind == .fieldFn || kind == .fiberFn then
+          hashTokens (fnv64Str (cl.clauseHash ^^^ fnv64Str 0x10001 fname) fname) ptoks
         else 0
       let testChk? :=
         if pendingTest || pendingReplay then
@@ -1254,16 +1503,20 @@ def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash
             replayReturnsFalse := repFalse
           }
         else none
-      (fnDecl, isMethod, hDec && decHasVar && !hasUnchangedSelfCall, fnSigHash, sdfs, clErrs, testChk?, afterBody)
+      (fnMeta, fnSigHash, sdfs, clErrs, testChk?, afterBody)
     | _ =>
       let emptyFn : WrelaFn := {
         name := fname, kind := kind, params := [], linearTokenIds := [],
         hasRequires := false, hasEnsures := false, hasProve := false, hasDecreases := true,
         modifiesAddrs := [], body := [], vcs := []
       }
-      (emptyFn, false, true, 0, [], [s!"expected '(' after fn {fname}"], none, afterGen)
+      let emptyMeta : ParsedFnRecMeta := {
+        fn := emptyFn, isMethod := false, hasNonConstD := true,
+        decVars := [], decIsNegated := false, bodyToks := []
+      }
+      (emptyMeta, 0, [], [s!"expected '(' after fn {fname}"], none, afterGen)
   let rec go (fuel : Nat) (ts : List Token)
-      (imports : List String) (constMap : List (String × Int)) (fns : List (WrelaFn × Bool × Bool))
+      (imports : List String) (constMap : List (String × Int)) (fns : List ParsedFnRecMeta)
       (testChks : List ParsedTestCheck) (tests replays : List String) (proveCnt : Nat)
       (sigHash : UInt64) (rawSdfs : List (String × Nat)) (errs : List String)
       (pendingTest pendingReplay : Bool) : ParsedUnit :=
@@ -1276,7 +1529,7 @@ def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash
           layerKind := classifyLayerKind layerPath
           simMask := 0xFFFF
           imports := imports.reverse.map classifyImportTarget
-          fns := fnsOrd.map Prod.fst
+          fns := fnsOrd.map (·.fn)
           moduleHash := modHash
           transitiveContractHash := if transitiveContractHash == 0 then sigHash else transitiveContractHash
         }
@@ -1332,7 +1585,11 @@ def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash
               hasRequires := false, hasEnsures := false, hasProve := false, hasDecreases := true,
               modifiesAddrs := [], body := cStmts.reverse, vcs := []
             }
-            (initFn, false, true) :: fns
+            let initMeta : ParsedFnRecMeta := {
+              fn := initFn, isMethod := false, hasNonConstD := true,
+              decVars := [], decIsNegated := false, bodyToks := []
+            }
+            initMeta :: fns
         go fuel afterC imports constMap' fns' testChks tests replays proveCnt sigHash (cSdfs ++ rawSdfs) errs false false
       | .kwProve =>
         let checkProveBlk (pname : String) (blk after : List Token) :=
@@ -1356,7 +1613,11 @@ def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash
                 hasRequires := false, hasEnsures := false, hasProve := true, hasDecreases := true,
                 modifiesAddrs := [], body := [.nop], vcs := [vc]
               }
-              go fuel after imports constMap ((fnDecl, false, true) :: fns) testChks tests replays (proveCnt + 1) sh' rawSdfs errs false false
+              let pMeta : ParsedFnRecMeta := {
+                fn := fnDecl, isMethod := false, hasNonConstD := true,
+                decVars := [], decIsNegated := false, bodyToks := []
+              }
+              go fuel after imports constMap (pMeta :: fns) testChks tests replays (proveCnt + 1) sh' rawSdfs errs false false
             | .error e =>
               go fuel after imports constMap fns testChks tests replays (proveCnt + 1) sh' rawSdfs (s!"prove {pname}: {e}" :: errs) false false
         match rest with
@@ -1370,35 +1631,35 @@ def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash
       | .kwField =>
         match rest with
         | { kind := .kwFn, .. } :: { kind := .ident fname, .. } :: r2 =>
-          let (fnDecl, isMeth, hasNCD, fsh, sdfs, ferrs, tchk?, afterBody) := parseFnDecl .fieldFn fname r2 constMap pendingTest pendingReplay
+          let (fnMeta, fsh, sdfs, ferrs, tchk?, afterBody) := parseFnDecl .fieldFn fname r2 constMap pendingTest pendingReplay
           let sh' := if fsh == 0 then sigHash else (sigHash * 0x9E3779B97F4A7C15) ^^^ fsh
           let tests' := if pendingTest then fname :: tests else tests
           let replays' := if pendingReplay then fname :: replays else replays
           let tChks' := match tchk? with | some c => c :: testChks | none => testChks
-          go fuel afterBody imports constMap ((fnDecl, isMeth, hasNCD) :: fns) tChks' tests' replays'
-            (proveCnt + if fnDecl.hasProve then 1 else 0) sh' (sdfs.reverse ++ rawSdfs) (ferrs.reverse ++ errs) false false
+          go fuel afterBody imports constMap (fnMeta :: fns) tChks' tests' replays'
+            (proveCnt + if fnMeta.fn.hasProve then 1 else 0) sh' (sdfs.reverse ++ rawSdfs) (ferrs.reverse ++ errs) false false
         | _ => go fuel rest imports constMap fns testChks tests replays proveCnt sigHash rawSdfs errs pendingTest pendingReplay
       | .kwFiber =>
         match rest with
         | { kind := .kwFn, .. } :: { kind := .ident fname, .. } :: r2 =>
-          let (fnDecl, isMeth, hasNCD, fsh, sdfs, ferrs, tchk?, afterBody) := parseFnDecl .fiberFn fname r2 constMap pendingTest pendingReplay
+          let (fnMeta, fsh, sdfs, ferrs, tchk?, afterBody) := parseFnDecl .fiberFn fname r2 constMap pendingTest pendingReplay
           let sh' := if fsh == 0 then sigHash else (sigHash * 0x9E3779B97F4A7C15) ^^^ fsh
           let tests' := if pendingTest then fname :: tests else tests
           let replays' := if pendingReplay then fname :: replays else replays
           let tChks' := match tchk? with | some c => c :: testChks | none => testChks
-          go fuel afterBody imports constMap ((fnDecl, isMeth, hasNCD) :: fns) tChks' tests' replays'
-            (proveCnt + if fnDecl.hasProve then 1 else 0) sh' (sdfs.reverse ++ rawSdfs) (ferrs.reverse ++ errs) false false
+          go fuel afterBody imports constMap (fnMeta :: fns) tChks' tests' replays'
+            (proveCnt + if fnMeta.fn.hasProve then 1 else 0) sh' (sdfs.reverse ++ rawSdfs) (ferrs.reverse ++ errs) false false
         | _ => go fuel rest imports constMap fns testChks tests replays proveCnt sigHash rawSdfs errs pendingTest pendingReplay
       | .kwFn =>
         match rest with
         | { kind := .ident fname, .. } :: r2 =>
-          let (fnDecl, isMeth, hasNCD, fsh, sdfs, ferrs, tchk?, afterBody) := parseFnDecl .regularFn fname r2 constMap pendingTest pendingReplay
+          let (fnMeta, fsh, sdfs, ferrs, tchk?, afterBody) := parseFnDecl .regularFn fname r2 constMap pendingTest pendingReplay
           let sh' := if fsh == 0 then sigHash else (sigHash * 0x9E3779B97F4A7C15) ^^^ fsh
           let tests' := if pendingTest then fname :: tests else tests
           let replays' := if pendingReplay then fname :: replays else replays
           let tChks' := match tchk? with | some c => c :: testChks | none => testChks
-          go fuel afterBody imports constMap ((fnDecl, isMeth, hasNCD) :: fns) tChks' tests' replays'
-            (proveCnt + if fnDecl.hasProve then 1 else 0) sh' (sdfs.reverse ++ rawSdfs) (ferrs.reverse ++ errs) false false
+          go fuel afterBody imports constMap (fnMeta :: fns) tChks' tests' replays'
+            (proveCnt + if fnMeta.fn.hasProve then 1 else 0) sh' (sdfs.reverse ++ rawSdfs) (ferrs.reverse ++ errs) false false
         | _ => go fuel rest imports constMap fns testChks tests replays proveCnt sigHash rawSdfs errs pendingTest pendingReplay
       | .kwPub | .kwStruct | .kwEnum | .kwLet | .kwVar | .kwIf | .kwElse | .kwFor
       | .kwWhile | .kwReturn | .kwYield | .kwRequires | .kwEnsures | .kwDecreases

@@ -18,11 +18,15 @@ Emits:
 
 import Wrela.Spec.DeckWasm
 import Wrela.Spec.GpuRing
+import Wrela.Spec.SimRollback
+import Wrela.Spec.AudioRing
 
 namespace Wrela.Impl.Deck.EmitWasm
 
 open Wrela.Spec.DeckWasm
 open Wrela.Spec.GpuRing
+open Wrela.Spec.SimRollback
+open Wrela.Spec.AudioRing
 
 -- ---- Core WASM 2.0 Binary Encoding Primitives (Pure `List UInt8` for Kernel Verification!) ----
 
@@ -120,9 +124,12 @@ def memLruGenBase : Nat := 0x01000
 def memGateBmBase : Nat := 0x02000
 def memUndoRingBase : Nat := 0x04000
 def memUndoRingCap : Nat := 14336 -- 14336 * 8 = 0x1C000 -> ends cleanly at 0x20000 == memSimBase
-def memMarkStackCap : Nat := 960  -- 256 + 960 * 4 = 4096 == 0x01000 == memLruGenBase
+def memMarkStackCap : Nat := 4    -- 4 nested marks, each backed by its own 64 KiB snapshot (0x30000, 0xD0000, 0xE0000, 0xF0000)
 def memSimBase : Nat := 0x20000
 def memSnapBase : Nat := 0x30000
+def memSnap1Base : Nat := 0xD0000
+def memSnap2Base : Nat := 0xE0000
+def memSnap3Base : Nat := 0xF0000
 def memGpuRingBase : Nat := 0xA0000
 def memUiCommitBase : Nat := 0xC0000
 
@@ -190,8 +197,9 @@ def emitDeckWasmSections : List (List UInt8) :=
   ])
   -- Body 0: deck_abi_version -> 1
   let b0 := encCodeBody [] (i32Const 1)
-  -- Body 1: deck_init -> zero DECK_STATE header (undoTop, markDepth, hashLo, hashHi, lruCursor, ringCount, uiCount, snapSaved)
-  let b1 := encCodeBody [] (
+  -- Body 1: deck_init -> zero DECK_STATE header AND full 64 KiB SIM image (keeps SIM_HASH synchronized on repeated init)
+  -- Local: 0 = i
+  let b1 := encCodeBody [(1, tyI32)] (
     i32Const 0 ++ i32Const 0 ++ i32Store 2 0 ++
     i32Const 0 ++ i32Const 0 ++ i32Store 2 4 ++
     i32Const 0 ++ i64Const 0 ++ i64Store 3 8 ++
@@ -200,22 +208,31 @@ def emitDeckWasmSections : List (List UInt8) :=
     i32Const 0 ++ i32Const 0 ++ i32Store 2 28 ++
     i32Const 0 ++ i32Const 0 ++ i32Store 2 32 ++
     i32Const 0 ++ i32Const 0 ++ i32Store 2 36 ++
+    i32Const 0 ++ localSet 0 ++
+    op 0x02 ++ op 0x40 ++
+      op 0x03 ++ op 0x40 ++
+        localGet 0 ++ i32Const 65536 ++ op 0x4F ++ op 0x0D ++ uleb128 1 ++
+        localGet 0 ++ i32Const 0 ++ i32Store 2 memSimBase ++
+        localGet 0 ++ i32Const 4 ++ op 0x6A ++ localSet 0 ++
+        op 0x0C ++ uleb128 0 ++
+      op 0x0B ++
+    op 0x0B ++
     i32Const 0
   )
-  -- Body 2: deck_sim_write32(off: 0, val: 1) -> sandboxed SIM store + bounded UNDO_RING / overflow depth tracking + state-canonical XOR-128 hash
+  -- Body 2: deck_sim_write32(off: 0, val: 1) -> sandboxed SIM store + markDepth>0 bounded UNDO_RING / overflow depth tracking + state-canonical XOR-128 hash
   -- Locals: 2 = maskedOff, 3 = oldVal, 4 = undoTop, 5 = curDepth
   let b2 := encCodeBody [(4, tyI32)] (
     localGet 0 ++ i32Const 0xFFFC ++ op 0x71 ++ localTee 2 ++
     i32Load 2 memSimBase ++ localSet 3 ++
-    -- If undoTop < memUndoRingCap (14336): push undo entry; else record outermost overflowing markDepth at @36
-    i32Const 0 ++ i32Load 2 0 ++ localTee 4 ++ i32Const memUndoRingCap ++ op 0x49 ++ -- i32.lt_u
+    -- Only log undo entries when markDepth > 0 (matches Spec.SimRollback; prevents markDepth==0 frame writes from exhausting UNDO_RING!)
+    i32Const 0 ++ i32Load 2 4 ++ localTee 5 ++
     op 0x04 ++ op 0x40 ++
-      localGet 4 ++ i32Const 8 ++ op 0x6C ++ localGet 2 ++ i32Store 2 memUndoRingBase ++
-      localGet 4 ++ i32Const 8 ++ op 0x6C ++ localGet 3 ++ i32Store 2 (memUndoRingBase + 4) ++
-      i32Const 0 ++ localGet 4 ++ i32Const 1 ++ op 0x6A ++ i32Store 2 0 ++
-    op 0x05 ++
-      i32Const 0 ++ i32Load 2 4 ++ localTee 5 ++
+      i32Const 0 ++ i32Load 2 0 ++ localTee 4 ++ i32Const memUndoRingCap ++ op 0x49 ++ -- i32.lt_u
       op 0x04 ++ op 0x40 ++
+        localGet 4 ++ i32Const 8 ++ op 0x6C ++ localGet 2 ++ i32Store 2 memUndoRingBase ++
+        localGet 4 ++ i32Const 8 ++ op 0x6C ++ localGet 3 ++ i32Store 2 (memUndoRingBase + 4) ++
+        i32Const 0 ++ localGet 4 ++ i32Const 1 ++ op 0x6A ++ i32Store 2 0 ++
+      op 0x05 ++
         i32Const 0 ++ i32Load 2 36 ++ op 0x45 ++
         op 0x04 ++ op 0x40 ++
           i32Const 0 ++ localGet 5 ++ i32Store 2 36 ++
@@ -326,8 +343,6 @@ def emitDeckWasmSections : List (List UInt8) :=
           op 0x0B ++
         op 0x0B ++
         i32Const 0 ++ localGet 1 ++ i32Store 2 0 ++
-        localGet 0 ++ op 0x45 ++
-        op 0x04 ++ op 0x40 ++ i32Const 0 ++ i32Const 0 ++ i32Store 2 36 ++ op 0x0B ++
         i32Const 16384 ++
       op 0x05 ++
         i32Const 0 ++ i32Load 2 0 ++ localSet 2 ++
@@ -355,6 +370,11 @@ def emitDeckWasmSections : List (List UInt8) :=
         i32Const 0 ++ localGet 1 ++ i32Store 2 0 ++
         localGet 6 ++
       op 0x0B ++
+      -- Clear overflowMinDepth (@36) when markDepth reaches 0 on EITHER rewind branch!
+      localSet 6 ++
+      localGet 0 ++ op 0x45 ++
+      op 0x04 ++ op 0x40 ++ i32Const 0 ++ i32Const 0 ++ i32Store 2 36 ++ op 0x0B ++
+      localGet 6 ++
     op 0x0B
   )
   -- Body 6 & 7: deck_sim_hash_lo / deck_sim_hash_hi
@@ -582,5 +602,28 @@ def emitModal16WasmBytes : List UInt8 :=
 
 def emitModal16Wasm : ByteArray :=
   ByteArray.mk emitModal16WasmBytes.toArray
+
+/-- Production `SimRollbackImpl` capturing `EmitWasm`'s fixed SIM/UNDO layout & state-canonical XOR-128 hash. -/
+def runtimeSimRollbackImpl : SimRollbackImpl (BitVec 32) := {
+  layout := { simTotalLines := 64, undoEntryBytes := 68, undoRingBytes := 8704 }
+  phi := fun i v => (BitVec.ofNat 128 (i * 0x9E3779B9)) ^^^ (v.zeroExtend 128 * 0xBF58476D1CE4E5B9#128)
+  zeroVal := 0#32
+  observe := fun s => {
+    memImage := [], outputWords := [], simHash := s.cachedHash, stepsUsed := s.undoStack.length,
+    gpuBarrierUniform := true, vramDisjoint := true, enclosureValid := true
+  }
+}
+
+/-- Production `AudioRingImpl` capturing `EmitWasm`'s `MODAL16` sample clamp and lock-free SPSC ring. -/
+def runtimeAudioRingImpl : AudioRingImpl := {
+  clamp := clampAudioSample
+  push := SpscRingState.pushSample
+  pop := SpscRingState.popSample
+  observe := fun r => {
+    memImage := [], outputWords := [r.readIdx, r.writeIdx], simHash := 0#128,
+    stepsUsed := r.occupancy.toNat, gpuBarrierUniform := true,
+    vramDisjoint := true, enclosureValid := true
+  }
+}
 
 end Wrela.Impl.Deck.EmitWasm

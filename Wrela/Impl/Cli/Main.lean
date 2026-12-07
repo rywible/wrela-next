@@ -362,7 +362,7 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
-/-- Parses all `"key": number` entries from a flat JSON object (`tools/gate.json` / `tools/gate-ceilings.json`). -/
+/-- Parses all `"key": number` entries (including scientific notation `1.5e-3`) from a flat JSON object. -/
 private def parseFlatJsonNumbers (raw : String) : List (String × Float) :=
   Id.run do
     let mut acc : List (String × Float) := []
@@ -372,10 +372,20 @@ private def parseFlatJsonNumbers (raw : String) : List (String × Float) :=
         match t.splitOn "\":" with
         | kPart :: vPart :: _ =>
           let key := (kPart.drop 1).toString
-          let vStr := (vPart.trimAscii.toString.takeWhile fun c => c.isDigit || c == '.' || c == '-').toString
+          let vStr := (vPart.trimAscii.toString.takeWhile fun c =>
+            c.isDigit || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E').toString
           if !vStr.isEmpty then
-            let neg := vStr.startsWith "-"
-            let absStr := if neg then (vStr.drop 1).toString else vStr
+            let lower := vStr.toLower
+            let (mantStr, expVal) : String × Int :=
+              match lower.splitOn "e" with
+              | [m, eStr] =>
+                let eNeg := eStr.startsWith "-"
+                let eClean := if eNeg || eStr.startsWith "+" then (eStr.drop 1).toString else eStr
+                let eNat := eClean.toNat?.getD 0
+                (m, if eNeg then -(Int.ofNat eNat) else Int.ofNat eNat)
+              | _ => (lower, 0)
+            let neg := mantStr.startsWith "-"
+            let absStr := if neg || mantStr.startsWith "+" then (mantStr.drop 1).toString else mantStr
             let mag : Float :=
               match absStr.splitOn "." with
               | [w] => Float.ofNat (w.toNat?.getD 0)
@@ -384,13 +394,17 @@ private def parseFlatJsonNumbers (raw : String) : List (String × Float) :=
                 let ff := Float.ofNat (f.toNat?.getD 0) / Float.pow 10.0 (Float.ofNat f.length)
                 wf + ff
               | [] => 0.0
-            let v := if neg then -mag else mag
+            let scaled :=
+              if expVal == 0 then mag
+              else if expVal > 0 then mag * Float.pow 10.0 (Float.ofNat expVal.toNat)
+              else mag / Float.pow 10.0 (Float.ofNat (-expVal).toNat)
+            let v := if neg then -scaled else scaled
             acc := (key, v) :: acc
         | _ => pure ()
     pure acc.reverse
 
-/-- Checks EVERY `light/*` mark `<= 10.0%` AND EVERY mark in `tools/gate.json` against its
-    hard ceiling in `tools/gate-ceilings.json` (AGENTS.md Rule 8 — zero unchecked marks!). -/
+/-- Checks EVERY `light/*` mark `<= 10.0%` AND bijective equality of keys between `tools/gate.json`
+    and `tools/gate-ceilings.json` with every mark `<=` ceiling (AGENTS.md Rule 8). -/
 private def checkGateMarks : IO UInt32 := do
   if !(← System.FilePath.pathExists "tools/gate.json") then
     IO.eprintln "FAIL gate: missing tools/gate.json"
@@ -420,10 +434,14 @@ private def checkGateMarks : IO UInt32 := do
       if val > ceil then
         IO.eprintln s!"FAIL gate: \"{key}\" = {val} exceeds hard ceiling {ceil} in tools/gate-ceilings.json"
         return 1
+  for (cKey, _) in ceilingEntries do
+    if !(gateEntries.any (fun p => p.1 == cKey)) then
+      IO.eprintln s!"FAIL gate: ceiling key \"{cKey}\" in tools/gate-ceilings.json is missing from tools/gate.json"
+      return 1
   if lightChecked == 0 then
     IO.eprintln "FAIL gate: no light/* marks found in tools/gate.json"
     return 1
-  IO.println s!"PASS gate-marks: {totalChecked}/{totalChecked} marks <= tools/gate-ceilings.json ({lightChecked}/{lightChecked} light/* <= 10.0%)"
+  IO.println s!"PASS gate-marks: {totalChecked}/{ceilingEntries.length} marks <= tools/gate-ceilings.json ({lightChecked}/{lightChecked} light/* <= 10.0%)"
   pure 0
 
 /-- `w gate`: uncached full verification gate (`w check --uncached`, `w check --mutants`,
@@ -439,7 +457,7 @@ def cmdGate : IO UInt32 := do
   if sRc != 0 then return sRc
   let gRc ← checkGateMarks
   if gRc != 0 then return gRc
-  IO.println "PASS w gate (uncached nanoda_bin + 29/29 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
+  IO.println "PASS w gate (uncached nanoda_bin + 38/38 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
   pure 0
 
 def cmdStatus : IO UInt32 := do

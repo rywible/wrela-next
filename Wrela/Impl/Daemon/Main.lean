@@ -72,7 +72,7 @@ def runBench : IO UInt32 := do
   let consumerPath := "game/rules/parry_duel.wrela"
   let consumerSrc ←
     if ← (⟨consumerPath⟩ : System.FilePath).pathExists then IO.FS.readFile ⟨consumerPath⟩
-    else pure "pub fn ok(x: i64) -> i64 requires 0 <= x ensures 0 <= x { return x }\n"
+    else pure "pub fn ok(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return x }\n"
   let t0 ← IO.monoMsNow
   let p1 := parseWrelaModule "lib/std/ward.wrela" providerV1
   let c1 := parseWrelaModule consumerPath consumerSrc p1.contractSigHash

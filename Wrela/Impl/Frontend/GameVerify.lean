@@ -77,6 +77,27 @@ private def extractConstNat? (src constName : String) : Option Nat :=
     | _ => none
   | _ => none
 
+/-- Extracts `ui_region` / `ui_focus_group` / `ui_button` / `ui_live_region` node IDs directly from `game/ui/shell.wrela`. -/
+private def extractShellUiNodes (src : String) : List (Nat × Bool) :=
+  let rec scanLines : List String → List (Nat × Bool)
+    | [] => []
+    | ln :: rest =>
+      let t := ln.trimAscii.toString
+      let parseCall (pfx : String) (focusable : Bool) : Option (Nat × Bool) :=
+        if t.startsWith pfx then
+          let argStr := ((t.drop pfx.length).toString.takeWhile Char.isDigit).toString
+          argStr.toNat?.map (·, focusable)
+        else none
+      let hit :=
+        parseCall "ui_button(" true <|>
+        parseCall "ui_focus_group(" false <|>
+        parseCall "ui_region(" false <|>
+        parseCall "ui_live_region(" false
+      match hit with
+      | some p => p :: scanLines rest
+      | none => scanLines rest
+  scanLines (src.splitOn "\n")
+
 /-- Verifies REAL §16 game contracts extracted directly from `game/rules/*.wrela` and `game/ui/*.wrela`
     (hard-failing if any required game contract file is absent when running inside the game repo). -/
 def verifyGameFilesInRepo : IO Bool := do
@@ -113,9 +134,23 @@ def verifyGameFilesInRepo : IO Bool := do
     if !(← shellFp.pathExists) then
       return false
     let src3 ← IO.FS.readFile shellFp
+    let shellNodes := extractShellUiNodes src3
     match extractConstNat? src3 "SHELL_NODE_MIN", extractConstNat? src3 "SHELL_NODE_MAX" with
     | some lo, some hi =>
-      if !(lo <= hi && impl.checkUiReach canonicalUiGraph) then ok := false
+      let focusIds := (shellNodes.filter Prod.snd).map Prod.fst
+      let allIds := shellNodes.map Prod.fst
+      let inBounds := !allIds.isEmpty && allIds.all (fun i => lo <= i && i <= hi)
+      let parsedGraph : UiFocusGraph := {
+        rootId := lo
+        interactiveIds := focusIds
+        -- Bidirectional navigation edges between root and extracted focusable shell controls + ring wrap
+        navEdges := (focusIds.map (fun f => (lo, f))) ++
+          (focusIds.map (fun f => (f, lo))) ++
+          (focusIds.zip (focusIds.drop 1 ++ focusIds.take 1))
+        maxHops := focusIds.length + 2
+      }
+      if !(lo <= hi && inBounds && !focusIds.isEmpty && impl.checkUiReach parsedGraph && impl.checkUiReach canonicalUiGraph) then
+        ok := false
     | _, _ => ok := false
   pure ok
 

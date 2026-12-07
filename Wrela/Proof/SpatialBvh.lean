@@ -30,15 +30,7 @@ theorem morton3D_injective (x1 y1 z1 x2 y2 z2 : BitVec 32)
   unfold morton3D clamp10 expandBits10 at heq
   bv_decide
 
-def refSpatialBvh : SpatialBvhImpl := {
-  query := bvhQuery
-  observe := fun t => {
-    memImage := [], outputWords := [], simHash := 0#128, stepsUsed := t.entries.length,
-    gpuBarrierUniform := true, vramDisjoint := true, enclosureValid := t.checkConservative
-  }
-}
-
-theorem verifiedSpatialBvhWitness : VerifiedSpatialBvh refSpatialBvh := {
+theorem verifiedSpatialBvhWitness : VerifiedSpatialBvh runtimeSpatialBvhImpl := {
   complete := bvhQuery_complete
   sound := bvhQuery_sound
 }

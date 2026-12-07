@@ -79,30 +79,15 @@ private theorem mask_le_max (mask : BitVec 32) (hm : isValidRegionMask mask = tr
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hm
   exact hm.1.2
 
-def refPhaseMachine : PhaseMachineImpl := {
-  decode := decodePhaseWord
-  addrOf := sandboxAddr
-  clampCopy := memCopyClampLen
-  divS32 := trapFreeDivS32
-  remS32 := trapFreeRemS32
-  divS64 := trapFreeDivS64
-  remS64 := trapFreeRemS64
-  storeAllowed := phaseInstStoreAllowed
-  observe := fun _ => {
-    memImage := [], outputWords := [], simHash := 0#128, stepsUsed := 1,
-    gpuBarrierUniform := true, vramDisjoint := true, enclosureValid := true
-  }
-}
-
-theorem verifiedPhaseIsaWitness : VerifiedPhaseIsa refPhaseMachine := {
+theorem verifiedPhaseIsaWitness : VerifiedPhaseIsa runtimePhaseMachine := {
   decodeExact := fun _ => rfl
   noDataStore := by
     intro i hst hreg
-    simp [refPhaseMachine, phaseInstStoreAllowed, hst, hreg, PhaseRegion.writable]
+    simp [runtimePhaseMachine, phaseInstStoreAllowed, hst, hreg, PhaseRegion.writable]
   u8Sandbox := by
     intro base off mask hm
     have hle := sandbox_u8_bv base off mask hm
-    dsimp only [refPhaseMachine]
+    dsimp only [runtimePhaseMachine]
     unfold SandboxContained
     have hnat : (sandboxAddr base off mask 0xFFFFFFFF#32).toNat ≤ mask.toNat := BitVec.le_def.mp hle
     omega
@@ -123,10 +108,10 @@ theorem verifiedPhaseIsaWitness : VerifiedPhaseIsa refPhaseMachine := {
     rcases sandbox_v128_bv base off mask hm with ⟨hle, hnw, hcl⟩
     exact ⟨bv_sandbox_contained _ mask 16 (by decide) hle hnw (mask_le_max mask hm) (by decide), hcl⟩
   clampSafe := memCopyClampLen_safe
-  divS32TrapFree := fun a => ⟨by simp [refPhaseMachine, trapFreeDivS32], by decide⟩
-  remS32TrapFree := fun a => ⟨by simp [refPhaseMachine, trapFreeRemS32], by decide⟩
-  divS64TrapFree := fun a => ⟨by simp [refPhaseMachine, trapFreeDivS64], by decide⟩
-  remS64TrapFree := fun a => ⟨by simp [refPhaseMachine, trapFreeRemS64], by decide⟩
+  divS32TrapFree := fun a => ⟨by simp [runtimePhaseMachine, trapFreeDivS32], by decide⟩
+  remS32TrapFree := fun a => ⟨by simp [runtimePhaseMachine, trapFreeRemS32], by decide⟩
+  divS64TrapFree := fun a => ⟨by simp [runtimePhaseMachine, trapFreeDivS64], by decide⟩
+  remS64TrapFree := fun a => ⟨by simp [runtimePhaseMachine, trapFreeRemS64], by decide⟩
 }
 
 /-- Structural Impl binding: `DeckOracle.stepPhaseOp` executes all trap-free signed/unsigned

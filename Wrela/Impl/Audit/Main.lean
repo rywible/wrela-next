@@ -604,6 +604,8 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
                vConsts.any (fun c => c.toString.startsWith "Wrela.Impl.") then
               usesImplConst := true
             -- Record any `Wrela.Spec.<X>.Verified*` structure instantiated by a theorem in `Wrela.Proof.*`
+            -- ONLY when the theorem's own type (directly or through its 1-hop `Impl` wrapper definition)
+            -- actually references a real `Wrela.Impl.*` constant!
             match info with
             | .thmInfo t =>
               match t.type.getAppFn with
@@ -611,7 +613,16 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
                 match vName with
                 | .str _ base =>
                   if vName.toString.startsWith "Wrela.Spec." && base.startsWith "Verified" then
-                    verifiedInstantiated := verifiedInstantiated.insert vName
+                    let directImpl := tConsts.any (fun c => c.toString.startsWith "Wrela.Impl.")
+                    let oneHopImpl := tConsts.any fun c =>
+                      match env.find? c with
+                      | some ci =>
+                        match ci.value? with
+                        | some cv => cv.getUsedConstantsAsSet.any (fun k => k.toString.startsWith "Wrela.Impl.")
+                        | none => false
+                      | none => false
+                    if directImpl || oneHopImpl then
+                      verifiedInstantiated := verifiedInstantiated.insert vName
                 | _ => pure ()
               | _ => pure ()
             | _ => pure ()

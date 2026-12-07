@@ -93,25 +93,38 @@ private def checkCommentStubs (src : String) : Array String :=
       idx := idx + 1
     pure errs
 
-/-- Strips `//` line comments and `"..."` string literals from a single `.wrela` line
-    before counting `{`/`}` braces so `@test\n// {\n` can never poison brace depth! -/
-private def stripWrelaCommentsAndStrings (line : String) : List Char :=
-  let rec go (inStr esc : Bool) (acc : List Char) : List Char → List Char
-    | [] => acc.reverse
-    | '/' :: '/' :: _ => if inStr then go true false ('/' :: '/' :: acc) [] else acc.reverse
+/-- Strips `//` line comments, `/* ... */` block comments (preserving multi-line state), and
+    `"..."` string literals from a single `.wrela` line before counting `{`/`}` braces so
+    neither `// {` nor `/* { */` inside `@test` can ever poison brace depth! -/
+private def stripWrelaCommentsAndStrings (inBlock : Bool) (line : String) : List Char × Bool :=
+  let rec go (blk inStr esc : Bool) (acc : List Char) : List Char → List Char × Bool
+    | [] => (acc.reverse, blk)
+    | '/' :: '*' :: rest =>
+      if inStr then go false true false acc rest
+      else if blk then go true false false acc ('*' :: rest)
+      else go true false false acc rest
+    | '*' :: '/' :: rest =>
+      if blk then go false false false acc rest
+      else if inStr then go false true false acc ('/' :: rest)
+      else go false false false ('/' :: '*' :: acc) rest
+    | '/' :: '/' :: rest =>
+      if blk then go true false false acc rest
+      else if inStr then go false true false acc rest
+      else (acc.reverse, false)
     | c :: rest =>
-      if inStr then
-        if esc then go true false acc rest
-        else if c == '\\' then go true true acc rest
-        else if c == '"' then go false false acc rest
-        else go true false acc rest
-      else if c == '"' then go true false acc rest
-      else go false false (c :: acc) rest
-  go false false [] line.toList
+      if blk then go true false false acc rest
+      else if inStr then
+        if esc then go false true false acc rest
+        else if c == '\\' then go false true true acc rest
+        else if c == '"' then go false false false acc rest
+        else go false true false acc rest
+      else if c == '"' then go false true false acc rest
+      else go false false false (c :: acc) rest
+  go inBlock false false [] line.toList
 
 /-- Counts non-test lines of a `.lean` or `.wrela` file.
     - For `.lean` files (`isWrela = false`): every line counts (`@test` skipping never applies to Lean!).
-    - For `.wrela` files (`isWrela = true`): tracks comment/string-stripped brace depth inside `@test` blocks. -/
+    - For `.wrela` files (`isWrela = true`): tracks multi-line block-comment/line-comment/string-stripped brace depth inside `@test` blocks. -/
 def countNonTestLines (src : String) (isWrela : Bool := true) : Nat :=
   let lines := src.splitOn "\n"
   if !isWrela then lines.length
@@ -119,10 +132,14 @@ def countNonTestLines (src : String) (isWrela : Bool := true) : Nat :=
     Id.run do
       let mut count : Nat := 0
       let mut inTest := false
+      let mut inBlock := false
       let mut testDepth : Int := 0
       let mut sawOpenBrace := false
       for line in lines do
-        let t := line.trimAsciiStart.toString
+        let (cleanChars, nextBlock) := stripWrelaCommentsAndStrings inBlock line
+        let cleanStr := String.ofList cleanChars
+        let t := cleanStr.trimAsciiStart.toString
+        inBlock := nextBlock
         if !inTest && (t.startsWith "@test" || t.startsWith "#[cfg(test)]") then
           inTest := true
           testDepth := 0
@@ -130,7 +147,7 @@ def countNonTestLines (src : String) (isWrela : Bool := true) : Nat :=
         if inTest then
           let mut opens : Int := 0
           let mut closes : Int := 0
-          for c in stripWrelaCommentsAndStrings line do
+          for c in cleanChars do
             if c == '{' then
               opens := opens + 1
               sawOpenBrace := true

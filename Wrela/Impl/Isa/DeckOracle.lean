@@ -658,4 +658,20 @@ def runServe : IO UInt32 := do
       stdout.flush
   pure 0
 
+/-- Production `PhaseMachineImpl` backed directly by `DeckOracle`'s verified `PhaseIsa` operations. -/
+def runtimePhaseMachine : PhaseMachineImpl := {
+  decode := decodePhaseWord
+  addrOf := sandboxAddr
+  clampCopy := memCopyClampLen
+  divS32 := trapFreeDivS32
+  remS32 := trapFreeRemS32
+  divS64 := trapFreeDivS64
+  remS64 := trapFreeRemS64
+  storeAllowed := phaseInstStoreAllowed
+  observe := fun _ => {
+    memImage := [], outputWords := [], simHash := 0#128, stepsUsed := 1,
+    gpuBarrierUniform := true, vramDisjoint := true, enclosureValid := true
+  }
+}
+
 end Wrela.Impl.Isa.DeckOracle

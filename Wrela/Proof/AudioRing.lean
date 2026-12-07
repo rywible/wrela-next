@@ -210,18 +210,7 @@ theorem spsc_popSample_wf (r : SpscRingState) (sample : BitVec 32) (r' : SpscRin
     omega
   · cases h
 
-def refAudioRing : AudioRingImpl := {
-  clamp := clampAudioSample
-  push := SpscRingState.pushSample
-  pop := SpscRingState.popSample
-  observe := fun r => {
-    memImage := [], outputWords := [r.readIdx, r.writeIdx], simHash := 0#128,
-    stepsUsed := r.occupancy.toNat, gpuBarrierUniform := true,
-    vramDisjoint := true, enclosureValid := true
-  }
-}
-
-theorem verifiedAudioRingWitness : VerifiedAudioRing refAudioRing := {
+theorem verifiedAudioRingWitness : VerifiedAudioRing runtimeAudioRingImpl := {
   clampFinite := clampAudioSample_always_safe
   clampIdInRange := clampAudioSample_id_in_range
   clampPosSat := clampAudioSample_saturates_pos
@@ -231,11 +220,11 @@ theorem verifiedAudioRingWitness : VerifiedAudioRing refAudioRing := {
   pushLive := by
     intro r raw _ hlt
     exact ⟨{ r with writeIdx := r.writeIdx + 1#32, buf := fun i => if i == r.slot r.writeIdx then clampAudioSample raw else r.buf i },
-           by simp [refAudioRing, SpscRingState.pushSample, hlt]⟩
+           by simp [runtimeAudioRingImpl, SpscRingState.pushSample, hlt]⟩
   popLive := by
     intro r _ hgt
     exact ⟨r.buf (r.slot r.readIdx), { r with readIdx := r.readIdx + 1#32 },
-           by simp [refAudioRing, SpscRingState.popSample, hgt]⟩
+           by simp [runtimeAudioRingImpl, SpscRingState.popSample, hgt]⟩
   obsMatchesOccupancy := fun _ => rfl
 }
 

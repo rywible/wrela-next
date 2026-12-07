@@ -36,23 +36,36 @@ private def hasCallWithOptionalSpace (src fnName : String) : Bool :=
       let t := chunk.trimAsciiStart.toString
       t.startsWith "("
 
-/-- Strips `//` line comments and `"..."` string literals from a `.wrela` line before counting braces. -/
-private def stripWrelaCommentsAndStrings (line : String) : List Char :=
-  let rec go (inStr esc : Bool) (acc : List Char) : List Char → List Char
-    | [] => acc.reverse
-    | '/' :: '/' :: _ => if inStr then go true false ('/' :: '/' :: acc) [] else acc.reverse
+/-- Strips `//` line comments, `/* ... */` block comments (tracking multi-line state), and
+    `"..."` string literals from a `.wrela` line before counting braces. -/
+private def stripWrelaCommentsAndStrings (inBlock : Bool) (line : String) : List Char × Bool :=
+  let rec go (blk inStr esc : Bool) (acc : List Char) : List Char → List Char × Bool
+    | [] => (acc.reverse, blk)
+    | '/' :: '*' :: rest =>
+      if inStr then go false true false acc rest
+      else if blk then go true false false acc ('*' :: rest)
+      else go true false false acc rest
+    | '*' :: '/' :: rest =>
+      if blk then go false false false acc rest
+      else if inStr then go false true false acc ('/' :: rest)
+      else go false false false ('/' :: '*' :: acc) rest
+    | '/' :: '/' :: rest =>
+      if blk then go true false false acc rest
+      else if inStr then go false true false acc rest
+      else (acc.reverse, false)
     | c :: rest =>
-      if inStr then
-        if esc then go true false acc rest
-        else if c == '\\' then go true true acc rest
-        else if c == '"' then go false false acc rest
-        else go true false acc rest
-      else if c == '"' then go true false acc rest
-      else go false false (c :: acc) rest
-  go false false [] line.toList
+      if blk then go true false false acc rest
+      else if inStr then
+        if esc then go false true false acc rest
+        else if c == '\\' then go false true true acc rest
+        else if c == '"' then go false false false acc rest
+        else go false true false acc rest
+      else if c == '"' then go false true false acc rest
+      else go false false false (c :: acc) rest
+  go inBlock false false [] line.toList
 
-private def braceDelta (s : String) : Int × Bool :=
-  (stripWrelaCommentsAndStrings s).foldl
+private def braceDeltaChars (chars : List Char) : Int × Bool :=
+  chars.foldl
     (fun (d, saw) c =>
       if c == '{' then (d + 1, true)
       else if c == '}' then (d - 1, saw)
@@ -60,39 +73,43 @@ private def braceDelta (s : String) : Int × Bool :=
     (0, false)
 
 /-- Counts non-test lines: every line counts for `.lean` (`isWrela = false`); for `.wrela`
-    (`isWrela = true`), resets `inTest := false` as soon as the `@test` block closes
-    (stripping `//` comments & strings so `@test\n// {\n` cannot bypass the cap!). -/
+    (`isWrela = true`), strips `//`, `/* ... */` (multi-line), and strings so neither `// {`
+    nor `/* { */` inside `@test` can ever poison brace depth! -/
 private def countNonTestLines (src : String) (isWrela : Bool := true) : Nat :=
   let lines := src.splitOn "\n"
   if !isWrela then lines.length
   else
-    let rec go (inTest : Bool) (sawBrace : Bool) (depth : Int) (acc : Nat) : List String → Nat
+    let rec go (inTest inBlock sawBrace : Bool) (depth : Int) (acc : Nat) : List String → Nat
       | [] => acc
       | l :: ls =>
-        let t := l.trimAscii.toString
+        let (cleanChars, nextBlock) := stripWrelaCommentsAndStrings inBlock l
+        let t := (String.ofList cleanChars).trimAscii.toString
         if !inTest then
           if t.startsWith "@test" || t.startsWith "#[cfg(test)]" then
-            let (d, sb) := braceDelta l
-            if sb && d <= 0 then go false false 0 acc ls
-            else go true sb d acc ls
+            let (d, sb) := braceDeltaChars cleanChars
+            if sb && d <= 0 then go false nextBlock false 0 acc ls
+            else go true nextBlock sb d acc ls
           else
-            go false false 0 (acc + 1) ls
+            go false nextBlock false 0 (acc + 1) ls
         else
-          let (dl, sbl) := braceDelta l
+          let (dl, sbl) := braceDeltaChars cleanChars
           let sb := sawBrace || sbl
           let d := depth + dl
-          if sb && d <= 0 then go false false 0 acc ls
-          else go true sb d acc ls
-    go false false 0 0 lines
+          if sb && d <= 0 then go false nextBlock false 0 acc ls
+          else go true nextBlock sb d acc ls
+    go false false false 0 0 lines
 
 private def hasStdGpuUse (src : String) : Bool :=
-  let lines := src.splitOn "\n"
-  lines.any fun l =>
-    let t := l.trimAscii.toString
-    if !t.startsWith "use " then false
-    else
-      ((t.splitOn "std::gpu").length > 1) ||
-      ((t.splitOn "std::{").length > 1 && (t.splitOn "gpu").length > 1)
+  -- Collapse whitespace so multi-line `use std::{\n  gpu\n}` is caught identically to single-line!
+  let compact := String.ofList (src.toList.map fun c => if c == '\n' || c == '\r' || c == '\t' then ' ' else c)
+  let chunks := compact.splitOn "use "
+  match chunks with
+  | [] | [_] => false
+  | _ :: rest =>
+    rest.any fun chunk =>
+      let head := (chunk.take 160).toString
+      ((head.splitOn "std::gpu").length > 1) ||
+      ((head.splitOn "std::{").length > 1 && (head.splitOn "gpu").length > 1)
 
 /-- `w layers`: enforces Rules 1–12 across `Wrela/`, `proofs/`, `lib/`, `game/`, `web/`. -/
 def cmdLayers : IO UInt32 := do
@@ -178,9 +195,20 @@ def cmdMutantCheck : IO UInt32 := do
       IO.eprintln s!"FAIL mutant-kill: mutant '{name}' ({subcmd}) SURVIVED!"
       return false
     return true
-  -- 1. `ensures` body-ignoring mutant
+  let assertWrelaPasses (name subcmd src : String) : IO Bool := do
+    let fp := mutDir / s!"{name}_pos.wrela"
+    IO.FS.writeFile fp src
+    let (rc, out, err) ← runCmd wrelaBin #[subcmd, fp.toString]
+    let _ ← runCmd "/bin/rm" #["-f", fp.toString]
+    if rc != 0 then
+      IO.eprintln s!"FAIL mutant-kill: positive control '{name}' ({subcmd}) unexpectedly FAILED:\n{out}\n{err}"
+      return false
+    return true
+  -- 1. `ensures` body-ignoring mutant (+ positive control proving valid `ensures 0 <= result` PASSES!)
+  if !(← assertWrelaPasses "ensures_result_ok" "prove"
+      "pub fn ok(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return x }\n") then return 1
   if !(← assertWrelaKills "ensures_ret_neg" "prove"
-      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= x { return -999 }\n") then return 1
+      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return -999 }\n") then return 1
   -- 2. `decreases 1` infinite recursion mutant
   if !(← assertWrelaKills "decreases_const_rec" "prove"
       "pub fn inf(x: i64) -> i64 decreases 1 { inf(x) }\n") then return 1
@@ -293,38 +321,71 @@ def cmdMutantCheck : IO UInt32 := do
   if !hostMissingKilled then
     IO.eprintln "FAIL mutant-kill: missing web/host.gen.js SURVIVED `w check`!"
     return 1
-  -- 19. P0-1 integer-equality boolean-Tseitin soundness exploit mutant
+  -- 19. P0-1 4-variable integer-equality boolean-Tseitin soundness exploit mutant (bypasses 3-var CEX probe -> hits isStrictBoolVc/CdclLrat!)
   if !(← assertWrelaKills "p0_eq_bool_unsound" "prove"
-      "prove bad_eq { (a && b && c) ==> (a == b) }\n") then return 1
-  -- 20-23. P1-5 contract bypass mutants (implicit return, multi-return, false loop invariant, unchanged decreases)
+      "prove bad_eq { (a && b && c && d) ==> (a == b) }\n") then return 1
+  -- 20-26. P1-2 & P1-3 contract/termination bypass mutants (all with valid `decreases` + positive controls!)
+  if !(← assertWrelaPasses "ensures_implicit_ok" "prove"
+      "pub fn ok_imp(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { x }\n") then return 1
   if !(← assertWrelaKills "ensures_implicit_ret" "prove"
-      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= x { -999 }\n") then return 1
+      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { -999 }\n") then return 1
+  if !(← assertWrelaPasses "ensures_multi_ok" "prove"
+      "pub fn ok_m(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x == 999 { return x } return x }\n") then return 1
   if !(← assertWrelaKills "ensures_multi_ret" "prove"
-      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result { if x == 999 { return x } return -999 }\n") then return 1
+      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x == 999 { return x } return -999 }\n") then return 1
+  if !(← assertWrelaKills "ensures_ifelse_tail_neg" "prove"
+      "pub fn evil(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x >= 0 { -999 } else { -999 } }\n") then return 1
+  if !(← assertWrelaKills "ensures_unparseable_ret" "prove"
+      "pub fn evil2(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return x * x - 999 }\n") then return 1
+  if !(← assertWrelaPasses "loop_true_inv_ok" "prove"
+      "pub fn ok_l() decreases 1 { for i in 0..1000 invariant 0 <= i { } }\n") then return 1
   if !(← assertWrelaKills "loop_false_inv" "prove"
-      "pub fn bad() { for i in 0..1000 invariant 1 > 2 { } }\n") then return 1
+      "pub fn bad() decreases 1 { for i in 0..1000 invariant 1 > 2 { } }\n") then return 1
   if !(← assertWrelaKills "decreases_unchanged" "prove"
       "pub fn inf(x: i64) -> i64 decreases x { inf(x) }\n") then return 1
-  -- 24-27. P1-7 `@test` / `#replay` rubber-stamping mutants (`var`, float cmp, bare `false`, `#replay let`)
+  if !(← assertWrelaKills "decreases_const_ident" "prove"
+      "const K: i64 = 1\npub fn inf(x: i64) -> i64 decreases K { inf(x) }\n") then return 1
+  if !(← assertWrelaKills "decreases_multi_arg" "prove"
+      "pub fn inf(x: i64, y: i64) -> i64 decreases x { inf(x, y) }\n") then return 1
+  if !(← assertWrelaKills "decreases_increasing" "prove"
+      "pub fn inf(x: i64) -> i64 decreases x { inf(x + 1) }\n") then return 1
+  if !(← assertWrelaKills "decreases_mutual_unchanged" "prove"
+      "pub fn a(x: i64) -> i64 decreases x { b(x) }\npub fn b(x: i64) -> i64 decreases x { a(x) }\n") then return 1
+  -- 27-33. P1-3 `@test` / `#replay` rubber-stamping mutants (var, float compound/sci, bare false, return expr, match-arm assert)
   if !(← assertWrelaKills "test_var_false" "test"
       "@test\nfn bad_var() { var x = 2; assert(x > 5) }\n") then return 1
   if !(← assertWrelaKills "test_float_false" "test"
       "@test\nfn bad_flt() { assert(1.0 > 2.0) }\n") then return 1
+  if !(← assertWrelaKills "test_float_compound_false" "test"
+      "@test\nfn bad_flt2() { assert(1.0 + 1.0 > 5.0) }\n") then return 1
+  if !(← assertWrelaKills "test_float_sci_false" "test"
+      "@test\nfn bad_flt3() { assert(1.0e5 < 2.0) }\n") then return 1
   if !(← assertWrelaKills "test_bare_false" "test"
       "@test\nfn bad_bool() -> bool { false }\n") then return 1
+  if !(← assertWrelaKills "test_ret_expr_false" "test"
+      "@test\nfn bad_ret() -> bool { return 1 == 2 }\n") then return 1
+  if !(← assertWrelaKills "test_match_assert_false" "test"
+      "@test\nfn bad_m() { match 0 { _ => assert(false) } }\n") then return 1
   if !(← assertWrelaKills "replay_let_false" "test"
       "#replay\n@test\npub fn bad_r() -> bool { let x = 0; x == 1 }\n") then return 1
-  -- 28. P1-6 comment-brace `@test` line-count bypass mutant (`@test\n// {\n` + 2501 lines)
-  let commentBypassSrc := "@test\nfn t() {}\n// {\n" ++ String.join (List.replicate 2501 "let a = 1\n")
-  if countNonTestLines commentBypassSrc true <= 2500 then
-    IO.eprintln s!"FAIL mutant-kill: countNonTestLines comment-brace bypass SURVIVED ({countNonTestLines commentBypassSrc true})!"
+  -- 34-36. P1-4 comment-brace (`// {` & `/* { */` INSIDE `@test`!) & `.lean` `@test` bypass mutants + multi-line `use std::{\n gpu \n}`
+  let lineCommentInsideTest := "@test\nfn t() {\n// {\n}\n" ++ String.join (List.replicate 2501 "let a = 1\n")
+  if countNonTestLines lineCommentInsideTest true <= 2500 then
+    IO.eprintln s!"FAIL mutant-kill: countNonTestLines line-comment brace bypass SURVIVED ({countNonTestLines lineCommentInsideTest true})!"
+    return 1
+  let blockCommentInsideTest := "@test\n/* { */\nfn t() {}\n" ++ String.join (List.replicate 2501 "let a = 1\n")
+  if countNonTestLines blockCommentInsideTest true <= 2500 then
+    IO.eprintln s!"FAIL mutant-kill: countNonTestLines block-comment brace bypass SURVIVED ({countNonTestLines blockCommentInsideTest true})!"
     return 1
   let leanCommentBypass := "/-\n@test\n-/\n" ++ String.join (List.replicate 2501 "def x := 1\n")
   if countNonTestLines leanCommentBypass false <= 2500 then
     IO.eprintln s!"FAIL mutant-kill: countNonTestLines .lean @test bypass SURVIVED!"
     return 1
+  if !hasStdGpuUse "use std::{\n  gpu\n}\n" then
+    IO.eprintln "FAIL mutant-kill: multi-line `use std::{ gpu }` bypass SURVIVED!"
+    return 1
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
-  IO.println "PASS mutant-kill: 29/29 negative mutants killed (P0-1 eq-Tseitin, ensures implicit/multi-ret, loop-inv, decreases, literal-prove, test var/float/false/replay-let/syn, use-gpu, sdf-space, 2501L comment/lean bypass, broken-WGSL, wrela-audit extern/csimp/impl_by/multi-match/named-catchall, missing deck.wasm/host.gen.js)"
+  IO.println "PASS mutant-kill: 38/38 negative mutants killed (+ 4/4 positive controls PASS)"
   pure 0
 
 /-- `w test [pkg ...]`: runs `layers` + pure-`.wrela` CPU `test` & `prove` with zero GPU use. -/

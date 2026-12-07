@@ -87,29 +87,15 @@ theorem macro_no_early_clobber (pre : List PrimInst) (dst : Nat) (scratch : Nat 
     (by intro r hr; simp [hr]) hpre rf
   exact hpres dst (by simp [hdisj])
 
-/-- Reference executable `CertifierImpl` bound directly to `Wrela.Spec.Certifier.certifyWreel`. -/
-def refCertifier : CertifierImpl := {
-  check := certifyWreel
-  observe := fun inp => {
-    memImage := []
-    outputWords := inp.fluxWords
-    simHash := 0#128
-    stepsUsed := inp.fluxWords.length
-    gpuBarrierUniform := true
-    vramDisjoint := inp.passes.all passDisjoint
-    enclosureValid := true
-  }
-}
-
-/-- Pure-Kernel `VerifiedCertifier` theorem linking `certifyWreel` to Genesis `NoVramAlias`. -/
-theorem verifiedCertifierWitness : VerifiedCertifier refCertifier := {
+/-- Pure-Kernel `VerifiedCertifier` theorem linking production `Lower.runtimeCertifierImpl` to Genesis `NoVramAlias`. -/
+theorem verifiedCertifierWitness : VerifiedCertifier runtimeCertifierImpl := {
   sound := by
     intro inp hchk
     have hs := certifyWreel_sound inp hchk
     refine ⟨hchk, ?_, ?_⟩
     · intro p hp
       exact (hs.2.2.2.2 p hp).1
-    · dsimp only [refCertifier] at hchk ⊢
+    · dsimp only [runtimeCertifierImpl] at hchk ⊢
       unfold certifyWreel at hchk
       simp only [Bool.and_eq_true] at hchk
       rw [List.all_eq_true]
