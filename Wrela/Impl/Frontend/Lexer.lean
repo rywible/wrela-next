@@ -69,44 +69,42 @@ def hexDigitVal (c : Char) : Nat :=
   else 0
 
 def classifyWord (w : String) : TokKind :=
-  match w with
-  | "pub" => .kwPub
-  | "fn" => .kwFn
-  | "field" => .kwField
-  | "fiber" => .kwFiber
-  | "struct" => .kwStruct
-  | "enum" => .kwEnum
-  | "const" => .kwConst
-  | "use" => .kwUse
-  | "let" => .kwLet
-  | "var" => .kwVar
-  | "if" => .kwIf
-  | "else" => .kwElse
-  | "for" => .kwFor
-  | "while" => .kwWhile
-  | "return" => .kwReturn
-  | "yield" => .kwYield
-  | "requires" => .kwRequires
-  | "ensures" => .kwEnsures
-  | "decreases" => .kwDecreases
-  | "modifies" => .kwModifies
-  | "invariant" => .kwInvariant
-  | "prove" => .kwProve
-  | "true" => .kwTrue
-  | "false" => .kwFalse
-  | _ => .ident w
+  if w == "pub" then .kwPub
+  else if w == "fn" then .kwFn
+  else if w == "field" then .kwField
+  else if w == "fiber" then .kwFiber
+  else if w == "struct" then .kwStruct
+  else if w == "enum" then .kwEnum
+  else if w == "const" then .kwConst
+  else if w == "use" then .kwUse
+  else if w == "let" then .kwLet
+  else if w == "var" then .kwVar
+  else if w == "if" then .kwIf
+  else if w == "else" then .kwElse
+  else if w == "for" then .kwFor
+  else if w == "while" then .kwWhile
+  else if w == "return" then .kwReturn
+  else if w == "yield" then .kwYield
+  else if w == "requires" then .kwRequires
+  else if w == "ensures" then .kwEnsures
+  else if w == "decreases" then .kwDecreases
+  else if w == "modifies" then .kwModifies
+  else if w == "invariant" then .kwInvariant
+  else if w == "prove" then .kwProve
+  else if w == "true" then .kwTrue
+  else if w == "false" then .kwFalse
+  else .ident w
 
 def parseUnitSuffix (s : String) : UnitKind :=
-  match s with
-  | "m" => .meter
-  | "cm" => .cm
-  | "mm" => .mm
-  | "s" => .second
-  | "ms" => .ms
-  | "rad" => .rad
-  | "kg" => .kg
-  | "K" => .kelvin
-  | _ => .dimless
+  if s == "m" then .meter
+  else if s == "cm" then .cm
+  else if s == "mm" then .mm
+  else if s == "s" then .second
+  else if s == "ms" then .ms
+  else if s == "rad" then .rad
+  else if s == "kg" then .kg
+  else if s == "K" then .kelvin
+  else .dimless
 
 private def scanLineComment (cs : List Char) (line : Nat) : List Char × Nat :=
   match cs with

@@ -225,7 +225,7 @@ def serveWebForeground (port : UInt16 := 8080) (maxReqs : Nat := 100000) : IO UI
     `POST /__wrela_report` (and optional `POST /__wrela_rgba`), cleanly kills Chrome, and shuts
     down the TCP accept loop before returning. -/
 def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : Bool := false)
-    (timeoutMs : Nat := 15000) : IO (Except String (String × Option ByteArray)) := do
+    (timeoutMs : Nat := 15000) (frameIdx : Nat := 0) : IO (Except String (String × Option ByteArray)) := do
   let some chrome ← findChromiumBin
     | return .error "Chromium/Google Chrome not found on this host"
   let reportRef ← IO.mkRef (none : Option String)
@@ -236,7 +236,8 @@ def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : B
     try
       let perfFlag := if perfMode then "&perf=1" else ""
       let shotFlag := if captureRgba then "&shot=1" else ""
-      let url := s!"http://127.0.0.1:{port}/index.gen.html?scene={sceneId}&view={viewId}&report=1{shotFlag}{perfFlag}"
+      let frameFlag := if frameIdx > 0 then s!"&frame={frameIdx}" else ""
+      let url := s!"http://127.0.0.1:{port}/index.gen.html?scene={sceneId}&view={viewId}&report=1{shotFlag}{perfFlag}{frameFlag}"
       let mut args : Array String := #[
         "--headless=new",
         "--no-sandbox",

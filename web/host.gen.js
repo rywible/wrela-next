@@ -59,6 +59,7 @@ export async function bootWrela() {
   const perfMode = params.get('perf') === '1';
   const sceneId = Number(params.get('scene') || '21');
   const viewId = Number(params.get('view') || '0');
+  const frameIdx = Number(params.get('frame') || '0');
 
   const deckResp = await fetch('./deck.wasm');
   const deckBytes = await deckResp.arrayBuffer();
@@ -80,7 +81,7 @@ export async function bootWrela() {
   ]);
   const uiPatchMs = performance.now() - uiPatchT0;
 
-  let gpuStatus = { available: false, wgslCompiled: 0, rendered: false, canvasHash: 0, readbackWord0: 0 };
+  let gpuStatus = { available: false, wgslCompiled: 0, rendered: false, canvasHash: 0, readbackWord0: 0, gpuWallMs: 0, gpuTimestampMs: -1 };
   const canvas = document.getElementById('wrela-canvas');
   const wgslNames = ['deck_micro12','deck_fast32','deck_tile','deck_wide','deck_admin','deck_trace','deck_visbuf','deck_present'];
   if (navigator.gpu) {
@@ -172,7 +173,7 @@ export async function bootWrela() {
       // Pre-stage all per-frame uniforms & upload_belt slices BEFORE opening CommandEncoder (zero mid-encoder writeBuffer!)
       const ringCount = deck.deck_tick_render(sceneId, viewId, 1);
       const view = new DataView(deck.memory.buffer);
-      const frameF32 = new Float32Array([640, 360, 0, 0, 0.0, 0.9, 2.3, 0, 0, -0.1, -1, 0, 0.4, 0.8, 0.3, 0, 0, sceneId, viewId, 0]);
+      const frameF32 = new Float32Array([640, 360, frameIdx / 16.0, 0, 0.0, 0.9, 2.3, 0, 0, -0.1, -1, 0, 0.4, 0.8, 0.3, 0, 0, sceneId, viewId, 0]);
       const presentF32 = new Float32Array([640, 360, 0, 0, sceneId, viewId, 0, 0]);
       const beltStage = new Uint32Array(UPLOAD_BELT_CAP / 4);
       beltStage[0] = sceneId >>> 0; beltStage[1] = viewId >>> 0; beltStage[2] = 1;
@@ -204,8 +205,15 @@ export async function bootWrela() {
       let activeUboOff = 0;
       let nextUboOff = 0;
       const pendingSlots = [];
+      const hasTs = perfMode && device.features.has('timestamp-query');
+      const tsSet = hasTs ? device.createQuerySet({ type: 'timestamp', count: 2 }) : null;
+      const tsResolve = hasTs ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+      const tsRead = hasTs ? device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
+      const gpuT0 = performance.now();
       const encoder = device.createCommandEncoder();
-      runComputePass(encoder, pipelines.trace, 80, 45, 1, 0);
+      const tracePass = encoder.beginComputePass(tsSet ? { timestampWrites: { querySet: tsSet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : undefined);
+      tracePass.setPipeline(pipelines.trace); tracePass.setBindGroup(0, bg0); tracePass.setBindGroup(1, bg1, [0]);
+      tracePass.dispatchWorkgroups(80, 45, 1); tracePass.end();
       for (let i = 0; i < ringCount; i++) {
         const off = MEM_GPU_RING_BASE + i * 32;
         const op = view.getUint8(off);
@@ -304,8 +312,20 @@ default: {
         fbReadBuf = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
         encoder.copyTextureToBuffer({ texture: shotTex }, { buffer: fbReadBuf, bytesPerRow: 2560, rowsPerImage: 360 }, [640, 360, 1]);
       }
+      if (tsSet && tsResolve && tsRead) {
+        encoder.resolveQuerySet(tsSet, 0, 2, tsResolve, 0);
+        encoder.copyBufferToBuffer(tsResolve, 0, tsRead, 0, 16);
+      }
       queue.submit([encoder.finish()]);
       await queue.onSubmittedWorkDone();
+      gpuStatus.gpuWallMs = Number((performance.now() - gpuT0).toFixed(4));
+      if (tsRead) {
+        await tsRead.mapAsync(GPUMapMode.READ);
+        const tsVals = new BigUint64Array(tsRead.getMappedRange().slice(0));
+        tsRead.unmap();
+        const ns = Number(tsVals[1] - tsVals[0]);
+        if (ns >= 0) gpuStatus.gpuTimestampMs = Number((ns / 1e6).toFixed(4));
+      }
       for (const sIdx of pendingSlots) {
         if (stagingState[sIdx] === 1) {
           stagingState[sIdx] = 2;

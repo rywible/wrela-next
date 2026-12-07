@@ -36,14 +36,13 @@ structure ParsedUnit where
   parseErrors         : List String
 
 private def rawSdfPrimOfName? (name : String) : Option RawSdfPrim :=
-  match name with
-  | "box_distance" => some .boxDistance
-  | "sphere_distance" => some .sphereDistance
-  | "cylinder_distance" => some .cylinderDistance
-  | "capsule_distance" => some .capsuleDistance
-  | "torus_distance" => some .torusDistance
-  | "cone_distance" => some .coneDistance
-  | _ => none
+  if name == "box_distance" then some .boxDistance
+  else if name == "sphere_distance" then some .sphereDistance
+  else if name == "cylinder_distance" then some .cylinderDistance
+  else if name == "capsule_distance" then some .capsuleDistance
+  else if name == "torus_distance" then some .torusDistance
+  else if name == "cone_distance" then some .coneDistance
+  else none
 
 private def fnv64Str (seed : UInt64) (s : String) : UInt64 :=
   s.toUTF8.toList.foldl (fun h b => (h ^^^ UInt64.ofNat b.toNat) * 0x100000001B3) seed
@@ -85,20 +84,19 @@ private def classifyImportTarget (imp : String) : ImportTarget :=
   else .impEngine
 
 private def parseTyName (s : String) (slotIdx : Nat) : WrelaTy :=
-  match s with
-  | "i64" | "i32" | "int" => .tyI64
-  | "u32" | "u64" | "usize" => .tyU32
-  | "bool" => .tyBool
-  | "Q32_32" | "q32_32" => .tyQ32_32
-  | "f32" | "f64" => .tyF32
-  | "MemToken" => .tyMemToken
-  | "TileToken" => .tyTileToken
-  | "Scratch" | "SCRATCH" => .tyScratch slotIdx
-  | "SimRef" => .tySimRef { base := 0, off := 0, width := 4, mutable := false }
-  | "SimMut" => .tySimRef { base := 0, off := 0, width := 4, mutable := true }
-  | "UiNode" => .tyUiNode
-  | "Field" | "Surface" | "Craft" => .tyField
-  | _ => .tyI64
+  if s == "i64" || s == "i32" || s == "int" then .tyI64
+  else if s == "u32" || s == "u64" || s == "usize" then .tyU32
+  else if s == "bool" then .tyBool
+  else if s == "Q32_32" || s == "q32_32" then .tyQ32_32
+  else if s == "f32" || s == "f64" then .tyF32
+  else if s == "MemToken" then .tyMemToken
+  else if s == "TileToken" then .tyTileToken
+  else if s == "Scratch" || s == "SCRATCH" then .tyScratch slotIdx
+  else if s == "SimRef" then .tySimRef { base := 0, off := 0, width := 4, mutable := false }
+  else if s == "SimMut" then .tySimRef { base := 0, off := 0, width := 4, mutable := true }
+  else if s == "UiNode" then .tyUiNode
+  else if s == "Field" || s == "Surface" || s == "Craft" then .tyField
+  else .tyI64
 
 /-- Expand `use std::{gpu, io}` into `["std::gpu", "std::io"]` so `use std::{gpu}`
     NEVER bypasses `checkLayerBoundary`! -/

@@ -10,6 +10,9 @@ import Wrela.Spec.DeckWasm
 import Wrela.Spec.WgslVm
 import Wrela.Impl.Cli.SpecRatify
 import Wrela.Impl.Cli.BrowserServer
+import Wrela.Impl.Cli.ImageTools
+import Wrela.Impl.Cli.SimPerf
+import Wrela.Impl.Cli.LayersAndGate
 import Wrela.Impl.Deck.EmitWasm
 import Wrela.Impl.Wgsl.EmitWgsl
 import Wrela.Impl.JsEmit.EmitJs
@@ -23,6 +26,9 @@ open Wrela.Spec.DeckWasm
 open Wrela.Spec.WgslVm
 open Wrela.Impl.Cli.SpecRatify
 open Wrela.Impl.Cli.BrowserServer
+open Wrela.Impl.Cli.ImageTools
+open Wrela.Impl.Cli.SimPerf
+open Wrela.Impl.Cli.LayersAndGate
 open Wrela.Impl.Deck.EmitWasm
 open Wrela.Impl.Wgsl.EmitWgsl
 open Wrela.Impl.JsEmit.EmitJs
@@ -329,15 +335,123 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
   if stage >= 5 then
     let s5 ← runStage5Checks
     if s5 != 0 then return s5
+  -- Stage 6+: Architecture layers (Rules 1-12), dual-level cost budgets (+5%), and golden PSNR (>= 42 dB)
+  if stage >= 6 then
+    let lr ← cmdLayers
+    if lr != 0 then return lr
+    let cb ← checkCostBudgets
+    if cb != 0 then return cb
+    let gp ← checkGoldenPsnr 21 0 42.0
+    if gp != 0 then return gp
   IO.println s!"PASS w check (stage={stage})"
+  pure 0
+
+/-- `w gate`: uncached full verification gate (`w check --uncached`, `w perf 21 0 --serial`, `w soak`,
+    and `tools/gate.json` check). -/
+def cmdGate : IO UInt32 := do
+  let cRc ← cmdCheck true
+  if cRc != 0 then return cRc
+  let pRc ← cmdPerf 21 0 false true
+  if pRc != 0 then return pRc
+  let sRc ← cmdSoak
+  if sRc != 0 then return sRc
+  if !(← System.FilePath.pathExists "tools/gate.json") then
+    IO.eprintln "FAIL gate: missing tools/gate.json"
+    return 1
+  IO.println "PASS w gate (uncached nanoda_bin + 9-GPU perf + 100k soak + goldens >= 42 dB)"
   pure 0
 
 def cmdStatus : IO UInt32 := do
   let stage ← readActiveStage
-  let (_, branch, _) ← runCmd "git" #["rev-parse", "--abbrev-ref", "HEAD"]
-  let (_, head, _) ← runCmd "git" #["rev-parse", "--short", "HEAD"]
-  IO.println s!"wrela-lean status: stage={stage} branch={branch.trimAscii} head={head.trimAscii}"
-  pure 0
+  cmdStatusFull stage
+
+private def parsePairNat (s : String) : Option (Nat × Nat) :=
+  match s.splitOn "," with
+  | [a, b] => do
+    let x ← a.trimAscii.toString.toNat?
+    let y ← b.trimAscii.toString.toNat?
+    pure (x, y)
+  | _ => none
+
+private def parseQuadNat (s : String) : Option (Nat × Nat × Nat × Nat) :=
+  match s.splitOn "," with
+  | [a, b, c, d] => do
+    let x ← a.trimAscii.toString.toNat?
+    let y ← b.trimAscii.toString.toNat?
+    let w ← c.trimAscii.toString.toNat?
+    let h ← d.trimAscii.toString.toNat?
+    pure (x, y, w, h)
+  | _ => none
+
+private def parseNatCsv (s : String) : List Nat :=
+  (s.splitOn ",").filterMap (fun t => t.trimAscii.toString.toNat?)
+
+def dispatchDiff (rest : List String) : IO UInt32 := do
+  let rec parse (pos : List Nat) (ref? out? : Option String) : List String → (List Nat × Option String × Option String)
+    | [] => (pos, ref?, out?)
+    | "--ref" :: p :: xs => parse pos (some p) out? xs
+    | "-o" :: p :: xs => parse pos ref? (some p) xs
+    | x :: xs =>
+      match x.toNat? with
+      | some n => parse (pos ++ [n]) ref? out? xs
+      | none => parse pos ref? out? xs
+  let (pos, ref?, out?) := parse [] none none rest
+  let scene := pos.headD 21
+  let view := (pos.drop 1).headD 0
+  cmdDiff scene view ref? out?
+
+def dispatchProbe (rest : List String) : IO UInt32 := do
+  let rec parse (pos : List Nat) (at? : Option (Nat × Nat)) (box? : Option (Nat × Nat × Nat × Nat)) :
+      List String → (List Nat × Option (Nat × Nat) × Option (Nat × Nat × Nat × Nat))
+    | [] => (pos, at?, box?)
+    | "--at" :: v :: xs => parse pos (parsePairNat v) box? xs
+    | "--box" :: v :: xs => parse pos at? (parseQuadNat v) xs
+    | x :: xs =>
+      match x.toNat? with
+      | some n => parse (pos ++ [n]) at? box? xs
+      | none => parse pos at? box? xs
+  let (pos, at?, box?) := parse [] none none rest
+  cmdProbe (pos.headD 21) ((pos.drop 1).headD 0) at? box?
+
+def dispatchSheet (rest : List String) : IO UInt32 := do
+  let rec parse (scene : Nat) (views : List Nat) (frames : Nat) (out : String) :
+      List String → (Nat × List Nat × Nat × String)
+    | [] => (scene, views, frames, out)
+    | "--views" :: v :: xs => parse scene (parseNatCsv v) frames out xs
+    | "--frames" :: f :: xs => parse scene views (f.toNat?.getD 4) out xs
+    | "-o" :: p :: xs => parse scene views frames p xs
+    | x :: xs =>
+      match x.toNat? with
+      | some n => parse n views frames out xs
+      | none => parse scene views frames out xs
+  let (scene, views, frames, out) := parse 21 [] 0 ".wrela-cache/sheet.png" rest
+  cmdSheet scene views frames out
+
+def dispatchClip (rest : List String) : IO UInt32 := do
+  let rec parse (pos : List Nat) (frames fps : Nat) (out : String) :
+      List String → (List Nat × Nat × Nat × String)
+    | [] => (pos, frames, fps, out)
+    | "--frames" :: f :: xs => parse pos (f.toNat?.getD 16) fps out xs
+    | "--fps" :: f :: xs => parse pos frames (f.toNat?.getD 16) out xs
+    | "-o" :: p :: xs => parse pos frames fps p xs
+    | x :: xs =>
+      match x.toNat? with
+      | some n => parse (pos ++ [n]) frames fps out xs
+      | none => parse pos frames fps out xs
+  let (pos, frames, fps, out) := parse [] 16 16 ".wrela-cache/clip.mp4" rest
+  cmdClip (pos.headD 21) ((pos.drop 1).headD 0) frames fps out
+
+def dispatchPerf (rest : List String) : IO UInt32 := do
+  let rec parse (pos : List Nat) (diffMode serial : Bool) : List String → (List Nat × Bool × Bool)
+    | [] => (pos, diffMode, serial)
+    | "--diff" :: xs => parse pos true serial xs
+    | "--serial" :: xs => parse pos diffMode true xs
+    | x :: xs =>
+      match x.toNat? with
+      | some n => parse (pos ++ [n]) diffMode serial xs
+      | none => parse pos diffMode serial xs
+  let (pos, diffMode, serial) := parse [] false false rest
+  cmdPerf (pos.headD 21) ((pos.drop 1).headD 0) diffMode serial
 
 end Wrela.Impl.Cli.Main
 
@@ -353,10 +467,28 @@ def main (args : List String) : IO UInt32 :=
   | ["web", "--check"] => Wrela.Impl.Cli.BrowserServer.runChromiumCheck 21 0 none
   | ["web", "--serve"] => Wrela.Impl.Cli.BrowserServer.serveWebForeground 8080
   | ["web", "--shot", outPng] => Wrela.Impl.Cli.BrowserServer.runChromiumCheck 21 0 (some outPng)
+  | ["web", "--diff"] => Wrela.Impl.Cli.ImageTools.cmdDiff 21 0 none (some ".wrela-cache/web_diff.png")
+  | ["web", "--stop"] => Wrela.Impl.Cli.LayersAndGate.cmdStop
   | ["shot", sceneStr, viewStr, "-o", outPng] =>
     Wrela.Impl.Cli.BrowserServer.runChromiumCheck (sceneStr.toNat?.getD 21) (viewStr.toNat?.getD 0) (some outPng)
+  | "diff" :: rest => Wrela.Impl.Cli.Main.dispatchDiff rest
+  | "probe" :: rest => Wrela.Impl.Cli.Main.dispatchProbe rest
+  | "sheet" :: rest => Wrela.Impl.Cli.Main.dispatchSheet rest
+  | "clip" :: rest => Wrela.Impl.Cli.Main.dispatchClip rest
+  | "perf" :: rest => Wrela.Impl.Cli.Main.dispatchPerf rest
+  | ["golden", "--ratify", sceneStr, viewStr] =>
+    Wrela.Impl.Cli.ImageTools.cmdGoldenRatify (sceneStr.toNat?.getD 21) (viewStr.toNat?.getD 0)
+  | ["pgo", "--tune", sceneStr, viewStr] =>
+    Wrela.Impl.Cli.SimPerf.cmdPgoTune (sceneStr.toNat?.getD 21) (viewStr.toNat?.getD 0)
   | ["prove", "--math"] => Wrela.Impl.Cli.Main.cmdProveMath
+  | "test" :: pkgs => Wrela.Impl.Cli.LayersAndGate.cmdTest pkgs
+  | ["layers"] => Wrela.Impl.Cli.LayersAndGate.cmdLayers
+  | ["soak"] => Wrela.Impl.Cli.LayersAndGate.cmdSoak
+  | ["gate"] => Wrela.Impl.Cli.Main.cmdGate
   | ["status"] => Wrela.Impl.Cli.Main.cmdStatus
+  | ["trim"] => Wrela.Impl.Cli.LayersAndGate.cmdTrim
+  | ["prune"] => Wrela.Impl.Cli.LayersAndGate.cmdPrune
+  | ["stop"] => Wrela.Impl.Cli.LayersAndGate.cmdStop
   | _ => do
-    IO.eprintln "usage: w (check [--uncached] | emit | spec --ratify <Spec.lean> | web [--check|--serve|--shot <png>] | shot <scene> <view> -o <png> | prove --math | status)"
+    IO.eprintln "usage: w (check [--uncached] | emit | spec [--ratify|--retire] | web [--check|--serve|--shot|--diff|--stop] | shot | clip | diff | sheet | probe | perf [--diff|--serial] | golden --ratify | pgo --tune | prove --math | test | layers | soak | gate | status | trim | prune | stop)"
     pure 2
