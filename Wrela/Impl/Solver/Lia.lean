@@ -8,7 +8,11 @@ deterministic Bellman-Ford negative-cycle detection over difference constraints 
 and interval bounds (`lo <= x_v <= hi`) over full arbitrary-precision `Int` (`i64`/`Q32.32`).
 -/
 
+import Wrela.Spec.CoreSemantics
+
 namespace Wrela.Impl.Solver.Lia
+
+open Wrela.Spec.CoreSemantics
 
 /-- A linear difference/interval constraint:
     - `bound varIdx lo hi`: `lo <= x_var <= hi`
@@ -211,5 +215,166 @@ def proveDiffImplication (maxSteps : Nat) (hyps : List LiaConstraint) (u v : Nat
   match solveLia maxSteps (.diff v u (-c - 1) :: hyps) with
   | .unsat => true
   | _ => false
+
+-- ---- Certificate-Emitting Farkas / Negative-Cycle UNSAT Prover (`LiaAtom` → `LiaCert`) ----
+
+def simplifyCoeffsAux (vars : List Nat) (cs : List (Nat × Int)) : List (Nat × Int) :=
+  vars.filterMap (fun v =>
+    let c := coeffOfVar v cs
+    if c == 0 then none else some (v, c))
+
+def dedupNats (xs : List Nat) : List Nat :=
+  xs.foldl (fun acc v => if acc.contains v then acc else acc ++ [v]) []
+
+def normalizeAtom (a : LiaAtom) : List (Nat × Int) × Int :=
+  let vs := dedupNats (a.coeffs.map Prod.fst)
+  (simplifyCoeffsAux vs a.coeffs, a.rhs)
+
+def mkMultList (len : Nat) (entries : List (Nat × Nat)) : List Nat :=
+  (List.range len).map (fun idx =>
+    entries.foldl (fun acc (i, m) => if i == idx then acc + m else acc) 0)
+
+/-- Scans normalized atoms for a direct constant contradiction `0 ≤ rhs` with `rhs < 0`. -/
+def findZeroContradiction (len : Nat) (indexed : List (Nat × List (Nat × Int) × Int)) :
+    Option LiaCert :=
+  match indexed with
+  | [] => none
+  | (idx, cs, rhs) :: rest =>
+    if cs.isEmpty && rhs < 0 then
+      some { multipliers := mkMultList len [(idx, 1)] }
+    else
+      findZeroContradiction len rest
+
+/-- Scans pairs of single-variable atoms `c1 * x_v ≤ b1` (`c1 > 0`) and `c2 * x_v ≤ b2` (`c2 < 0`)
+    for an immediate 2-atom Farkas contradiction (`(-c2) * b1 + c1 * b2 < 0`). -/
+def findSingleVarPairAux (len : Nat) (i : Nat) (v : Nat) (c1 b1 : Int) :
+    List (Nat × List (Nat × Int) × Int) → Option LiaCert
+  | [] => none
+  | (j, cs2, b2) :: rest =>
+    match cs2 with
+    | [(v2, c2)] =>
+      if v2 == v && c2 < 0 then
+        let m1 := (-c2).toNat
+        let m2 := c1.toNat
+        if Int.ofNat m1 * b1 + Int.ofNat m2 * b2 < 0 then
+          some { multipliers := mkMultList len [(i, m1), (j, m2)] }
+        else
+          findSingleVarPairAux len i v c1 b1 rest
+      else
+        findSingleVarPairAux len i v c1 b1 rest
+    | [] | _ :: _ :: _ => findSingleVarPairAux len i v c1 b1 rest
+
+def findSingleVarPair (len : Nat) (all : List (Nat × List (Nat × Int) × Int)) :
+    List (Nat × List (Nat × Int) × Int) → Option LiaCert
+  | [] => none
+  | (i, cs1, b1) :: rest =>
+    match cs1 with
+    | [(v, c1)] =>
+      if c1 > 0 then
+        match findSingleVarPairAux len i v c1 b1 all with
+        | some cert => some cert
+        | none => findSingleVarPair len all rest
+      else
+        findSingleVarPair len all rest
+    | [] | _ :: _ :: _ => findSingleVarPair len all rest
+
+/-- Converts normalized 1-var (`±x_v ≤ c`) and 2-var unit-difference (`x_u - x_v ≤ c`) atoms into
+    labeled directed graph edges `(src, dst, weight, atomIdx)` for Bellman-Ford cycle extraction. -/
+private def buildAtomDiffEdges (indexed : List (Nat × List (Nat × Int) × Int)) :
+    List (Nat × Nat × Int × Nat) :=
+  indexed.flatMap fun (idx, cs, rhs) =>
+    match cs with
+    | [(v, 1)] => [(0, v + 1, rhs, idx)]
+    | [(v, -1)] => [(v + 1, 0, rhs, idx)]
+    | [(u, 1), (v, -1)] => [(v + 1, u + 1, rhs, idx)]
+    | [(v, -1), (u, 1)] => [(v + 1, u + 1, rhs, idx)]
+    | _ => []
+
+private def getPred (preds : List (Nat × Nat × Nat)) (node : Nat) : Option (Nat × Nat) :=
+  match preds.find? (fun (k, _, _) => k == node) with
+  | some (_, src, atomIdx) => some (src, atomIdx)
+  | none => none
+
+private def setPred (preds : List (Nat × Nat × Nat)) (node src atomIdx : Nat) :
+    List (Nat × Nat × Nat) :=
+  (node, src, atomIdx) :: preds.filter (fun (k, _, _) => k != node)
+
+private def relaxLabeledOnce (edges : List (Nat × Nat × Int × Nat))
+    (dists : List (Nat × Int)) (preds : List (Nat × Nat × Nat)) :
+    List (Nat × Int) × List (Nat × Nat × Nat) × Option Nat :=
+  edges.foldl (fun (ds, ps, lastUpd) (src, dst, w, atomIdx) =>
+    let dSrc := getDist ds src
+    let dDst := getDist ds dst
+    if dSrc + w < dDst then
+      (setDist ds dst (dSrc + w), setPred ps dst src atomIdx, some dst)
+    else
+      (ds, ps, lastUpd)) (dists, preds, none)
+
+private def walkPredSteps (preds : List (Nat × Nat × Nat)) (cur : Nat) : Nat → Nat
+  | 0 => cur
+  | fuel + 1 =>
+    match getPred preds cur with
+    | some (prev, _) => walkPredSteps preds prev fuel
+    | none => cur
+
+private def collectCycleEdges (preds : List (Nat × Nat × Nat)) (start cur : Nat)
+    (acc : List (Nat × Nat)) : Nat → List (Nat × Nat)
+  | 0 => acc
+  | fuel + 1 =>
+    match getPred preds cur with
+    | none => acc
+    | some (prev, atomIdx) =>
+      let acc' := (atomIdx, 1) :: acc
+      if prev == start then acc'
+      else collectCycleEdges preds start prev acc' fuel
+
+/-- Extracts a Farkas certificate from a negative cycle in difference-logic `LiaAtom`s. -/
+private def findDiffNegCycleCert (maxSteps len : Nat) (atoms : List LiaAtom)
+    (indexed : List (Nat × List (Nat × Int) × Int)) : Option LiaCert :=
+  let edges := buildAtomDiffEdges indexed
+  if edges.isEmpty then none
+  else
+    let vars := dedupNats (collectAtomVars atoms)
+    let numNodes := vars.length + 1
+    let iters := min maxSteps numNodes
+    Id.run do
+      let mut dists : List (Nat × Int) := (0, 0) :: vars.map (fun v => (v + 1, 0))
+      let mut preds : List (Nat × Nat × Nat) := []
+      let mut lastUpd : Option Nat := none
+      for _ in [:iters] do
+        let (d', p', u) := relaxLabeledOnce edges dists preds
+        dists := d'
+        preds := p'
+        lastUpd := u
+        if u.isNone then break
+      match lastUpd with
+      | none => pure none
+      | some _ =>
+        let (d2, p2, cycNode?) := relaxLabeledOnce edges dists preds
+        let _ := d2
+        match cycNode? with
+        | none => pure none
+        | some startNode =>
+          let onCycle := walkPredSteps p2 startNode (numNodes + 1)
+          let cycleEntries := collectCycleEdges p2 onCycle onCycle [] (numNodes + 2)
+          pure (some { multipliers := mkMultList len cycleEntries })
+
+/-- Certificate-emitting LIA UNSAT prover (`LiaAtom` → `Option LiaCert`).
+    Every returned certificate is verified by Pure-Kernel `checkLiaFarkasCert` before return! -/
+def proveLiaFarkasCert (maxSteps : Nat) (atoms : List LiaAtom) : Option LiaCert :=
+  let len := atoms.length
+  let indexed := atoms.zipIdx.map (fun (a, i) =>
+    let (cs, rhs) := normalizeAtom a
+    (i, cs, rhs))
+  let cand? :=
+    match findZeroContradiction len indexed with
+    | some c => some c
+    | none =>
+      match findSingleVarPair len indexed indexed with
+      | some c => some c
+      | none => findDiffNegCycleCert maxSteps len atoms indexed
+  match cand? with
+  | none => none
+  | some cert => if checkLiaFarkasCert atoms cert then some cert else none
 
 end Wrela.Impl.Solver.Lia

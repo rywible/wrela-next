@@ -15,3 +15,6 @@ import Wrela.Proof.FluxBoundsConst
 import Wrela.Proof.FrontendSema
 import Wrela.Proof.GameInvariants
 import Wrela.Proof.Grammar
+import Wrela.Proof.CoreSemanticsDomain
+import Wrela.Proof.CoreSemanticsExpr
+import Wrela.Proof.CoreSemantics

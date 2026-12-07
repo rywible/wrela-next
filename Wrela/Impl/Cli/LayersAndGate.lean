@@ -401,8 +401,51 @@ def cmdMutantCheck : IO UInt32 := do
       "pub fn f(x: i64) -> i64 { return (); }\n") then return 1
   if !(← assertWrelaKills "core_trailing_garbage" "core-parse"
       "pub fn f(x: i64) -> i64 { return x; } let z = 1;\n") then return 1
+  -- 46-55. Stage B Verified CoreSemantics Verifier: 5 positive controls + 10 negative semantic mutants
+  -- Every Stage B negative mutant MUST first pass Stage A `core-parse` (proving semantic kill, never a syntax error!).
+  let assertCoreVerifyKills := fun (label : String) (src : String) => do
+    if !(← assertWrelaPasses s!"{label}_parses" "core-parse" src) then return false
+    assertWrelaKills label "core-verify" src
+  if !(← assertWrelaPasses "core_verify_pos_clamp" "core-verify"
+      "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 && x <= 1000000 ensures result >= 0 { let y = x + 1; return y; }\n") then return 1
+  if !(← assertWrelaPasses "core_verify_pos_while" "core-verify"
+      "pub fn loop_k(n: i64) -> i64 requires 0 <= n && n <= 100 ensures result == 0 { while (n > 0) invariant n >= 0 { n = n - 1; } return n; }\n") then return 1
+  if !(← assertWrelaPasses "core_verify_pos_rec" "core-verify"
+      "pub fn countdown_k(x: i64) -> i64 requires 0 <= x && x <= 100 ensures result == 0 decreases x { if (x == 0) { return 0; } else { return countdown_k(x - 1); } }\n") then return 1
+  if !(← assertWrelaPasses "core_verify_pos_short_circuit" "core-verify"
+      "pub fn safe_div(b: i64) -> i64 requires b > 0 && 10 / b > 0 ensures result >= 0 { return 10 / b; }\n") then return 1
+  if !(← assertWrelaPasses "core_verify_pos_field_fiber" "core-verify"
+      "field fn f(x: i64) -> i64 { return x; }\nfiber fn r(x: i64) -> i64 { return f(x); }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_bad_ensures"
+      "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_div_zero"
+      "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return 10 / x; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_trap_requires"
+      "pub fn f(x: i64) -> i64 requires 10 / x > 0 ensures result >= 0 { return 1; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_false_invariant"
+      "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n > 0 { n = n - 1; } return n; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_bad_callee_req"
+      "pub fn g(y: i64) -> i64 requires y > 0 { return y; }\npub fn f(x: i64) -> i64 { return g(0); }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_i64_overflow"
+      "pub fn f(x: i64) -> i64 { return x + 1; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_trap_decreases"
+      "pub fn f(x: i64) -> i64 requires x >= 0 decreases 10 / x { return 0; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_nonterm_rec"
+      "pub fn f(x: i64) -> i64 requires x >= 0 decreases x { if (x == 0) { return 0; } else { return f(x); } }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_nonterm_while"
+      "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n >= 0 { n = n; } return n; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_fiber_cycle"
+      "fiber fn a(x: i64) -> i64 decreases x { return a(x - 1); }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_int64min_div_neg1"
+      "pub fn f(x: i64) -> i64 { return x / (-1); }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_neg_decreases"
+      "pub fn f(x: i64) -> i64 decreases x { return 0; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_shadowed_loop_var"
+      "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n >= 0 { let n = n - 1; } return n; }\n") then return 1
+  if !(← assertCoreVerifyKills "core_verify_field_calls_fiber"
+      "fiber fn g(x: i64) -> i64 { return x; }\nfield fn f(x: i64) -> i64 { return g(x); }\n") then return 1
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
-  IO.println "PASS mutant-kill: 45/45 negative mutants killed (+ 5/5 positive controls PASS)"
+  IO.println "PASS mutant-kill: 59/59 negative mutants killed (+ 10/10 positive controls PASS)"
   pure 0
 
 /-- `w test [pkg ...]`: runs `layers` + pure-`.wrela` CPU `test` & `prove` with zero GPU use. -/

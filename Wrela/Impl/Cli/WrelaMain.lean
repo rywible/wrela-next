@@ -7,6 +7,7 @@ Designed to run standalone inside pure-`.wrela` game repositories with zero Lean
   - `wrela test <dir-or-file>`
   - `wrela prove <dir-or-file> [--export-lean <out.lean>]`
   - `wrela core-parse <file.wrela>`
+  - `wrela core-verify <file.wrela>`
 -/
 
 import Wrela.Spec.FrontendSema
@@ -14,6 +15,7 @@ import Wrela.Spec.GameInvariants
 import Wrela.Impl.Frontend.Lexer
 import Wrela.Impl.Frontend.Parser
 import Wrela.Impl.Frontend.CoreParser
+import Wrela.Impl.Frontend.CoreVerify
 import Wrela.Impl.Frontend.Sema
 import Wrela.Impl.Frontend.VcGen
 import Wrela.Impl.Frontend.Lower
@@ -292,6 +294,29 @@ def cmdCoreParse (args : List String) : IO UInt32 := do
     IO.eprintln "FAIL wrela core-parse: usage: wrela core-parse <file.wrela>"
     return 1
 
+def cmdCoreVerify (args : List String) : IO UInt32 := do
+  match args with
+  | [path] =>
+    let fp : System.FilePath := ⟨path⟩
+    if !(← fp.pathExists) || (← fp.isDir) then
+      IO.eprintln s!"FAIL wrela core-verify: file not found or is a directory: {path}"
+      return 1
+    let src ← IO.FS.readFile fp
+    match Wrela.Impl.Frontend.CoreParser.parseCoreSource src with
+    | .error err =>
+      IO.eprintln s!"FAIL wrela core-verify: parse error: {err}"
+      return 1
+    | .ok ast =>
+      if Wrela.Impl.Frontend.CoreVerify.runtimeCoreVerifierImpl.verifyProg ast then
+        IO.println s!"PASS wrela core-verify: {ast.fns.length} certified WrelaCore fn(s) verified in {path}"
+        return 0
+      else
+        IO.eprintln s!"FAIL wrela core-verify: contract/sema/termination verification failed for {path}"
+        return 1
+  | _ =>
+    IO.eprintln "FAIL wrela core-verify: usage: wrela core-verify <file.wrela>"
+    return 1
+
 end Wrela.Impl.Cli.WrelaMain
 
 def main (args : List String) : IO UInt32 := do
@@ -300,6 +325,7 @@ def main (args : List String) : IO UInt32 := do
   | "test" :: rest => Wrela.Impl.Cli.WrelaMain.cmdTest rest
   | "prove" :: rest => Wrela.Impl.Cli.WrelaMain.cmdProve rest
   | "core-parse" :: rest => Wrela.Impl.Cli.WrelaMain.cmdCoreParse rest
+  | "core-verify" :: rest => Wrela.Impl.Cli.WrelaMain.cmdCoreVerify rest
   | _ =>
-    IO.eprintln "FAIL wrela: usage: wrela <build|test|prove|core-parse> [targets...] [options]"
+    IO.eprintln "FAIL wrela: usage: wrela <build|test|prove|core-parse|core-verify> [targets...] [options]"
     pure 1

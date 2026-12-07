@@ -458,7 +458,7 @@ def cmdGate : IO UInt32 := do
   if sRc != 0 then return sRc
   let gRc ← checkGateMarks
   if gRc != 0 then return gRc
-  IO.println "PASS w gate (uncached nanoda_bin + 45/45 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
+  IO.println "PASS w gate (uncached nanoda_bin + 59/59 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
   pure 0
 
 def cmdStatus : IO UInt32 := do
