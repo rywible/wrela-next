@@ -17,3 +17,5 @@ import Wrela.Spec.GameInvariants
 import Wrela.Spec.Grammar
 import Wrela.Spec.CoreSemantics
 import Wrela.Spec.LowerRefinement
+import Wrela.Spec.WasmSemantics
+import Wrela.Spec.WgslSemantics
