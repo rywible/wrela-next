@@ -92,6 +92,17 @@ Sessions run natively on macOS (Apple Silicon, Chromium Dawn/Metal) or Linux (`p
 | `.lake/build/bin/w status` / `trim` / `prune` / `stop` | Inspects stage/git/cache/daemon/Chrome status, trims ephemeral `.wrela-cache/` scratch files, clears `.wrela-cache/`, or stops `wrela-daemon`. |
 | `.lake/build/bin/wrela [build \| test \| prove]` | Standalone zero-`Lean.*` Pure `.wrela` compiler/test/verifier executable (`PATH=/usr/bin:/bin` compatible). |
 
+## Anti-Vacuity & Autonomous Execution Discipline
+
+Every check, proof, and benchmark in this repository must be **mechanically non-vacuous** so autonomous runs can never slip toy proofs, stubs, or skipped checks past the gates:
+
+1. **Mutant-Kill Before Lock (No Trust Without Falsification):** Any new verifier, auditor, parser, solver, or gate check must prove it **fails on concrete negative mutants** (`w check --mutants`, run inside `w gate`) before being considered done or locked in `tools/spec-lock.json`.
+2. **Real Implementation Binding (No Toy Models):** Every `Wrela/Proof/<Mod>.lean` must import and prove theorems over the actual production `Wrela/Impl/*` symbol (`wrela-audit` enforces this on 100% of `Wrela/Proof/*`). Proving properties of a disconnected local model while production code runs a separate path is forbidden.
+3. **Zero Silent Skips or Vacuous Zero-Counts:** Never gate a required check on `if pathExists`, OS-only bypasses, or `0/0 = PASS` loops. Every verifier enforces positive floor counts (`matchersScanned > 0`, `evaluatedAsserts >= testFnCount`, `skippedAsserts == 0`, `unparsedAsserts == 0`, `pinnedWitnessRejects == discoveredWitnessRejects`, `gpuTsMs > 0` on all OSes).
+4. **Live End-to-End Falsification:** Browser, GPU, and A11y checks must execute real WebGPU error scopes (`pushErrorScope('validation')` + `onuncapturederror` + `pageerror`), real Chromium CDP `Accessibility.getFullAXTree`, cross-boundary `DeckOracle ↔ V8 deck.wasm ↔ Dawn` parity, and non-degeneracy canaries (`SCENE 21` vs `SCENE 22` `PSNR < 35 dB`, distinct views/frames `MAE > 0.005`, distinct `wrela-sim` predictions, and synthetic UI+geometry canary sensitivity).
+5. **No Literal-Only / Stubbed Checks:** `wrela prove` rejects literal-only `prove { 3 < 12 }` blocks, binds `return` expressions into `ensures` VCs, and rejects constant `decreases` on recursive functions.
+6. **Independent Fresh-Context Adversarial Audits:** At every milestone or stage boundary, run a fresh-context adversarial audit focused specifically on vacuity, dead wiring, stubbed parsers/solvers/shaders, and missing boundary checks. Fix every P0/P1 finding and re-audit until clean before claiming completion.
+
 ## Rules
 
 1. **Errors or passes only.** Zero warnings exist anywhere in this repository (`warningAsError = true` in `lakefile.toml` and `proofs/lakefile.toml`, and `w` / `wrela` / `wrela-audit` emit only `PASS` or `FAIL`). If a check matters, make it a hard error; otherwise keep it silent.
