@@ -8,7 +8,6 @@ with 8-torsion subgroup rejection).
 Instantiates `VerifiedCryptoWreelV2` directly over production `EmitAotWasm.runtimeCryptoWreelV2Impl`.
 -/
 
-import Std.Tactic.BVDecide
 import Wrela.Spec.Epoch2.CryptoWreel
 import Wrela.Impl.Deck.EmitAotWasm
 
@@ -27,7 +26,20 @@ private theorem le32_roundtrip_bv (v : BitVec 32) :
     let b2 := ((v >>> 16) &&& 0xFF#32).truncate 8
     let b3 := ((v >>> 24) &&& 0xFF#32).truncate 8
     b0.zeroExtend 32 ||| (b1.zeroExtend 32 <<< 8) ||| (b2.zeroExtend 32 <<< 16) ||| (b3.zeroExtend 32 <<< 24) = v := by
-  bv_decide
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  have hcases :
+      i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨
+      i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 ∨
+      i = 16 ∨ i = 17 ∨ i = 18 ∨ i = 19 ∨ i = 20 ∨ i = 21 ∨ i = 22 ∨ i = 23 ∨
+      i = 24 ∨ i = 25 ∨ i = 26 ∨ i = 27 ∨ i = 28 ∨ i = 29 ∨ i = 30 ∨ i = 31 := by omega
+  rcases hcases with
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  simp [BitVec.getElem_or, BitVec.getElem_shiftLeft, BitVec.getElem_setWidth,
+    BitVec.getElem_and, BitVec.getElem_ushiftRight]
 
 private theorem le32_unique_bv (b0 b1 b2 b3 : BitVec 8) :
     let v : BitVec 32 := b0.zeroExtend 32 ||| (b1.zeroExtend 32 <<< 8) ||| (b2.zeroExtend 32 <<< 16) ||| (b3.zeroExtend 32 <<< 24)
@@ -35,7 +47,12 @@ private theorem le32_unique_bv (b0 b1 b2 b3 : BitVec 8) :
     ((v >>> 8) &&& 0xFF#32).truncate 8 = b1 ∧
     ((v >>> 16) &&& 0xFF#32).truncate 8 = b2 ∧
     ((v >>> 24) &&& 0xFF#32).truncate 8 = b3 := by
-  bv_decide
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (
+    apply BitVec.eq_of_getElem_eq; intro i hi
+    have hcases : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+    rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [BitVec.getElem_setWidth, BitVec.getElem_and, BitVec.getElem_ushiftRight,
+      BitVec.getElem_or, BitVec.getElem_shiftLeft])
 
 theorem decU32LE_encU32LE (v : UInt32) (rest : List UInt8) :
     decU32LE (encU32LE v ++ rest) = some (v, rest) := by

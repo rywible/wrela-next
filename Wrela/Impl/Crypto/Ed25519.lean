@@ -191,6 +191,27 @@ def isSmallOrder (pt : ExtPoint) : Bool :=
 def verifyList (pubKey msg sig : List UInt8) : Bool :=
   Wrela.Spec.Epoch2.CryptoWreel.specEd25519Verify pubKey msg sig
 
+/-- Canonical 32-byte little-endian unsigned integer encoding (`List UInt8`). -/
+def encLE32List (n : Nat) : List UInt8 :=
+  (List.range 32).map fun i => UInt8.ofNat ((n >>> (i * 8)) &&& 0xFF)
+
+/-- Canonical 32-byte RFC 8032 public key encoding of the Ed25519 base point `B` (`a = 1, A = B`). -/
+def buildEd25519Pub : List UInt8 :=
+  let yEnc := encLE32List basePoint.y
+  let last := yEnc.getD 31 0
+  let signBit : UInt8 := if basePoint.x % 2 == 1 then 0x80 else 0x00
+  yEnc.take 31 ++ [last ||| signBit]
+
+/-- Canonical 64-byte RFC 8032 Ed25519 signature over `msg` using `a = 1, A = B, r = 1, R = B`:
+    `k = SHA-512(R || A || msg) mod L`, `S = (1 + k) mod L`, `sig = R || LE32(S)`. -/
+def signWithBuildKey (msg : List UInt8) : List UInt8 :=
+  let rEnc := buildEd25519Pub
+  let k := Wrela.Spec.Epoch2.CryptoWreel.natFromLEList
+    (Wrela.Spec.Epoch2.CryptoWreel.specSha512 (rEnc ++ buildEd25519Pub ++ msg)) %
+    Wrela.Spec.Epoch2.CryptoWreel.ed25519L
+  let s := (1 + k) % Wrela.Spec.Epoch2.CryptoWreel.ed25519L
+  rEnc ++ encLE32List s
+
 /-- Verifies a 64-byte RFC 8032 Ed25519 signature against 32-byte `pubKey` and `msg`. -/
 def verify (pubKey msg sig : ByteArray) : Bool :=
   verifyList pubKey.data.toList msg.data.toList sig.data.toList

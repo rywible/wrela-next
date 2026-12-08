@@ -2,12 +2,12 @@
 Epoch 2 Fixed Host Kernel `deck.wasm` (`4 MiB`) & `WTZ3` Evaluator Proofs
 (`Wrela.Proof.Epoch2.DeckWasm`).
 
-Verified-SAT Tier (`bv_decide` sandbox masking + real decoded `emitDeckWasmV2Bytes` &
-`emitModal16WasmV2Bytes` verification + total/exact/`-0.0`-free `WTZ3` proof).
+Pure-Kernel Tier (zero `bv_decide`, checked by `leanchecker-paranoid` + `nanoda_bin`:
+sandbox masking + real decoded `emitDeckWasmV2Bytes` & `emitModal16WasmV2Bytes`
+verification + total/exact/`-0.0`-free `WTZ3` proof).
 Instantiates `VerifiedDeckWasmV2` directly over production `EmitAotWasm.runtimeDeckWasmV2Impl`.
 -/
 
-import Std.Tactic.BVDecide
 import Wrela.Spec.Epoch2.DeckWasm
 import Wrela.Impl.Deck.EmitAotWasm
 
@@ -25,15 +25,36 @@ private theorem sandbox_mask_bv (base off mask : BitVec 32)
     (hge : mask ≥ 3#32) (hlt : mask < 0xFFFFFFFF#32)
     (hpow : ((mask + 1#32) &&& mask) = 0#32) :
     (((base + off) &&& mask) &&& 0xFFFFFFFC#32).toNat + 4 ≤ mask.toNat + 1 := by
-  have hbv : (((base + off) &&& mask) &&& 0xFFFFFFFC#32) ≤ mask - 3#32 := by bv_decide
-  have hle : (((base + off) &&& mask) &&& 0xFFFFFFFC#32).toNat ≤ (mask - 3#32).toNat :=
-    BitVec.le_def.mp hbv
-  have hm3 : (mask - 3#32).toNat = mask.toNat - 3 := by
-    rw [BitVec.toNat_sub]
-    have hgeN : 3 ≤ mask.toNat := BitVec.le_def.mp hge
-    have h3 : (3#32).toNat = 3 := rfl
-    omega
   have hgeN : 3 ≤ mask.toNat := BitVec.le_def.mp hge
+  have hltN : mask.toNat < 0xFFFFFFFF := BitVec.lt_def.mp hlt
+  have hm1 : (mask + 1#32).toNat = mask.toNat + 1 := by
+    rw [BitVec.toNat_add, show (1#32).toNat = 1 from rfl, Nat.mod_eq_of_lt (by omega)]
+  have hzero : (mask.toNat + 1) &&& mask.toNat = 0 := by
+    have h := congrArg BitVec.toNat hpow
+    rw [BitVec.toNat_and, hm1, show (0#32).toNat = 0 from rfl] at h
+    exact h
+  have hmod3 : mask.toNat % 4 = 3 := by
+    by_cases h3 : mask.toNat % 4 = 3
+    · exact h3
+    · exfalso
+      have hdivEq : (mask.toNat + 1) >>> 2 = mask.toNat >>> 2 := by
+        simp only [Nat.shiftRight_eq_div_pow]
+        omega
+      have hshr : ((mask.toNat + 1) &&& mask.toNat) >>> 2 = 0 := by rw [hzero]; rfl
+      rw [Nat.shiftRight_and_distrib, hdivEq, Nat.and_self, Nat.shiftRight_eq_div_pow] at hshr
+      omega
+  have hzLe : ((base + off) &&& mask).toNat ≤ mask.toNat := by
+    rw [BitVec.toNat_and]; exact Nat.and_le_right
+  have hyLe : (((base + off) &&& mask) &&& 0xFFFFFFFC#32).toNat ≤ ((base + off) &&& mask).toNat := by
+    rw [BitVec.toNat_and]; exact Nat.and_le_left
+  have hyMod4 : (((base + off) &&& mask) &&& 0xFFFFFFFC#32).toNat % 4 = 0 := by
+    have h1 := Nat.and_two_pow_sub_one_eq_mod (((base + off) &&& mask) &&& 0xFFFFFFFC#32).toNat 2
+    have h2 : (((base + off) &&& mask) &&& 0xFFFFFFFC#32) &&& 3#32 = 0#32 := by
+      rw [BitVec.and_assoc, show (0xFFFFFFFC#32 &&& 3#32) = 0#32 by decide, BitVec.and_zero]
+    have h3 := congrArg BitVec.toNat h2
+    rw [BitVec.toNat_and, show (3#32).toNat = 3 from rfl, show (0#32).toNat = 0 from rfl] at h3
+    simp only [show 2 ^ 2 - 1 = 3 by decide] at h1
+    omega
   omega
 
 theorem deckMemByteOff_sandbox (base off mask : BitVec 32) (hm : isValidRegionMask mask = true) :

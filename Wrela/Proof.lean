@@ -47,4 +47,14 @@ import Wrela.Proof.Epoch2.WgslSemantics
 import Wrela.Proof.Epoch2.GpuRing
 import Wrela.Proof.Epoch2.CompilerTV
 import Wrela.Proof.Epoch2.Certifier
+import Wrela.Proof.Epoch2.Ed25519Group
+import Wrela.Proof.Epoch2.FrontendSema
+import Wrela.Proof.Epoch2.LowerCpuAot
+import Wrela.Proof.Epoch2.LowerGpuWords
+import Wrela.Proof.Epoch2.LowerGpuField
+import Wrela.Proof.Epoch2.LowerGpuFieldTop
+import Wrela.Proof.Epoch2.LowerGpuCompleteBase
+import Wrela.Proof.Epoch2.LowerGpuComplete
+import Wrela.Proof.Epoch2.LowerRefinement
+import Wrela.Proof.Epoch2.EndToEnd
 import Wrela.Proof.AotWasmRefinement

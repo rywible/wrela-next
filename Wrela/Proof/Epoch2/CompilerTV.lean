@@ -12,8 +12,8 @@ proving:
   `evalMdtStream` invariance under `.nop` stripping & commutative operand canonicalization!).
 -/
 
-import Std.Tactic.BVDecide
 import Wrela.Spec.Epoch2.CompilerTV
+import Wrela.Proof.Epoch2.FluxV2Isa
 import Wrela.Impl.Ir.HblTile
 
 namespace Wrela.Proof.Epoch2.CompilerTV
@@ -213,33 +213,10 @@ private def packWordBV (oc : BitVec 6) (rBit tBit : Bool)
   (bc.zeroExtend 32 <<< 17) |||
   (im.zeroExtend 32 <<< 19)
 
-private theorem packWordBV_fields (oc : BitVec 6) (rBit tBit : Bool)
-    (d a b : BitVec 3) (bc : BitVec 2) (im : BitVec 13) :
-    let w := packWordBV oc rBit tBit d a b bc im
-    w.truncate 6 = oc ∧
-    (((w >>> 6) &&& 1#32) != 0#32) = rBit ∧
-    (((w >>> 7) &&& 1#32) != 0#32) = tBit ∧
-    (w >>> 8).truncate 3 = d ∧
-    (w >>> 11).truncate 3 = a ∧
-    (w >>> 14).truncate 3 = b ∧
-    (w >>> 17).truncate 2 = bc ∧
-    (w >>> 19).truncate 13 = im := by
-  unfold packWordBV
-  cases rBit <;> cases tBit <;> refine ⟨by bv_decide, by bv_decide, by bv_decide, by bv_decide, by bv_decide, by bv_decide, by bv_decide, by bv_decide⟩
-
 private theorem decode_encode_valid (inst : FluxV2Inst)
     (hv : instEncodingValid inst.op inst.rawBit inst.imm13 = true) :
-    decodeFluxV2Word (encodeFluxV2Word inst) = some inst := by
-  rcases inst with ⟨op, rawBit, toAcc, dst, ra, rb, bcastB, imm13⟩
-  have hEnc : encodeFluxV2Word { op, rawBit, toAcc, dst, ra, rb, bcastB, imm13 } =
-      packWordBV op.code rawBit toAcc dst ra rb bcastB.code imm13 := rfl
-  have hf := packWordBV_fields op.code rawBit toAcc dst ra rb bcastB.code imm13
-  rcases hf with ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩
-  unfold decodeFluxV2Word
-  rw [hEnc, h0, fluxV2Op_roundtrip]
-  dsimp only
-  rw [h1, h7, hv]
-  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, h2, h3, h4, h5, h6, bcast_roundtrip]
+    decodeFluxV2Word (encodeFluxV2Word inst) = some inst :=
+  Wrela.Proof.Epoch2.FluxV2Isa.decode_encode_fluxV2 inst hv
 
 private theorem decode_implies_encodingValid (w : BitVec 32) (inst : FluxV2Inst)
     (h : decodeFluxV2Word w = some inst) :
@@ -257,11 +234,11 @@ private theorem decode_implies_encodingValid (w : BitVec 32) (inst : FluxV2Inst)
       subst h
       exact hv
 
-private theorem bv32_add_comm (x y : BitVec 32) : x + y = y + x := by bv_decide
+private theorem bv32_add_comm (x y : BitVec 32) : x + y = y + x := BitVec.add_comm x y
 private theorem bv32_mul_comm (x y : BitVec 32) : x * y = y * x := BitVec.mul_comm x y
-private theorem bv32_and_comm (x y : BitVec 32) : (x &&& y) = (y &&& x) := by bv_decide
-private theorem bv32_or_comm  (x y : BitVec 32) : (x ||| y) = (y ||| x) := by bv_decide
-private theorem bv32_xor_comm (x y : BitVec 32) : (x ^^^ y) = (y ^^^ x) := by bv_decide
+private theorem bv32_and_comm (x y : BitVec 32) : (x &&& y) = (y &&& x) := BitVec.and_comm x y
+private theorem bv32_or_comm  (x y : BitVec 32) : (x ||| y) = (y ||| x) := BitVec.or_comm x y
+private theorem bv32_xor_comm (x y : BitVec 32) : (x ^^^ y) = (y ^^^ x) := BitVec.xor_comm x y
 
 private theorem none_ne_some_opt {α : Type} {x : α} (h : (none : Option α) = some x) : False := by
   cases h

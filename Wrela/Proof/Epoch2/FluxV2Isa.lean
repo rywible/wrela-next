@@ -6,7 +6,6 @@ Verified-SAT Tier (`bv_decide` bit-pack round-trip + structural induction on `Fl
 Instantiates `VerifiedFluxV2Isa` directly over production `EmitAotWasm.runtimeFluxV2IsaImpl`.
 -/
 
-import Std.Tactic.BVDecide
 import Wrela.Spec.Epoch2.FluxV2Isa
 import Wrela.Impl.Deck.EmitAotWasm
 
@@ -36,7 +35,49 @@ private theorem pack_unpack_bv (op : BitVec 6) (rawBit toAcc : Bool)
     (w >>> 14).truncate 3 = rb ∧
     (w >>> 17).truncate 2 = bc ∧
     (w >>> 19).truncate 13 = imm13 := by
-  cases rawBit <;> cases toAcc <;> bv_decide
+  dsimp only
+  have hBit1 : ∀ (k : Nat) (hk : k < 32), (1#32 : BitVec 32)[k] = decide (k = 0) := fun k hk => by
+    simp only [BitVec.getElem_eq_testBit_toNat, BitVec.toNat_ofNat,
+      show (1 : Nat) % 2 ^ 32 = 2 ^ 0 by decide, Nat.testBit_two_pow, eq_comm]
+  have hNzBit : ∀ (x : BitVec 32), ((x &&& 1#32) != 0#32) = x[0] := fun x => by
+    cases h0 : x[0] with
+    | false =>
+      have hEq : (x &&& 1#32) = 0#32 := by
+        apply BitVec.eq_of_getElem_eq; intro i hi
+        simp only [BitVec.getElem_and, BitVec.getElem_zero, hBit1 i hi]
+        by_cases hz : i = 0
+        · subst hz; simp [h0]
+        · simp [hz]
+      rw [hEq]; rfl
+    | true =>
+      apply bne_iff_ne.mpr; intro hEq
+      have hb := congrArg (fun b : BitVec 32 => b[0]) hEq
+      simp [h0] at hb
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · apply BitVec.eq_of_getElem_eq; intro i hi
+    have hcases : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 := by omega
+    rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl <;> cases rawBit <;> cases toAcc <;> simp
+  · rw [hNzBit]; cases rawBit <;> cases toAcc <;> simp
+  · rw [hNzBit]; cases rawBit <;> cases toAcc <;> simp
+  · apply BitVec.eq_of_getElem_eq; intro i hi
+    have hcases : i = 0 ∨ i = 1 ∨ i = 2 := by omega
+    rcases hcases with rfl | rfl | rfl <;> cases rawBit <;> cases toAcc <;> simp
+  · apply BitVec.eq_of_getElem_eq; intro i hi
+    have hcases : i = 0 ∨ i = 1 ∨ i = 2 := by omega
+    rcases hcases with rfl | rfl | rfl <;> cases rawBit <;> cases toAcc <;> simp
+  · apply BitVec.eq_of_getElem_eq; intro i hi
+    have hcases : i = 0 ∨ i = 1 ∨ i = 2 := by omega
+    rcases hcases with rfl | rfl | rfl <;> cases rawBit <;> cases toAcc <;> simp
+  · apply BitVec.eq_of_getElem_eq; intro i hi
+    have hcases : i = 0 ∨ i = 1 := by omega
+    rcases hcases with rfl | rfl <;> cases rawBit <;> cases toAcc <;> simp
+  · apply BitVec.eq_of_getElem_eq; intro i hi
+    have hcases :
+        i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨
+        i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 := by omega
+    rcases hcases with
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+      cases rawBit <;> cases toAcc <;> simp
 
 private theorem fluxV2Op_ofCode_code (op : FluxV2Op) :
     FluxV2Op.ofCode op.code = some op := by
