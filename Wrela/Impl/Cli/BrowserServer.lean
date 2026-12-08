@@ -465,6 +465,10 @@ def runChromiumCheck (sceneId viewId : Nat) (outPng? : Option String) (perfMode 
     if (rep.splitOn "\"phaseVmOk\":true").length <= 1 then
       IO.eprintln s!"FAIL chromium deck_phase_run V8 self-test missing phaseVmOk=true:\n{rep}"
       return 1
+    if (rep.splitOn "\"e2eCrossBoundaryOk\":true").length <= 1 ||
+       (rep.splitOn "\"e2eCasesVerified\":5").length <= 1 then
+      IO.eprintln s!"FAIL chromium Stage E compiled .wrela -> V8 deck.wasm check failed:\n{rep}"
+      return 1
     if (rep.splitOn "\"workletReady\":true").length <= 1 then
       IO.eprintln s!"FAIL chromium AudioWorklet script not verified:\n{rep}"
       return 1

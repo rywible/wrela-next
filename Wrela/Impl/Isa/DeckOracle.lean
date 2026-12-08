@@ -17,8 +17,17 @@ import Wrela.Spec.SimRollback
 import Wrela.Spec.CryptoWreel
 import Wrela.Spec.SpatialBvh
 import Wrela.Spec.AudioRing
+import Wrela.Spec.Grammar
+import Wrela.Spec.CoreSemantics
+import Wrela.Spec.CompilerTV
+import Wrela.Spec.LowerRefinement
+import Wrela.Spec.WasmSemantics
+import Wrela.Spec.WgslSemantics
+import Wrela.Spec.EndToEnd
 import Wrela.Impl.Crypto.Sha256
 import Wrela.Impl.Crypto.Ed25519
+import Wrela.Impl.Frontend.EndToEnd
+import Wrela.Impl.Deck.EmitWasm
 
 namespace Wrela.Impl.Isa.DeckOracle
 
@@ -30,6 +39,14 @@ open Wrela.Spec.SimRollback
 open Wrela.Spec.CryptoWreel
 open Wrela.Spec.SpatialBvh
 open Wrela.Spec.AudioRing
+open Wrela.Spec.Grammar
+open Wrela.Spec.CoreSemantics
+open Wrela.Spec.LowerRefinement
+open Wrela.Spec.WasmSemantics
+open Wrela.Spec.WgslSemantics
+open Wrela.Spec.EndToEnd
+open Wrela.Impl.Frontend.EndToEnd
+open Wrela.Impl.Deck.EmitWasm
 
 -- ---- Exact Float32 helpers (canonicalizing -0.0 and NaN -> 0.0 for NaN-free FLUX) ----
 
@@ -569,9 +586,124 @@ private def checkPhaseIndependent (pop : PhaseOp) (sIn sOut : PhaseVmState) : Bo
     | .const64 | .constV128 | .brTable | .brFar | .ldWide | .stWide | .graphPassDesc | .opExt => true
   memSizesOk && semOk
 
+/-- Cross-boundary Stage E fuzzer: compiles real `.wrela` source strings through
+    `runtimeEndToEndPipeline.compileCoreSource` (Stage A → B → C), executes the resulting
+    `PhaseIsa` words across Stage B `evalCoreFn`, Stage C `evalPhaseStream`, AND Stage D's
+    real emitted `deck.wasm` bytes (`evalWasmBytesCall ... "deck_phase_run"`), checking bit-exact
+    parity + out-of-`SCRATCH` frame preservation; plus randomized `FluxExpr` `.exact`/`.fast`
+    compilation through `optLowerFlux` verified across `evalFlux` ↔ `evalFluxStream` ↔
+    `evalWgslFluxStream` (`words ≤ 256`, `pool ≤ 4096`) and `wgslSafeF32Bits`. -/
+private def runEndToEndCrossBoundaryFuzz : IO (Nat × Nat) := do
+  let mut checks : Nat := 0
+  let mut errs : Nat := 0
+  let deckBytes := runtimeWasmEmitterImpl.deckWasmBytes
+  let sentinelAddr : Nat := wasmMemPhaseProgBase - 4
+  let baseMem : WasmMem := (wasmWriteU32LE (emptyWasmMem 16) sentinelAddr 0xCAFEBABE#32).getD (emptyWasmMem 16)
+  -- 1. Build randomized + structured `.wrela` source corpus (24 real end-to-end Char -> WASM runs)
+  let mut progInputs : List (String × String × Int) := [
+    (canonicalCoreSource, "clamp_nonneg", 0),
+    (canonicalCoreSource, "clamp_nonneg", 42),
+    (canonicalCoreSource, "clamp_nonneg", 999999),
+    (e2eWhileSumSource, "while_acc", 0),
+    (e2eWhileSumSource, "while_acc", 1),
+    (e2eWhileSumSource, "while_acc", 5),
+    (e2eWhileSumSource, "while_acc", 12),
+    (e2eWhileSumSource, "while_acc", 15),
+    (e2eBranchSource, "branch_calc", 0),
+    (e2eBranchSource, "branch_calc", 5),
+    (e2eBranchSource, "branch_calc", 14),
+    (e2eBranchSource, "branch_calc", 77),
+    (e2eBranchSource, "branch_calc", 12345)
+  ]
+  -- Add 12 PRNG-sampled `mkAddConstSource k` programs (`0 ≤ k ≤ 1000000`) with PRNG inputs `x`
+  let mut seed : UInt64 := 0x9E3779B97F4A7C15
+  for _ in [:12] do
+    seed := seed * 6364136223846793005 + 1442695040888963407
+    let k : Nat := ((seed >>> 16) % 1000001).toNat
+    seed := seed * 6364136223846793005 + 1442695040888963407
+    let x : Int := Int.ofNat ((seed >>> 16) % 1000001).toNat
+    progInputs := progInputs ++ [(mkAddConstSource k, "add_k", x)]
+  let junk32 : List (BitVec 32) := List.replicate 64 0xA5A5A5A5#32
+  let junk64 : List (BitVec 64) := List.replicate 64 0x5A5A5A5A5A5A5A5A#64
+  for (src, fnName, argX) in progInputs do
+    checks := checks + 1
+    match runtimeEndToEndPipeline.grammar.parseSource src,
+          runtimeEndToEndPipeline.compileCoreSource src fnName with
+    | .ok prog, some words =>
+      if !phaseWordsValid words || words.length > 4096 then
+        errs := errs + 1
+      else
+        match evalCoreFn prog 512 fnName [.vInt argX] with
+        | .ok (.vInt expected) =>
+          let st0 := initCorePhaseStateWith junk32 junk64 [.vInt argX]
+          let stF := evalPhaseStream words 4096 st0
+          let expectedBv := BitVec.ofInt 64 expected
+          if !stF.halted || stF.trapped || reg64Get stF.regs64 0 != expectedBv then
+            errs := errs + 1
+          let mem0 := loadPhaseStateMem words st0 baseMem
+          match evalWasmBytesCall deckBytes "deck_phase_run"
+              [.vI32 (BitVec.ofNat 32 words.length), .vI32 4096#32] mem0 2000000 with
+          | .ok vals memOut =>
+            let retOk := vals == [.vI32 1#32]
+            let haltOk := wasmReadU32LE memOut (wasmMemPhaseStateBase + 4) == some 1#32
+            let trapOk := wasmReadU32LE memOut (wasmMemPhaseStateBase + 8) == some 0#32
+            let regOk := wasmReadU64LE memOut wasmMemPhaseReg64Base == some expectedBv
+            let sentOk := wasmReadU32LE memOut sentinelAddr == some 0xCAFEBABE#32
+            if !(retOk && haltOk && trapOk && regOk && sentOk) then
+              errs := errs + 1
+          | .trap | .outOfFuel =>
+            errs := errs + 1
+        | .ok (.vBool _) | .ok (.vF32 _) | .trap | .outOfFuel =>
+          errs := errs + 1
+    | _, _ =>
+      errs := errs + 1
+  -- 2. Randomized Stage 3 + Stage C + Stage D `FluxExpr` cross-boundary checks (`@exact` + `@fast`)
+  let budget : Wrela.Spec.CompilerTV.PgoBudget := { maxSteps := 16, maxConflicts := 32 }
+  let junkRegs : List Int := List.replicate 32 777
+  let junkOuts : List Int := List.replicate 16 888
+  for i in [:64] do
+    seed := seed * 6364136223846793005 + 1442695040888963407
+    let v0 : Int := Int.ofNat ((seed >>> 20) % 64).toNat - 32
+    let v1 : Int := Int.ofNat ((seed >>> 28) % 64).toNat - 32
+    let v2 : Int := Int.ofNat ((seed >>> 36) % 64).toNat - 32
+    let env : List Int := [v0, v1, v2, 1, -1, 4, 8, 16]
+    let fe : Wrela.Spec.CompilerTV.FluxExpr :=
+      match i % 4 with
+      | 0 => .add (.mul (.var 0) (.var 1)) (.var 2)
+      | 1 => .sub (.max (.var 0) (.var 1)) (.min (.var 1) (.var 2))
+      | 2 => .letShare (.add (.var 0) (.const 3)) (.mul (.var 0) (.var 2))
+      | _ => .select (.var 0) (.neg (.var 1)) (.add (.var 1) (.var 2))
+    for acc in [Wrela.Spec.CompilerTV.AccuracyClass.exact, Wrela.Spec.CompilerTV.AccuracyClass.fast] do
+      checks := checks + 1
+      let ctx : Wrela.Spec.CompilerTV.TvContext := { valueFacts := [], accuracy := acc, mdtHash := 0, regionMasks := 0 }
+      match runtimeEndToEndPipeline.lower.optLowerFlux runtimeEndToEndPipeline.compilerTv budget ctx fe with
+      | none => errs := errs + 1
+      | some (words, pool) =>
+        if !fluxWordsValid acc words pool || words.length > 256 || pool.length > 4096 then
+          errs := errs + 1
+        else
+          let expected := Wrela.Spec.CompilerTV.evalFlux acc env fe
+          let sC := evalFluxStream acc pool words 256 (initFluxExprStateWith junkRegs junkOuts env)
+          let sD := evalWgslFluxStream acc pool words 256 (initWgslFluxStateWith junkRegs junkOuts env)
+          if !sC.halted || sC.trapped || intListGet sC.outs 0 != expected ||
+             !sD.halted || sD.trapped || intListGet sD.outs 0 != expected then
+            errs := errs + 1
+  -- 3. Edge `wgslSafeF32Bits` finite & `-0.0`-free cross-check
+  let f32Edges : List (BitVec 32) := [
+    0x00000000#32, 0x80000000#32, 0x7F800000#32, 0xFF800000#32,
+    0x7FC00000#32, 0x7FFFFFFF#32, 0x00000001#32, 0x3F800000#32, 0xBF800000#32
+  ]
+  for bits in f32Edges do
+    checks := checks + 1
+    let s := wgslSafeF32Bits bits
+    if !isF32Finite s || s == 0x80000000#32 then
+      errs := errs + 1
+  pure (checks, errs)
+
 /-- `100,000`-iteration independent differential check covering `42/42` (`100%`) `FluxOp`s,
     `119/119` (`100%`) `PhaseOp`s (full `regs32`/`regs64`/memory state), trap-free edge cases,
-    plus RFC 8032 Ed25519 + FIPS 180-4 SHA-256 verification. -/
+    Stage E Char-to-WASM/WGSL cross-boundary differential fuzzing, plus RFC 8032 Ed25519 +
+    FIPS 180-4 SHA-256 verification. -/
 def runDiff100k : IO UInt32 := do
   if !Wrela.Impl.Crypto.Sha256.selfTest then
     IO.eprintln "FAIL: SHA-256 NIST self-test failed"
@@ -627,12 +759,14 @@ def runDiff100k : IO UInt32 := do
       if !checkPhaseIndependent decoded pIn p1 then mismatches := mismatches + 1
       phaseCov := phaseCov.set! pi true
     | none => mismatches := mismatches + 1
+  let (e2eChecks, e2eErrs) ← runEndToEndCrossBoundaryFuzz
+  mismatches := mismatches + e2eErrs
   let fluxHit := fluxCov.foldl (fun a b => if b then a + 1 else a) 0
   let phaseHit := phaseCov.foldl (fun a b => if b then a + 1 else a) 0
-  if mismatches != 0 || fluxHit != fluxArr.size || phaseHit != phaseArr.size then
-    IO.eprintln s!"FAIL deck-oracle: mismatches={mismatches} flux={fluxHit}/{fluxArr.size} phase={phaseHit}/{phaseArr.size}"
+  if mismatches != 0 || fluxHit != fluxArr.size || phaseHit != phaseArr.size || e2eChecks < 150 then
+    IO.eprintln s!"FAIL deck-oracle: mismatches={mismatches} e2eErrs={e2eErrs} e2eChecks={e2eChecks} flux={fluxHit}/{fluxArr.size} phase={phaseHit}/{phaseArr.size}"
     return 1
-  IO.println s!"PASS deck-oracle: 100000 checks (full regs32+regs64+mem+independent ref), 0 mismatches, FLUX {fluxHit}/{fluxArr.size}, PHASE {phaseHit}/{phaseArr.size}, SHA-256+Ed25519 OK"
+  IO.println s!"PASS deck-oracle: 100000 opcode checks + {e2eChecks} Char-to-WASM/WGSL cross-boundary checks, 0 mismatches, FLUX {fluxHit}/{fluxArr.size}, PHASE {phaseHit}/{phaseArr.size}, SHA-256+Ed25519 OK"
   pure 0
 
 /-- Persistent stdin/stdout request loop (`deck-oracle --serve`) supporting `PING`, `DIFF`, `QUIT`. -/

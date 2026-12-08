@@ -12,8 +12,10 @@ import Wrela.Impl.Cli.ImageTools
 import Wrela.Impl.Cli.SimPerf
 import Wrela.Impl.Deck.EmitWasm
 import Wrela.Impl.Wgsl.EmitWgsl
+import Wrela.Impl.Frontend.EndToEnd
 import Wrela.Spec.WasmSemantics
 import Wrela.Spec.WgslSemantics
+import Wrela.Spec.EndToEnd
 
 namespace Wrela.Impl.Cli.LayersAndGate
 
@@ -24,8 +26,14 @@ open Wrela.Impl.Cli.ImageTools
 open Wrela.Impl.Cli.SimPerf
 open Wrela.Impl.Deck.EmitWasm
 open Wrela.Impl.Wgsl.EmitWgsl
+open Wrela.Impl.Frontend.EndToEnd
 open Wrela.Spec.WasmSemantics
 open Wrela.Spec.WgslSemantics
+open Wrela.Spec.EndToEnd
+open Wrela.Spec.FluxIsa
+open Wrela.Spec.Grammar
+open Wrela.Spec.CompilerTV
+open Wrela.Spec.LowerRefinement
 
 private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String × String) := do
   let out ← IO.Process.output { cmd := cmd, args := args }
@@ -183,6 +191,131 @@ def cmdLayers : IO UInt32 := do
       IO.eprintln s!"FAIL layers (Rule 9): Wrela/Proof/{pm}.lean is not imported by Wrela/Proof.lean"
       return 1
   IO.println s!"PASS layers (Rules 1-12): {checkedFiles} Lean+Wrela files checked, 0 layer/SDF/size/wiring violations"
+  pure 0
+
+/-- Stage E Positive Controls (+2 -> 18/18) and Negative Mutants (+7 -> 80/80) exercising
+    the real production `runtimeEndToEndPipeline` from raw `.wrela` source to `deck.wasm`
+    and `evalWgslFluxStream`. -/
+private def runStageEMutantGate : IO UInt32 := do
+  let deckBytes := runtimeWasmEmitterImpl.deckWasmBytes
+  -- Positive 17: Compile `mkAddConstSource 42` via production `runtimeEndToEndPipeline.compileCoreSource`,
+  -- load `x = 100` (with dirty scratch registers) via `loadPhaseStateMem`, execute real `deck.wasm`
+  -- bytes via `evalWasmBytesCall`, and assert bit-exact `REG64[0] = 142`, `ret = 1`, `halted = 1`,
+  -- `trapped = 0`, and out-of-`SCRATCH` sentinel preserved.
+  let e2eSentAddr : Nat := wasmMemPhaseProgBase - 4
+  let e2eBaseMem : WasmMem := (wasmWriteU32LE (emptyWasmMem 16) e2eSentAddr 0xCAFEBABE#32).getD (emptyWasmMem 16)
+  let junk32 : List (BitVec 32) := List.replicate 64 0xA5A5A5A5#32
+  let junk64 : List (BitVec 64) := List.replicate 64 0x5A5A5A5A5A5A5A5A#64
+  match runtimeEndToEndPipeline.compileCoreSource (mkAddConstSource 42) "add_k" with
+  | none =>
+    IO.eprintln "FAIL positive-control stageE_char_to_wasm: compileCoreSource failed on mkAddConstSource 42!"
+    return 1
+  | some add42Words =>
+    let st0 := initCorePhaseStateWith junk32 junk64 [.vInt 100]
+    let mem0 := loadPhaseStateMem add42Words st0 e2eBaseMem
+    match evalWasmBytesCall deckBytes "deck_phase_run"
+        [.vI32 (BitVec.ofNat 32 add42Words.length), .vI32 64#32] mem0 80000 with
+    | .ok vals mOut =>
+      if vals != [.vI32 1#32] ||
+         wasmReadU32LE mOut (wasmMemPhaseStateBase + 4) != some 1#32 ||
+         wasmReadU32LE mOut (wasmMemPhaseStateBase + 8) != some 0#32 ||
+         wasmReadU64LE mOut wasmMemPhaseReg64Base != some (BitVec.ofInt 64 142) ||
+         wasmReadU32LE mOut e2eSentAddr != some 0xCAFEBABE#32 then
+        IO.eprintln "FAIL positive-control stageE_char_to_wasm: deck_phase_run output/frame mismatch on mkAddConstSource 42!"
+        return 1
+    | .trap =>
+      IO.eprintln "FAIL positive-control stageE_char_to_wasm: unexpected WASM trap!"
+      return 1
+    | .outOfFuel =>
+      IO.eprintln "FAIL positive-control stageE_char_to_wasm: out of fuel!"
+      return 1
+    -- Mutant 77: Corrupting word 0 of compiled `PhaseIsa` stream to `.trap` (1#32) MUST trap in `deck.wasm`
+    let badWords := match add42Words with | _ :: rest => 1#32 :: rest | [] => [1#32]
+    let badMem0 := loadPhaseStateMem badWords st0 e2eBaseMem
+    match evalWasmBytesCall deckBytes "deck_phase_run"
+        [.vI32 (BitVec.ofNat 32 badWords.length), .vI32 64#32] badMem0 40000 with
+    | .ok vals mTrap =>
+      if vals != [.vI32 0#32] || wasmReadU32LE mTrap (wasmMemPhaseStateBase + 8) != some 1#32 then
+        IO.eprintln "FAIL mutant-kill stageE_corrupt_phase_word: corrupted word 0 did not trap in deck_phase_run!"
+        return 1
+    | .trap =>
+      IO.eprintln "FAIL mutant-kill stageE_corrupt_phase_word: unexpected WASM trap!"
+      return 1
+    | .outOfFuel =>
+      IO.eprintln "FAIL mutant-kill stageE_corrupt_phase_word: out of fuel!"
+      return 1
+    -- Mutant 80: Truncating trailing `retOp` from compiled `add42Words` MUST trap on PC-OOB
+    -- in BOTH Stage C `evalPhaseStream` AND Stage D real `deck.wasm` `deck_phase_run` (`ret = 0`, `trapped = 1`)
+    let truncWords := add42Words.dropLast
+    let stTrunc := evalPhaseStream truncWords 64 st0
+    if !stTrunc.trapped then
+      IO.eprintln "FAIL mutant-kill stageE_trunc_phase_ret: truncated stream without retOp did not trap in evalPhaseStream!"
+      return 1
+    let truncMem0 := loadPhaseStateMem truncWords st0 e2eBaseMem
+    match evalWasmBytesCall deckBytes "deck_phase_run"
+        [.vI32 (BitVec.ofNat 32 truncWords.length), .vI32 64#32] truncMem0 80000 with
+    | .ok vals mOob =>
+      if vals != [.vI32 0#32] || wasmReadU32LE mOob (wasmMemPhaseStateBase + 8) != some 1#32 then
+        IO.eprintln "FAIL mutant-kill stageE_trunc_phase_ret: truncated stream did not trap in deck_phase_run!"
+        return 1
+    | .trap =>
+      IO.eprintln "FAIL mutant-kill stageE_trunc_phase_ret: unexpected WASM trap!"
+      return 1
+    | .outOfFuel =>
+      IO.eprintln "FAIL mutant-kill stageE_trunc_phase_ret: out of fuel!"
+      return 1
+  -- Positive 18: Stage E `optLowerFlux` -> Stage D `evalWgslFluxStream` for BOTH `@exact` and `@fast`
+  let e2eBudget : PgoBudget := { maxSteps := 16, maxConflicts := 32 }
+  let e2eFe : FluxExpr := .add (.mul (.var 0) (.var 1)) (.var 2)
+  let e2eEnv : List Int := [5, 5, -2, 0, 0, 0, 0, 0]
+  for acc in [AccuracyClass.exact, AccuracyClass.fast] do
+    let ctx : TvContext := { valueFacts := [], accuracy := acc, mdtHash := 0, regionMasks := 0 }
+    match runtimeEndToEndPipeline.lower.optLowerFlux runtimeEndToEndPipeline.compilerTv e2eBudget ctx e2eFe with
+    | none =>
+      IO.eprintln "FAIL positive-control stageE_flux_to_wgsl: optLowerFlux returned none!"
+      return 1
+    | some (fWords, fPool) =>
+      let vmF := evalWgslFluxStream acc fPool fWords 128
+        (initWgslFluxStateWith (List.replicate 32 99) (List.replicate 16 88) e2eEnv)
+      if !fluxWordsValid acc fWords fPool || fWords.length > 256 || fPool.length > 4096 ||
+         !vmF.halted || vmF.trapped || intListGet vmF.outs 0 != evalFlux acc e2eEnv e2eFe then
+        IO.eprintln "FAIL positive-control stageE_flux_to_wgsl: evalWgslFluxStream mismatch!"
+        return 1
+      -- Mutant 79: Injecting `.fma` into the compiled `@exact` FLUX stream MUST fail `fluxWordsValid`
+      -- AND trap inside Stage D `evalWgslFluxStream` (`trapped = true`)!
+      match acc with
+      | .exact =>
+        let fmaWord := encodeFluxWord { op := .fma, dst := 0#6, ra := 0#6, rb := 1#6, rc := 2#6, exact := true }
+        let badFWords := match fWords with | _ :: rest => fmaWord :: rest | [] => [fmaWord]
+        let vmBad := evalWgslFluxStream .exact fPool badFWords 128
+          (initWgslFluxStateWith (List.replicate 32 99) (List.replicate 16 88) e2eEnv)
+        if fluxWordsValid .exact badFWords fPool || !vmBad.trapped then
+          IO.eprintln "FAIL mutant-kill stageE_wgsl_exact_fma_trap: injected .fma under @exact SURVIVED fluxWordsValid or evalWgslFluxStream!"
+          return 1
+      | .fast => pure ()
+  -- Mutant 74: Illegal syntax character `@` rejected by `runtimeEndToEndPipeline.compileCoreSource`
+  if (runtimeEndToEndPipeline.compileCoreSource "pub fn bad(x: i64) -> i64 { return @; }" "bad").isSome then
+    IO.eprintln "FAIL mutant-kill stageE_bad_syntax: illegal `@` SURVIVED compileCoreSource!"
+    return 1
+  -- Mutant 75: Unsound `ensures` (`x - 1` when `requires 0 <= x`, `ensures 0 <= result`) parses cleanly
+  -- in Stage A yet is rejected by Stage B inside `runtimeEndToEndPipeline.compileCoreSource`
+  let badEnsSrc := "pub fn bad(x: i64) -> i64 requires 0 <= x && x <= 100 ensures 0 <= result { return x - 1; }"
+  match runtimeEndToEndPipeline.grammar.parseSource badEnsSrc with
+  | .error e =>
+    IO.eprintln s!"FAIL mutant-kill stageE_unsound_ensures: Stage A unexpectedly rejected valid syntax: {e}"
+    return 1
+  | .ok _ =>
+    if (runtimeEndToEndPipeline.compileCoreSource badEnsSrc "bad").isSome then
+      IO.eprintln "FAIL mutant-kill stageE_unsound_ensures: unsound ensures SURVIVED compileCoreSource!"
+      return 1
+  -- Mutant 76: Missing function name rejected by `runtimeEndToEndPipeline.compileCoreSource`
+  if (runtimeEndToEndPipeline.compileCoreSource canonicalCoreSource "nonexistent_fn").isSome then
+    IO.eprintln "FAIL mutant-kill stageE_missing_fn: missing function name SURVIVED compileCoreSource!"
+    return 1
+  -- Mutant 78: Raw `.fma` under `.exact` rejected by `runtimeEndToEndPipeline.lower.lowerFluxExpr .exact`
+  if (runtimeEndToEndPipeline.lower.lowerFluxExpr .exact (.fma (.var 0) (.var 1) (.var 2))).isSome then
+    IO.eprintln "FAIL mutant-kill stageE_exact_fma: raw .fma under @exact SURVIVED lowerFluxExpr!"
+    return 1
   pure 0
 
 /-- Automated Mutant-Kill Self-Test (`w check --mutants`, run inside `w gate`!):
@@ -562,8 +695,11 @@ def cmdMutantCheck : IO UInt32 := do
   if checkEmittedWgslSource tileSpec tileNoFlux then
     IO.eprintln "FAIL mutant-kill stageD_wgsl_missing_flux_exec: corrupted flux_exec_prog call SURVIVED checkEmittedWgslSource!"
     return 1
+  let e2eRc ← runStageEMutantGate
+  if e2eRc != 0 then
+    return e2eRc
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
-  IO.println "PASS mutant-kill: 73/73 negative mutants killed (+ 16/16 positive controls PASS)"
+  IO.println "PASS mutant-kill: 80/80 negative mutants killed (+ 18/18 positive controls PASS)"
   pure 0
 
 /-- `w test [pkg ...]`: runs `layers` + pure-`.wrela` CPU `test` & `prove` with zero GPU use. -/

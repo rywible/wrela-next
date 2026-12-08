@@ -34,3 +34,4 @@ import Wrela.Proof.WgslSemanticsParts
 import Wrela.Proof.WgslSemanticsMain
 import Wrela.Proof.WgslSemanticsTrace
 import Wrela.Proof.WgslSemantics
+import Wrela.Proof.EndToEnd
