@@ -42,4 +42,9 @@ import Wrela.Proof.Epoch2.SimRollback
 import Wrela.Proof.Epoch2.AudioRing
 import Wrela.Proof.Epoch2.WasmSemantics
 import Wrela.Proof.Epoch2.DeckWasm
+import Wrela.Proof.Epoch2.WgslVm
+import Wrela.Proof.Epoch2.WgslSemantics
+import Wrela.Proof.Epoch2.GpuRing
+import Wrela.Proof.Epoch2.CompilerTV
+import Wrela.Proof.Epoch2.Certifier
 import Wrela.Proof.AotWasmRefinement

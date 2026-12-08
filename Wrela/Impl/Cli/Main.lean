@@ -276,6 +276,7 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
   -- Verify zero `sorryAx` or custom axioms on every main theorem in `ProofMath.FluxBoundsSound`
   let axScript :=
     "import ProofMath.FluxBoundsSound\n" ++
+    "import ProofMath.ApproxSound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF32_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF16_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_r16QuantMarginMicro_sound\n" ++
@@ -283,7 +284,15 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
     "#print axioms ProofMath.FluxBoundsSound.spec_roundingPolicy_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_slopeBox_miss_ahead_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_slopeBox_tangent_step_sound\n" ++
-    "#print axioms ProofMath.FluxBoundsSound.spec_ccd4_separated_sound\n"
+    "#print axioms ProofMath.FluxBoundsSound.spec_ccd4_separated_sound\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_brickPruneMinSound_exact\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_brickPruneMaxSound_exact\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_brickPruneGammaTrue_exact\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_brickPruneGammaFalse_exact\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_safeConeStep4DMicro_le_real\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_safeConeBackoffMicro_sound\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_swarWaveConfig_symplectic_sound\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_tropicalSminCutoffSound_exact\n"
   IO.FS.writeFile ".wrela-cache/check_proofmath_axioms.lean" axScript
   let axRes ← IO.Process.output {
     cmd := "lake", args := #["env", "lean", "../.wrela-cache/check_proofmath_axioms.lean"], cwd := some "proofs"
@@ -322,8 +331,8 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
       | _ =>
         IO.eprintln s!"FAIL prove --math: missing '[' in #print axioms output:\n{axRes.stdout}"
         return 1
-  if checkedLines < 8 then
-    IO.eprintln s!"FAIL prove --math: expected >= 8 verified theorems, got {checkedLines}\n{axRes.stdout}"
+  if checkedLines < 16 then
+    IO.eprintln s!"FAIL prove --math: expected >= 16 verified theorems, got {checkedLines}\n{axRes.stdout}"
     return 1
   IO.FS.writeFile cacheFile "ok\n"
   IO.println "PASS prove --math: leaf proofs/ built with 0 sorry & 0 custom axioms (Theory -> Spec <- Impl)"

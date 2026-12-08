@@ -146,7 +146,7 @@ private theorem kleeneFix8_some_implies_step_some
     | none => rw [hs] at h; cases h
     | some d => exact ⟨d, rfl⟩
 
-private theorem validateRegionState_implies_barrierUniform
+theorem validateRegionState_implies_barrierUniform
     (pass : WgslPassTag) (rawCert : RawCert) (reg : FluxV2Region) (inDiv : Bool)
     (inDirty out : BitVec 8)
     (h : validateFluxV2RegionState pass rawCert inDiv inDirty reg = some out) :

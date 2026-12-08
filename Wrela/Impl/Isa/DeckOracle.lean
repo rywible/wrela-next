@@ -28,6 +28,7 @@ import Wrela.Impl.Crypto.Sha256
 import Wrela.Impl.Crypto.Ed25519
 import Wrela.Impl.Frontend.EndToEnd
 import Wrela.Impl.Deck.EmitWasm
+import Wrela.Impl.Isa.FluxV2Oracle
 
 namespace Wrela.Impl.Isa.DeckOracle
 
@@ -761,12 +762,17 @@ def runDiff100k : IO UInt32 := do
     | none => mismatches := mismatches + 1
   let (e2eChecks, e2eErrs) ← runEndToEndCrossBoundaryFuzz
   mismatches := mismatches + e2eErrs
+  let (fluxV2Hit, swarChecked) ← match ← Wrela.Impl.Isa.FluxV2Oracle.runEpoch2Diff50k with
+    | .ok pair => pure pair
+    | .error e =>
+      IO.eprintln s!"FAIL deck-oracle epoch2: {e}"
+      return 1
   let fluxHit := fluxCov.foldl (fun a b => if b then a + 1 else a) 0
   let phaseHit := phaseCov.foldl (fun a b => if b then a + 1 else a) 0
   if mismatches != 0 || fluxHit != fluxArr.size || phaseHit != phaseArr.size || e2eChecks < 150 then
     IO.eprintln s!"FAIL deck-oracle: mismatches={mismatches} e2eErrs={e2eErrs} e2eChecks={e2eChecks} flux={fluxHit}/{fluxArr.size} phase={phaseHit}/{phaseArr.size}"
     return 1
-  IO.println s!"PASS deck-oracle: 100000 opcode checks + {e2eChecks} Char-to-WASM/WGSL cross-boundary checks, 0 mismatches, FLUX {fluxHit}/{fluxArr.size}, PHASE {phaseHit}/{phaseArr.size}, SHA-256+Ed25519 OK"
+  IO.println s!"PASS deck-oracle: 150000 opcode checks + {e2eChecks} Char-to-WASM/WGSL + {swarChecked} SWAR_WAVE_Q312 checks, 0 mismatches, FluxV2 {fluxV2Hit}/44, FLUX {fluxHit}/{fluxArr.size}, PHASE {phaseHit}/{phaseArr.size}, SHA-256+Ed25519 OK"
   pure 0
 
 /-- Persistent stdin/stdout request loop (`deck-oracle --serve`) supporting `PING`, `DIFF`, `QUIT`. -/
