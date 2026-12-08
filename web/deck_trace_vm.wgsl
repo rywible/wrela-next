@@ -265,10 +265,9 @@ fn eval_flux_v2_tape(start_pc: u32, op_count: u32, env0: vec4<f32>) -> vec4<f32>
         res = select(vec4<f32>(0.0), vec4<f32>(1.0), c_ok);
       }
       case 43u: {
-        let q_step = bitcast<u32>(va.x) + imm13;
-        let q1 = bitcast<u32>(vb.x) + q_step * 0x9E3779B9u;
-        let q2 = bitcast<u32>(vb.y) + q_step * 0xBB67AE85u;
-        res = vec4<f32>(f32(q1 >> 8u) * 5.9604645e-8, f32(q2 >> 8u) * 5.9604645e-8, bitcast<f32>(q1), bitcast<f32>(q2));
+        let q1 = bitcast<u32>(va.x) + 0x9E3779B9u;
+        let q2 = bitcast<u32>(vb.x) + 0xBB67AE85u;
+        res = vec4<f32>(bitcast<f32>(q1), bitcast<f32>(q2), f32(q1 >> 8u) * 5.9604645e-8, f32(q2 >> 8u) * 5.9604645e-8);
       }
       case 44u: {
         if (va.x < decode_f12(imm13)) { pc = pc + 1u; }
@@ -314,7 +313,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     let b_off = ro_slab[hdr_base & 0x3FFFu];
     let b_len = ro_slab[(hdr_base + 1u) & 0x3FFFu];
     let raw_len = select(dispatch_ubo.prog_len, b_len, b_len > 0u && b_len <= 768u);
-    sh_tape_start = select(0u, b_off, b_len > 0u && b_off + b_len <= 768u);
+    sh_tape_start = select(0u, b_off, b_len > 0u && b_off <= 768u && b_len <= 768u - b_off);
     sh_tape_len = max(1u, min(raw_len, 768u));
   }
   let load_n = min(max(dispatch_ubo.prog_len, 1u), 768u);

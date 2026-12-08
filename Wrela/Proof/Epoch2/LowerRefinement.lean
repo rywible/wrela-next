@@ -19,6 +19,7 @@ with `0` sorry and `0` custom axioms, binding ALL 11 contract fields directly to
 import Wrela.Spec.Epoch2.LowerRefinement
 import Wrela.Proof.Epoch2.CryptoWreel
 import Wrela.Proof.Epoch2.Ed25519Group
+import Wrela.Proof.Epoch2.Ed25519Sign
 import Wrela.Impl.Frontend.LowerV2
 import Wrela.Proof.Epoch2.LowerCpuAot
 import Wrela.Proof.Epoch2.LowerGpuWords
@@ -42,6 +43,7 @@ open Wrela.Spec.Epoch2.LowerRefinement
 open Wrela.Impl.Crypto.Ed25519
 open Wrela.Impl.Frontend.LowerV2
 open Wrela.Proof.Epoch2.Ed25519Group
+open Wrela.Proof.Epoch2.Ed25519Sign
 open Wrela.Proof.Epoch2.LowerCpuAot
 open Wrela.Proof.Epoch2.LowerGpuWords
 open Wrela.Proof.Epoch2.LowerGpuFieldTop
@@ -73,13 +75,33 @@ theorem specSha256_length (msg : List UInt8) : (specSha256 msg).length = 32 := b
     | succ k ih => intro i a ha; rw [hS]; exact ih (i + 1) (f i a) (hf i a)
   exact Eq.trans (congrArg (· * 4) (hGo8 _ _ (fun _ _ => rfl) (fun _ _ _ => rfl) (fun _ _ => rfl) _ 0 _ rfl)) rfl
 
-theorem signWithBuildKey_length (msg : List UInt8) : (signWithBuildKey msg).length = 64 := by
-  unfold signWithBuildKey
+theorem natToLE32List_length (n : Nat) : (Wrela.Impl.Crypto.Ed25519.natToLE32List n).length = 32 := by
+  unfold Wrela.Impl.Crypto.Ed25519.natToLE32List
+  have hgo : ∀ k v, (Wrela.Impl.Crypto.Ed25519.natToLE32List.go k v).length = k := by
+    intro k
+    induction k with
+    | zero => intro _; rfl
+    | succ k ih => intro v; simp [Wrela.Impl.Crypto.Ed25519.natToLE32List.go, ih]
+  exact hgo 32 n
+
+theorem encodePointList_length (pt : Wrela.Impl.Crypto.Ed25519.ExtPoint) :
+    (Wrela.Impl.Crypto.Ed25519.encodePointList pt).length = 32 := by
+  unfold Wrela.Impl.Crypto.Ed25519.encodePointList
+  have hlen := natToLE32List_length (Wrela.Impl.Crypto.Ed25519.mulP pt.y (Wrela.Impl.Crypto.Ed25519.invP pt.z))
+  dsimp only; split
+  · simp [hlen]
+  · exact hlen
+
+theorem signWithBuildKeyNonce_length (r : Nat) (rPt : Wrela.Impl.Crypto.Ed25519.ExtPoint) (msg : List UInt8) :
+    (Wrela.Impl.Crypto.Ed25519.signWithBuildKeyNonce r rPt msg).length = 64 := by
+  unfold Wrela.Impl.Crypto.Ed25519.signWithBuildKeyNonce
   simp only [List.length_append]
-  have hPub : buildEd25519Pub.length = 32 := buildEd25519Pub_valid.1
   have hEnc : ∀ n, (encLE32List n).length = 32 := fun n => by
     unfold encLE32List; simp [List.length_map, List.length_range]
-  rw [hPub, hEnc]
+  rw [encodePointList_length, hEnc]
+
+theorem signWithBuildKey_length (msg : List UInt8) : (signWithBuildKey msg).length = 64 := by
+  unfold signWithBuildKey; dsimp only; split <;> exact signWithBuildKeyNonce_length _ _ msg
 
 theorem encodeWordsLE_length (ws : List (BitVec 32)) : (encodeWordsLE ws).length = ws.length * 4 := by
   induction ws with

@@ -16,7 +16,8 @@ struct VsOut {
 
 @vertex fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
   var out: VsOut;
-  let x = f32((vid << 1u) & 2u);
+  let _sync = f32(lit_slab[0u] & 1u) * 1e-20;
+  let x = f32((vid << 1u) & 2u) + _sync;
   let y = f32(vid & 2u);
   out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
   out.uv = vec2<f32>(x, y);

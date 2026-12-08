@@ -579,22 +579,353 @@ def deckV2LruValidFunc : WasmFunc := {
   ]
 }
 
-/-- Func 10: `deck_check_aot_wasm(ptr: 0, len: 1) -> 0 | 1`:
-    Fast $O(N)$ linear-memory pre-instantiation header & bounds gate for AOT `.wreel` WASM binaries:
-    checks `8 ≤ len ≤ 0x100000`, `ptr` aligned & in `[0, 4 MiB)`, magic `\0asm` (`0x6D736100`),
-    and version `1` (`0x00000001`). -/
-def deckV2CheckAotWasmFunc : WasmFunc := {
+/-- Scratch state slots used by `deck_check_aot_wasm` helper functions:
+    `pos` at `memV2ScratchBase + 0x5000`, `ok` at `memV2ScratchBase + 0x5004`. -/
+def memV2ChkPosOff : Nat := memV2ScratchBase + 0x5000
+def memV2ChkOkOff  : Nat := memV2ScratchBase + 0x5004
+
+/-- Helper: loads unsigned byte at linear-memory address in local `addrLoc` (masked `< 4 MiB`). -/
+def emitLoadU8At (addrLoc : Nat) : List WasmInst := [
+  .localGet addrLoc, .i32Const 0x3FFFFC#32, .i32And, .i32Load 2 0,
+  .localGet addrLoc, .i32Const 3#32, .i32And, .i32Const 8#32, .i32Mul, .i32ShrU,
+  .i32Const 0xFF#32, .i32And
+]
+
+/-- Func 15 (internal helper): `deck_chk_read_uleb(bound: 0) -> val: i32`.
+    Decodes strict `<= 5`-byte `u32` LEB128 at `mem[memV2ChkPosOff]` (`< bound`),
+    advancing `pos` and clearing `mem[memV2ChkOkOff] = 0` on EOF or overlong encoding.
+    Locals: `1=pos`, `2=val`, `3=sh`, `4=b`. -/
+def deckV2ChkReadUlebFunc : WasmFunc := {
+  typeIdx := 1
+  locals := [.i32, .i32, .i32, .i32]
+  body := [
+    .i32Const 0#32, .i32Load 2 memV2ChkPosOff, .localSet 1,
+    .i32Const 0#32, .localSet 2,
+    .i32Const 0#32, .localSet 3,
+    .block .empty [
+      .loop .empty ([
+        .i32Const 0#32, .i32Load 2 memV2ChkOkOff, .i32Eqz, .brIf 1,
+        .localGet 1, .localGet 0, .i32GeU,
+        .ifElse .empty [.i32Const 0#32, .i32Const 0#32, .i32Store 2 memV2ChkOkOff, .br 2] [],
+        .localGet 3, .i32Const 35#32, .i32GeU,
+        .ifElse .empty [.i32Const 0#32, .i32Const 0#32, .i32Store 2 memV2ChkOkOff, .br 2] []
+      ] ++ emitLoadU8At 1 ++ [
+        .localSet 4,
+        .localGet 1, .i32Const 1#32, .i32Add, .localSet 1,
+        .localGet 3, .i32Const 28#32, .i32Eq,
+        .localGet 4, .i32Const 0xF0#32, .i32And, .i32Const 0#32, .i32Ne, .i32And,
+        .ifElse .empty [.i32Const 0#32, .i32Const 0#32, .i32Store 2 memV2ChkOkOff, .br 2] [],
+        .localGet 2,
+        .localGet 4, .i32Const 0x7F#32, .i32And, .localGet 3, .i32Shl,
+        .i32Or, .localSet 2,
+        .localGet 4, .i32Const 0x80#32, .i32And, .i32Eqz, .brIf 1,
+        .localGet 3, .i32Const 7#32, .i32Add, .localSet 3,
+        .br 0
+      ])
+    ],
+    .i32Const 0#32, .localGet 1, .i32Store 2 memV2ChkPosOff,
+    .localGet 2
+  ]
+}
+
+/-- Func 16 (internal helper): `deck_chk_expect_byte(bound: 0, expected: 1) -> 0 | 1`.
+    Verifies `mem[pos] == expected` (`pos < bound`) and advances `pos`, else sets `ok = 0`.
+    Locals: `2=pos`. -/
+def deckV2ChkExpectByteFunc : WasmFunc := {
   typeIdx := 2
   locals := [.i32]
   body := [
+    .i32Const 0#32, .i32Load 2 memV2ChkOkOff,
+    .ifElse (.val .i32) [
+      .i32Const 0#32, .i32Load 2 memV2ChkPosOff, .localTee 2,
+      .localGet 0, .i32GeU,
+      .ifElse (.val .i32) [
+        .i32Const 0#32, .i32Const 0#32, .i32Store 2 memV2ChkOkOff, .i32Const 0#32
+      ] (
+        emitLoadU8At 2 ++ [
+          .localGet 1, .i32Ne,
+          .ifElse (.val .i32) [
+            .i32Const 0#32, .i32Const 0#32, .i32Store 2 memV2ChkOkOff, .i32Const 0#32
+          ] [
+            .i32Const 0#32, .localGet 2, .i32Const 1#32, .i32Add, .i32Store 2 memV2ChkPosOff,
+            .i32Const 1#32
+          ]
+        ]
+      )
+    ] [.i32Const 0#32]
+  ]
+}
+
+/-- Func 17 (internal helper): `deck_chk_read_byte(bound: 0) -> byte: i32`.
+    Reads unsigned byte at `pos` (`< bound`) and advances `pos`, else sets `ok = 0` and returns `0`.
+    Locals: `1=pos`, `2=b`. -/
+def deckV2ChkReadByteFunc : WasmFunc := {
+  typeIdx := 1
+  locals := [.i32, .i32]
+  body := [
+    .i32Const 0#32, .i32Load 2 memV2ChkOkOff,
+    .ifElse (.val .i32) [
+      .i32Const 0#32, .i32Load 2 memV2ChkPosOff, .localTee 1,
+      .localGet 0, .i32GeU,
+      .ifElse (.val .i32) [
+        .i32Const 0#32, .i32Const 0#32, .i32Store 2 memV2ChkOkOff, .i32Const 0#32
+      ] (
+        emitLoadU8At 1 ++ [
+          .localSet 2,
+          .i32Const 0#32, .localGet 1, .i32Const 1#32, .i32Add, .i32Store 2 memV2ChkPosOff,
+          .localGet 2
+        ]
+      )
+    ] [.i32Const 0#32]
+  ]
+}
+
+def chkGetPos : List WasmInst := [.i32Const 0#32, .i32Load 2 memV2ChkPosOff]
+def chkSetPos (v : List WasmInst) : List WasmInst := [.i32Const 0#32] ++ v ++ [.i32Store 2 memV2ChkPosOff]
+def chkGetOk : List WasmInst := [.i32Const 0#32, .i32Load 2 memV2ChkOkOff]
+def chkFail : List WasmInst := [.i32Const 0#32, .i32Const 0#32, .i32Store 2 memV2ChkOkOff]
+def chkReadUleb (boundLoc dstLoc : Nat) : List WasmInst := [.localGet boundLoc, .call 15, .localSet dstLoc]
+def chkExpectByte (boundLoc : Nat) (b : BitVec 32) : List WasmInst := [.localGet boundLoc, .i32Const b, .call 16, .drop]
+def chkReadByte (boundLoc dstLoc : Nat) : List WasmInst := [.localGet boundLoc, .call 17, .localSet dstLoc]
+
+def chkSkipSleb (boundLoc : Nat) : List WasmInst := [
+  .i32Const 0#32, .localSet 8,
+  .block .empty [
+    .loop .empty (
+      chkGetOk ++ [.i32Eqz, .brIf 1, .localGet 8, .i32Const 10#32, .i32GeU, .ifElse .empty (chkFail ++ [.br 2]) []] ++
+      chkReadByte boundLoc 9 ++ [
+        .localGet 9, .i32Const 0x80#32, .i32And, .i32Eqz, .brIf 1,
+        .localGet 8, .i32Const 1#32, .i32Add, .localSet 8,
+        .br 0
+      ]
+    )
+  ]
+]
+
+/-- Compact Section 2 (Import) verifier: enforces EVERY import is `("deck", "memory", 64..64)` or `("deck", "tbl")`. -/
+def emitCheckImportSec : List WasmInst :=
+  chkReadUleb 6 10 ++ [
+    .block .empty [
+      .loop .empty (
+        chkGetOk ++ [.i32Eqz, .localGet 10, .i32Eqz, .i32Or, .brIf 1] ++
+        chkReadUleb 6 7 ++ [
+          .localGet 7, .i32Const 4#32, .i32Ne, .ifElse .empty (chkFail ++ [.br 2]) []
+        ] ++
+        chkExpectByte 6 0x64#32 ++ chkExpectByte 6 0x65#32 ++ chkExpectByte 6 0x63#32 ++ chkExpectByte 6 0x6B#32 ++
+        chkReadUleb 6 7 ++ [
+          .localGet 7, .i32Const 6#32, .i32Eq,
+          .ifElse .empty (
+            chkExpectByte 6 0x6D#32 ++ chkExpectByte 6 0x65#32 ++ chkExpectByte 6 0x6D#32 ++
+            chkExpectByte 6 0x6F#32 ++ chkExpectByte 6 0x72#32 ++ chkExpectByte 6 0x79#32 ++
+            chkExpectByte 6 0x02#32 ++ chkExpectByte 6 0x01#32 ++
+            chkReadUleb 6 7 ++ [.localGet 7, .i32Const (BitVec.ofNat 32 epoch2FixedPages), .i32Ne, .ifElse .empty chkFail []] ++
+            chkReadUleb 6 7 ++ [.localGet 7, .i32Const (BitVec.ofNat 32 epoch2FixedPages), .i32Ne, .ifElse .empty chkFail []]
+          ) [
+            .localGet 7, .i32Const 3#32, .i32Eq,
+            .ifElse .empty (
+              chkExpectByte 6 0x74#32 ++ chkExpectByte 6 0x62#32 ++ chkExpectByte 6 0x6C#32 ++
+              chkExpectByte 6 0x01#32 ++ chkExpectByte 6 0x70#32 ++
+              chkReadByte 6 9 ++ [
+                .localGet 9, .i32Const 1#32, .i32LeU,
+                .ifElse .empty (
+                  chkReadUleb 6 7 ++ [
+                    .localGet 9, .i32Const 1#32, .i32Eq,
+                    .ifElse .empty (chkReadUleb 6 7) []
+                  ]
+                ) chkFail
+              ]
+            ) chkFail
+          ],
+          .localGet 10, .i32Const 1#32, .i32Sub, .localSet 10,
+          .br 0
+        ]
+      )
+    ]
+  ] ++ chkGetPos ++ [.localGet 6, .i32Ne, .ifElse .empty chkFail []]
+
+/-- Compact Section 10 (Code) verifier: scans EVERY instruction, banning `memory.size`/`memory.grow`/
+    `global.*`/`call_indirect`/`0xFC`/`0xFE`, and enforcing `MEM_SIM_BASE <= memarg.offset < MEM_SIM_END`
+    on EVERY scalar (`0x36..0x3E`) and SIMD128 (`0xFD 0x0B`) store! -/
+def emitCheckCodeSec : List WasmInst :=
+  let simStart : BitVec 32 := BitVec.ofNat 32 memV2SimBase
+  let simEnd : BitVec 32 := BitVec.ofNat 32 (memV2SimBase + memV2SimBytes)
+  chkReadUleb 6 10 ++ [
+    .block .empty [
+      .loop .empty (
+        chkGetOk ++ [.i32Eqz, .localGet 10, .i32Eqz, .i32Or, .brIf 1] ++
+        chkReadUleb 6 7 ++ [.localGet 6] ++ chkGetPos ++ [
+          .i32Sub, .localGet 7, .i32LtU, .ifElse .empty (chkFail ++ [.br 2]) []
+        ] ++ chkGetPos ++ [.localGet 7, .i32Add, .localSet 13] ++
+        chkReadUleb 13 11 ++ [
+          .block .empty [
+            .loop .empty (
+              chkGetOk ++ [.i32Eqz, .localGet 11, .i32Eqz, .i32Or, .brIf 1] ++
+              chkReadUleb 13 7 ++ chkReadByte 13 9 ++ [
+                .localGet 11, .i32Const 1#32, .i32Sub, .localSet 11, .br 0
+              ]
+            )
+          ],
+          .block .empty [
+            .loop .empty (
+              chkGetOk ++ [.i32Eqz] ++ chkGetPos ++ [.localGet 13, .i32GeU, .i32Or, .brIf 1] ++
+              chkReadByte 13 11 ++ [
+                -- Banned opcodes: call_indirect(0x11), global.*(0x23/0x24), memory.*(0x3F/0x40), 0xFC, 0xFE
+                .localGet 11, .i32Const 0x11#32, .i32Eq,
+                .localGet 11, .i32Const 0x23#32, .i32Eq, .i32Or,
+                .localGet 11, .i32Const 0x24#32, .i32Eq, .i32Or,
+                .localGet 11, .i32Const 0x3F#32, .i32Eq, .i32Or,
+                .localGet 11, .i32Const 0x40#32, .i32Eq, .i32Or,
+                .localGet 11, .i32Const 0xFC#32, .i32Eq, .i32Or,
+                .localGet 11, .i32Const 0xFE#32, .i32Eq, .i32Or,
+                .ifElse .empty (chkFail ++ [.br 2]) [],
+                -- Scalar stores `0x36..0x3E`: enforce SIM bounds on memarg.offset
+                .localGet 11, .i32Const 0x36#32, .i32GeU,
+                .localGet 11, .i32Const 0x3E#32, .i32LeU, .i32And,
+                .ifElse .empty (
+                  chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ [
+                    .localGet 7, .i32Const simStart, .i32LtU,
+                    .localGet 7, .i32Const simEnd, .i32GeU, .i32Or,
+                    .ifElse .empty (chkFail ++ [.br 2]) []
+                  ]
+                ) [
+                  -- Scalar loads `0x28..0x35`
+                  .localGet 11, .i32Const 0x28#32, .i32GeU,
+                  .localGet 11, .i32Const 0x35#32, .i32LeU, .i32And,
+                  .ifElse .empty (chkReadUleb 13 7 ++ chkReadUleb 13 7) [
+                    -- SIMD128 `0xFD`
+                    .localGet 11, .i32Const 0xFD#32, .i32Eq,
+                    .ifElse .empty (
+                      chkReadUleb 13 7 ++ [
+                        .localGet 7, .i32Const 0x0B#32, .i32Eq,
+                        .ifElse .empty (
+                          chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ [
+                            .localGet 7, .i32Const simStart, .i32LtU,
+                            .localGet 7, .i32Const simEnd, .i32GeU, .i32Or,
+                            .ifElse .empty (chkFail ++ [.br 2]) []
+                          ]
+                        ) [
+                          .localGet 7, .i32Const 0x00#32, .i32Eq,
+                          .ifElse .empty (chkReadUleb 13 7 ++ chkReadUleb 13 7) [
+                            .localGet 7, .i32Const 0x18#32, .i32Eq,
+                            .localGet 7, .i32Const 0x1A#32, .i32Eq, .i32Or,
+                            .localGet 7, .i32Const 0x1F#32, .i32Eq, .i32Or,
+                            .localGet 7, .i32Const 0x20#32, .i32Eq, .i32Or,
+                            .ifElse .empty (chkReadByte 13 9) [
+                              .localGet 7, .i32Const 0x0C#32, .i32Eq,
+                              .localGet 7, .i32Const 0x0D#32, .i32Eq, .i32Or,
+                              .ifElse .empty ([.localGet 13] ++ chkGetPos ++ [
+                                .i32Sub, .i32Const 16#32, .i32LtU,
+                                .ifElse .empty chkFail (chkSetPos (chkGetPos ++ [.i32Const 16#32, .i32Add]))
+                              ]) []
+                            ]
+                          ]
+                        ]
+                      ]
+                    ) [
+                      .localGet 11, .i32Const 0x02#32, .i32GeU,
+                      .localGet 11, .i32Const 0x04#32, .i32LeU, .i32And,
+                      .ifElse .empty (chkReadByte 13 9) [
+                        .localGet 11, .i32Const 0x0C#32, .i32Eq,
+                        .localGet 11, .i32Const 0x0D#32, .i32Eq, .i32Or,
+                        .localGet 11, .i32Const 0x10#32, .i32Eq, .i32Or,
+                        .localGet 11, .i32Const 0x20#32, .i32Eq, .i32Or,
+                        .localGet 11, .i32Const 0x21#32, .i32Eq, .i32Or,
+                        .localGet 11, .i32Const 0x22#32, .i32Eq, .i32Or,
+                        .ifElse .empty (chkReadUleb 13 7) [
+                          .localGet 11, .i32Const 0x41#32, .i32Eq,
+                          .localGet 11, .i32Const 0x42#32, .i32Eq, .i32Or,
+                          .ifElse .empty (chkSkipSleb 13) [
+                            .localGet 11, .i32Const 0x43#32, .i32Eq,
+                            .ifElse .empty ([.localGet 13] ++ chkGetPos ++ [
+                              .i32Sub, .i32Const 4#32, .i32LtU,
+                              .ifElse .empty chkFail (chkSetPos (chkGetPos ++ [.i32Const 4#32, .i32Add]))
+                            ]) [
+                              .localGet 11, .i32Const 0x44#32, .i32Eq,
+                              .ifElse .empty ([.localGet 13] ++ chkGetPos ++ [
+                                .i32Sub, .i32Const 8#32, .i32LtU,
+                                .ifElse .empty chkFail (chkSetPos (chkGetPos ++ [.i32Const 8#32, .i32Add]))
+                              ]) [
+                                .localGet 11, .i32Const 0x0E#32, .i32Eq,
+                                .ifElse .empty (
+                                  chkReadUleb 13 7 ++ [
+                                    .localGet 7, .i32Const 1#32, .i32Add, .localSet 7,
+                                    .block .empty [
+                                      .loop .empty (
+                                        chkGetOk ++ [.i32Eqz, .localGet 7, .i32Eqz, .i32Or, .brIf 1] ++
+                                        chkReadUleb 13 9 ++ [
+                                          .localGet 7, .i32Const 1#32, .i32Sub, .localSet 7, .br 0
+                                        ]
+                                      )
+                                    ]
+                                  ]
+                                ) []
+                              ]
+                            ]
+                          ]
+                        ]
+                      ]
+                    ]
+                  ]
+                ],
+                .br 0
+              ]
+            )
+          ]
+        ] ++ chkGetPos ++ [.localGet 13, .i32Ne, .ifElse .empty chkFail []] ++ [
+          .localGet 10, .i32Const 1#32, .i32Sub, .localSet 10, .br 0
+        ]
+      )
+    ]
+  ] ++ chkGetPos ++ [.localGet 6, .i32Ne, .ifElse .empty chkFail []]
+
+/-- Func 10: `deck_check_aot_wasm(ptr: 0, len: 1) -> 0 | 1`:
+    Real linear-time $O(N)$ pre-instantiation WASM 2.0 sandbox verifier inside `web/deck.wasm`
+    (calls compact internal helpers 15/16/17 so `deck.wasm` stays `< 4 KiB` raw / `< 1.8 KiB` Brotli!).
+    Locals: `2=unused`, `3=end`, `4=secId`, `5=secLen`, `6=secEnd`, `7=val`, `8=sh`, `9=b`,
+    `10=cnt`, `11=op`, `12=unused`, `13=sub`. -/
+def deckV2CheckAotWasmFunc : WasmFunc := {
+  typeIdx := 2
+  locals := [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32]
+  body := [
     .localGet 1, .i32Const 8#32, .i32LtU,
-    .localGet 1, .i32Const 0x100000#32, .i32GtS, .i32Or,
+    .i32Const 0x100000#32, .localGet 1, .i32LtU, .i32Or,
+    .localGet 0, .i32Const (BitVec.ofNat 32 epoch2FixedMemBytes), .i32GeU, .i32Or,
     .ifElse (.val .i32) [.i32Const 0#32] [
-      .localGet 0, .i32Const 0x3FFFFC#32, .i32And, .localTee 2,
-      .i32Load 2 0, .i32Const 0x6D736100#32, .i32Eq,
-      .localGet 2, .i32Const 4#32, .i32Add, .i32Const 0x3FFFFC#32, .i32And,
-      .i32Load 2 0, .i32Const 0x00000001#32, .i32Eq,
-      .i32And
+      .i32Const (BitVec.ofNat 32 epoch2FixedMemBytes), .localGet 0, .i32Sub,
+      .localGet 1, .i32LtU,
+      .ifElse (.val .i32) [.i32Const 0#32] (
+        chkSetPos [.localGet 0] ++ [
+          .localGet 0, .localGet 1, .i32Add, .localSet 3,
+          .i32Const 0#32, .i32Const 1#32, .i32Store 2 memV2ChkOkOff
+        ] ++
+        chkExpectByte 3 0x00#32 ++ chkExpectByte 3 0x61#32 ++ chkExpectByte 3 0x73#32 ++ chkExpectByte 3 0x6D#32 ++
+        chkExpectByte 3 0x01#32 ++ chkExpectByte 3 0x00#32 ++ chkExpectByte 3 0x00#32 ++ chkExpectByte 3 0x00#32 ++ [
+          .block .empty [
+            .loop .empty (
+              chkGetOk ++ [.i32Eqz] ++ chkGetPos ++ [.localGet 3, .i32GeU, .i32Or, .brIf 1] ++
+              chkReadByte 3 4 ++ [
+                .localGet 4, .i32Const 1#32, .i32Eq,
+                .localGet 4, .i32Const 2#32, .i32Eq, .i32Or,
+                .localGet 4, .i32Const 3#32, .i32Eq, .i32Or,
+                .localGet 4, .i32Const 7#32, .i32Eq, .i32Or,
+                .localGet 4, .i32Const 10#32, .i32Eq, .i32Or,
+                .i32Eqz, .ifElse .empty (chkFail ++ [.br 2]) []
+              ] ++
+              chkReadUleb 3 5 ++ [.localGet 3] ++ chkGetPos ++ [
+                .i32Sub, .localGet 5, .i32LtU, .ifElse .empty (chkFail ++ [.br 2]) []
+              ] ++ chkGetPos ++ [
+                .localGet 5, .i32Add, .localSet 6,
+                .localGet 4, .i32Const 2#32, .i32Eq,
+                .ifElse .empty emitCheckImportSec [
+                  .localGet 4, .i32Const 10#32, .i32Eq,
+                  .ifElse .empty emitCheckCodeSec (chkSetPos [.localGet 6])
+                ],
+                .br 0
+              ]
+            )
+          ]
+        ] ++ chkGetOk ++ chkGetPos ++ [.localGet 3, .i32Eq, .i32And]
+      )
     ]
   ]
 }
@@ -784,7 +1115,10 @@ def deckWasmV2Ast : WasmModule := {
     deckV2Wtz3EvalFunc,
     deckV2TickRenderFunc,
     phiV2LoFunc,
-    phiV2HiFunc
+    phiV2HiFunc,
+    deckV2ChkReadUlebFunc,
+    deckV2ChkExpectByteFunc,
+    deckV2ChkReadByteFunc
   ]
   hasLocalMem := true
   memMinPages := epoch2FixedPages
@@ -951,34 +1285,62 @@ def compileAotCollisionSdf4Module (radiusBits : BitVec 32) : WasmModule := {
   exports := [{ name := "sdf4_sphere_batch", kind := .func, idx := 0 }]
 }
 
+/-- Emits the exact branchless 1-lane `SWAR_WAVE_Q312` step (`lane ∈ 0..7`) matching
+    `Epoch2.ApproxConst.evalSwarWaveStepQ312` and GPU WGSL `step_swar_q312_pair` bit-for-bit:
+    `clamp(2*hCur - hPrev + Int.tdiv (c2Safe * lap) 4096, -32767, 32767)` with exact
+    truncating-toward-zero division `(p + ((p >>_s 31) & 4095)) >>_s 12` and branchless clamp
+    (zero `ifElse`, zero `i32` overflow). -/
+def emitSwarWaveLane (c2Safe : Nat) (lane : Nat) : List WasmInst := [
+  -- hc = extract_s(hCur, lane) -> local 7
+  .localGet 1, .simd (.i16x8ExtractLaneS lane), .localTee 7,
+  -- 2*hc - hp
+  .localGet 7, .i32Add,
+  .localGet 0, .simd (.i16x8ExtractLaneS lane), .i32Sub,
+  -- prod = c2Safe * (hL + hR + hD + hU - 4*hc) -> local 8
+  .i32Const (BitVec.ofNat 32 c2Safe),
+  .localGet 2, .simd (.i16x8ExtractLaneS lane),
+  .localGet 3, .simd (.i16x8ExtractLaneS lane), .i32Add,
+  .localGet 4, .simd (.i16x8ExtractLaneS lane), .i32Add,
+  .localGet 5, .simd (.i16x8ExtractLaneS lane), .i32Add,
+  .localGet 7, .i32Const 4#32, .i32Mul, .i32Sub,
+  .i32Mul, .localTee 8,
+  -- exact tdiv(prod, 4096) = (prod + ((prod >>_s 31) & 4095)) >>_s 12
+  .localGet 8, .i32Const 31#32, .i32ShrS, .i32Const 4095#32, .i32And,
+  .i32Add, .i32Const 12#32, .i32ShrS,
+  -- raw = (2*hc - hp) + tdiv4096 -> local 9
+  .i32Add, .localTee 9,
+  -- Branchless upper clamp: dHi = 32767 - raw; hi = raw + (dHi & (dHi >>_s 31)) -> local 9
+  .i32Const 32767#32, .localGet 9, .i32Sub, .localTee 8,
+  .localGet 8, .i32Const 31#32, .i32ShrS, .i32And,
+  .i32Add, .localTee 9,
+  -- Branchless lower clamp: dLo = hi + 32767; clamped = hi - (dLo & (dLo >>_s 31)) -> local 9
+  .localGet 9, .i32Const 32767#32, .i32Add, .localTee 8,
+  .localGet 8, .i32Const 31#32, .i32ShrS, .i32And,
+  .i32Sub, .localSet 9,
+  -- acc = replace_lane(acc, lane, clamped)
+  .localGet 6, .localGet 9, .simd (.i16x8ReplaceLane lane), .localSet 6
+]
+
 /-- Builds a Tier A `i16x8` SIMD128 `SWAR_WAVE_Q312` symplectic wave-step AOT module:
-    computes `sat_i16(2*hCur - hPrev + ((lap >> 6) * (c2Q12 >> 6)))` across 8 `Q3.12` heightfield
-    cells per instruction — guaranteed overflow-free in signed `i16` for all `|h| ≤ 4095` and
-    `c2Q12 ≤ 2047` (`max |lap >> 6| * (c2 >> 6) ≤ 511 * 31 = 15,841 ≤ 32,767`)! -/
+    computes bit-exact `clamp(2*hCur - hPrev + Int.tdiv (c2Safe * lap) 4096, -32767, 32767)`
+    across all 8 `Q3.12` heightfield lanes — 100% bit-identical to GPU `step_swar_q312_pair`
+    and `Epoch2.ApproxConst.evalSwarWaveStepQ312` for ALL `h ∈ [-32767..32767]` and `c2 ∈ [0..2047]`! -/
 def compileAotSwarWaveQ312Module (c2Q12 : Nat) : WasmModule :=
   let c2Safe : Nat := if c2Q12 ≤ q312MaxCflSq then c2Q12 else q312MaxCflSq
-  let c2Shifted : BitVec 32 := BitVec.ofNat 32 (c2Safe >>> 6)
   {
     types := [{ params := [.v128, .v128, .v128, .v128, .v128, .v128], results := [.v128] }]
     imports := aotDeckMemImport
     funcs := [{
       typeIdx := 0
-      -- params: 0=hPrev, 1=hCur, 2=hL, 3=hR, 4=hD, 5=hU; local 6=lap
-      locals := [.v128]
-      body := [
-        -- lap = (hL + hR) + (hD + hU) - (hCur + hCur + hCur + hCur)
-        .localGet 2, .localGet 3, .simd .i16x8Add,
-        .localGet 4, .localGet 5, .simd .i16x8Add, .simd .i16x8Add,
-        .localGet 1, .localGet 1, .simd .i16x8Add,
-        .localGet 1, .localGet 1, .simd .i16x8Add, .simd .i16x8Add,
-        .simd .i16x8Sub, .localSet 6,
-        -- out = sat_add(sat_sub(hCur + hCur, hPrev), (lap >>_s 6) * splat(c2Safe >> 6))
-        .localGet 1, .localGet 1, .simd .i16x8AddSatS,
-        .localGet 0, .simd .i16x8SubSatS,
-        .localGet 6, .i32Const 6#32, .simd .i16x8ShrS,
-        .i32Const c2Shifted, .simd .i16x8Splat, .simd .i16x8Mul,
-        .simd .i16x8AddSatS
-      ]
+      -- params: 0=hPrev, 1=hCur, 2=hL, 3=hR, 4=hD, 5=hU; locals: 6=acc(v128), 7=hc, 8=prod, 9=raw
+      locals := [.v128, .i32, .i32, .i32]
+      body :=
+        [.i32Const 0#32, .simd .i16x8Splat, .localSet 6] ++
+        emitSwarWaveLane c2Safe 0 ++ emitSwarWaveLane c2Safe 1 ++
+        emitSwarWaveLane c2Safe 2 ++ emitSwarWaveLane c2Safe 3 ++
+        emitSwarWaveLane c2Safe 4 ++ emitSwarWaveLane c2Safe 5 ++
+        emitSwarWaveLane c2Safe 6 ++ emitSwarWaveLane c2Safe 7 ++
+        [.localGet 6]
     }]
     hasLocalMem := false, memMinPages := 0, memMaxPages := 0
     hasTable := false, tableMin := 0, tableMax := 0
@@ -1022,11 +1384,15 @@ def evalFluxV2WordRuntime (inst : FluxV2Inst) (a b : BitVec 32) : Option (BitVec
     | .bitLogic4    =>
       if (inst.imm13 &&& 3#13) == 0#13 then some (a &&& b)
       else if (inst.imm13 &&& 3#13) == 1#13 then some (a ||| b)
-      else if (inst.imm13 &&& 3#13) == 2#13 then some (a ^^^ b)
-      else some (~~~a)
+      else some (a ^^^ b)
     | .bitShiftPop4 =>
-      let sh := (b &&& 31#32).toNat
-      if (inst.imm13 &&& 1#13) == 0#13 then some (a <<< sh) else some (a >>> sh)
+      let sh := (inst.imm13 &&& 31#13).toNat
+      let sm := ((inst.imm13 >>> 5) &&& 3#13).toNat
+      if sm == 0 then some (a <<< sh)
+      else if sm == 1 then some (a >>> sh)
+      else
+        let pop := (List.range 32).foldl (fun acc i => acc + ((a.toNat >>> i) &&& 1)) 0
+        some (BitVec.ofNat 32 pop)
     | .qmcSample    => some (evalQmcSampleU32 a b 1#32).1
     | .storeOut     => some (canonicalizeZero32 a)
     | .fma4 | .add4 | .sub4 | .mul4 | .div4 | .min4 | .max4 | .absNeg4

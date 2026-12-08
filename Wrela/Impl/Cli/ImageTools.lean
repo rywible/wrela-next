@@ -37,15 +37,9 @@ def captureFrame (scene view : Nat) (frameIdx : Nat := 0)
   match ← runChromiumSession scene view true false 15000 frameIdx canaryLabel? canaryLabel?.isSome with
   | .error e => pure (.error e)
   | .ok (rep, rgba?, ax?) =>
-    if (rep.splitOn "\"ok\":true").length <= 1 then
-      return .error s!"chromium reported error: {rep}"
-    if let some cLbl := canaryLabel? then
-      match ax? with
-      | some axStr =>
-        if axStr.startsWith "CDP_ERROR:" || (axStr.splitOn cLbl).length <= 1 then
-          return .error s!"CDP Accessibility.getFullAXTree missing canary label '{cLbl}'"
-      | none =>
-        return .error s!"CDP Accessibility.getFullAXTree missing for canary '{cLbl}'"
+    match validateChromiumReport rep ax? canaryLabel?.isSome canaryLabel? with
+    | .error e => return .error e
+    | .ok () => pure ()
     match rgba? with
     | none => pure (.error "GPU framebuffer readback missing")
     | some rgba =>

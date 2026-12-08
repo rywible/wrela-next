@@ -195,22 +195,43 @@ def verifyList (pubKey msg sig : List UInt8) : Bool :=
 def encLE32List (n : Nat) : List UInt8 :=
   (List.range 32).map fun i => UInt8.ofNat ((n >>> (i * 8)) &&& 0xFF)
 
-/-- Canonical 32-byte RFC 8032 public key encoding of the Ed25519 base point `B` (`a = 1, A = B`). -/
-def buildEd25519Pub : List UInt8 :=
-  let yEnc := encLE32List basePoint.y
-  let last := yEnc.getD 31 0
-  let signBit : UInt8 := if basePoint.x % 2 == 1 then 0x80 else 0x00
-  yEnc.take 31 ++ [last ||| signBit]
+/-- RFC 8032 §5.1.5 clamped 252-bit private scalar `a ≠ 1` derived from
+    `SHA-512(SHA-256("wrela-epoch2-build-signing-key-v2"))[0..32]`. -/
+def buildEd25519PrivScalar : Nat :=
+  33877388566317379000352602936359396980026343185982576799811510617393686658448
 
-/-- Canonical 64-byte RFC 8032 Ed25519 signature over `msg` using `a = 1, A = B, r = 1, R = B`:
-    `k = SHA-512(R || A || msg) mod L`, `S = (1 + k) mod L`, `sig = R || LE32(S)`. -/
-def signWithBuildKey (msg : List UInt8) : List UInt8 :=
-  let rEnc := buildEd25519Pub
+/-- RFC 8032 §5.1.5 32-byte deterministic nonce prefix derived from
+    `SHA-512(SHA-256("wrela-epoch2-build-signing-key-v2"))[32..64]`. -/
+def buildEd25519Prefix : List UInt8 :=
+  [213, 231, 70, 172, 92, 181, 191, 144, 222, 62, 163, 59, 218, 160, 115, 215,
+   138, 228, 4, 212, 242, 157, 77, 86, 249, 45, 64, 155, 101, 35, 78, 115]
+
+/-- Canonical 32-byte RFC 8032 Ed25519 public key `A = a * B` (`A ≠ B`, non-torsion)
+    for `buildEd25519PrivScalar`. -/
+def buildEd25519Pub : List UInt8 :=
+  [212, 142, 219, 127, 9, 3, 206, 148, 101, 35, 46, 112, 203, 91, 39, 107,
+   195, 140, 0, 177, 134, 70, 114, 40, 109, 142, 202, 173, 187, 170, 144, 181]
+
+/-- Canonical 64-byte RFC 8032 Ed25519 signature helper for nonce `(r, rPt)` and `msg`. -/
+def signWithBuildKeyNonce (r : Nat) (rPt : ExtPoint) (msg : List UInt8) : List UInt8 :=
+  let rEnc := encodePointList rPt
   let k := Wrela.Spec.Epoch2.CryptoWreel.natFromLEList
     (Wrela.Spec.Epoch2.CryptoWreel.specSha512 (rEnc ++ buildEd25519Pub ++ msg)) %
     Wrela.Spec.Epoch2.CryptoWreel.ed25519L
-  let s := (1 + k) % Wrela.Spec.Epoch2.CryptoWreel.ed25519L
+  let s := (r + k * buildEd25519PrivScalar) % Wrela.Spec.Epoch2.CryptoWreel.ed25519L
   rEnc ++ encLE32List s
+
+/-- Canonical 64-byte RFC 8032 Ed25519 signature over `msg` using the non-trivial 252-bit
+    clamped key `a = buildEd25519PrivScalar` (`A = a * B ≠ B`) and per-message deterministic
+    SHA-512 nonce `r = SHA-512(prefix || msg) mod L`, `R = r * B`, `k = SHA-512(R || A || msg) mod L`,
+    `S = (r + k * a) mod L`, `sig = R || LE32(S)` (guarding the `r ≡ 0 (mod L)` small-order edge). -/
+def signWithBuildKey (msg : List UInt8) : List UInt8 :=
+  let r0 := natFromLEList
+    (Wrela.Spec.Epoch2.CryptoWreel.specSha512 (buildEd25519Prefix ++ msg)) %
+    Wrela.Spec.Epoch2.CryptoWreel.ed25519L
+  let rCand := pointMul r0 basePoint
+  if isSmallOrder rCand then signWithBuildKeyNonce 1 basePoint msg
+  else signWithBuildKeyNonce r0 rCand msg
 
 /-- Verifies a 64-byte RFC 8032 Ed25519 signature against 32-byte `pubKey` and `msg`. -/
 def verify (pubKey msg sig : ByteArray) : Bool :=
@@ -246,11 +267,17 @@ def selfTest : Bool :=
   let pub := publicKeyFromSeed seed
   let sig := sign seed ByteArray.empty
   let forged := sig.set! 0 (sig.get! 0 ^^^ 0x01)
+  let bSig1 := signWithBuildKey [1, 2, 3]
+  let bSig2 := signWithBuildKey [4, 5, 6]
   (fromHex? "zz").isNone &&
   (fromHex? "abc").isNone &&
   toHex pub == expectedPub &&
   toHex sig == expectedSig &&
   verify pub ByteArray.empty sig &&
-  !verify pub ByteArray.empty forged
+  !verify pub ByteArray.empty forged &&
+  buildEd25519Pub != encodePointList basePoint &&
+  bSig1.take 32 != bSig2.take 32 &&
+  verifyList buildEd25519Pub [1, 2, 3] bSig1 &&
+  verifyList buildEd25519Pub [4, 5, 6] bSig2
 
 end Wrela.Impl.Crypto.Ed25519

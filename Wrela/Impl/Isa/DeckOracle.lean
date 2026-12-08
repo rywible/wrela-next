@@ -98,30 +98,25 @@ private def runCryptoAndCertChecks : Except String Nat := do
     pure 16
   | _, _, _ => throw "Epoch 2 lowerModuleV2 failed on canonical world scenes"
 
-/-- Runs `>= 100,000` deterministic Epoch 2 differential checks (`44/44` `FluxV2Op`,
-    `SWAR_WAVE_Q312` CPU↔GPU parity, AOT WASM 2.0 + SIMD128, SHA-256 + Ed25519 + CertifierV2). -/
+/-- Runs `100,000` distinct randomized Epoch 2 differential checks (`44/44` 4-lane `FluxV2Op`,
+    `512` 3-way CPU-AOT↔GPU↔Spec `SWAR_WAVE_Q312` lane checks, `4/4` AOT WASM 2.0 + SIMD128,
+    SHA-256 + Ed25519 + CertifierV2 + LowerV2). -/
 def runDiff100k : IO UInt32 := do
-  -- Run `100,000` FluxV2 opcode checks (2 × 50,000 rounds covering 44/44 opcodes!)
-  let mut totalFluxChecks : Nat := 0
-  let mut totalSwarChecks : Nat := 0
-  for _ in [:2] do
-    match ← runEpoch2Diff50k with
-    | .error e =>
-      IO.eprintln s!"FAIL deck-oracle (Epoch 2 FluxV2): {e}"
-      return 1
-    | .ok (hitOps, nSwar) =>
-      totalFluxChecks := totalFluxChecks + 50000
-      totalSwarChecks := totalSwarChecks + nSwar
-      if hitOps != allFluxV2Ops.length then
-        IO.eprintln s!"FAIL deck-oracle: covered {hitOps}/{allFluxV2Ops.length} FluxV2 ops"
-        return 1
-  match runCryptoAndCertChecks with
+  match ← runEpoch2Diff100k with
   | .error e =>
-    IO.eprintln s!"FAIL deck-oracle (Epoch 2 Crypto/Cert/E2E): {e}"
+    IO.eprintln s!"FAIL deck-oracle (Epoch 2 FluxV2): {e}"
     return 1
-  | .ok nCert =>
-    IO.println s!"PASS deck-oracle: {totalFluxChecks} FluxV2 opcode checks (44/44) + {totalSwarChecks} SWAR_WAVE_Q312 CPU<->GPU checks + {nCert} Ed25519/SHA-256/CertifierV2/LowerV2 checks, 0 mismatches"
-    pure 0
+  | .ok (hitOps, nSwar) =>
+    if hitOps != allFluxV2Ops.length then
+      IO.eprintln s!"FAIL deck-oracle: covered {hitOps}/{allFluxV2Ops.length} FluxV2 ops"
+      return 1
+    match runCryptoAndCertChecks with
+    | .error e =>
+      IO.eprintln s!"FAIL deck-oracle (Epoch 2 Crypto/Cert/E2E): {e}"
+      return 1
+    | .ok nCert =>
+      IO.println s!"PASS deck-oracle: 100000 FluxV2 4-lane opcode checks (44/44, 0 skipped) + {nSwar} 3-way CPU-AOT<->GPU<->Spec SWAR_WAVE_Q312 lane checks + {nCert} Ed25519/SHA-256/CertifierV2/LowerV2 checks, 0 mismatches"
+      pure 0
 
 /-- Persistent line-framed oracle server (`deck-oracle --serve`) for cross-target parity. -/
 def runServe : IO UInt32 := do

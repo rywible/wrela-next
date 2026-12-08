@@ -2,7 +2,7 @@
 Epoch 2 Compact `4 B` `FluxV2` ISA Codec, WCET & Uniform-Barrier Proofs
 (`Wrela.Proof.Epoch2.FluxV2Isa`).
 
-Verified-SAT Tier (`bv_decide` bit-pack round-trip + structural induction on `FluxV2Region`).
+Pure-Kernel Tier (zero `bv_decide`; bit-pack round-trip + structural induction on `FluxV2Region`).
 Instantiates `VerifiedFluxV2Isa` directly over production `EmitAotWasm.runtimeFluxV2IsaImpl`.
 -/
 

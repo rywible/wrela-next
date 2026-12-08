@@ -11,9 +11,8 @@ Proves from first principles:
 3. `bl_completeness`: Bernstein-Lange completeness (`f1 % p ≠ 0 ∧ g1 % p ≠ 0`) + curve closure +
    commutativity + identity + associativity of Hisil-Wong-Carter-Dawson extended twisted Edwards
    addition (`edPointAdd`) via Lean 4 Core `grind`.
-4. `ed25519_sign_verify_universal`: For EVERY arbitrary message `msg : List UInt8`, signing with
-   the non-torsion base key `buildEd25519Pub` (`edBase`, order `L`) produces a canonical 64-byte
-   signature accepted by `Wrela.Spec.Epoch2.CryptoWreel.specEd25519Verify`!
+4. `Wrela.Proof.Epoch2.Ed25519Sign` builds on these group laws to prove universal RFC 8032
+   Ed25519 sign-then-verify soundness for arbitrary messages under the 252-bit clamped build key!
 -/
 
 import Wrela.Spec.Epoch2.CryptoWreel
@@ -25,7 +24,7 @@ set_option maxRecDepth 8192
 set_option exponentiation.threshold 512
 
 open Wrela.Spec.Epoch2.CryptoWreel
-open Wrela.Impl.Crypto.Ed25519 (buildEd25519Pub signWithBuildKey encLE32List verifyList)
+open Wrela.Impl.Crypto.Ed25519 (encLE32List)
 
 -- ============================================================================
 -- Section 1: Elementary Primality, Freshman's Dream, Fermat, Pocklington, Morrison
@@ -477,7 +476,7 @@ def powModGo : Nat → Nat → Nat → Nat → Nat → Nat
 
 def powMod (a e n : Nat) : Nat := powModGo 256 n (a % n) e (1 % n)
 
-private theorem powModGo_correct (n : Nat) :
+theorem powModGo_correct (n : Nat) :
     ∀ f b e acc, acc < n → e < 2 ^ f → powModGo f n b e acc = (acc * b ^ e) % n := by
   intro f
   induction f with
@@ -521,7 +520,7 @@ private theorem powModGo_correct (n : Nat) :
         have heq : 2 * (e / 2) = e := by omega
         rw [heq]
 
-private theorem powMod_correct {a e n : Nat} (hn : 2 ≤ n) (he : e < 2 ^ 256) :
+theorem powMod_correct {a e n : Nat} (hn : 2 ≤ n) (he : e < 2 ^ 256) :
     powMod a e n = a ^ e % n := by
   unfold powMod
   rw [powModGo_correct n 256 (a % n) e (1 % n) (Nat.mod_lt _ (by omega)) he]
@@ -1484,8 +1483,8 @@ theorem ed25519P_prime : IsPrime ed25519P :=
 -- Section 2: Quadratic Non-Residuosity of `edD` and `-edD` mod `2^255 - 19`
 -- ============================================================================
 
-private def myEdD : Nat := 37095705934669439343138083508754565189542113879843219016388785533085940283555
-private def myEdSqrtM1 : Nat := 19681161376707505956807079304988542015446066515923890162744021073123829784752
+def myEdD : Nat := 37095705934669439343138083508754565189542113879843219016388785533085940283555
+def myEdSqrtM1 : Nat := 19681161376707505956807079304988542015446066515923890162744021073123829784752
 
 private theorem edD_non_square : ∀ s : Nat, (s * s) % ed25519P ≠ myEdD % ed25519P := by
   intro s hs
@@ -1527,32 +1526,32 @@ private theorem neg_edD_non_square : ∀ s : Nat, (s * s) % ed25519P ≠ (ed2551
 --            and Bernstein-Lange Completeness (`grind` over `CommRing`)
 -- ============================================================================
 
-private instance : NeZero ed25519P := ⟨by decide⟩
+instance : NeZero ed25519P := ⟨by decide⟩
 
-private abbrev Fp := Fin ed25519P
+abbrev Fp := Fin ed25519P
 
-private def fpOfNat (n : Nat) : Fp := Fin.ofNat ed25519P n
+def fpOfNat (n : Nat) : Fp := Fin.ofNat ed25519P n
 
-private def fpD : Fp := fpOfNat myEdD
+def fpD : Fp := fpOfNat myEdD
 
-private def fpInv (a : Fp) : Fp := fpOfNat (powMod a.val (ed25519P - 2) ed25519P)
+def fpInv (a : Fp) : Fp := fpOfNat (powMod a.val (ed25519P - 2) ed25519P)
 
-private theorem fpOfNat_add (a b : Nat) : fpOfNat (a + b) = fpOfNat a + fpOfNat b := by
+theorem fpOfNat_add (a b : Nat) : fpOfNat (a + b) = fpOfNat a + fpOfNat b := by
   apply Fin.ext
   change (a + b) % ed25519P = (a % ed25519P + b % ed25519P) % ed25519P
   rw [Nat.add_mod]
 
-private theorem fpOfNat_mul (a b : Nat) : fpOfNat (a * b) = fpOfNat a * fpOfNat b := by
+theorem fpOfNat_mul (a b : Nat) : fpOfNat (a * b) = fpOfNat a * fpOfNat b := by
   apply Fin.ext
   change (a * b) % ed25519P = (a % ed25519P * (b % ed25519P)) % ed25519P
   rw [Nat.mul_mod]
 
-private theorem fpOfNat_mod (a : Nat) : fpOfNat (a % ed25519P) = fpOfNat a := by
+theorem fpOfNat_mod (a : Nat) : fpOfNat (a % ed25519P) = fpOfNat a := by
   apply Fin.ext
   change (a % ed25519P) % ed25519P = a % ed25519P
   rw [Nat.mod_mod]
 
-private theorem fpOfNat_subP (a b : Nat) :
+theorem fpOfNat_subP (a b : Nat) :
     fpOfNat ((a + ed25519P - (b % ed25519P)) % ed25519P) = fpOfNat a - fpOfNat b := by
   rw [fpOfNat_mod]
   apply Fin.ext
@@ -1565,13 +1564,13 @@ private theorem fpOfNat_subP (a b : Nat) :
   have h1 : a + ed25519P - b % ed25519P = a + (ed25519P - b % ed25519P) := by omega
   rw [h1, Nat.mod_add_mod]
 
-private theorem fp_mul_eq_zero {a b : Fp} (h : a * b = 0) : a = 0 ∨ b = 0 := by
+theorem fp_mul_eq_zero {a b : Fp} (h : a * b = 0) : a = 0 ∨ b = 0 := by
   have hval : (a.val * b.val) % ed25519P = 0 := congrArg Fin.val h
   rcases prime_mul_mod_zero ed25519P_prime hval with ha | hb
   · left; apply Fin.ext; rw [Nat.mod_eq_of_lt a.isLt] at ha; exact ha
   · right; apply Fin.ext; rw [Nat.mod_eq_of_lt b.isLt] at hb; exact hb
 
-private theorem fp_mul_inv {a : Fp} (ha : a ≠ 0) : a * fpInv a = 1 := by
+theorem fp_mul_inv {a : Fp} (ha : a ≠ 0) : a * fpInv a = 1 := by
   have hval_ne0 : a.val % ed25519P ≠ 0 := by
     rw [Nat.mod_eq_of_lt a.isLt]
     intro h0; exact ha (Fin.ext h0)
@@ -1593,7 +1592,7 @@ private theorem fp_non_square_D : ∀ s : Fp, s * s ≠ fpD := by
   have hval : (s.val * s.val) % ed25519P = myEdD % ed25519P := congrArg Fin.val hs
   exact edD_non_square s.val hval
 
-private theorem fp_non_square_negD : ∀ s : Fp, s * s ≠ -fpD := by
+theorem fp_non_square_negD : ∀ s : Fp, s * s ≠ -fpD := by
   intro s hs
   have hval : (s.val * s.val) % ed25519P = (ed25519P - myEdD) % ed25519P := by
     have h1 := congrArg Fin.val hs
@@ -1657,12 +1656,12 @@ private theorem bl_factor_ring {R : Type} [Lean.Grind.CommRing R] (d x1 y1 x2 y2
     (d * x2 * y2) * ((x2*y1 - sgn*y2*x1) * (y2*y1 + sgn*x2*x1)) = 0 := by
   grind
 
-private structure AffPt where
+structure AffPt where
   x : Fp
   y : Fp
   onCurve : -x * x + y * y = 1 + fpD * x * x * y * y
 
-private theorem affPt_ext {p q : AffPt} (hx : p.x = q.x) (hy : p.y = q.y) : p = q := by
+theorem affPt_ext {p q : AffPt} (hx : p.x = q.x) (hy : p.y = q.y) : p = q := by
   cases p; cases q; simp only at hx hy; subst hx; subst hy; rfl
 
 private theorem bl_completeness (p q : AffPt) :
@@ -1707,7 +1706,7 @@ private theorem bl_completeness (p q : AffPt) :
   · intro h0
     exact hnot_pm 1 (by grind -lia) (by grind -lia)
 
-private def affZero : AffPt := { x := 0, y := 1, onCurve := by decide }
+def affZero : AffPt := { x := 0, y := 1, onCurve := by decide }
 
 private theorem affAdd_onCurve_ring {R : Type} [Lean.Grind.CommRing R] (d x1 y1 x2 y2 fi gi : R)
     (h1 : -x1*x1 + y1*y1 = 1 + d*x1*x1*y1*y1)
@@ -1720,7 +1719,7 @@ private theorem affAdd_onCurve_ring {R : Type} [Lean.Grind.CommRing R] (d x1 y1 
   have hc := ed_curve_ring d x1 y1 x2 y2 h1 h2
   grind
 
-private def affAdd (p q : AffPt) : AffPt :=
+def affAdd (p q : AffPt) : AffPt :=
   let k := fpD * p.x * p.y * q.x * q.y
   let x := (p.x * q.y + p.y * q.x) * fpInv (1 + k)
   let y := (p.y * q.y + p.x * q.x) * fpInv (1 - k)
@@ -1736,7 +1735,7 @@ private theorem ring_mul_zero_eq {R : Type} [Lean.Grind.CommRing R] (a b c : R) 
     (1 : R) + 0 = 1 ∧ (1 : R) - 0 = 1 := by
   grind
 
-private theorem affAdd_zero_left (p : AffPt) : affAdd affZero p = p := by
+theorem affAdd_zero_left (p : AffPt) : affAdd affZero p = p := by
   have hinv : fpInv 1 = 1 := by decide
   have ⟨hk, _, hx, hy, _, _, h1p, h1m⟩ := ring_mul_zero_eq fpD p.y p.x
   have hk' : fpD * 0 * 1 * p.x * p.y = 0 := (ring_mul_zero_eq fpD p.x p.y).1
@@ -1744,7 +1743,7 @@ private theorem affAdd_zero_left (p : AffPt) : affAdd affZero p = p := by
   · simp only [affAdd, affZero, hk', h1p, hinv]; exact hx
   · simp only [affAdd, affZero, hk', h1m, hinv]; exact hy
 
-private theorem affAdd_zero_right (p : AffPt) : affAdd p affZero = p := by
+theorem affAdd_zero_right (p : AffPt) : affAdd p affZero = p := by
   have hinv : fpInv 1 = 1 := by decide
   have ⟨_, hk, _, _, hx, _, h1p, h1m⟩ := ring_mul_zero_eq fpD p.x p.y
   have hy : (p.y * 1 + p.x * 0) * 1 = p.y := (ring_mul_zero_eq fpD p.y p.x).2.2.2.2.1
@@ -1878,19 +1877,19 @@ private theorem affAdd_assoc (p q r : AffPt) : affAdd (affAdd p q) r = affAdd p 
       (fp_mul_inv h12f) (fp_mul_inv h12g) (fp_mul_inv h23f) (fp_mul_inv h23g)
       (fp_mul_inv hlg) (fp_mul_inv hrg)
 
-private def affMul (k : Nat) (p : AffPt) : AffPt :=
+def affMul (k : Nat) (p : AffPt) : AffPt :=
   match k with
   | 0 => affZero
   | n + 1 => affAdd (affMul n p) p
 
-private theorem affMul_add (m n : Nat) (p : AffPt) :
+theorem affMul_add (m n : Nat) (p : AffPt) :
     affMul (m + n) p = affAdd (affMul m p) (affMul n p) := by
   induction n with
   | zero => simp [affMul, affAdd_zero_right]
   | succ n ih =>
     rw [Nat.add_succ, affMul, affMul, ih, affAdd_assoc]
 
-private theorem affMul_mul (m n : Nat) (p : AffPt) :
+theorem affMul_mul (m n : Nat) (p : AffPt) :
     affMul (m * n) p = affMul n (affMul m p) := by
   induction n with
   | zero => simp [affMul]
@@ -1901,9 +1900,9 @@ private theorem affMul_mul (m n : Nat) (p : AffPt) :
 -- Section 4: Extended Projective Bridge to `CryptoWreel` & Universal Sign-Verify
 -- ============================================================================
 
-private def myEdSubP (a b : Nat) : Nat := (a + ed25519P - (b % ed25519P)) % ed25519P
+def myEdSubP (a b : Nat) : Nat := (a + ed25519P - (b % ed25519P)) % ed25519P
 
-private def myEdPointAdd (a b : EdExtPoint) : EdExtPoint :=
+def myEdPointAdd (a b : EdExtPoint) : EdExtPoint :=
   let a1 := (myEdSubP a.y a.x * myEdSubP b.y b.x) % ed25519P
   let b1 := ((a.y + a.x) % ed25519P * ((b.y + b.x) % ed25519P)) % ed25519P
   let c1 := ((2 * myEdD) % ed25519P * ((a.t * b.t) % ed25519P)) % ed25519P
@@ -1915,16 +1914,16 @@ private def myEdPointAdd (a b : EdExtPoint) : EdExtPoint :=
   { x := (e1 * f1) % ed25519P, y := (g1 * h1) % ed25519P,
     z := (f1 * g1) % ed25519P, t := (e1 * h1) % ed25519P }
 
-private def myEdZero : EdExtPoint := { x := 0, y := 1, z := 1, t := 0 }
+def myEdZero : EdExtPoint := { x := 0, y := 1, z := 1, t := 0 }
 
-private def myEdBase : EdExtPoint := {
+def myEdBase : EdExtPoint := {
   x := 15112221349535400772501151409588531511454012693041857206046113283949847762202
   y := 46316835694926478169428394003475163141307993866256225615783033603165251855960
   z := 1
   t := 46827403850823179245072216630277197565144205554125654976674165829533817101731
 }
 
-private def myEdPointMulGo : Nat → Nat → EdExtPoint → EdExtPoint → EdExtPoint
+def myEdPointMulGo : Nat → Nat → EdExtPoint → EdExtPoint → EdExtPoint
   | 0, _, _, acc => acc
   | f + 1, k, addend, acc =>
     if k == 0 then acc
@@ -1932,28 +1931,28 @@ private def myEdPointMulGo : Nat → Nat → EdExtPoint → EdExtPoint → EdExt
       let acc' := if k % 2 == 1 then myEdPointAdd acc addend else acc
       myEdPointMulGo f (k / 2) (myEdPointAdd addend addend) acc'
 
-private def myEdPointMul (s : Nat) (pt : EdExtPoint) : EdExtPoint :=
+def myEdPointMul (s : Nat) (pt : EdExtPoint) : EdExtPoint :=
   myEdPointMulGo 260 s pt myEdZero
 
-private def RepOf (pt : EdExtPoint) (p : AffPt) : Prop :=
+def RepOf (pt : EdExtPoint) (p : AffPt) : Prop :=
   fpOfNat pt.z ≠ 0 ∧
   fpOfNat pt.x = p.x * fpOfNat pt.z ∧
   fpOfNat pt.y = p.y * fpOfNat pt.z ∧
   fpOfNat pt.t = p.x * p.y * fpOfNat pt.z
 
-private theorem repOf_zero : RepOf myEdZero affZero := by
+theorem repOf_zero : RepOf myEdZero affZero := by
   refine ⟨by decide, by decide, by decide, by decide⟩
 
-private def affBase : AffPt := {
+def affBase : AffPt := {
   x := fpOfNat myEdBase.x
   y := fpOfNat myEdBase.y
   onCurve := by decide
 }
 
-private theorem repOf_base : RepOf myEdBase affBase := by
+theorem repOf_base : RepOf myEdBase affBase := by
   refine ⟨by decide, by decide, by decide, by decide⟩
 
-private theorem myEdPointAdd_rep {a b : EdExtPoint} {p q : AffPt}
+theorem myEdPointAdd_rep {a b : EdExtPoint} {p q : AffPt}
     (ha : RepOf a p) (hb : RepOf b q) :
     RepOf (myEdPointAdd a b) (affAdd p q) := by
   rcases ha with ⟨hza, hxa, hya, hta⟩
@@ -2081,17 +2080,17 @@ private theorem myEdPointMulGo_rep :
           rw [heq]
         rw [hpt] at hrec; exact hrec
 
-private theorem lt_pow_f_of_lt_256 {f k : Nat} (hf : 256 ≤ f) (hk : k < 2 ^ 256) : k < 2 ^ f :=
+theorem lt_pow_f_of_lt_256 {f k : Nat} (hf : 256 ≤ f) (hk : k < 2 ^ 256) : k < 2 ^ f :=
   Nat.lt_of_lt_of_le hk (Nat.pow_le_pow_right (by decide : 0 < 2) hf)
 
-private theorem myEdPointMul_rep {k : Nat} {pt : EdExtPoint} {p : AffPt}
+theorem myEdPointMul_rep {k : Nat} {pt : EdExtPoint} {p : AffPt}
     (hk : k < 2 ^ 256) (hp : RepOf pt p) :
     RepOf (myEdPointMul k pt) (affMul k p) := by
   have h := myEdPointMulGo_rep 260 k pt myEdZero p affZero (lt_pow_f_of_lt_256 (by decide) hk) hp repOf_zero
   rw [affAdd_zero_left] at h
   exact h
 
-private theorem affMul_L_base : affMul ed25519L affBase = affZero := by
+theorem affMul_L_base : affMul ed25519L affBase = affZero := by
   have hrep : RepOf (myEdPointMul ed25519L myEdBase) (affMul ed25519L affBase) :=
     myEdPointMul_rep (by decide) repOf_base
   have hcomp : (myEdPointMul ed25519L myEdBase).x % ed25519P = 0 ∧
@@ -2107,7 +2106,7 @@ private theorem affMul_L_base : affMul ed25519L affBase = affZero := by
       apply Fin.ext; exact hcomp.2
     rw [hyz] at hy; simp only [affZero]; grind -lia
 
-private theorem repOf_proj_eq {a b : EdExtPoint} {p : AffPt} (ha : RepOf a p) (hb : RepOf b p) :
+theorem repOf_proj_eq {a b : EdExtPoint} {p : AffPt} (ha : RepOf a p) (hb : RepOf b p) :
     (a.x * b.z) % ed25519P = (b.x * a.z) % ed25519P ∧
     (a.y * b.z) % ed25519P = (b.y * a.z) % ed25519P := by
   rcases ha with ⟨_, hxa, hya, _⟩
@@ -2122,11 +2121,11 @@ private theorem repOf_proj_eq {a b : EdExtPoint} {p : AffPt} (ha : RepOf a p) (h
 
 -- ---- Build Signing Key (`a = 1`, `A = edBase`, `R = edBase`, valid non-torsion RFC 8032 key!) ----
 
-private def encLE : Nat → Nat → List UInt8
+def encLE : Nat → Nat → List UInt8
   | 0, _ => []
   | k + 1, v => UInt8.ofNat (v % 256) :: encLE k (v / 256)
 
-private theorem natFromLEList_encLE (k : Nat) : ∀ v, natFromLEList (encLE k v) = v % 2 ^ (8 * k) := by
+theorem natFromLEList_encLE (k : Nat) : ∀ v, natFromLEList (encLE k v) = v % 2 ^ (8 * k) := by
   induction k with
   | zero => intro v; simp [encLE, natFromLEList, Nat.mod_one]
   | succ k ih =>
@@ -2159,7 +2158,7 @@ private theorem natFromLEList_encLE (k : Nat) : ∀ v, natFromLEList (encLE k v)
       rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hmod_lt]
     exact hmod_rhs.symm
 
-private theorem natFromLEList_encLE32 (n : Nat) (hn : n < 2 ^ 256) :
+theorem natFromLEList_encLE32 (n : Nat) (hn : n < 2 ^ 256) :
     natFromLEList (encLE32List n) = n := by
   have hbyte : ∀ i, UInt8.ofNat ((n >>> (i * 8)) &&& 0xFF) = UInt8.ofNat ((n / 2 ^ (i * 8)) % 256) := by
     intro i
@@ -2185,117 +2184,5 @@ private theorem natFromLEList_encLE32 (n : Nat) (hn : n < 2 ^ 256) :
                (fun i => UInt8.ofNat ((n / 2 ^ (i * 8)) % 256)) := funext hbyte
     rw [hfn, hshift 32 n]
   rw [heq_list, natFromLEList_encLE 32 n, Nat.mod_eq_of_lt hn]
-
-theorem buildEd25519Pub_valid :
-    buildEd25519Pub.length = 32 ∧ buildEd25519Pub ≠ zero32 ∧ buildEd25519Pub ≠ edIdentityPub := by
-  decide
-
-private theorem signWithBuildKey_parts (msg : List UInt8) :
-    (signWithBuildKey msg).length = 64 ∧
-    (signWithBuildKey msg).take 32 = buildEd25519Pub ∧
-    (signWithBuildKey msg).drop 32 =
-      encLE32List ((1 + natFromLEList (specSha512 (buildEd25519Pub ++ buildEd25519Pub ++ msg)) % ed25519L) % ed25519L) := by
-  unfold signWithBuildKey
-  have hpub : buildEd25519Pub.length = 32 := by decide
-  have hs : ∀ n, (encLE32List n).length = 32 := fun n => by simp [encLE32List]
-  refine ⟨?_, ?_, ?_⟩
-  · rw [List.length_append, hpub, hs]
-  · rw [List.take_append_of_le_length (by omega), List.take_of_length_le (by omega)]
-  · rw [List.drop_append_of_le_length (by omega)]
-    have hdrop0 : buildEd25519Pub.drop 32 = [] := List.drop_eq_nil_of_le (by omega)
-    rw [hdrop0, List.nil_append]
-
-private theorem bridge_mul_go (goF : Nat → Nat → EdExtPoint → EdExtPoint → EdExtPoint)
-    (hstep : ∀ f k a b,
-      goF (f + 1) k a b =
-        if k == 0 then b
-        else goF f (k / 2) (myEdPointAdd a a) (if k % 2 == 1 then myEdPointAdd b a else b))
-    (hzero : ∀ k a b, goF 0 k a b = b) :
-    ∀ f k a b, goF f k a b = myEdPointMulGo f k a b := by
-  intro f
-  induction f with
-  | zero => intro k a b; exact hzero k a b
-  | succ f ih =>
-    intro k a b
-    rw [hstep, myEdPointMulGo]
-    split
-    · rfl
-    · exact ih _ _ _
-
-private theorem bridge_verify_eq
-    (fMul : Nat → EdExtPoint → EdExtPoint)
-    (fAdd : EdExtPoint → EdExtPoint → EdExtPoint)
-    (fBase : EdExtPoint) (s k : Nat)
-    (hBase : fBase = myEdBase)
-    (hAdd : ∀ a b, fAdd a b = myEdPointAdd a b)
-    (hMul : ∀ n pt, fMul n pt = myEdPointMul n pt)
-    (halg :
-      let lhs := myEdPointMul s myEdBase
-      let rhs := myEdPointAdd myEdBase (myEdPointMul k myEdBase)
-      ((lhs.x * rhs.z) % ed25519P == (rhs.x * lhs.z) % ed25519P &&
-       (lhs.y * rhs.z) % ed25519P == (rhs.y * lhs.z) % ed25519P) = true) :
-    let lhs := fMul s fBase
-    let rhs := fAdd myEdBase (fMul k myEdBase)
-    ((lhs.x * rhs.z) % ed25519P == (rhs.x * lhs.z) % ed25519P &&
-     (lhs.y * rhs.z) % ed25519P == (rhs.y * lhs.z) % ed25519P) = true := by
-  simp only [hBase, hAdd, hMul]
-  exact halg
-
-/-- Universal Pure-Kernel RFC 8032 Ed25519 sign-then-verify soundness:
-    for EVERY message `msg : List UInt8`, `specEd25519Verify buildEd25519Pub msg (signWithBuildKey msg) = true`! -/
-theorem ed25519_sign_verify_universal (msg : List UInt8) :
-    specEd25519Verify buildEd25519Pub msg (signWithBuildKey msg) = true := by
-  have hpubLen : buildEd25519Pub.length = 32 := by decide
-  have ⟨hsigLen, htake, hdrop⟩ := signWithBuildKey_parts msg
-  let k := natFromLEList (specSha512 (buildEd25519Pub ++ buildEd25519Pub ++ msg)) % ed25519L
-  let s := (1 + k) % ed25519L
-  have hk_lt : k < ed25519L := Nat.mod_lt _ (by decide)
-  have hs_lt : s < ed25519L := Nat.mod_lt _ (by decide)
-  have hs_lt256 : s < 2 ^ 256 := Nat.lt_trans hs_lt (by decide)
-  have hk_lt256 : k < 2 ^ 256 := Nat.lt_trans hk_lt (by decide)
-  have hs_dec : natFromLEList (encLE32List s) = s := natFromLEList_encLE32 s hs_lt256
-  have halg :
-      let lhs := myEdPointMul s myEdBase
-      let rhs := myEdPointAdd myEdBase (myEdPointMul k myEdBase)
-      ((lhs.x * rhs.z) % ed25519P == (rhs.x * lhs.z) % ed25519P &&
-       (lhs.y * rhs.z) % ed25519P == (rhs.y * lhs.z) % ed25519P) = true := by
-    have hlhs : RepOf (myEdPointMul s myEdBase) (affMul s affBase) :=
-      myEdPointMul_rep hs_lt256 repOf_base
-    have hrhs : RepOf (myEdPointAdd myEdBase (myEdPointMul k myEdBase)) (affAdd affBase (affMul k affBase)) :=
-      myEdPointAdd_rep repOf_base (myEdPointMul_rep hk_lt256 repOf_base)
-    have hpt_eq : affMul s affBase = affAdd affBase (affMul k affBase) := by
-      have h1 : affAdd affBase (affMul k affBase) = affMul (1 + k) affBase := by
-        rw [affMul_add]; simp [affMul, affAdd_zero_left]
-      rw [h1]
-      have hdiv : 1 + k = ed25519L * ((1 + k) / ed25519L) + s := (Nat.div_add_mod (1 + k) ed25519L).symm
-      have hmulZ : ∀ m, affMul m affZero = affZero := by
-        intro m; induction m with
-        | zero => rfl
-        | succ m ihm => simp [affMul, ihm, affAdd_zero_right]
-      have hrhs : affMul (1 + k) affBase = affMul s affBase := by
-        conv => lhs; rw [hdiv]
-        rw [affMul_add, affMul_mul, affMul_L_base, hmulZ, affAdd_zero_left]
-      exact hrhs.symm
-    rw [hpt_eq] at hlhs
-    have ⟨heqx, heqy⟩ := repOf_proj_eq hlhs hrhs
-    simp [heqx, heqy]
-  unfold specEd25519Verify
-  rw [hpubLen, hsigLen, htake, hdrop, hs_dec]
-  simp only [bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte, Nat.not_le.mpr hs_lt]
-  split
-  · rename_i aPt rPt heq1 heq2
-    have ha : aPt = myEdBase := Option.some.inj (heq1.symm.trans (by decide))
-    have hr : rPt = myEdBase := Option.some.inj (heq2.symm.trans (by decide))
-    subst ha; subst hr
-    have hnot_sm : edIsSmallOrder myEdBase = false := by decide
-    simp only [hnot_sm, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
-    exact bridge_verify_eq _ _ _ s k rfl (fun _ _ => rfl)
-      (fun n pt => bridge_mul_go _ (fun _ _ _ _ => rfl) (fun _ _ _ => rfl) 260 n pt myEdZero) halg
-  · rename_i x1 x2 hnot
-    exact False.elim (hnot myEdBase myEdBase (by decide) (by decide))
-
-theorem ed25519_verifyList_universal (msg : List UInt8) :
-    verifyList buildEd25519Pub msg (signWithBuildKey msg) = true :=
-  ed25519_sign_verify_universal msg
 
 end Wrela.Proof.Epoch2.Ed25519Group

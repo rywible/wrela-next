@@ -21,6 +21,7 @@ import Wrela.Proof.Epoch2.GpuRing
 import Wrela.Proof.Epoch2.CompilerTV
 import Wrela.Proof.Epoch2.Certifier
 import Wrela.Proof.Epoch2.Ed25519Group
+import Wrela.Proof.Epoch2.Ed25519Sign
 import Wrela.Proof.Epoch2.FrontendSema
 import Wrela.Proof.Epoch2.LowerCpuAot
 import Wrela.Proof.Epoch2.LowerGpuWords

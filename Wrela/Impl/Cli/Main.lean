@@ -112,7 +112,7 @@ private def walkExtFiles (fuel : Nat) (dir : System.FilePath) (ext : String) : I
       pure out
 
 /-- Verifies `0` drift on all generated Stage 1 artifacts + size budgets + `wasm-opt`/`brotli`/`naga`.
-    External tool invocations (`wasm-opt`, `brotli`, parallel 8× `naga`) are cached by content SHA-256
+    External tool invocations (`wasm-opt`, `brotli`, parallel 5× `naga`) are cached by content SHA-256
     when `uncached = false`; 0-drift and raw byte caps ALWAYS run on every invocation. -/
 def checkStage1Artifacts (uncached : Bool := false) : IO UInt32 := do
   IO.FS.createDirAll ".wrela-cache"
@@ -584,9 +584,11 @@ def cmdGate : IO UInt32 := do
   if mRc != 0 then return mRc
   let pRc ← cmdPerf 21 0 false true
   if pRc != 0 then return pRc
+  let pRc22 ← cmdPerf 22 0 false true
+  if pRc22 != 0 then return pRc22
   let gRc ← checkGateMarks
   if gRc != 0 then return gRc
-  IO.println "PASS w gate (uncached nanoda_bin + 80/80 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"
+  IO.println "PASS w gate (uncached nanoda_bin + 13/13 Epoch 2 mutant-kill + non-degeneracy + 5-pass 9-GPU perf S21/S22 + 100k 4-lane soak + goldens >= 42 dB + gate-marks)"
   pure 0
 
 def cmdStatus : IO UInt32 := do

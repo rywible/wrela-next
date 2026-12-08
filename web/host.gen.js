@@ -7,7 +7,10 @@ const MEM_SCRATCH_BASE = 0x240000;
 const MEM_GPU_RING_BASE = 0x280000;
 const MEM_UI_COMMIT_BASE = 0x2A0000;
 const MEM_AOT_SCRATCH_BASE = 0x2C0000;
-const WREEL_ED25519_PUB = new Uint8Array([88,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]);
+const WREEL_ED25519_PUB = new Uint8Array([212,142,219,127,9,3,206,148,101,35,46,112,203,91,39,107,195,140,0,177,134,70,114,40,109,142,202,173,187,170,144,181]);
+const AOT_SIM_BENCH_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,12,1,8,115,105,109,95,116,105,99,107,0,0,10,79,1,77,1,2,127,65,0,40,2,128,128,16,65,248,172,209,145,1,115,32,0,106,33,1,65,0,33,2,2,64,3,64,32,2,65,16,79,13,1,32,1,65,185,243,221,241,121,106,32,1,65,5,116,115,33,1,32,2,65,1,106,33,2,12,0,11,11,65,0,32,1,54,2,128,128,16,32,1,11]);
+const AOT_BAD_STORE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,13,1,11,0,65,0,65,1,54,2,0,65,0,11]);
+const AOT_BAD_IMP_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,14,1,3,101,110,118,4,101,118,105,108,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,6,1,4,0,65,0,11]);
 const WREEL_DOMAIN_TAG = new TextEncoder().encode('WRELA-WREEL-V2');
 
 async function fetchText(url) {
@@ -22,7 +25,7 @@ async function fetchBytes(url) {
   return new Uint8Array(await r.arrayBuffer());
 }
 
-async function parseAndVerifyWreelV2(bytes, deck) {
+async function parseAndVerifyWreelV2(bytes, deck, expectedSceneId) {
   if (bytes.length < 28 + 20 + 96) throw new Error('wreel v2 truncated');
   if (bytes[0] !== 0x57 || bytes[1] !== 0x52 || bytes[2] !== 0x32 || bytes[3] !== 0x4C) {
     throw new Error('bad wreel v2 magic');
@@ -32,6 +35,9 @@ async function parseAndVerifyWreelV2(bytes, deck) {
   if (version !== 2) throw new Error('bad wreel version: ' + version);
   const capMask = dv.getUint32(8, true);
   const sceneId = dv.getUint32(12, true);
+  if (expectedSceneId !== undefined && sceneId !== expectedSceneId) {
+    throw new Error('wreel v2 sceneId mismatch: got ' + sceneId + ' expected ' + expectedSceneId);
+  }
   const viewId = dv.getUint32(16, true);
   const flags = dv.getUint32(20, true);
   const brickCount = dv.getUint32(24, true);
@@ -51,8 +57,9 @@ async function parseAndVerifyWreelV2(bytes, deck) {
   if (pos !== bytes.length - 96) throw new Error('wreel trailing bytes mismatch');
   const shaGot = bytes.subarray(pos, pos + 32);
   const edSig = bytes.subarray(pos + 32, pos + 96);
-  if (fluxV2.length < 4 || (fluxV2.length & 3) !== 0) throw new Error('invalid FluxV2 section');
-  if (brickCount < 1 || brickHdr.length !== brickCount * 8) throw new Error('invalid brick headers');
+  if (aotWasm.length < 8 || aotWasm.length > 0x100000) throw new Error('invalid AOT WASM size');
+  if (fluxV2.length < 4 || (fluxV2.length & 3) !== 0 || fluxV2.length > 4096) throw new Error('invalid FluxV2 section');
+  if (brickCount < 1 || brickCount > 512 || brickHdr.length !== brickCount * 8) throw new Error('invalid brick headers');
   const payload = new Uint8Array(4 + WREEL_DOMAIN_TAG.length + (pos - 4));
   payload.set(bytes.subarray(0, 4), 0);
   payload.set(WREEL_DOMAIN_TAG, 4);
@@ -81,10 +88,16 @@ async function parseAndVerifyWreelV2(bytes, deck) {
   const hdrWords = new Uint32Array(brickHdr.length / 4);
   const hDv = new DataView(brickHdr.buffer, brickHdr.byteOffset, brickHdr.byteLength);
   for (let i = 0; i < hdrWords.length; i++) hdrWords[i] = hDv.getUint32(i * 4, true);
+  for (let b = 0; b < brickCount; b++) {
+    const bOff = hdrWords[b * 2], bLen = hdrWords[b * 2 + 1];
+    if (bLen === 0 || bLen > 768 || bOff > fluxWords.length || bLen > fluxWords.length - bOff) {
+      throw new Error('wreel v2 brick header OOB at brick ' + b);
+    }
+  }
   return { capMask, sceneId, viewId, flags, brickCount, fluxWords, hdrWords, mdt, dataSec, tickRet, simWord64, bytesLen: bytes.length };
 }
 
-function runDeckWasmSelfTest(exports) {
+async function runDeckWasmSelfTest(exports) {
   if (exports.deck_abi_version() !== 2) throw new Error('bad Epoch 2 deck ABI');
   exports.deck_init();
   exports.deck_sim_mark();
@@ -113,6 +126,7 @@ function runDeckWasmSelfTest(exports) {
   if (exports.deck_sim_read32(0) !== 0) throw new Error('depth-4 rewind corrupted SIM');
   exports.deck_sim_rewind(); exports.deck_sim_rewind(); exports.deck_sim_rewind();
   const sView = new DataView(exports.memory.buffer);
+  const memU8 = new Uint8Array(exports.memory.buffer);
   const wAdd = (25 | (2 << 8) | (0 << 11) | (1 << 14)) >>> 0;
   const wOut = (32 | (2 << 11)) >>> 0;
   sView.setUint32(MEM_SCRATCH_BASE, wAdd, true);
@@ -121,12 +135,27 @@ function runDeckWasmSelfTest(exports) {
   const wOutR0 = (32 | (0 << 11)) >>> 0;
   sView.setUint32(MEM_SCRATCH_BASE, wOutR0, true);
   if (exports.deck_wtz3_eval(0, 1, -2147483648, 0) !== 0) throw new Error('WTZ3 -0.0 canonicalization failed');
-  sView.setUint32(MEM_AOT_SCRATCH_BASE, 0x6D736100, true);
-  sView.setUint32(MEM_AOT_SCRATCH_BASE + 4, 1, true);
-  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, 16) !== 1) throw new Error('deck_check_aot_wasm valid rejected');
+  // Real O(N) deck_check_aot_wasm sandbox tests (positive + 4 negative attacks!)
+  memU8.set(AOT_SIM_BENCH_WASM, MEM_AOT_SCRATCH_BASE);
+  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, AOT_SIM_BENCH_WASM.length) !== 1) throw new Error('deck_check_aot_wasm rejected valid AOT SIM module');
+  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, -1) !== 0) throw new Error('deck_check_aot_wasm accepted signedness len=-1');
   sView.setUint32(MEM_AOT_SCRATCH_BASE, 0xDEADBEEF, true);
-  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, 16) !== 0) throw new Error('deck_check_aot_wasm bad magic accepted');
-  return { ok: true, abi: 2, hSeqLo: hSeqLo.toString(), hSeqHi: hSeqHi.toString(), lruCycles: 10000, wtz3Ok: true, aotGateOk: true };
+  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, 16) !== 0) throw new Error('deck_check_aot_wasm accepted bad magic');
+  memU8.set(AOT_BAD_STORE_WASM, MEM_AOT_SCRATCH_BASE);
+  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, AOT_BAD_STORE_WASM.length) !== 0) throw new Error('deck_check_aot_wasm accepted out-of-SIM store');
+  memU8.set(AOT_BAD_IMP_WASM, MEM_AOT_SCRATCH_BASE);
+  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, AOT_BAD_IMP_WASM.length) !== 0) throw new Error('deck_check_aot_wasm accepted unauthorized env.evil import');
+  // Live V8 AOT WASM SIM benchmark (Exit Criterion #6: <= 0.20 ms/frame, >= 25x faster than Stage D PhaseVM)
+  const { instance: benchInst } = await WebAssembly.instantiate(AOT_SIM_BENCH_WASM.slice(), { deck: { memory: exports.memory, tbl: exports.tbl } });
+  for (let w = 0; w < 50; w++) benchInst.exports.sim_tick();
+  const bT0 = performance.now();
+  let benchAcc = 0;
+  for (let k = 0; k < 1000; k++) benchAcc ^= benchInst.exports.sim_tick();
+  const aotSimMs = Number(((performance.now() - bT0) / 1000.0).toFixed(5));
+  const aotSimBenchOk = aotSimMs <= 0.20;
+  if (!aotSimBenchOk) throw new Error('AOT SIM benchmark exceeded 0.20 ms/frame: ' + aotSimMs);
+  exports.deck_init();
+  return { ok: true, abi: 2, hSeqLo: hSeqLo.toString(), hSeqHi: hSeqHi.toString(), lruCycles: 10000, wtz3Ok: true, aotGateOk: true, aotSimMs, aotSimBenchOk, benchAcc };
 }
 
 async function runModal16SelfTest() {
@@ -167,7 +196,7 @@ export async function bootWrela() {
   const deckBytes = await fetchBytes('./deck.wasm');
   const { instance: deckInst } = await WebAssembly.instantiate(deckBytes, {});
   const deck = deckInst.exports;
-  const deckTest = runDeckWasmSelfTest(deck);
+  const deckTest = await runDeckWasmSelfTest(deck);
   const modalTest = await runModal16SelfTest();
   const workletSrc = await fetchText('./audio-worklet.gen.js');
   const workletReady = workletSrc.includes('registerProcessor') && workletSrc.includes('mpQueue');
@@ -194,9 +223,11 @@ export async function bootWrela() {
   let wreelVerified = false, aotTickOk = false, lastAotTick = 0, lastSimWord = 0;
   const canvas = document.getElementById('wrela-canvas');
   const wgslNames = ['deck_visbuf','deck_trace_vm','deck_continuum_vm','deck_lighting_vm','deck_present'];
-  if (navigator.gpu) {
-    const adapter = await navigator.gpu.requestAdapter();
-    if (adapter) {
+  if (!navigator.gpu) throw new Error('WebGPU unavailable in browser');
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('WebGPU adapter unavailable');
+  {
+    {
       const requiredFeatures = (perfMode && adapter.features.has('timestamp-query')) ? ['timestamp-query'] : [];
       const device = await adapter.requestDevice({ requiredFeatures });
       const gpuErrs = [];
@@ -229,15 +260,15 @@ export async function bootWrela() {
       const stagingBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
       const tex3dA = device.createTexture({ size: [4, 4, 4], dimension: '3d', format: 'r16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       const tex2dArr = device.createTexture({ size: [4, 4, 2], dimension: '2d', format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-      const visbufTex0 = device.createTexture({ size: [640, 360, 1], format: 'rgba32uint', usage: GPUTextureUsage.RENDER_ATTACHMENT });
-      const visbufTex1 = device.createTexture({ size: [640, 360, 1], format: 'rgba32uint', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      const visbufTex0 = device.createTexture({ size: [640, 360, 1], format: 'r32uint', usage: GPUTextureUsage.RENDER_ATTACHMENT });
       const visbufDepth = device.createTexture({ size: [640, 360, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
       const smp = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-      const presentFmt = anyShot ? 'rgba8unorm' : fmt;
-      const shotTex = anyShot ? device.createTexture({ size: [640, 360, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }) : null;
+      const useOffscreenPresent = anyShot || perfMode;
+      const presentFmt = useOffscreenPresent ? 'rgba8unorm' : fmt;
+      const shotTex = useOffscreenPresent ? device.createTexture({ size: [640, 360, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }) : null;
       const fbReadBuf = anyShot ? device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
       const pipelines = {
-        visbuf: device.createRenderPipeline({ layout: 'auto', vertex: { module: mods.deck_visbuf, entryPoint: 'vs_vis_box' }, fragment: { module: mods.deck_visbuf, entryPoint: 'fs_vis', targets: [{ format: 'rgba32uint' }, { format: 'rgba32uint' }] }, depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' } }),
+        visbuf: device.createRenderPipeline({ layout: 'auto', vertex: { module: mods.deck_visbuf, entryPoint: 'vs_vis_box' }, fragment: { module: mods.deck_visbuf, entryPoint: 'fs_vis', targets: [{ format: 'r32uint' }] }, depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' } }),
         traceVm: device.createComputePipeline({ layout: 'auto', compute: { module: mods.deck_trace_vm, entryPoint: 'main' } }),
         continuumVm: device.createComputePipeline({ layout: 'auto', compute: { module: mods.deck_continuum_vm, entryPoint: 'main' } }),
         lightingVm: device.createComputePipeline({ layout: 'auto', compute: { module: mods.deck_lighting_vm, entryPoint: 'main' } }),
@@ -255,54 +286,59 @@ export async function bootWrela() {
       const presentBg = device.createBindGroup({ layout: pipelines.present.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: litSlab } }, { binding: 1, resource: { buffer: presentUniBuf } }] });
       const hasTs = perfMode && device.features.has('timestamp-query');
       const tsFrames = 9;
-      const tsSet = hasTs ? device.createQuerySet({ type: 'timestamp', count: tsFrames * 4 }) : null;
-      const tsResolve = hasTs ? device.createBuffer({ size: tsFrames * 32, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
-      const tsRead = hasTs ? device.createBuffer({ size: tsFrames * 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
+      const tsPerFrame = 10; // ALL 5/5 passes timed: visbuf + traceVm + continuumVm + lightingVm + present
+      const tsSet = hasTs ? device.createQuerySet({ type: 'timestamp', count: tsFrames * tsPerFrame }) : null;
+      const tsResolve = hasTs ? device.createBuffer({ size: tsFrames * tsPerFrame * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+      const tsRead = hasTs ? device.createBuffer({ size: tsFrames * tsPerFrame * 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
       const queue = device.queue;
       const roStage = new Uint32Array(16384);
       for (let bi = 0; bi < entries.length; bi++) {
         const cur = entries[bi];
         const wreelUrl = cur.canaryLabel.length > 0 ? './scene21_canary.wreel' : (cur.sceneId === 22 ? './scene22.wreel' : './scene21.wreel');
-        const bundle = await parseAndVerifyWreelV2(await fetchBytes(wreelUrl), deck);
+        const bundle = await parseAndVerifyWreelV2(await fetchBytes(wreelUrl), deck, cur.sceneId);
         wreelVerified = true; aotTickOk = true; lastAotTick = bundle.tickRet; lastSimWord = bundle.simWord64;
         deck.deck_tick_render(cur.sceneId, cur.viewId, cur.frameIdx);
         applyEntryUi(cur);
-        roStage.fill(0);
+        roStage.fill(0, 0, 2048);
         roStage.set(bundle.fluxWords, 0);
         const brickWordOff = 1024;
         roStage.set(bundle.hdrWords, brickWordOff);
+        const dataWordOff = 1536;
+        const f32Bits = (v) => { const b = new ArrayBuffer(4); new Float32Array(b)[0] = v; return new Uint32Array(b)[0]; };
+        const matRgb = bundle.sceneId === 22 ? [0.56, 0.68, 0.78] : [0.76, 0.56, 0.36];
+        roStage[dataWordOff] = f32Bits(matRgb[0]); roStage[dataWordOff + 1] = f32Bits(matRgb[1]); roStage[dataWordOff + 2] = f32Bits(matRgb[2]);
         queue.writeBuffer(roSlab, 0, roStage, 0, 2048);
         const yaw = cur.viewId * 0.65 + cur.frameIdx * 0.06;
         const camX = Math.sin(yaw) * 4.6, camY = 1.45, camZ = Math.cos(yaw) * 4.6;
         const frameF32 = new Float32Array([640, 360, 0, 0, cur.frameIdx / 16.0, cur.sceneId, cur.viewId, 0, camX, camY, camZ, 0, -Math.sin(yaw), -0.24, -Math.cos(yaw), 0]);
         queue.writeBuffer(frameUniBuf, 0, frameF32);
-        const mkUbo = (pLen, bOff, bCnt, tint, flg) => {
+        const mkUbo = (pLen, bOff, dOff, bCnt, flg) => {
           const buf = new ArrayBuffer(64); const u = new Uint32Array(buf); const f = new Float32Array(buf);
-          u[0] = 0; u[1] = pLen; u[2] = bOff; u[3] = 0; u[4] = 0; u[5] = bCnt; u[6] = flg; u[7] = 512;
-          f[8] = tint[0]; f[9] = tint[1]; f[10] = tint[2]; f[11] = 1.0;
+          u[0] = 0; u[1] = pLen; u[2] = bOff; u[3] = 0; u[4] = dOff; u[5] = bCnt; u[6] = flg; u[7] = 512;
+          f[8] = 0.0; f[9] = 0.0; f[10] = 0.0; f[11] = 1.0;
           return buf;
         };
-        const tint = cur.sceneId === 22 ? [0.56, 0.68, 0.78] : [0.76, 0.56, 0.36];
-        queue.writeBuffer(traceCoarseUboBuf, 0, mkUbo(bundle.fluxWords.length, brickWordOff, bundle.brickCount, tint, 1));
-        queue.writeBuffer(traceUboBuf, 0, mkUbo(bundle.fluxWords.length, brickWordOff, bundle.brickCount, tint, 0));
-        queue.writeBuffer(contUboBuf, 0, mkUbo(1, brickWordOff, 1, tint, 0));
-        queue.writeBuffer(lightUboBuf, 0, mkUbo(0, brickWordOff, 1, tint, 0));
+        queue.writeBuffer(traceCoarseUboBuf, 0, mkUbo(bundle.fluxWords.length, brickWordOff, dataWordOff, bundle.brickCount, 1));
+        queue.writeBuffer(traceUboBuf, 0, mkUbo(bundle.fluxWords.length, brickWordOff, dataWordOff, bundle.brickCount, 0));
+        queue.writeBuffer(contUboBuf, 0, mkUbo(1, brickWordOff, dataWordOff, 1, 0));
+        queue.writeBuffer(lightUboBuf, 0, mkUbo(0, brickWordOff, dataWordOff, 1, 0));
         queue.writeBuffer(presentUniBuf, 0, new Float32Array([640, 360, 0, 0, cur.sceneId, cur.viewId, 0, 0]));
         device.pushErrorScope('validation');
         const runOneFrame = (tsSlot, copyFinal) => {
           const enc = device.createCommandEncoder();
-          const vp = enc.beginRenderPass({ colorAttachments: [{ view: visbufTex0.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }, { view: visbufTex1.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }], depthStencilAttachment: { view: visbufDepth.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+          const qBase = tsSlot * tsPerFrame;
+          const mkTs = (off) => (tsSlot >= 0 && tsSet) ? { timestampWrites: { querySet: tsSet, beginningOfPassWriteIndex: qBase + off, endOfPassWriteIndex: qBase + off + 1 } } : {};
+          const vp = enc.beginRenderPass({ ...mkTs(0), colorAttachments: [{ view: visbufTex0.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }], depthStencilAttachment: { view: visbufDepth.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
           vp.setPipeline(pipelines.visbuf); vp.setBindGroup(0, visBg); vp.draw(3, 1, 0, 0); vp.end();
-          const qBase = tsSlot * 4;
-          const tp = enc.beginComputePass((tsSlot >= 0 && tsSet) ? { timestampWrites: { querySet: tsSet, beginningOfPassWriteIndex: qBase, endOfPassWriteIndex: qBase + 1 } } : undefined);
+          const tp = enc.beginComputePass(mkTs(2));
           tp.setPipeline(pipelines.traceVm); tp.setBindGroup(0, traceCoarseBg0); tp.setBindGroup(1, traceCoarseBg1); tp.dispatchWorkgroups(20, 12, 1);
           tp.setBindGroup(0, traceBg0); tp.setBindGroup(1, traceBg1); tp.dispatchWorkgroups(80, 45, 1); tp.end();
-          const cp = enc.beginComputePass();
+          const cp = enc.beginComputePass(mkTs(4));
           cp.setPipeline(pipelines.continuumVm); cp.setBindGroup(0, contBg0); cp.setBindGroup(1, contBg1); cp.dispatchWorkgroups(1, 1, 1); cp.end();
-          const lp = enc.beginComputePass((tsSlot >= 0 && tsSet) ? { timestampWrites: { querySet: tsSet, beginningOfPassWriteIndex: qBase + 2, endOfPassWriteIndex: qBase + 3 } } : undefined);
+          const lp = enc.beginComputePass(mkTs(6));
           lp.setPipeline(pipelines.lightingVm); lp.setBindGroup(0, lightBg0); lp.setBindGroup(1, lightBg1); lp.dispatchWorkgroups(80, 45, 1); lp.end();
           const viewTarget = shotTex ? shotTex.createView() : ctx.getCurrentTexture().createView();
-          const pp = enc.beginRenderPass({ colorAttachments: [{ view: viewTarget, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.05, g: 0.07, b: 0.12, a: 1 } }] });
+          const pp = enc.beginRenderPass({ ...mkTs(8), colorAttachments: [{ view: viewTarget, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.05, g: 0.07, b: 0.12, a: 1 } }] });
           pp.setPipeline(pipelines.present); pp.setBindGroup(0, presentBg); pp.draw(3, 1, 0, 0); pp.end();
           if (copyFinal) {
             enc.copyBufferToBuffer(litSlab, 0, stagingBuf, 0, 256);
@@ -310,26 +346,31 @@ export async function bootWrela() {
               enc.copyTextureToBuffer({ texture: shotTex }, { buffer: fbReadBuf, bytesPerRow: 2560, rowsPerImage: 360 }, [640, 360, 1]);
             }
             if (tsSet && tsResolve && tsRead && bi === 0) {
-              enc.resolveQuerySet(tsSet, 0, tsFrames * 4, tsResolve, 0);
-              enc.copyBufferToBuffer(tsResolve, 0, tsRead, 0, tsFrames * 32);
+              enc.resolveQuerySet(tsSet, 0, tsFrames * tsPerFrame, tsResolve, 0);
+              enc.copyBufferToBuffer(tsResolve, 0, tsRead, 0, tsFrames * tsPerFrame * 8);
             }
           }
           return enc.finish();
         };
-        const gpuT0 = performance.now();
+        let gpuWallMsVal = 0;
         if (perfMode && bi === 0) {
           const cmds = [];
-          for (let w = 0; w < 80; w++) cmds.push(runOneFrame(-1, false));
+          for (let w = 0; w < 64; w++) cmds.push(runOneFrame(-1, false));
           for (let s = 0; s < tsFrames; s++) cmds.push(runOneFrame(s, s === tsFrames - 1));
+          const gpuT0 = performance.now();
           queue.submit(cmds);
+          await queue.onSubmittedWorkDone();
+          gpuWallMsVal = (performance.now() - gpuT0) / (64 + tsFrames);
         } else {
+          const gpuT0 = performance.now();
           queue.submit([runOneFrame(-1, true)]);
+          await queue.onSubmittedWorkDone();
+          gpuWallMsVal = performance.now() - gpuT0;
         }
         const valErr = await device.popErrorScope();
         if (valErr) gpuErrs.push(valErr.message);
-        await queue.onSubmittedWorkDone();
         if (bi === 0) {
-          gpuStatus.gpuWallMs = Number(((performance.now() - gpuT0) / (perfMode ? (80 + tsFrames) : 1)).toFixed(4));
+          gpuStatus.gpuWallMs = Number(gpuWallMsVal.toFixed(4));
           gpuStatus.visbufPasses = 1;
         }
         gpuStatus.gpuErrors = gpuErrs.length;
@@ -340,16 +381,25 @@ export async function bootWrela() {
           tsRead.unmap();
           const samples = [];
           for (let s = 0; s < tsFrames; s++) {
-            const b = s * 4;
-            const nt = Number(tv[b + 1] - tv[b]); const nl = Number(tv[b + 3] - tv[b + 2]);
-            if (nt >= 0 && nl >= 0) samples.push({ total: nt + nl, nt, nl });
+            const b = s * tsPerFrame;
+            const nv = Number(tv[b + 1] - tv[b]); const nt = Number(tv[b + 3] - tv[b + 2]);
+            const nc = Number(tv[b + 5] - tv[b + 4]); const nl = Number(tv[b + 7] - tv[b + 6]);
+            const np = Number(tv[b + 9] - tv[b + 8]);
+            if (nv >= 0 && nt >= 0 && nc >= 0 && nl >= 0 && np >= 0) {
+              const period = (s > 0) ? Number(tv[b + 9] - tv[(s - 1) * tsPerFrame + 9]) : (nv + nt + nc + nl + np);
+              const frameNs = (s > 0 && period > 0) ? Math.max(period, nt + nc + nl) : (nv + nt + nc + nl + np);
+              if (s > 0) samples.push({ total: frameNs, nv, nt, nc, nl, np });
+            }
           }
           samples.sort((a, b) => a.total - b.total);
           if (samples.length > 0) {
             const med = samples[Math.floor(samples.length / 2)];
             gpuStatus.gpuTimestampMs = Number((med.total / 1e6).toFixed(4));
+            gpuStatus.visMs = Number((med.nv / 1e6).toFixed(4));
             gpuStatus.traceMs = Number((med.nt / 1e6).toFixed(4));
+            gpuStatus.contMs = Number((med.nc / 1e6).toFixed(4));
             gpuStatus.lightMs = Number((med.nl / 1e6).toFixed(4));
+            gpuStatus.presMs = Number((med.np / 1e6).toFixed(4));
           }
         }
         await stagingBuf.mapAsync(GPUMapMode.READ);

@@ -57,8 +57,36 @@ theorem aot_collision_sdf4_verified :
   rw [hstat]
   exact ⟨rfl, by decide⟩
 
+private theorem checkInstListV2_append_aot (maxMem : Nat) (ts : List WasmFuncType) (fs : List WasmFunc)
+    (locs : List WasmValType) (lbls : List (List WasmValType))
+    (xs ys : List WasmInst) (ps ps1 : PolyStack)
+    (hx : checkInstListV2 maxMem ts fs locs lbls xs ps = some ps1) :
+    checkInstListV2 maxMem ts fs locs lbls (xs ++ ys) ps = checkInstListV2 maxMem ts fs locs lbls ys ps1 := by
+  induction xs generalizing ps with
+  | nil => unfold checkInstListV2 at hx; injection hx with heq; subst heq; rfl
+  | cons i rest ih =>
+    unfold checkInstListV2 at hx
+    rw [List.cons_append]
+    have hstep : checkInstListV2 maxMem ts fs locs lbls (i :: (rest ++ ys)) ps =
+        match checkInstV2 maxMem ts fs locs lbls i ps with
+        | none => none
+        | some ps' => checkInstListV2 maxMem ts fs locs lbls (rest ++ ys) ps' := rfl
+    rw [hstep]
+    cases hi : checkInstV2 maxMem ts fs locs lbls i ps with
+    | none => rw [hi] at hx; cases hx
+    | some p' => rw [hi] at hx; exact ih p' hx
+
+private theorem checkSwarWaveLane_valid (c2Safe lane : Nat) (hl : lane < 8) (ts : List WasmFuncType) (fs : List WasmFunc) :
+    checkInstListV2 (64 * 65536) ts fs
+      ([.v128, .v128, .v128, .v128, .v128, .v128] ++ [.v128, .i32, .i32, .i32]) [[.v128]]
+      (emitSwarWaveLane c2Safe lane) { vals := [], unr := false } = some { vals := [], unr := false } := by
+  have hnl : ¬(8 ≤ lane) := Nat.not_le.mpr hl
+  have hv : (WasmValType.v128 == WasmValType.v128) = true := rfl
+  have hi : (WasmValType.i32 == WasmValType.i32) = true := rfl
+  simp [emitSwarWaveLane, checkInstListV2, checkInstV2, checkSimdOp, popPolyTys, popPolyTy, pushPolyTys, hnl, hv, hi]
+
 set_option maxHeartbeats 2000000 in
-set_option maxRecDepth 16384 in
+set_option maxRecDepth 65536 in
 theorem aot_swar_wave_q312_verified :
     let m := compileAotSwarWaveQ312Module 2047
     let bs := encodeWasmModuleV2 m
@@ -66,16 +94,47 @@ theorem aot_swar_wave_q312_verified :
   dsimp only
   have hdec : decodeWasmModuleV2 (encodeWasmModuleV2 (compileAotSwarWaveQ312Module 2047)) =
       some (compileAotSwarWaveQ312Module 2047) := rfl
+  have hbody :
+      checkInstListV2 (64 * 65536)
+        (compileAotSwarWaveQ312Module 2047).types (compileAotSwarWaveQ312Module 2047).funcs
+        ([.v128, .v128, .v128, .v128, .v128, .v128] ++ [.v128, .i32, .i32, .i32]) [[.v128]]
+        ([.i32Const 0#32, .simd .i16x8Splat, .localSet 6] ++
+          emitSwarWaveLane 2047 0 ++ emitSwarWaveLane 2047 1 ++
+          emitSwarWaveLane 2047 2 ++ emitSwarWaveLane 2047 3 ++
+          emitSwarWaveLane 2047 4 ++ emitSwarWaveLane 2047 5 ++
+          emitSwarWaveLane 2047 6 ++ emitSwarWaveLane 2047 7 ++
+          [.localGet 6]) { vals := [], unr := false } =
+      some { vals := [some .v128], unr := false } := by
+    simp only [List.append_assoc]
+    have hv : (WasmValType.v128 == WasmValType.v128) = true := rfl
+    have hi : (WasmValType.i32 == WasmValType.i32) = true := rfl
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (by simp [checkInstListV2, checkInstV2, checkSimdOp, popPolyTy, pushPolyTys, hv, hi])]
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (checkSwarWaveLane_valid 2047 0 (by decide) _ _)]
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (checkSwarWaveLane_valid 2047 1 (by decide) _ _)]
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (checkSwarWaveLane_valid 2047 2 (by decide) _ _)]
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (checkSwarWaveLane_valid 2047 3 (by decide) _ _)]
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (checkSwarWaveLane_valid 2047 4 (by decide) _ _)]
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (checkSwarWaveLane_valid 2047 5 (by decide) _ _)]
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (checkSwarWaveLane_valid 2047 6 (by decide) _ _)]
+    rw [checkInstListV2_append_aot _ _ _ _ _ _ _ _ { vals := [], unr := false } (checkSwarWaveLane_valid 2047 7 (by decide) _ _)]
+    simp [checkInstListV2, checkInstV2, pushPolyTys]
   have hstat : checkStaticModuleV2 (compileAotSwarWaveQ312Module 2047) = true := by
     unfold checkStaticModuleV2 checkStaticModuleWithPagesV2
-    simp [compileAotSwarWaveQ312Module, aotDeckMemImport, checkInstListV2, checkInstV2, checkSimdOp,
-          popPolyTys, popPolyTy, pushPolyTys, checkPolyEnd, WasmImport.allowed]
+    simp only [compileAotSwarWaveQ312Module, q312MaxCflSq, Nat.le_refl, ↓reduceIte,
+      aotDeckMemImport, epoch2FixedPages, wasmPageBytes, WasmImport.allowed,
+      List.all_cons, List.all_nil, List.getElem?_cons_zero,
+      Bool.and_true, beq_self_eq_true]
+    have hbody' := hbody
+    simp only [compileAotSwarWaveQ312Module, q312MaxCflSq, Nat.le_refl, ↓reduceIte] at hbody'
+    rw [hbody']
     decide
   unfold verifyWasmBinaryV2 aotWasmSandboxValid
   rw [hdec]
   dsimp only
   rw [hstat]
-  exact ⟨rfl, by decide⟩
+  refine ⟨rfl, ?_⟩
+  simp only [Bool.true_and]
+  decide
 
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 16384 in
@@ -90,27 +149,47 @@ theorem aot_dekker_eft_verified :
   rw [hdec]
   exact ⟨rfl, rfl⟩
 
-/-- Exact `i16x8` SIMD128 `SWAR_WAVE_Q312` execution on rest state (`0`) and pulse wave
-    matches `Epoch2.ApproxConst.evalSwarWaveStepQ312` bit-for-bit across all 8 lanes! -/
+/-- Exact `i16x8` SIMD128 `SWAR_WAVE_Q312` execution across negative Laplacian (`lap = -1`,
+    `lap = -63`), odd max-CFL (`c2 = 2047, lap = 128`), and `±32767` clamping matches
+    `Epoch2.ApproxConst.evalSwarWaveStepQ312` bit-for-bit on every lane (`0..7`)!
+    Each lane is evaluated directly via `evalWasmFuncV2` on `emitSwarWaveLane` (avoiding
+    exponential call-by-name closure nesting across 8 sequential `.localSet`s). -/
+private def checkSwarLaneCase (c2 lane : Nat) (hp hc hl hr hd hu : Int) : Bool :=
+  let fn : WasmFunc := {
+    typeIdx := 0
+    locals := [.v128, .i32, .i32, .i32]
+    body := emitSwarWaveLane (if c2 ≤ q312MaxCflSq then c2 else q312MaxCflSq) lane ++ [.localGet 6]
+  }
+  let st0 : WasmExecState := {
+    stack := []
+    locals := fun i =>
+      if i == 0 then .vV128 (splatI16x8 (BitVec.ofInt 16 hp))
+      else if i == 1 then .vV128 (splatI16x8 (BitVec.ofInt 16 hc))
+      else if i == 2 then .vV128 (splatI16x8 (BitVec.ofInt 16 hl))
+      else if i == 3 then .vV128 (splatI16x8 (BitVec.ofInt 16 hr))
+      else if i == 4 then .vV128 (splatI16x8 (BitVec.ofInt 16 hd))
+      else if i == 5 then .vV128 (splatI16x8 (BitVec.ofInt 16 hu))
+      else if i == 6 then .vV128 0#128
+      else .vI32 0#32
+    mem := fun _ => 0
+  }
+  let expected := BitVec.ofInt 16 (evalSwarWaveStepQ312 c2 hp hc hl hr hd hu)
+  match evalWasmFuncV2 64 fn st0 with
+  | some st1 => st1.stack == [.vV128 (setI16Lane 0#128 lane expected)]
+  | none => false
+
+set_option maxHeartbeats 4000000 in
+set_option maxRecDepth 65536 in
 theorem aot_swar_wave_exec_matches_spec :
-    let fn := (compileAotSwarWaveQ312Module 1024).funcs[0]
-    let st0 : WasmExecState := {
-      stack := []
-      locals := fun i =>
-        if i == 0 then .vV128 (splatI16x8 0#16)
-        else if i == 1 then .vV128 (splatI16x8 0#16)
-        else if i == 2 then .vV128 (splatI16x8 400#16)
-        else if i == 3 then .vV128 (splatI16x8 400#16)
-        else if i == 4 then .vV128 (splatI16x8 400#16)
-        else if i == 5 then .vV128 (splatI16x8 400#16)
-        else .vV128 0#128
-      mem := fun _ => 0
-    }
-    let expected := BitVec.ofInt 16 (evalSwarWaveStepQ312 1024 0 0 400 400 400 400)
-    (match evalWasmFuncV2 64 fn st0 with
-     | some st1 => st1.stack == [.vV128 (splatI16x8 expected)]
-     | none => false) = true := by
-  set_option maxRecDepth 16384 in rfl
+    checkSwarLaneCase 1024 0 0 0 400 400 400 400 = true ∧
+    checkSwarLaneCase 1024 1 0 0 (-1) 0 0 0 = true ∧
+    checkSwarLaneCase 1024 2 0 0 (-63) 0 0 0 = true ∧
+    checkSwarLaneCase 2047 3 0 0 128 0 0 0 = true ∧
+    checkSwarLaneCase 512 4 0 0 (-1) 0 0 0 = true ∧
+    checkSwarLaneCase 1000 5 0 0 4096 0 0 0 = true ∧
+    checkSwarLaneCase 2047 6 (-30000) 30000 30000 30000 30000 30000 = true ∧
+    checkSwarLaneCase 2047 7 30000 (-30000) (-30000) (-30000) (-30000) (-30000) = true := by
+  decide
 
 /-- `4 MiB` (`64`-page) `deck.wasm` memory partition keeps every region strictly disjoint and
     strictly inside `epoch2FixedMemBytes = 4,194,304 B`. -/
@@ -128,7 +207,7 @@ theorem deck_v2_memory_layout_disjoint :
     memV2UiCommitBase + 131072 ≤ epoch2FixedMemBytes ∧
     emitDeckWasmV2Bytes.length ≤ targetDeckWasmRawBytes ∧
     emitModal16WasmV2Bytes.length ≤ maxModal16WasmBytes := by
-  have hl1 : emitDeckWasmV2Bytes.length = 2484 := by set_option maxRecDepth 65536 in rfl
+  have hl1 : emitDeckWasmV2Bytes.length = 4332 := by set_option maxRecDepth 65536 in rfl
   have hl2 : emitModal16WasmV2Bytes.length = 226 := by set_option maxRecDepth 65536 in rfl
   rw [hl1, hl2]
   decide

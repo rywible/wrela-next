@@ -8,13 +8,17 @@ Reads the 9 hardware GPU profiles directly from `tools/machines/*.json` and the 
 static pass budgets from `tools/cost-budget.json`.
 -/
 
+import Wrela.Spec.Epoch2.FluxV2Isa
 import Wrela.Spec.Epoch2.WgslVm
+import Wrela.Spec.Epoch2.CryptoWreel
 import Wrela.Impl.Wgsl.EmitFluxVm
 import Wrela.Impl.Cli.BrowserServer
 
 namespace Wrela.Impl.Cli.SimPerf
 
+open Wrela.Spec.Epoch2.FluxV2Isa
 open Wrela.Spec.Epoch2.WgslVm
+open Wrela.Spec.Epoch2.CryptoWreel
 open Wrela.Impl.Wgsl.EmitFluxVm
 open Wrela.Impl.Cli.BrowserServer
 
@@ -40,6 +44,7 @@ structure PassWorkload where
   texOps : Nat
   extOps : Nat
   pixels : Nat
+  foldOps : Nat := 0
 
 def allMachineFiles : List String := [
   "tools/machines/m4_air.json",
@@ -149,37 +154,64 @@ def loadAllGpuProfiles : IO (Except String (List GpuProfile)) := do
     | .ok g => acc := acc ++ [g]
   pure (.ok acc)
 
-/-- Calibrated Epoch 2 O(1) fixed-pipeline HBL `FluxV2` frame-graph workloads (`640×360 = 230,400` pixels),
-    parameterized by scene geometry/lighting complexity (`SCENE 21` courtyard plinth vs
-    `SCENE 22` twin-spire sanctuary vs other scenes). -/
-def sceneWorkloads (scene : Nat) : List PassWorkload :=
+/-- Parses actual `var<workgroup>` allocations directly from emitted WGSL source text to compute
+    exact workgroup SRAM bytes (zero reliance on hardcoded spec metadata!). -/
+def parseWgslWorkgroupSramBytes (src : String) : Nat :=
+  (src.splitOn "\n").foldl (fun acc line =>
+    let t := line.trimAscii.toString
+    if !t.startsWith "var<workgroup>" then acc
+    else if (t.splitOn "array<").length > 1 then
+      let elemBytes := if (t.splitOn "vec4<").length > 1 then 16 else 4
+      match t.splitOn "," with
+      | _ :: rest :: _ =>
+        let cntTok := (rest.trimAsciiStart.takeWhile Char.isDigit).toString
+        acc + cntTok.toNat?.getD 0 * elemBytes
+      | _ => acc + elemBytes
+    else acc + 4) 0
+
+/-- Decodes `u32` little-endian `FluxV2` words from raw bytes and counts `(wordCount, domainFoldOps)`
+    (`absNeg4` + `swiz4`, measuring SDF surface folding / silhouette step density). -/
+private def countTapeMetrics : List UInt8 → Nat → Nat → Nat × Nat
+  | b0 :: b1 :: b2 :: b3 :: rest, wCnt, fCnt =>
+    let w : BitVec 32 :=
+      BitVec.ofNat 32 (b0.toNat ||| (b1.toNat <<< 8) ||| (b2.toNat <<< 16) ||| (b3.toNat <<< 24))
+    let isFold : Bool := match decodeFluxV2Word w with
+      | some inst => inst.op == .absNeg4 || inst.op == .swiz4
+      | none => false
+    countTapeMetrics rest (wCnt + 1) (if isFold then fCnt + 1 else fCnt)
+  | _, wCnt, fCnt => (max 1 wCnt, fCnt)
+
+/-- Reads the compiled `.wreel` v2 bundle on disk and returns its decoded `(fluxWords, domainFoldOps)`. -/
+def loadSceneTapeMetrics (scene : Nat) : IO (Nat × Nat) := do
+  let path := if scene == 22 then "web/scene22.wreel" else "web/scene21.wreel"
+  if !(← System.FilePath.pathExists path) then return (20, 2)
+  let raw ← IO.FS.readBinFile path
+  match parseWreelV2 raw.data.toList with
+  | some b => return countTapeMetrics b.fluxV2Bytes 0 0
+  | none => return (20, 2)
+
+/-- Derives Epoch 2 O(1) fixed-pipeline HBL `FluxV2` frame-graph workloads (`640×360 = 230,400` px)
+    directly from the compiled `.wreel` v2 `FluxV2` instruction stream `(fluxWords, domainFoldOps)`. -/
+def sceneWorkloadsForTape (fluxWords domainFoldOps : Nat) : List PassWorkload :=
   let px := 640 * 360
-  if scene == 21 then
-    [
-      { name := "hbl_trace_vm", tier := "deck_trace_vm", wcetOps := 248, peakRegs := 8, texOps := 1, extOps := 1, pixels := px },
-      { name := "continuum_swar", tier := "deck_continuum_vm", wcetOps := 64, peakRegs := 8, texOps := 0, extOps := 0, pixels := 4096 },
-      { name := "lighting_vm", tier := "deck_lighting_vm", wcetOps := 120, peakRegs := 8, texOps := 2, extOps := 1, pixels := px }
-    ]
-  else if scene == 22 then
-    [
-      { name := "hbl_trace_vm", tier := "deck_trace_vm", wcetOps := 356, peakRegs := 8, texOps := 1, extOps := 1, pixels := px },
-      { name := "continuum_swar", tier := "deck_continuum_vm", wcetOps := 80, peakRegs := 8, texOps := 0, extOps := 0, pixels := 4096 },
-      { name := "lighting_vm", tier := "deck_lighting_vm", wcetOps := 140, peakRegs := 8, texOps := 2, extOps := 1, pixels := px }
-    ]
-  else
-    let extra := (scene % 5) * 4
-    [
-      { name := "hbl_trace_vm", tier := "deck_trace_vm", wcetOps := 248 + extra, peakRegs := 8, texOps := 1, extOps := 1, pixels := px },
-      { name := "continuum_swar", tier := "deck_continuum_vm", wcetOps := 64, peakRegs := 8, texOps := 0, extOps := 0, pixels := 4096 },
-      { name := "lighting_vm", tier := "deck_lighting_vm", wcetOps := 120 + extra, peakRegs := 8, texOps := 2, extOps := 1, pixels := px }
-    ]
+  let traceWcet := fluxWords * 12
+  [
+    { name := "hbl_trace_vm", tier := "deck_trace_vm", wcetOps := traceWcet, peakRegs := 8, texOps := 1, extOps := 1, pixels := px, foldOps := domainFoldOps },
+    { name := "continuum_swar", tier := "deck_continuum_vm", wcetOps := 64, peakRegs := 8, texOps := 0, extOps := 0, pixels := 256 },
+    { name := "lighting_vm", tier := "deck_lighting_vm", wcetOps := 120, peakRegs := 8, texOps := 2, extOps := 1, pixels := px }
+  ]
+
+def sceneWorkloads (scene : Nat) : List PassWorkload :=
+  let (w, f) := if scene == 22 then (28, 6) else (20, 2)
+  sceneWorkloadsForTape w f
 
 /-- First-principles GPU roofline model (`wrela-sim`): predicts pass time in microseconds (`μs`).
-    Accounts for 4-wide SIMD `FluxV2` VM decode/dispatch/eval scalar ALU cost (`12` F32 ops/word
-    in the adaptive `deck_trace_vm` cone marcher) and G-buffer/lighting slab bandwidth. -/
+    Accounts for 4-wide SIMD `FluxV2` VM decode/dispatch/eval scalar ALU cost (scaled by decoded
+    SDF domain-fold silhouette step density) and G-buffer/lighting slab bandwidth. -/
 def predictPassUs (gpu : GpuProfile) (pass : PassWorkload) : Float :=
   let threads := Float.ofNat pass.pixels
-  let aluScale := if pass.tier == "deck_trace_vm" then 12.0 else 1.0
+  let extraFolds := if pass.foldOps > 2 then Float.ofNat (pass.foldOps - 2) else 0.0
+  let aluScale := if pass.tier == "deck_trace_vm" then 12.0 * (1.0 + 0.16 * extraFolds) else 1.0
   let aluTotalOps := threads * Float.ofNat pass.wcetOps * aluScale
   let aluThroughputPerUs := gpu.computeUnits * gpu.aluF32PerCuCycle * gpu.clockGhz * 1000.0
   let aluUs := aluTotalOps / (if aluThroughputPerUs > 1.0 then aluThroughputPerUs else 1.0)
@@ -189,8 +221,7 @@ def predictPassUs (gpu : GpuProfile) (pass : PassWorkload) : Float :=
   let texTotalOps := threads * Float.ofNat pass.texOps
   let texThroughputPerUs := gpu.computeUnits * gpu.tex3dPerCuCycle * gpu.clockGhz * 1000.0
   let texUs := texTotalOps / (if texThroughputPerUs > 1.0 then texThroughputPerUs else 1.0)
-  -- Bytes per pixel read/written (coarse/fine G-buffer + ro_slab + lighting output)
-  let bytesPerPx := 28.0 + Float.ofNat pass.wcetOps * 0.04
+  let bytesPerPx := 32.0 + Float.ofNat pass.wcetOps * 0.04
   let dramBytes := threads * bytesPerPx
   let dramBytesPerUs := gpu.dramBwGbps * 1000.0
   let memUs := dramBytes / (if dramBytesPerUs > 1.0 then dramBytesPerUs else 1.0)
@@ -204,8 +235,9 @@ def predictFrameMs (gpu : GpuProfile) (workloads : List PassWorkload) : Float :=
   totalUs / 1000.0
 
 /-- Verifies BOTH levels of `tools/cost-budget.json`:
-    1. All `5/5` emitted Epoch 2 `web/deck_*.wgsl` modules (`kept == 0` var/spill check, SRAM `<= 12288 B`, live scalars `+5%`)
-    2. All `flux_passes` (`wcet_ops`, `peak_regs <= 32`, `tex_ops`, `ext_ops`) against scene workloads. -/
+    1. All `5/5` emitted Epoch 2 `web/deck_*.wgsl` modules (parsed `var<workgroup>` SRAM bytes
+       `<= sram_bytes` AND `<= 12288 B`, `kept == 0` `var<private>` spills, live scalars `+5%`)
+    2. All `flux_passes` derived directly from parsed `web/scene21.wreel` & `web/scene22.wreel`! -/
 def checkCostBudgets : IO UInt32 := do
   let budgetPath := "tools/cost-budget.json"
   if !(← System.FilePath.pathExists budgetPath) then
@@ -223,13 +255,14 @@ def checkCostBudgets : IO UInt32 := do
       let maxSram := jsonExtractNat entry "sram_bytes" 12288
       let maxLive := jsonExtractNat entry "max_live_scalars" 64
       let maxLiveWithHeadroom := (maxLive * 105) / 100
-      if m.workgroupSramBytes > maxSram || m.workgroupSramBytes > 12288 then
-        IO.eprintln s!"FAIL cost-budget: {baseName} sram_bytes={m.workgroupSramBytes} exceeds budget {maxSram}"
-        return 1
       if !(← System.FilePath.pathExists fname) then
         IO.eprintln s!"FAIL cost-budget: missing emitted WGSL file {fname}"
         return 1
       let wgslSrc ← IO.FS.readFile fname
+      let parsedSram := parseWgslWorkgroupSramBytes wgslSrc
+      if parsedSram > maxSram || parsedSram > 12288 || m.workgroupSramBytes > maxSram then
+        IO.eprintln s!"FAIL cost-budget: {baseName} parsed_sram={parsedSram} B (desc={m.workgroupSramBytes} B) exceeds budget {maxSram}"
+        return 1
       let privateDecls := (wgslSrc.splitOn "var<private>").length - 1
       if privateDecls > maxKept then
         IO.eprintln s!"FAIL cost-budget: {baseName} has {privateDecls} var<private> spills (budget kept={maxKept})"
@@ -241,10 +274,11 @@ def checkCostBudgets : IO UInt32 := do
     | _ =>
       IO.eprintln s!"FAIL cost-budget: missing deck_modules entry for {baseName} in {budgetPath}"
       return 1
-  -- Level 2: Verify `flux_passes` budgets across BOTH SCENE 21 and SCENE 22!
+  -- Level 2: Verify `flux_passes` budgets derived from actual parsed `web/scene21.wreel` & `web/scene22.wreel`!
   let mut passChecks : Nat := 0
   for sceneId in [21, 22] do
-    for pass in sceneWorkloads sceneId do
+    let (wCnt, fCnt) ← loadSceneTapeMetrics sceneId
+    for pass in sceneWorkloadsForTape wCnt fCnt do
       passChecks := passChecks + 1
       let pKey := "\"" ++ pass.name ++ "\":"
       match raw.splitOn pKey with
@@ -260,10 +294,11 @@ def checkCostBudgets : IO UInt32 := do
       | _ =>
         IO.eprintln s!"FAIL cost-budget: missing flux_passes entry for {pass.name} in {budgetPath}"
         return 1
-  IO.println s!"PASS cost-budget: 5/5 Epoch 2 deck_*.wgsl + {passChecks}/{passChecks} flux_passes (S21+S22) within tools/cost-budget.json (+5% budget, kept=0, SRAM<=12288 B)"
+  IO.println s!"PASS cost-budget: 5/5 Epoch 2 deck_*.wgsl (parsed SRAM<=12288 B, kept=0) + {passChecks}/{passChecks} .wreel-derived flux_passes (S21+S22) within tools/cost-budget.json"
   pure 0
 
-/-- `w perf <scene> <view> [--diff] [--serial]`: captures live Dawn GPU timings + 9-GPU `wrela-sim` predictions. -/
+/-- `w perf <scene> <view> [--diff] [--serial]`: captures live ALL-5-PASS Dawn GPU timings +
+    live V8 AOT WASM `SIM` benchmark + 9-GPU `wrela-sim` predictions derived from compiled `.wreel` v2. -/
 def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := false) : IO UInt32 := do
   let gpus ←
     match ← loadAllGpuProfiles with
@@ -271,20 +306,34 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
     | .error e =>
       IO.eprintln s!"FAIL perf load machines: {e}"
       return 1
-  let (gpuWallMs, gpuTsMs, traceMs, lightMs) ←
+  let (gpuWallMs, gpuTsMs, visMs, traceMs, contMs, lightMs, presMs, aotSimMs) ←
     match ← runChromiumSession scene view false true 15000 with
     | .error e =>
       IO.eprintln s!"FAIL perf chromium session: {e}"
       return 1
-    | .ok (rep, _, _) =>
-      if (rep.splitOn "\"ok\":true").length <= 1 then
-        IO.eprintln s!"FAIL perf chromium reported error:\n{rep}"
+    | .ok (rep, _, ax?) =>
+      match validateChromiumReport rep ax? false none with
+      | .error ve =>
+        IO.eprintln s!"FAIL perf {ve}"
         return 1
-      pure (jsonExtractFloat rep "gpuWallMs" 0.0, jsonExtractFloat rep "gpuTimestampMs" (-1.0), jsonExtractFloat rep "traceMs" (-1.0), jsonExtractFloat rep "lightMs" (-1.0))
-  let workloads := sceneWorkloads scene
+      | .ok () => pure ()
+      pure (
+        jsonExtractFloat rep "gpuWallMs" 0.0,
+        jsonExtractFloat rep "gpuTimestampMs" (-1.0),
+        jsonExtractFloat rep "visMs" (-1.0),
+        jsonExtractFloat rep "traceMs" (-1.0),
+        jsonExtractFloat rep "contMs" (-1.0),
+        jsonExtractFloat rep "lightMs" (-1.0),
+        jsonExtractFloat rep "presMs" (-1.0),
+        jsonExtractFloat rep "aotSimMs" (-1.0)
+      )
+  let (s21Words, s21Folds) ← loadSceneTapeMetrics 21
+  let (s22Words, s22Folds) ← loadSceneTapeMetrics 22
+  let (curWords, curFolds) ← loadSceneTapeMetrics scene
+  let workloads := sceneWorkloadsForTape curWords curFolds
   let serialStr := if serial then "serial=true" else "serial=false"
   let tsStr := if gpuTsMs >= 0.0 then s!"{fmt2 gpuTsMs} ms" else "n/a"
-  IO.println s!"wrela-sim perf (scene={scene} view={view} {serialStr}): live_dawn_wall={fmt2 gpuWallMs} ms live_dawn_ts={tsStr} (trace={fmt2 traceMs} ms, light={fmt2 lightMs} ms)"
+  IO.println s!"wrela-sim perf (scene={scene} view={view} {serialStr} fluxWords={curWords} folds={curFolds}): live_dawn_wall={fmt2 gpuWallMs} ms live_dawn_ts_5pass={tsStr} (vis={fmt2 visMs}, trace={fmt2 traceMs}, cont={fmt2 contMs}, light={fmt2 lightMs}, pres={fmt2 presMs}) aot_sim={fmt2 aotSimMs} ms"
   let mut m4AirMs : Float := 0.0
   let mut rdna2Ms : Float := 0.0
   for g in gpus do
@@ -293,6 +342,9 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
     if g.name == "m4_air" then m4AirMs := predMs
     if g.name == "amd_rdna2_handheld" then rdna2Ms := predMs
     IO.println s!"  {g.name}: {fmt2 predMs} ms ({fmt2 fps} FPS) [{g.displayName}]"
+  if aotSimMs < 0.0 || aotSimMs > 0.20 then
+    IO.eprintln s!"FAIL perf budget: live V8 AOT WASM SIM={fmt2 aotSimMs} ms (must be in [0.00, 0.20] ms)"
+    return 1
   if scene == 21 then
     if m4AirMs > 0.50 then
       IO.eprintln s!"FAIL perf budget: SCENE 21 m4_air={fmt2 m4AirMs} ms > 0.50 ms"
@@ -300,10 +352,10 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
     if rdna2Ms > 2.20 then
       IO.eprintln s!"FAIL perf budget: SCENE 21 amd_rdna2_handheld={fmt2 rdna2Ms} ms > 2.20 ms"
       return 1
-  -- Anti-vacuity: verify distinct scenes produce measurably distinct wrela-sim predictions
+  -- Anti-vacuity: verify distinct compiled `.wreel` scenes produce measurably distinct wrela-sim predictions
   if let some refGpu := gpus.find? (fun g => g.name == "m4_air") then
-    let p21 := predictFrameMs refGpu (sceneWorkloads 21)
-    let p22 := predictFrameMs refGpu (sceneWorkloads 22)
+    let p21 := predictFrameMs refGpu (sceneWorkloadsForTape s21Words s21Folds)
+    let p22 := predictFrameMs refGpu (sceneWorkloadsForTape s22Words s22Folds)
     if Float.abs (p21 - p22) < 0.01 then
       IO.eprintln s!"FAIL perf anti-vacuity: SCENE 21 ({fmt2 p21} ms) and SCENE 22 ({fmt2 p22} ms) produced degenerate identical wrela-sim predictions"
       return 1

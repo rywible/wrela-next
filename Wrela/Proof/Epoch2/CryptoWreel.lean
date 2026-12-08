@@ -2,7 +2,7 @@
 Epoch 2 Signed `.wreel` v2 Container, FIPS 180-4 SHA-256 & Strict RFC 8032 Ed25519 Proofs
 (`Wrela.Proof.Epoch2.CryptoWreel`).
 
-Verified-SAT Tier (`bv_decide` on `UInt32` LE codec + structural round-trip, canonical uniqueness,
+Pure-Kernel Tier (zero `bv_decide`; `UInt32` LE codec + structural round-trip, canonical uniqueness,
 universal `Sha256.sha256List = specSha256`, and universal `Ed25519.verifyList = specEd25519Verify`
 with 8-torsion subgroup rejection).
 Instantiates `VerifiedCryptoWreelV2` directly over production `EmitAotWasm.runtimeCryptoWreelV2Impl`.

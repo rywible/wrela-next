@@ -2,7 +2,7 @@
 Epoch 2 Dual-RVSDG / HBL Tile Translation Validation & Ring 2 PGO MDT Bisimulation Proofs
 (`Wrela.Proof.Epoch2.CompilerTV`).
 
-Verified-SAT Tier (`bv_decide` for `4 B` `FluxV2` field round-trip + Pure-Kernel induction,
+Pure-Kernel Tier (zero `bv_decide`; `4 B` `FluxV2` field round-trip + Pure-Kernel induction,
 `0` sorry, `0` custom axioms).
 Instantiates `VerifiedCompilerTvV2` directly over production `HblTile.runtimeCompilerTvV2Impl`,
 proving:

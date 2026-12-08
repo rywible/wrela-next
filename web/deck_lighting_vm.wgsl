@@ -271,10 +271,9 @@ fn eval_flux_v2_tape(start_pc: u32, op_count: u32, env0: vec4<f32>) -> vec4<f32>
         res = textureSampleLevel(bilinear_2d_array, smp_linear, clamp(va.xy, vec2<f32>(0.0), vec2<f32>(1.0)), i32(imm13 & 3u), 0.0);
       }
       case 43u: {
-        let q_step = bitcast<u32>(va.x) + imm13;
-        let q1 = bitcast<u32>(vb.x) + q_step * 0x9E3779B9u;
-        let q2 = bitcast<u32>(vb.y) + q_step * 0xBB67AE85u;
-        res = vec4<f32>(f32(q1 >> 8u) * 5.9604645e-8, f32(q2 >> 8u) * 5.9604645e-8, bitcast<f32>(q1), bitcast<f32>(q2));
+        let q1 = bitcast<u32>(va.x) + 0x9E3779B9u;
+        let q2 = bitcast<u32>(vb.x) + 0xBB67AE85u;
+        res = vec4<f32>(bitcast<f32>(q1), bitcast<f32>(q2), f32(q1 >> 8u) * 5.9604645e-8, f32(q2 >> 8u) * 5.9604645e-8);
       }
       case 63u: {
         let m_slot = min(imm13, 29u) * 4u;
@@ -345,7 +344,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
   let sky_bot = vec3<f32>(0.14, 0.21, 0.36);
   let sky_top = vec3<f32>(0.68, 0.80, 0.94);
   let sky_col = mix(sky_bot, sky_top, clamp(1.0 - uv.y, 0.0, 1.0));
-  let mat_tint = dispatch_ubo.params0.xyz;
+  let d_off = dispatch_ubo.data_off;
+  let data_rgb = vec3<f32>(
+    bitcast<f32>(ro_slab[d_off & 0x3FFFu]),
+    bitcast<f32>(ro_slab[(d_off + 1u) & 0x3FFFu]),
+    bitcast<f32>(ro_slab[(d_off + 2u) & 0x3FFFu])
+  );
+  let mat_tint = select(dispatch_ubo.params0.xyz, data_rgb, d_off > 0u && dot(data_rgb, data_rgb) > 0.01);
   let albedo = select(vec3<f32>(0.74, 0.56, 0.38), mat_tint, dot(mat_tint, mat_tint) > 0.01);
   let lit_base = albedo * (0.22 + 0.78 * ndl) * (0.72 + 0.28 * hemi) + vec3<f32>(spec);
   var surf_col = mix(sky_col, lit_base, fog);

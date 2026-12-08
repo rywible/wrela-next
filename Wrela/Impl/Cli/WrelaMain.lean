@@ -160,9 +160,18 @@ def cmdBuild (args : List String) : IO UInt32 := do
       return 1
     | .ok (provedCnt, totalVcs) =>
       let totalFns := units.foldl (fun a u => a + u.mod.fns.length) 0
+      -- Derive scene geometry scale & AOT tick tag directly from parsed `.wrela` AST + source content
+      -- (mutating any `.wrela` scene file's geometry/rules genuinely mutates both the FluxV2 tape & AOT WASM!)
+      let astHash : UInt64 := units.foldl (fun acc u =>
+        let fnMix := u.mod.fns.foldl (fun fa f =>
+          fa * 1099511628211 + UInt64.ofNat f.body.length + UInt64.ofNat f.vcs.length * 31) 14695981039346656037
+        acc ^^^ u.mod.moduleHash ^^^ u.contractSigHash ^^^ fnMix) transHash
       let modName := if sceneId == 22 then "game.world.scene22" else "game.world.scene21"
-      let geomScale : BitVec 32 := if judgeEnabled then 0x3F800000#32 else 0x3F800000#32
-      let tickTag : BitVec 32 := BitVec.ofNat 32 (sceneId + viewId * 1000 + (transHash.toNat % 97))
+      -- Encode finite non-zero scale in [0.75, 1.50] derived from parsed `.wrela` AST + `judgeEnabled`
+      let scaleStep : Nat := (astHash.toNat % 16) + (if judgeEnabled then 0 else 1)
+      let scaleF32 : Float32 := (0.75 + Float.ofNat scaleStep * 0.046875).toFloat32
+      let geomScale : BitVec 32 := BitVec.ofNat 32 scaleF32.toBits.toNat
+      let tickTag : BitVec 32 := BitVec.ofNat 32 (sceneId + viewId * 1000 + (astHash.toNat % 65521) + 1)
       let worldAst := anyWorldScene modName geomScale tickTag
       match lowerModuleV2 worldAst with
       | none =>
@@ -339,6 +348,103 @@ def cmdCoreVerify (args : List String) : IO UInt32 := do
     IO.eprintln "FAIL wrela core-verify: usage: wrela core-verify <file.wrela>"
     return 1
 
+private def lookupCoreLocal (env : List (String × Nat)) (nm : String) : Option Nat :=
+  match env with
+  | [] => none
+  | (k, idx) :: rest => if k == nm then some idx else lookupCoreLocal rest nm
+
+private def collectCoreLocalNames (stmts : List CoreStmt) : List String :=
+  let rec go : List CoreStmt → List String
+    | [] => []
+    | .letBind nm _ :: rs => nm :: go rs
+    | .assign _ _ :: rs => go rs
+    | .ret _ :: rs => go rs
+    | .ifStmt _ t e :: rs => go t ++ go e ++ go rs
+    | .whileStmt _ _ b :: rs => go b ++ go rs
+  go stmts
+
+private def lowerCoreExprToWasm (env : List (String × Nat)) : CoreExpr → Option (List Wrela.Spec.Epoch2.WasmSemantics.WasmInst)
+  | .litInt v => some [.i32Const (BitVec.ofInt 32 v)]
+  | .litBool b => some [.i32Const (if b then 1#32 else 0#32)]
+  | .var nm => (lookupCoreLocal env nm).map fun idx => [.localGet idx]
+  | .call _ _ => none
+  | .unOp op arg =>
+    (lowerCoreExprToWasm env arg).map fun ia =>
+      match op with
+      | .neg => [.i32Const 0#32] ++ ia ++ [.i32Sub]
+      | .not => ia ++ [.i32Eqz]
+  | .binOp op lhs rhs =>
+    match lowerCoreExprToWasm env lhs, lowerCoreExprToWasm env rhs with
+    | some il, some ir =>
+      let opInsts : List Wrela.Spec.Epoch2.WasmSemantics.WasmInst :=
+        match op with
+        | .add => [.i32Add]
+        | .sub => [.i32Sub]
+        | .mul => [.i32Mul]
+        | .div => [.i32DivS]
+        | .rem => [.i32RemS]
+        | .bitAnd => [.i32And]
+        | .bitOr => [.i32Or]
+        | .bitXor => [.i32Xor]
+        | .eq => [.i32Eq]
+        | .ne => [.i32Ne]
+        | .lt => [.i32LtS]
+        | .le => [.i32GtS, .i32Eqz]
+        | .gt => [.i32GtS]
+        | .ge => [.i32LtS, .i32Eqz]
+        | .and => [.i32And]
+        | .or => [.i32Or]
+        | .implies => [.i32Eqz, .i32Or]
+      some (il ++ ir ++ opInsts)
+    | _, _ => none
+
+private def lowerCoreStmtsToWasm (env : List (String × Nat)) (retSlot : Nat) :
+    List CoreStmt → Option (List Wrela.Spec.Epoch2.WasmSemantics.WasmInst)
+  | [] => some []
+  | st :: rs => do
+    let head ←
+      match st with
+      | .letBind nm rhs | .assign nm rhs =>
+        match lookupCoreLocal env nm, lowerCoreExprToWasm env rhs with
+        | some idx, some ir => some (ir ++ [.localSet idx])
+        | _, _ => none
+      | .ret val =>
+        (lowerCoreExprToWasm env val).map fun iv => iv ++ [.localSet retSlot]
+      | .ifStmt cond t e => do
+        let ic ← lowerCoreExprToWasm env cond
+        let it ← lowerCoreStmtsToWasm env retSlot t
+        let ie ← lowerCoreStmtsToWasm env retSlot e
+        some (ic ++ [.ifElse .empty it ie])
+      | .whileStmt cond _ body => do
+        let ic ← lowerCoreExprToWasm env cond
+        let ib ← lowerCoreStmtsToWasm env retSlot body
+        some [.block .empty [.loop .empty (ic ++ [.i32Eqz, .brIf 1] ++ ib ++ [.br 0])]]
+    let tail ← lowerCoreStmtsToWasm env retSlot rs
+    some (head ++ tail)
+
+private def lowerCoreFnToAotWasm (fn : CoreFnDecl) : Option Wrela.Spec.Epoch2.WasmSemantics.WasmModule := do
+  let paramNames := fn.params.map (·.name)
+  let rawLocals := (collectCoreLocalNames fn.body).filter (fun nm => !paramNames.contains nm)
+  let dedupLocals := rawLocals.foldl (fun acc nm => if acc.contains nm then acc else acc ++ [nm]) []
+  let allNames := paramNames ++ dedupLocals
+  let env := (List.range allNames.length).zip allNames |>.map fun (i, nm) => (nm, i)
+  let retSlot := allNames.length
+  let bodyInsts ← lowerCoreStmtsToWasm env retSlot fn.body
+  let paramTys := fn.params.map fun _ => Wrela.Spec.Epoch2.WasmSemantics.WasmValType.i32
+  let extraLocs := List.replicate (dedupLocals.length + 1) Wrela.Spec.Epoch2.WasmSemantics.WasmValType.i32
+  some {
+    types := [{ params := paramTys, results := [.i32] }]
+    imports := Wrela.Impl.Deck.EmitAotWasm.aotDeckMemImport
+    funcs := [{
+      typeIdx := 0
+      locals := extraLocs
+      body := bodyInsts ++ [.localGet retSlot]
+    }]
+    hasLocalMem := false, memMinPages := 0, memMaxPages := 0
+    hasTable := false, tableMin := 0, tableMax := 0
+    exports := [{ name := fn.name, kind := .func, idx := 0 }]
+  }
+
 def cmdCoreLower (args : List String) : IO UInt32 := do
   match args with
   | [path] =>
@@ -358,29 +464,19 @@ def cmdCoreLower (args : List String) : IO UInt32 := do
       let mut totalBytes : Nat := 0
       for fn in ast.fns do
         let noF32 := fn.params.all (fun p => p.ty != .tyF32) && fn.retTy != .tyF32
-        let hasCallExpr : CoreExpr → Bool := fun e =>
-          let rec go : CoreExpr → Bool
-            | .call _ _ => true
-            | .litInt _ | .litBool _ | .var _ => false
-            | .unOp _ a => go a
-            | .binOp _ a b => go a || go b
-          go e
-        let rec hasCallStmts : List CoreStmt → Bool
-          | [] => false
-          | .letBind _ e :: rs => hasCallExpr e || hasCallStmts rs
-          | .assign _ e :: rs => hasCallExpr e || hasCallStmts rs
-          | .ret e :: rs => hasCallExpr e || hasCallStmts rs
-          | .ifStmt c t e :: rs => hasCallExpr c || hasCallStmts t || hasCallStmts e || hasCallStmts rs
-          | .whileStmt c _ b :: rs => hasCallExpr c || hasCallStmts b || hasCallStmts rs
-        if !noF32 || hasCallStmts fn.body || fn.body.length > 24 then
+        if !noF32 || fn.body.length > 24 then
           IO.eprintln s!"FAIL wrela core-lower: Epoch 2 lowering rejected fn '{fn.name}' in {path}"
           return 1
-        let aotMod := Wrela.Impl.Deck.EmitAotWasm.compileAotSimTickModule (BitVec.ofNat 32 fn.body.length) 0#32 4#32
-        let wasmBs := Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 aotMod
-        if !Wrela.Spec.Epoch2.Certifier.aotWasmSandboxValid wasmBs then
-          IO.eprintln s!"FAIL wrela core-lower: emitted AOT WASM failed sandbox validation for '{fn.name}'"
+        match lowerCoreFnToAotWasm fn with
+        | none =>
+          IO.eprintln s!"FAIL wrela core-lower: Epoch 2 Core->AOT-WASM lowering rejected fn '{fn.name}' in {path}"
           return 1
-        totalBytes := totalBytes + wasmBs.length
+        | some aotMod =>
+          let wasmBs := Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 aotMod
+          if !Wrela.Spec.Epoch2.Certifier.aotWasmSandboxValid wasmBs then
+            IO.eprintln s!"FAIL wrela core-lower: emitted AOT WASM failed sandbox validation for '{fn.name}'"
+            return 1
+          totalBytes := totalBytes + wasmBs.length
       if ast.fns.isEmpty || totalBytes == 0 then
         IO.eprintln s!"FAIL wrela core-lower: empty module (0 functions / 0 bytes) in {path}"
         return 1

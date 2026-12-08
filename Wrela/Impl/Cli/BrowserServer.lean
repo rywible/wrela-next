@@ -419,7 +419,7 @@ private def awaitPromiseTimeout (prom : IO.Promise (Option String)) (timeoutMs :
   pure res
 
 /-- Drives ONE headless Chrome session against a batched list of captures (`?batch=...`),
-    sharing WASM boot, WebGPU device, and all 8 compiled WGSL pipelines across every capture
+    sharing WASM boot, WebGPU device, and all 5 compiled Epoch 2 WGSL pipelines across every capture
     with synchronous CDP `Accessibility.getFullAXTree` snapshots at `idx=0` and canary entries. -/
 def runChromiumBatch (specs : List BatchCaptureSpec) (queryCdpAx : Bool := false)
     (perfMode : Bool := false) (timeoutMs : Nat := 25000) : IO (Except String BatchCaptureResult) := do
@@ -568,10 +568,12 @@ def validateChromiumReport (rep : String) (ax? : Option String) (checkAx : Bool)
     .error s!"chromium report missing Epoch 2 marker:\n{rep}"
   else if (rep.splitOn "\"lruCycles\":10000").length <= 1 then
     .error s!"chromium deck.wasm self-test missing lruCycles=10000:\n{rep}"
-  else if (rep.splitOn "\"wtz3Ok\":true").length <= 1 || (rep.splitOn "\"aotGateOk\":true").length <= 1 then
-    .error s!"chromium deck.wasm WTZ3/AOT-gate self-test failed:\n{rep}"
-  else if (rep.splitOn "\"wreelVerified\":true").length <= 1 || (rep.splitOn "\"aotTickOk\":true").length <= 1 then
-    .error s!"chromium .wreel v2 verification or AOT WASM tick execution failed:\n{rep}"
+  else if (rep.splitOn "\"wtz3Ok\":true").length <= 1 || (rep.splitOn "\"aotGateOk\":true").length <= 1 ||
+          (rep.splitOn "\"aotSimBenchOk\":true").length <= 1 then
+    .error s!"chromium deck.wasm WTZ3/AOT-gate/SIM-bench self-test failed:\n{rep}"
+  else if (rep.splitOn "\"wreelVerified\":true").length <= 1 || (rep.splitOn "\"aotTickOk\":true").length <= 1 ||
+          (rep.splitOn "\"lastAotTick\":0,").length > 1 || (rep.splitOn "\"lastSimWord\":0,").length > 1 then
+    .error s!"chromium .wreel v2 verification or non-zero AOT WASM tick/SIM execution failed:\n{rep}"
   else if (rep.splitOn "\"crossBoundaryOk\":true").length <= 1 then
     .error s!"chromium cross-boundary DeckOracle<->V8<->Dawn check failed:\n{rep}"
   else if (rep.splitOn "\"workletReady\":true").length <= 1 then
@@ -634,7 +636,7 @@ def runChromiumCheck (sceneId viewId : Nat) (outPng? : Option String) (perfMode 
         IO.FS.writeBinFile pngPath pngBytes
         match inspectPngHeader pngBytes with
         | some (w, h) =>
-          IO.println s!"PASS shot: {pngPath} ({w}x{h}, {pngBytes.size} B PNG from live WebGPU pongSlab)"
+          IO.println s!"PASS shot: {pngPath} ({w}x{h}, {pngBytes.size} B PNG from live WebGPU litSlab)"
           return 0
         | none =>
           IO.eprintln s!"FAIL invalid PNG header written to {pngPath}"

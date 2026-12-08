@@ -281,10 +281,9 @@ private def emitFluxV2SwitchArm (pass : WgslPassTag) (op : FluxV2Op) : String :=
       "        let c_ok = abs(va.x) < 0.004;\n" ++
       "        res = select(vec4<f32>(0.0), vec4<f32>(1.0), c_ok);\n"
     | .qmcSample =>
-      "        let q_step = bitcast<u32>(va.x) + imm13;\n" ++
-      "        let q1 = bitcast<u32>(vb.x) + q_step * 0x9E3779B9u;\n" ++
-      "        let q2 = bitcast<u32>(vb.y) + q_step * 0xBB67AE85u;\n" ++
-      "        res = vec4<f32>(f32(q1 >> 8u) * 5.9604645e-8, f32(q2 >> 8u) * 5.9604645e-8, bitcast<f32>(q1), bitcast<f32>(q2));\n"
+      "        let q1 = bitcast<u32>(va.x) + 0x9E3779B9u;\n" ++
+      "        let q2 = bitcast<u32>(vb.x) + 0xBB67AE85u;\n" ++
+      "        res = vec4<f32>(bitcast<f32>(q1), bitcast<f32>(q2), f32(q1 >> 8u) * 5.9604645e-8, f32(q2 >> 8u) * 5.9604645e-8);\n"
     | .skipIfScaleLt =>
       "        if (va.x < decode_f12(imm13)) { pc = pc + 1u; }\n" ++
       "        write_dst = false;\n"
@@ -376,24 +375,15 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
   match pass with
   | .visbuf =>
     hdr ++
-    "struct VisOut {\n" ++
-    "  @location(0) id_mat: vec4<u32>,\n" ++
-    "  @location(1) bary_aux: vec4<u32>,\n" ++
-    "  @builtin(frag_depth) depth: f32,\n" ++
-    "};\n\n" ++
     "@group(0) @binding(0) var<storage, read> vis_slab: array<u32>;\n\n" ++
     "@vertex fn vs_vis_box(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {\n" ++
     "  let x = f32((vid & 1u) * 2u) - 1.0;\n" ++
     "  let y = f32(((vid >> 1u) & 1u) * 2u) - 1.0;\n" ++
     "  return vec4<f32>(x, y, 0.5, 1.0);\n" ++
     "}\n\n" ++
-    "@fragment fn fs_vis(@builtin(position) pos: vec4<f32>) -> VisOut {\n" ++
+    "@fragment fn fs_vis(@builtin(position) pos: vec4<f32>) -> @location(0) u32 {\n" ++
     "  let id = vis_slab[u32(pos.x) & 0xFFu];\n" ++
-    "  var out: VisOut;\n" ++
-    "  out.id_mat = vec4<u32>(id, 1u, 0u, 0u);\n" ++
-    "  out.bary_aux = vec4<u32>(u32(pos.x), u32(pos.y), 0u, 0u);\n" ++
-    "  out.depth = clamp(pos.z, 0.0, 1.0);\n" ++
-    "  return out;\n" ++
+    "  return (id & 0xFFFFu) | ((u32(pos.y) & 0xFFFFu) << 16u);\n" ++
     "}\n"
   | .traceVm =>
     -- SRAM: sh_prog (768 * 4 = 3,072 B) + sh_mdt (120 * 4 = 480 B) + sh_cone (64 * 4 = 256 B) + 16 B = 3,824 B <= 4,096 B!
@@ -418,7 +408,7 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "    let b_off = ro_slab[hdr_base & 0x3FFFu];\n" ++
     "    let b_len = ro_slab[(hdr_base + 1u) & 0x3FFFu];\n" ++
     "    let raw_len = select(dispatch_ubo.prog_len, b_len, b_len > 0u && b_len <= 768u);\n" ++
-    "    sh_tape_start = select(0u, b_off, b_len > 0u && b_off + b_len <= 768u);\n" ++
+    "    sh_tape_start = select(0u, b_off, b_len > 0u && b_off <= 768u && b_len <= 768u - b_off);\n" ++
     "    sh_tape_len = max(1u, min(raw_len, 768u));\n" ++
     "  }\n" ++
     "  let load_n = min(max(dispatch_ubo.prog_len, 1u), 768u);\n" ++
@@ -667,7 +657,13 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "  let sky_bot = vec3<f32>(0.14, 0.21, 0.36);\n" ++
     "  let sky_top = vec3<f32>(0.68, 0.80, 0.94);\n" ++
     "  let sky_col = mix(sky_bot, sky_top, clamp(1.0 - uv.y, 0.0, 1.0));\n" ++
-    "  let mat_tint = dispatch_ubo.params0.xyz;\n" ++
+    "  let d_off = dispatch_ubo.data_off;\n" ++
+    "  let data_rgb = vec3<f32>(\n" ++
+    "    bitcast<f32>(ro_slab[d_off & 0x3FFFu]),\n" ++
+    "    bitcast<f32>(ro_slab[(d_off + 1u) & 0x3FFFu]),\n" ++
+    "    bitcast<f32>(ro_slab[(d_off + 2u) & 0x3FFFu])\n" ++
+    "  );\n" ++
+    "  let mat_tint = select(dispatch_ubo.params0.xyz, data_rgb, d_off > 0u && dot(data_rgb, data_rgb) > 0.01);\n" ++
     "  let albedo = select(vec3<f32>(0.74, 0.56, 0.38), mat_tint, dot(mat_tint, mat_tint) > 0.01);\n" ++
     "  let lit_base = albedo * (0.22 + 0.78 * ndl) * (0.72 + 0.28 * hemi) + vec3<f32>(spec);\n" ++
     "  var surf_col = mix(sky_col, lit_base, fog);\n" ++
@@ -701,7 +697,8 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "};\n\n" ++
     "@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {\n" ++
     "  var out: VsOut;\n" ++
-    "  let x = f32((vid << 1u) & 2u);\n" ++
+    "  let _sync = f32(lit_slab[0u] & 1u) * 1e-20;\n" ++
+    "  let x = f32((vid << 1u) & 2u) + _sync;\n" ++
     "  let y = f32(vid & 2u);\n" ++
     "  out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);\n" ++
     "  out.uv = vec2<f32>(x, y);\n" ++

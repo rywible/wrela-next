@@ -27,9 +27,11 @@ import Wrela.Proof.Epoch2.Certifier
 import Wrela.Proof.Epoch2.CompilerTV
 import Wrela.Proof.Epoch2.FrontendSema
 import Wrela.Proof.Epoch2.Ed25519Group
+import Wrela.Proof.Epoch2.Ed25519Sign
 import Wrela.Proof.Epoch2.LowerCpuAot
 import Wrela.Proof.Epoch2.LowerGpuWords
 import Wrela.Proof.Epoch2.LowerRefinement
+import Wrela.Proof.AotWasmRefinement
 
 namespace Wrela.Proof.Epoch2.EndToEnd
 
@@ -69,6 +71,7 @@ open Wrela.Proof.Epoch2.Certifier
 open Wrela.Proof.Epoch2.CompilerTV
 open Wrela.Proof.Epoch2.FrontendSema
 open Wrela.Proof.Epoch2.Ed25519Group
+open Wrela.Proof.Epoch2.Ed25519Sign
 open Wrela.Proof.Epoch2.LowerCpuAot
 open Wrela.Proof.Epoch2.LowerGpuWords
 open Wrela.Proof.Epoch2.LowerRefinement
@@ -260,7 +263,9 @@ theorem lowerModuleV2_certifiesFull (m : WrelaModuleAst) (a : LoweredArtifactV2)
     · cases hLow
     · simp only [Option.some.injEq] at hLow
       subst hLow
-      exact ⟨rfl, rfl, by simp [encU32LE], rfl, congrArg specSha256 rfl, congrArg signWithBuildKey rfl⟩
+      refine ⟨rfl, rfl, by simp [encU32LE], rfl, ?_, ?_⟩
+      · exact congrArg specSha256 rfl
+      · dsimp only; apply congrArg signWithBuildKey; rfl
   rcases hShape with ⟨hPass, hFluxB, hHdrLen8, hMdtEmpty, hDigEq, hSigEq⟩
   rcases compileFieldFnToFluxV2_valid m with ⟨hWsGe2, hWsLe, _, _⟩
   have hFluxLen : a.bundle.fluxV2Bytes.length = (compileFieldFnToFluxV2 m).length * 4 := by

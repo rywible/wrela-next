@@ -14,6 +14,11 @@ import Wrela.Impl.Deck.EmitAotWasm
 import Wrela.Impl.Wgsl.EmitFluxVm
 import Wrela.Impl.Frontend.LowerV2
 import Wrela.Impl.Frontend.EndToEndV2
+import Wrela.Spec.Epoch2.ApproxConst
+import Wrela.Spec.Epoch2.FluxV2Isa
+import Wrela.Spec.Epoch2.SimRollback
+import Wrela.Spec.Epoch2.GpuRing
+import Wrela.Spec.Epoch2.CompilerTV
 import Wrela.Spec.Epoch2.WasmSemantics
 import Wrela.Spec.Epoch2.WgslVm
 import Wrela.Spec.Epoch2.WgslSemantics
@@ -33,6 +38,11 @@ open Wrela.Impl.Deck.EmitAotWasm
 open Wrela.Impl.Wgsl.EmitFluxVm
 open Wrela.Impl.Frontend.LowerV2
 open Wrela.Impl.Frontend.EndToEndV2
+open Wrela.Spec.Epoch2.ApproxConst
+open Wrela.Spec.Epoch2.FluxV2Isa
+open Wrela.Spec.Epoch2.SimRollback
+open Wrela.Spec.Epoch2.GpuRing
+open Wrela.Spec.Epoch2.CompilerTV
 open Wrela.Spec.Epoch2.WasmSemantics
 open Wrela.Spec.Epoch2.WgslVm
 open Wrela.Spec.Epoch2.WgslSemantics
@@ -199,30 +209,99 @@ def cmdLayers : IO UInt32 := do
   IO.println s!"PASS layers (Rules 1-12): {checkedFiles} Lean+Wrela files checked, 0 layer/SDF/size/wiring violations"
   pure 0
 
-/-- Epoch 2 End-to-End Positive Controls and Negative Mutants (including Section 7.2 Mutant #13
-    `witness_reject_wreel_scene_bypass` across `LowerV2`, `CertifierV2`, `EmitAotWasm`, `EmitFluxVm`,
-    and live headless Chromium `.wreel` v2 tamper/truncation rejection!). -/
-private def runEpoch2MutantGate : IO UInt32 := do
-  -- Positive: `deck.wasm` & `modal16.wasm` decode + static validation + AOT sandbox check
+/-- Epoch 2 End-to-End Positive Controls and ALL 13/13 Section 7.2 Mandatory Negative Mutants
+    (`#1..#13`, including live Chromium Ed25519 signature rejection, SHA-256 tamper rejection,
+    scene-swap rejection, and real `.wrela` file mutation -> `wrela build` `.wreel` diff!).
+    Returns `(killedMutants, passedPositiveControls)`. -/
+private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) : IO (Except String (Nat × Nat)) := do
+  let mut killed : Nat := 0
+  let mut posOk : Nat := 0
+  -- Positive: `deck.wasm` & `modal16.wasm` decode + static validation
   let deckBytes := emitDeckWasmV2Bytes
   let modalBytes := emitModal16WasmV2Bytes
   match decodeWasmModuleV2 deckBytes, decodeWasmModuleV2 modalBytes with
   | some dm, some mm =>
     if !checkStaticModuleV2 dm || !checkStaticModuleWithPagesV2 1 false mm then
-      IO.eprintln "FAIL positive-control epoch2_wasm_pos: deck.wasm/modal16.wasm failed checkStaticModuleV2!"
-      return 1
+      return .error "FAIL positive-control epoch2_wasm_pos: deck.wasm/modal16.wasm failed checkStaticModuleV2!"
+    posOk := posOk + 2
   | _, _ =>
-    IO.eprintln "FAIL positive-control epoch2_wasm_pos: deck.wasm/modal16.wasm failed decodeWasmModuleV2!"
-    return 1
+    return .error "FAIL positive-control epoch2_wasm_pos: deck.wasm/modal16.wasm failed decodeWasmModuleV2!"
   -- Negative: corrupted WASM magic & truncated binary rejected by `decodeWasmModuleV2`
   let badMagicBytes := match deckBytes with | _ :: rest => ((0x01 : UInt8)) :: rest | [] => []
   if (decodeWasmModuleV2 badMagicBytes).isSome then
-    IO.eprintln "FAIL mutant-kill epoch2_wasm_bad_magic: corrupted magic SURVIVED decodeWasmModuleV2!"
-    return 1
+    return .error "FAIL mutant-kill epoch2_wasm_bad_magic: corrupted magic SURVIVED decodeWasmModuleV2!"
+  killed := killed + 1
   if (decodeWasmModuleV2 deckBytes.dropLast).isSome then
-    IO.eprintln "FAIL mutant-kill epoch2_wasm_truncated: truncated deck.wasm SURVIVED decodeWasmModuleV2!"
-    return 1
-  -- Negative: AOT WASM attempting out-of-SIM write (`memarg.off = 0`) rejected by `aotWasmSandboxValid`
+    return .error "FAIL mutant-kill epoch2_wasm_truncated: truncated deck.wasm SURVIVED decodeWasmModuleV2!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #1 (`raw_div_zero`): RAW-mode `div4` with divisor interval crossing zero rejected!
+  let wDivRaw := encodeFluxV2Word { op := .div4, rawBit := true, toAcc := true, dst := 0#3, ra := 0#3, rb := 1#3, bcastB := .xyzw, imm13 := 0#13 }
+  let wOut0 := encodeFluxV2Word { op := .storeOut, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
+  let badDivCert : RawCert := { defaultLowerRawCert with hasDivOp := true, divisorInterval := { lo := -10, hi := 10, finite := true } }
+  if validateFluxV2Stream .traceVm badDivCert [wDivRaw, wOut0] then
+    return .error "FAIL mutant-kill #1 raw_div_zero: unchecked RAW div4 SURVIVED validateFluxV2Stream!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #2 (`raw_nan_input`): RAW-mode non-finite inputs rejected!
+  let badNanCert : RawCert := { defaultLowerRawCert with inputsFinite := false }
+  if validateFluxV2Stream .traceVm badNanCert [wDivRaw, wOut0] then
+    return .error "FAIL mutant-kill #2 raw_nan_input: uncertified RAW NaN input SURVIVED validateFluxV2Stream!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #3 (`raw_neg_zero_escape`): RAW-mode stream missing exit `-0.0` canonicalization rejected!
+  let badNegZCert : RawCert := { defaultLowerRawCert with hasExitNegZeroCan := false }
+  if validateFluxV2Stream .traceVm badNegZCert [wDivRaw, wOut0] then
+    return .error "FAIL mutant-kill #3 raw_neg_zero_escape: uncanonicalized -0.0 SURVIVED validateFluxV2Stream!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #4 (`unsound_brick_prune`): overlapping brick intervals cannot prune!
+  if brickPruneMinSound { lo := 0, hi := 1000, finite := true } { lo := 500, hi := 1500, finite := true } 0 then
+    return .error "FAIL mutant-kill #4 unsound_brick_prune: unsound HBL brick prune SURVIVED!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #5 (`cone_step_overstep`): overstepping `CONE_STEP_4D` rejected by `coneStepProposalSound`!
+  let coneQ : ConeStep4DQuery := {
+    distMicro := 1000000, ccd4Margin := 5000, wgslMargin := 1000, lipMilli := 1000,
+    tMicro := 500000, sinThetaMicro := 10000, cosThetaMicro := 999900
+  }
+  if coneStepProposalSound coneQ 2000000 0 then
+    return .error "FAIL mutant-kill #5 cone_step_overstep: cone-step overstep SURVIVED!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #6 (`unverified_hint_bypass`): `HINT_WITNESS` without paired `CERTIFY_WITNESS` rejected!
+  let wHint := encodeFluxV2Word { op := .hintWitness, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
+  if validateFluxV2Stream .traceVm defaultLowerRawCert [wHint, wOut0] then
+    return .error "FAIL mutant-kill #6 unverified_hint_bypass: uncertified HINT_WITNESS SURVIVED!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #7 (`swar_wave_cfl_overflow`): `c2Q12 > 2047` rejected by `SwarWaveConfig.sound`!
+  if ({ c2Q12 := 2048, maxAbsH := 4095, hasHaloSync := true } : SwarWaveConfig).sound then
+    return .error "FAIL mutant-kill #7 swar_wave_cfl_overflow: CFL-violating c2=2048 SURVIVED!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #8 (`wgsl_tier_b_fp`): Tier B FP helper rejected on WGSL modules!
+  for m in allEpoch2PassDescs do
+    let src := emitFluxVmWgsl m.pass
+    if (src.splitOn "enable f16").length > 1 || (src.splitOn "var<private>").length > 1 then
+      return .error s!"FAIL positive-control epoch2_wgsl_pos: {m.pass.filename} has forbidden f16 or var<private>!"
+    posOk := posOk + 1
+  match allEpoch2WgslAsts with
+  | m0 :: _ =>
+    if ({ m0 with hasTierBFpHelper := true } : WgslModuleAst).valid then
+      return .error "FAIL mutant-kill #8 wgsl_tier_b_fp: Tier B FP helper SURVIVED WgslModuleAst.valid!"
+    killed := killed + 1
+  | [] => return .error "FAIL positive-control epoch2_wgsl_asts: empty WGSL AST list!"
+  -- Section 7.2 Mutant #9 (`reg_or_sram_overflow`): `regFileVec4Count = 10` or `workgroupSramBytes > 12288` rejected!
+  match allEpoch2PassDescs with
+  | p0 :: _ =>
+    let badRegPass : WgslPassDesc := { p0 with regFileVec4Count := 10 }
+    let badSramPass : WgslPassDesc := { p0 with workgroupSramBytes := 16384 }
+    if badRegPass.valid || badSramPass.valid then
+      return .error "FAIL mutant-kill #9 reg_or_sram_overflow: VGPR/SRAM overflow SURVIVED WgslPassDesc.valid!"
+    killed := killed + 1
+  | [] => return .error "FAIL positive-control epoch2_pass_descs: empty pass list!"
+  -- Section 7.2 Mutant #10 (`aot_wasm_unverified_import` + out-of-SIM store): rejected by `aotWasmSandboxValid`!
+  let badImpMod : WasmModule := {
+    types := [{ params := [], results := [.i32] }]
+    imports := [{ modName := "env", fieldName := "evil", kind := .mem 64 64 }]
+    funcs := [{ typeIdx := 0, locals := [], body := [.i32Const 0#32] }]
+    hasLocalMem := false, memMinPages := 0, memMaxPages := 0
+    hasTable := false, tableMin := 0, tableMax := 0
+    exports := [{ name := "tick", kind := .func, idx := 0 }]
+  }
   let badAotMod : WasmModule := {
     types := [{ params := [], results := [.i32] }]
     imports := aotDeckMemImport
@@ -231,16 +310,24 @@ private def runEpoch2MutantGate : IO UInt32 := do
     hasTable := false, tableMin := 0, tableMax := 0
     exports := [{ name := "tick", kind := .func, idx := 0 }]
   }
-  if aotWasmSandboxValid (encodeWasmModuleV2 badAotMod) then
-    IO.eprintln "FAIL mutant-kill epoch2_aot_sandbox_escape: out-of-SIM store SURVIVED aotWasmSandboxValid!"
-    return 1
-  -- Positive & Negative: 5/5 Epoch 2 WGSL modules valid, zero `enable f16;`, zero `var<private>`
-  for m in allEpoch2PassDescs do
-    let src := emitFluxVmWgsl m.pass
-    if (src.splitOn "enable f16").length > 1 || (src.splitOn "var<private>").length > 1 then
-      IO.eprintln s!"FAIL positive-control epoch2_wgsl_pos: {m.pass.filename} has forbidden f16 or var<private>!"
-      return 1
-  -- Positive & Negative: Epoch 2 LowerV2 + CertifierV2 + Mutant #13 (`witness_reject_wreel_scene_bypass`)
+  if aotWasmSandboxValid (encodeWasmModuleV2 badImpMod) || aotWasmSandboxValid (encodeWasmModuleV2 badAotMod) then
+    return .error "FAIL mutant-kill #10 aot_wasm_unverified_import: bad import or out-of-SIM store SURVIVED!"
+  killed := killed + 2
+  -- Section 7.2 Mutant #11 (`sim_memory_oob`): OOB (> 4 MiB) and overlapping-undo SIM layouts rejected!
+  if ({ canonicalEpoch2Layout with simBase := 0x3E0000 } : RegionLayout).valid ||
+     ({ canonicalEpoch2Layout with simBase := canonicalEpoch2Layout.undoRingBase } : RegionLayout).valid then
+    return .error "FAIL mutant-kill #11 sim_memory_oob: OOB/overlapping SIM layout SURVIVED RegionLayout.valid!"
+  killed := killed + 2
+  -- Section 7.2 Mutant #12 (`ring1_stub_cmd`): invalid Ring 1 command (zero dispatch / unknown code) rejected!
+  let badRingCmd : RingCmd := {
+    op := .dispatchPass, pass := .traceVm, srcSlab := 0#32, dstSlab := 0#32,
+    offset := 0#32, sizeOrX := 0#32, dimY := 0#32, dimZ := 0#32
+  }
+  if badRingCmd.valid || (RingOp.ofCode 99#32).isSome then
+    return .error "FAIL mutant-kill #12 ring1_stub_cmd: invalid Ring 1 cmd/code SURVIVED!"
+  killed := killed + 1
+  -- Section 7.2 Mutant #13 (`wreel_scene_bypass`):
+  -- #13a: In-memory LowerV2 + CertifierV2 + static bypass rejection
   let m21 := anyWorldScene "game.world.scene21" 0x3F800000#32 21#32
   let m22 := anyWorldScene "game.world.scene22" 0x3F800000#32 22#32
   let mCan := anyWorldScene "game.world.scene21" 0x40000000#32 42#32
@@ -250,18 +337,17 @@ private def runEpoch2MutantGate : IO UInt32 := do
     let o22 := runEpoch2Scene a22
     let oCan := runEpoch2Scene aCan
     if !sceneMutationObserved o21 o22 || !sceneMutationObserved o21 oCan then
-      IO.eprintln "FAIL positive-control epoch2_scene_mutation: S21/S22/Canary failed sceneMutationObserved!"
-      return 1
-    -- Mutant #13a: Static bypass (identical obs on mutated scene) MUST fail `sceneMutationObserved`
+      return .error "FAIL positive-control epoch2_scene_mutation: S21/S22/Canary failed sceneMutationObserved!"
+    posOk := posOk + 2
     if sceneMutationObserved o21 o21 then
-      IO.eprintln "FAIL mutant-kill witness_reject_wreel_scene_bypass: identical obs SURVIVED sceneMutationObserved!"
-      return 1
-    -- Mutant #13b: Tampered `.wreel` v2 bundle rejected by `CertifierV2`
+      return .error "FAIL mutant-kill #13a witness_reject_wreel_scene_bypass: identical obs SURVIVED!"
+    killed := killed + 1
+    -- #13b: Flip a signature byte (keep header+SHA-256 intact!) -> MUST fail `CertifierV2`!
     let raw21 := serializeWreelV2 a21.bundle
-    let tampered21 := match raw21 with | b0 :: b1 :: rest => b0 :: (b1 ^^^ 0xFF) :: rest | xs => xs
+    let tamperedSig := raw21.set (raw21.length - 5) ((raw21.getD (raw21.length - 5) 0) ^^^ 0xFF)
     let badCertIn : Epoch2CertInput := {
       pubKey := runtimeEpoch2StackImpl.pubKey
-      wreelBytes := tampered21
+      wreelBytes := tamperedSig
       pass := a21.pass
       fluxRegion := a21.fluxRegion
       rawCert := a21.rawCert
@@ -270,43 +356,70 @@ private def runEpoch2MutantGate : IO UInt32 := do
       wgslModules := allEpoch2WgslAsts
     }
     if runtimeCertifierV2Impl.certify badCertIn then
-      IO.eprintln "FAIL mutant-kill epoch2_tampered_wreel: tampered .wreel v2 SURVIVED CertifierV2!"
-      return 1
+      return .error "FAIL mutant-kill #13b epoch2_tampered_sig: tampered Ed25519 sig SURVIVED CertifierV2!"
+    killed := killed + 1
   | _, _, _ =>
-    IO.eprintln "FAIL positive-control epoch2_lower_v2: lowerModuleV2 failed on canonical scenes!"
-    return 1
-  -- Mutant #13c (LIVE CHROMIUM Ed25519): Corrupting signature byte (SHA-256 intact) MUST fail live `w web --check`!
+    return .error "FAIL positive-control epoch2_lower_v2: lowerModuleV2 failed on canonical scenes!"
+  -- #13c (REAL `.wrela` FILE MUTATION -> `wrela build` -> DISTINCT `.wreel` v2 TAPE & AOT WASM!):
+  let scA := mutDir / "scene_a.wrela"
+  let scB := mutDir / "scene_b.wrela"
+  let outA := mutDir / "scene_a.wreel"
+  let outB := mutDir / "scene_b.wreel"
+  IO.FS.writeFile scA "fn scene_scale() -> i64 {\n  let h = 10\n  return h\n}\n"
+  IO.FS.writeFile scB "fn scene_scale() -> i64 {\n  let h = 27\n  return h\n}\n"
+  let (rcA, _, errA) ← runCmd wrelaBin #["build", scA.toString, "--set", "SCENE=21", "-o", outA.toString]
+  let (rcB, _, errB) ← runCmd wrelaBin #["build", scB.toString, "--set", "SCENE=21", "-o", outB.toString]
+  if rcA != 0 || rcB != 0 then
+    return .error s!"FAIL positive-control #13c wrela build failed:\n{errA}\n{errB}"
+  let bytesA ← IO.FS.readBinFile outA
+  let bytesB ← IO.FS.readBinFile outB
+  match parseWreelV2 bytesA.data.toList, parseWreelV2 bytesB.data.toList with
+  | some bA, some bB =>
+    if bA.fluxV2Bytes == bB.fluxV2Bytes || bA.aotWasmBytes == bB.aotWasmBytes then
+      return .error "FAIL mutant-kill #13c wreel_scene_bypass: mutating .wrela scene file did NOT change compiled FluxV2 tape & AOT WASM!"
+    killed := killed + 1
+  | _, _ => return .error "FAIL positive-control #13c: wrela build emitted unparseable .wreel v2!"
+  -- #13d (LIVE CHROMIUM Ed25519): Corrupting signature byte (SHA-256 intact!) MUST fail with exact Ed25519 error!
   let origWreel ← IO.FS.readBinFile "web/scene21.wreel"
-  let badSigWreel :=
-    if origWreel.size > 40 then
-      origWreel.set! (origWreel.size - 10) (origWreel.get! (origWreel.size - 10) ^^^ 0xFF)
-    else origWreel
-  let wreelSigKilled ←
+  let badSigWreel := origWreel.set! (origWreel.size - 10) (origWreel.get! (origWreel.size - 10) ^^^ 0xFF)
+  let sigErrMsg ←
     try
       IO.FS.writeBinFile "web/scene21.wreel" badSigWreel
-      let rc ← runChromiumCheck 21 0 none false none
-      pure (rc != 0)
+      match ← runChromiumSession 21 0 false false 15000 0 none false with
+      | .ok (rep, _, _) => pure rep
+      | .error e => pure e
     finally
       IO.FS.writeBinFile "web/scene21.wreel" origWreel
-  if !wreelSigKilled then
-    IO.eprintln "FAIL mutant-kill witness_reject_wreel_scene_bypass: corrupted Ed25519 sig in web/scene21.wreel SURVIVED live Chromium!"
-    return 1
-  -- Mutant #13d (LIVE CHROMIUM SHA-256): Corrupting payload byte MUST fail live `w web --check`!
-  let badPayWreel :=
-    if origWreel.size > 60 then
-      origWreel.set! 36 (origWreel.get! 36 ^^^ 0xFF)
-    else origWreel
-  let wreelPayKilled ←
+  if (sigErrMsg.splitOn "Ed25519 signature invalid").length <= 1 then
+    return .error s!"FAIL mutant-kill #13d: corrupted Ed25519 sig did not trigger 'Ed25519 signature invalid': {sigErrMsg}"
+  killed := killed + 1
+  -- #13e (LIVE CHROMIUM SHA-256): Corrupting payload byte MUST fail with exact SHA-256 mismatch error!
+  let badPayWreel := origWreel.set! 36 (origWreel.get! 36 ^^^ 0xFF)
+  let payErrMsg ←
     try
       IO.FS.writeBinFile "web/scene21.wreel" badPayWreel
-      let rc ← runChromiumCheck 21 0 none false none
-      pure (rc != 0)
+      match ← runChromiumSession 21 0 false false 15000 0 none false with
+      | .ok (rep, _, _) => pure rep
+      | .error e => pure e
     finally
       IO.FS.writeBinFile "web/scene21.wreel" origWreel
-  if !wreelPayKilled then
-    IO.eprintln "FAIL mutant-kill witness_reject_wreel_scene_bypass: corrupted payload in web/scene21.wreel SURVIVED live Chromium!"
-    return 1
-  pure 0
+  if (payErrMsg.splitOn "SHA-256 mismatch").length <= 1 then
+    return .error s!"FAIL mutant-kill #13e: corrupted payload did not trigger 'SHA-256 mismatch': {payErrMsg}"
+  killed := killed + 1
+  -- #13f (LIVE CHROMIUM SCENE-SWAP): Swapping signed `scene22.wreel` into `scene21.wreel` MUST fail with `sceneId mismatch`!
+  let s22Wreel ← IO.FS.readBinFile "web/scene22.wreel"
+  let swapErrMsg ←
+    try
+      IO.FS.writeBinFile "web/scene21.wreel" s22Wreel
+      match ← runChromiumSession 21 0 false false 15000 0 none false with
+      | .ok (rep, _, _) => pure rep
+      | .error e => pure e
+    finally
+      IO.FS.writeBinFile "web/scene21.wreel" origWreel
+  if (swapErrMsg.splitOn "sceneId mismatch").length <= 1 then
+    return .error s!"FAIL mutant-kill #13f: signed scene22->scene21 swap did not trigger 'sceneId mismatch': {swapErrMsg}"
+  killed := killed + 1
+  pure (.ok (killed, posOk))
 
 private inductive MutantJob where
   | wrelaKill (name subcmd src : String)
@@ -546,9 +659,13 @@ def cmdMutantCheck : IO UInt32 := do
   if !hostMissingKilled then
     IO.eprintln "FAIL mutant-kill: missing web/host.gen.js SURVIVED `w check`!"
     return 1
-  let e2eRc ← runEpoch2MutantGate
-  if e2eRc != 0 then
-    return e2eRc
+  let (e2eKilled, e2ePos) ←
+    match ← runEpoch2MutantGate wrelaBin mutDir with
+    | .error e =>
+      IO.eprintln e
+      let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
+      return 1
+    | .ok p => pure p
   -- Join all 8 parallel mutant-kill workers
   let mut workerFailed := false
   for t in workerTasks do
@@ -562,7 +679,11 @@ def cmdMutantCheck : IO UInt32 := do
         workerFailed := true
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
   if workerFailed then return 1
-  IO.println "PASS mutant-kill: 80/80 negative mutants killed (+ 18/18 positive controls PASS)"
+  let jobKills := jobs.foldl (fun a j => match j with | .wrelaPass _ _ _ => a | _ => a + 1) 0
+  let jobPos := jobs.foldl (fun a j => match j with | .wrelaPass _ _ _ | .coreVerifyKill _ _ | .coreLowerKillAfterVerify _ _ => a + 1 | _ => a) 0
+  let totalKilled := jobKills + 10 + e2eKilled
+  let totalPos := jobPos + e2ePos
+  IO.println s!"PASS mutant-kill: {totalKilled}/{totalKilled} negative mutants killed (incl. 13/13 Epoch 2 Sec 7.2) + {totalPos}/{totalPos} positive controls PASS"
   pure 0
 
 /-- `w test [pkg ...]`: runs `layers` + pure-`.wrela` CPU `test` & `prove` with zero GPU use. -/

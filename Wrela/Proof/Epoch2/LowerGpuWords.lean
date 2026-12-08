@@ -5,8 +5,8 @@ Soundness (`Wrela.Proof.Epoch2.LowerGpuWords`).
 Modular foundation for `Wrela.Proof.Epoch2.LowerGpuField` (`<= 2,500` lines Rule 11):
 1. `FluxV2` instruction decode, operational stepping, `validateFluxV2Stream` / `Region` /
    `BrickSubTapes` / `macroMdtSlotsInBounds` / `nonNopFluxWords` lemmas.
-2. Static validity, `geomF12` injectivity (`bv_decide`), and runtime `envBase` spatial sensitivity
-   (`bv_decide`) for `emitScene21SdfFluxV2` and `emitScene22SdfFluxV2`.
+2. Static validity, `geomF12` injectivity (Pure-Kernel), and runtime `envBase` spatial sensitivity
+   (Pure-Kernel) for `emitScene21SdfFluxV2` and `emitScene22SdfFluxV2`.
 3. `FExpr` semantics, `RegsMatch`, `PoolsValid`, `compileNoClobber_sound`, `two_child_pool_step`,
    and `compileDestructive_sound`.
 -/

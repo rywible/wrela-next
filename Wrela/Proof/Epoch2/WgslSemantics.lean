@@ -2,7 +2,7 @@
 Epoch 2 Algebraic Structural WGSL Tape-VM Semantics & Tier B GPU Ban Proofs
 (`Wrela.Proof.Epoch2.WgslSemantics`).
 
-Verified-SAT Tier (`bv_decide` proves FTZ-immune `wgslCanonicalizeZero32 x = canonicalizeZero32 x`
+Pure-Kernel Tier (zero `bv_decide`; proves FTZ-immune `wgslCanonicalizeZero32 x = canonicalizeZero32 x`
 across ALL `2^32` IEEE-754 `f32` bit patterns, `0` sorry, `0` custom axioms).
 Instantiates `VerifiedWgslSemanticsV2` directly over production `EmitFluxVm.runtimeWgslSemanticsV2Impl`.
 -/
