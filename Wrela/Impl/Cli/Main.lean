@@ -581,14 +581,16 @@ private def checkGateMarks : IO UInt32 := do
     `w perf 21 0 --serial`, and `tools/gate.json` enforcement; `cmdCheck true` already runs
     `deck-oracle --diff-100k` and live Chromium WebGPU + golden `PSNR >= 42 dB` on SCENE 21 & 22). -/
 def cmdGate : IO UInt32 := do
-  let cRc ← cmdCheck true
-  if cRc != 0 then return cRc
-  let mRc ← cmdMutantCheck
-  if mRc != 0 then return mRc
+  -- Run hardware GPU timestamp benchmarks BEFORE the 180 CPU-second uncached audit + mutant burst
+  -- so fanless SoC thermal/DVFS throttling from CPU verification does not skew GPU clock readings.
   let pRc ← cmdPerf 21 0 false true
   if pRc != 0 then return pRc
   let pRc22 ← cmdPerf 22 0 false true
   if pRc22 != 0 then return pRc22
+  let cRc ← cmdCheck true
+  if cRc != 0 then return cRc
+  let mRc ← cmdMutantCheck
+  if mRc != 0 then return mRc
   let gRc ← checkGateMarks
   if gRc != 0 then return gRc
   IO.println "PASS w gate (uncached nanoda_bin + 13/13 Epoch 2 mutant-kill + non-degeneracy + 5-pass 9-GPU perf S21/S22 + 100k 4-lane soak + goldens >= 42 dB + gate-marks)"
