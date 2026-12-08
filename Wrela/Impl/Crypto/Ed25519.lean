@@ -178,21 +178,18 @@ def decodePointList (bs : List UInt8) : Option ExtPoint :=
     | none => none
     | some x => some { x := x, y := y, z := 1, t := mulP x y }
 
-/-- Pure kernel-reducible RFC 8032 Ed25519 verifier over `List UInt8` (structural recursion!). -/
+/-- True iff `pt` lies in the 8-element small-order torsion subgroup (`8 * pt = O`),
+    rejecting identity `[1, 0..0]`, order-2, order-4 (`zero32`), and order-8 points. -/
+def isSmallOrder (pt : ExtPoint) : Bool :=
+  let p2 := pointAdd pt pt
+  let p4 := pointAdd p2 p2
+  let p8 := pointAdd p4 p4
+  p8.x % p == 0 && p8.y % p == p8.z % p
+
+/-- Pure kernel-reducible strict RFC 8032 Ed25519 verifier over `List UInt8` (canonical `S < L`
+    and full 8-torsion subgroup rejection on both `A` and `R`, delegating to `CryptoWreel.specEd25519Verify`). -/
 def verifyList (pubKey msg sig : List UInt8) : Bool :=
-  if pubKey.length != 32 || sig.length != 64 then false
-  else
-    let rEnc := sig.take 32
-    let s := natFromLEList (sig.drop 32)
-    if s >= q then false
-    else
-      match decodePointList pubKey, decodePointList rEnc with
-      | some aPt, some rPt =>
-        let k := natFromLEList (sha512Arr (rEnc ++ pubKey ++ msg).toArray).toList % q
-        let lhs := pointMul s basePoint
-        let rhs := pointAdd rPt (pointMul k aPt)
-        mulP lhs.x rhs.z == mulP rhs.x lhs.z && mulP lhs.y rhs.z == mulP rhs.y lhs.z
-      | _, _ => false
+  Wrela.Spec.Epoch2.CryptoWreel.specEd25519Verify pubKey msg sig
 
 /-- Verifies a 64-byte RFC 8032 Ed25519 signature against 32-byte `pubKey` and `msg`. -/
 def verify (pubKey msg sig : ByteArray) : Bool :=

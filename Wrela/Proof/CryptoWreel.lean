@@ -305,7 +305,7 @@ theorem verifiedCryptoWreelWitness : VerifiedCryptoWreel runtimeCryptoWreelImpl 
   ed25519RejectsForged := by set_option maxRecDepth 262144 in decide
   ed25519RejectsShortPub := by
     intro pub msg sig hne
-    unfold runtimeCryptoWreelImpl verifyList
+    unfold runtimeCryptoWreelImpl verifyList Wrela.Spec.Epoch2.CryptoWreel.specEd25519Verify
     have hb : (pub.length != 32) = true := by simp [hne]
     simp [hb]
   obsMatchesBytes := fun _ => rfl
