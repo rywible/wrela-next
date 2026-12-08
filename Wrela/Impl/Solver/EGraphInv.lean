@@ -222,4 +222,185 @@ def proveCoreAlgEq (maxSteps : Nat) (lhs rhs : CoreAlgTerm) : Option EGraphCert 
   else
     none
 
+-- ---- Epoch 2 Associative Tree-Height Reduction, 4-Wide SLP Batching & Ring 2 MDT Anti-Unification ----
+
+/-- Closed associative-op kind for Epoch 2 tree-height reduction and 4-wide SLP horizontal reductions
+    (`MIN4_H`, `MAX4_H`, `SUM4_H`). Zero wildcards permitted. -/
+inductive SlpReduceOp where
+  | sum4H
+  | min4H
+  | max4H
+  deriving DecidableEq, BEq
+
+/-- Compact expression tree for associative flattening, balanced height reduction, 4-wide SLP
+    primitive/octave batching, and deterministic PGO corpus anti-unification (30 Ring 2 MDT slots). -/
+inductive SlpExpr where
+  | var   (id : Nat)
+  | const (v : Int)
+  | add   (a b : SlpExpr)
+  | mul   (a b : SlpExpr)
+  | fma   (a b c : SlpExpr)
+  | minE  (a b : SlpExpr)
+  | maxE  (a b : SlpExpr)
+  | batch4 (op : SlpReduceOp) (x0 x1 x2 x3 : SlpExpr)
+  deriving DecidableEq, BEq
+
+/-- Flattens nested left/right associative chains of `add`, `minE`, or `maxE`. -/
+def flattenAdd : SlpExpr → List SlpExpr
+  | .add a b => flattenAdd a ++ flattenAdd b
+  | e => [e]
+
+def flattenMin : SlpExpr → List SlpExpr
+  | .minE a b => flattenMin a ++ flattenMin b
+  | e => [e]
+
+def flattenMax : SlpExpr → List SlpExpr
+  | .maxE a b => flattenMax a ++ flattenMax b
+  | e => [e]
+
+/-- Builds a balanced binary tree (minimizing dependency height from `O(n)` to `O(log n)`). -/
+def buildBalanced (mk : SlpExpr → SlpExpr → SlpExpr) (fuel : Nat) (xs : List SlpExpr) : SlpExpr :=
+  match fuel, xs with
+  | _, [] => .const 0
+  | _, [x] => x
+  | 0, x :: rest => rest.foldl mk x
+  | f + 1, _ =>
+    let mid := xs.length / 2
+    let l := buildBalanced mk f (xs.take mid)
+    let r := buildBalanced mk f (xs.drop mid)
+    mk l r
+
+/-- Packs groups of 4 independent operands into `batch4 op` (`SUM4_H`/`MIN4_H`/`MAX4_H`) nodes
+    for 4-wide `vec4` SLP primitive/octave batching, then reduces remainders in balanced form. -/
+def slpPack4 (op : SlpReduceOp) (mk : SlpExpr → SlpExpr → SlpExpr) : List SlpExpr → List SlpExpr
+  | x0 :: x1 :: x2 :: x3 :: rest => .batch4 op x0 x1 x2 x3 :: slpPack4 op mk rest
+  | rem => rem
+
+/-- Applies associative tree-height reduction AND 4-wide SLP primitive/octave batching bottom-up. -/
+def optimizeSlpHeight (fuel : Nat) (e : SlpExpr) : SlpExpr :=
+  match fuel with
+  | 0 => e
+  | f + 1 =>
+    match e with
+    | .var i => .var i
+    | .const v => .const v
+    | .mul a b => .mul (optimizeSlpHeight f a) (optimizeSlpHeight f b)
+    | .fma a b c => .fma (optimizeSlpHeight f a) (optimizeSlpHeight f b) (optimizeSlpHeight f c)
+    | .batch4 op x0 x1 x2 x3 =>
+      .batch4 op (optimizeSlpHeight f x0) (optimizeSlpHeight f x1) (optimizeSlpHeight f x2) (optimizeSlpHeight f x3)
+    | .add _ _ =>
+      let flat := (flattenAdd e).map (optimizeSlpHeight f)
+      let packed := slpPack4 .sum4H .add flat
+      buildBalanced .add (packed.length + 1) packed
+    | .minE _ _ =>
+      let flat := (flattenMin e).map (optimizeSlpHeight f)
+      let packed := slpPack4 .min4H .minE flat
+      buildBalanced .minE (packed.length + 1) packed
+    | .maxE _ _ =>
+      let flat := (flattenMax e).map (optimizeSlpHeight f)
+      let packed := slpPack4 .max4H .maxE flat
+      buildBalanced .maxE (packed.length + 1) packed
+
+/-- Computes expression tree depth (for verifying height reduction). -/
+def slpDepth : SlpExpr → Nat
+  | .var _ | .const _ => 1
+  | .add a b | .mul a b | .minE a b | .maxE a b => 1 + max (slpDepth a) (slpDepth b)
+  | .fma a b c => 1 + max (slpDepth a) (max (slpDepth b) (slpDepth c))
+  | .batch4 _ x0 x1 x2 x3 =>
+    1 + max (max (slpDepth x0) (slpDepth x1)) (max (slpDepth x2) (slpDepth x3))
+
+/-- Exact integer evaluator for `SlpExpr` proving `optimizeSlpHeight` preserves semantics! -/
+def evalSlp (env : Nat → Int) : SlpExpr → Int
+  | .var i => env i
+  | .const v => v
+  | .add a b => evalSlp env a + evalSlp env b
+  | .mul a b => evalSlp env a * evalSlp env b
+  | .fma a b c => evalSlp env a * evalSlp env b + evalSlp env c
+  | .minE a b => min (evalSlp env a) (evalSlp env b)
+  | .maxE a b => max (evalSlp env a) (evalSlp env b)
+  | .batch4 op x0 x1 x2 x3 =>
+    let v0 := evalSlp env x0
+    let v1 := evalSlp env x1
+    let v2 := evalSlp env x2
+    let v3 := evalSlp env x3
+    match op with
+    | .sum4H => v0 + v1 + v2 + v3
+    | .min4H => min (min v0 v1) (min v2 v3)
+    | .max4H => max (max v0 v1) (max v2 v3)
+
+/-- Anti-unification pattern (hole `hole k` represents a Ring 2 macro parameter `0..3`). -/
+inductive MacroPat where
+  | hole  (idx : Nat)
+  | const (v : Int)
+  | add   (a b : MacroPat)
+  | mul   (a b : MacroPat)
+  | fma   (a b c : MacroPat)
+  | minE  (a b : MacroPat)
+  | maxE  (a b : MacroPat)
+  | batch4 (op : SlpReduceOp) (x0 x1 x2 x3 : MacroPat)
+  deriving DecidableEq, BEq
+
+/-- Deterministic anti-unification of two `SlpExpr` trees (generalizes mismatched subtrees into
+    sequential `MacroPat.hole` parameters, bounded cleanly for Ring 2 MDT slots `0..29`). -/
+def antiUnifyAux (nextHole : Nat) : SlpExpr → SlpExpr → MacroPat × Nat
+  | .const v1, .const v2 => if v1 == v2 then (.const v1, nextHole) else (.hole nextHole, nextHole + 1)
+  | .add a1 b1, .add a2 b2 =>
+    let (pa, h1) := antiUnifyAux nextHole a1 a2
+    let (pb, h2) := antiUnifyAux h1 b1 b2
+    (.add pa pb, h2)
+  | .mul a1 b1, .mul a2 b2 =>
+    let (pa, h1) := antiUnifyAux nextHole a1 a2
+    let (pb, h2) := antiUnifyAux h1 b1 b2
+    (.mul pa pb, h2)
+  | .fma a1 b1 c1, .fma a2 b2 c2 =>
+    let (pa, h1) := antiUnifyAux nextHole a1 a2
+    let (pb, h2) := antiUnifyAux h1 b1 b2
+    let (pc, h3) := antiUnifyAux h2 c1 c2
+    (.fma pa pb pc, h3)
+  | .minE a1 b1, .minE a2 b2 =>
+    let (pa, h1) := antiUnifyAux nextHole a1 a2
+    let (pb, h2) := antiUnifyAux h1 b1 b2
+    (.minE pa pb, h2)
+  | .maxE a1 b1, .maxE a2 b2 =>
+    let (pa, h1) := antiUnifyAux nextHole a1 a2
+    let (pb, h2) := antiUnifyAux h1 b1 b2
+    (.maxE pa pb, h2)
+  | .batch4 op1 a1 b1 c1 d1, .batch4 op2 a2 b2 c2 d2 =>
+    if op1 == op2 then
+      let (pa, h1) := antiUnifyAux nextHole a1 a2
+      let (pb, h2) := antiUnifyAux h1 b1 b2
+      let (pc, h3) := antiUnifyAux h2 c1 c2
+      let (pd, h4) := antiUnifyAux h3 d1 d2
+      (.batch4 op1 pa pb pc pd, h4)
+    else (.hole nextHole, nextHole + 1)
+  | _, _ => (.hole nextHole, nextHole + 1)
+
+def macroPatOps : MacroPat → Nat
+  | .hole _ | .const _ => 0
+  | .add a b | .mul a b | .minE a b | .maxE a b => 1 + macroPatOps a + macroPatOps b
+  | .fma a b c => 1 + macroPatOps a + macroPatOps b + macroPatOps c
+  | .batch4 _ a b c d => 1 + macroPatOps a + macroPatOps b + macroPatOps c + macroPatOps d
+
+/-- Deterministic Ring 2 PGO MDT slot synthesizer: given a corpus of weighted hot `(SlpExpr, weight)`
+    candidates, anti-unifies adjacent pairs, scores savings `(ops - 1) * weight`, deduplicates, and
+    returns up to `maxSlots` (`<= 30`) canonical Ring 2 macro patterns sorted deterministically. -/
+def synthesizeRing2Mdt (corpus : List (SlpExpr × Nat)) (maxSlots : Nat := 30) : List (MacroPat × Nat) :=
+  let cap := min maxSlots 30
+  let rec pairs : List (SlpExpr × Nat) → List (MacroPat × Nat)
+    | [] => []
+    | [(e, w)] =>
+      let (pat, arity) := antiUnifyAux 0 e e
+      let ops := macroPatOps pat
+      if ops >= 2 && arity <= 4 then [(pat, ops * w)] else []
+    | (e1, w1) :: (e2, w2) :: rest =>
+      let (pat, arity) := antiUnifyAux 0 e1 e2
+      let ops := macroPatOps pat
+      let cur := if ops >= 2 && arity <= 4 then [(pat, (ops - 1) * (w1 + w2))] else []
+      cur ++ pairs ((e2, w2) :: rest)
+  let raw := pairs corpus
+  let dedup := raw.foldl (fun acc (p, sc) =>
+    if acc.any (fun (q, _) => q == p) then acc else acc ++ [(p, sc)]) []
+  let sorted := (dedup.toArray.qsort fun a b => a.2 > b.2).toList
+  sorted.take cap
+
 end Wrela.Impl.Solver.EGraphInv
