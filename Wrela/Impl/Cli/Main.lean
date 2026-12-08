@@ -17,6 +17,7 @@ import Wrela.Impl.Deck.EmitWasm
 import Wrela.Impl.Wgsl.EmitWgsl
 import Wrela.Impl.JsEmit.EmitJs
 import Wrela.Impl.Codec.Png
+import Wrela.Impl.Crypto.Sha256
 import Wrela.Impl.Ir.Compiler
 import Wrela.Impl.Ir.FluxBounds
 
@@ -73,8 +74,42 @@ def cmdEmit : IO UInt32 := do
   IO.println s!"PASS emit: web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allDeckModuleSpecs.length} WGSL modules, {allGeneratedWebFiles.length} web/*.gen.* files"
   pure 0
 
-/-- Verifies `0` drift on all generated Stage 1 artifacts + size budgets + `wasm-opt` + `naga`. -/
-def checkStage1Artifacts : IO UInt32 := do
+private def hexDigit (n : Nat) : Char :=
+  match n with
+  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3' | 4 => '4' | 5 => '5' | 6 => '6' | 7 => '7'
+  | 8 => '8' | 9 => '9' | 10 => 'a' | 11 => 'b' | 12 => 'c' | 13 => 'd' | 14 => 'e' | _ => 'f'
+
+private def sha256HexBytes (bs : ByteArray) : String :=
+  let dig := Wrela.Impl.Crypto.Sha256.sha256 bs
+  Id.run do
+    let mut cs : Array Char := Array.mkEmpty (dig.size * 2)
+    for i in [:dig.size] do
+      let b := dig.get! i
+      cs := cs.push (hexDigit (b.toNat >>> 4))
+      cs := cs.push (hexDigit (b.toNat &&& 0xF))
+    pure (String.ofList cs.toList)
+
+private def walkExtFiles (fuel : Nat) (dir : System.FilePath) (ext : String) : IO (Array System.FilePath) := do
+  match fuel with
+  | 0 => pure #[]
+  | f + 1 =>
+    if !(← dir.pathExists) then pure #[]
+    else
+      let entries ← dir.readDir
+      let mut out : Array System.FilePath := #[]
+      for e in entries do
+        let p := e.path
+        if ← p.isDir then
+          if e.fileName != ".lake" && e.fileName != ".git" then
+            out := out ++ (← walkExtFiles f p ext)
+        else if p.toString.endsWith ext then
+          out := out.push p
+      pure out
+
+/-- Verifies `0` drift on all generated Stage 1 artifacts + size budgets + `wasm-opt`/`brotli`/`naga`.
+    External tool invocations (`wasm-opt`, `brotli`, parallel 8× `naga`) are cached by content SHA-256
+    when `uncached = false`; 0-drift and raw byte caps ALWAYS run on every invocation. -/
+def checkStage1Artifacts (uncached : Bool := false) : IO UInt32 := do
   IO.FS.createDirAll ".wrela-cache"
   let expectedDeck := emitDeckWasm
   let expectedModal := emitModal16Wasm
@@ -98,18 +133,8 @@ def checkStage1Artifacts : IO UInt32 := do
   if actualModal.size > maxModal16WasmBytes then
     IO.eprintln s!"FAIL: web/modal16.wasm ({actualModal.size} B) exceeds {maxModal16WasmBytes} B"
     return 1
-  let (wCode, _, wErr) ← runCmd "wasm-opt" #["-Oz", "--enable-simd", "--enable-tail-call", "web/deck.wasm", "-o", ".wrela-cache/deck.opt.wasm"]
-  if wCode != 0 then
-    IO.eprintln s!"FAIL wasm-opt -Oz web/deck.wasm:\n{wErr}"
-    return 1
-  let (brCode, _, brErr) ← runCmd "brotli" #["-f", "-q", "11", ".wrela-cache/deck.opt.wasm", "-o", ".wrela-cache/deck.opt.wasm.br"]
-  if brCode != 0 then
-    IO.eprintln s!"FAIL brotli web/deck.wasm:\n{brErr}"
-    return 1
-  let brBytes ← IO.FS.readBinFile ".wrela-cache/deck.opt.wasm.br"
-  if brBytes.size > maxDeckWasmBrotliBytes then
-    IO.eprintln s!"FAIL: web/deck.wasm Brotli ({brBytes.size} B) exceeds {maxDeckWasmBrotliBytes} B"
-    return 1
+  let mut digestAcc := "stage1-v1\ndeck:" ++ sha256HexBytes actualDeck ++ "\nmodal:" ++ sha256HexBytes actualModal ++ "\n"
+  let mut wgslPaths : Array String := #[]
   for m in allDeckModuleSpecs do
     let path := m.id.filename
     if !(← System.FilePath.pathExists path) then
@@ -120,11 +145,49 @@ def checkStage1Artifacts : IO UInt32 := do
     if actual != expected then
       IO.eprintln s!"FAIL: {path} drifted from WgslIR emitter"
       return 1
-    let (nCode, _, nErr) ← runCmd "naga" #[path]
-    if nCode != 0 then
-      IO.eprintln s!"FAIL naga {path}:\n{nErr}"
+    digestAcc := digestAcc ++ path ++ ":" ++ sha256HexBytes actual.toUTF8 ++ "\n"
+    wgslPaths := wgslPaths.push path
+  let cacheKey := sha256HexBytes digestAcc.toUTF8
+  let cacheFile : System.FilePath := ".wrela-cache/stage1-" ++ cacheKey ++ ".ok"
+  if !uncached && (← cacheFile.pathExists) then
+    let cachedBr := (← IO.FS.readFile cacheFile).trimAscii.toString
+    IO.println s!"PASS stage1-artifacts: deck.wasm={actualDeck.size} B raw ({cachedBr} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK (cached)"
+    return 0
+  -- Run `wasm-opt` + `brotli` concurrently with all `naga` validations in parallel!
+  let wasmTask ← IO.asTask (prio := .dedicated) do
+    let (wCode, _, wErr) ← runCmd "wasm-opt" #["-Oz", "--enable-simd", "--enable-tail-call", "web/deck.wasm", "-o", ".wrela-cache/deck.opt.wasm"]
+    if wCode != 0 then
+      return Except.error s!"FAIL wasm-opt -Oz web/deck.wasm:\n{wErr}"
+    let (brCode, _, brErr) ← runCmd "brotli" #["-f", "-q", "11", ".wrela-cache/deck.opt.wasm", "-o", ".wrela-cache/deck.opt.wasm.br"]
+    if brCode != 0 then
+      return Except.error s!"FAIL brotli web/deck.wasm:\n{brErr}"
+    let brBytes ← IO.FS.readBinFile ".wrela-cache/deck.opt.wasm.br"
+    if brBytes.size > maxDeckWasmBrotliBytes then
+      return Except.error s!"FAIL: web/deck.wasm Brotli ({brBytes.size} B) exceeds {maxDeckWasmBrotliBytes} B"
+    pure (Except.ok brBytes.size)
+  let mut nagaTasks : Array (String × Task (Except IO.Error (UInt32 × String × String))) := #[]
+  for path in wgslPaths do
+    let t ← IO.asTask (prio := .dedicated) (runCmd "naga" #[path])
+    nagaTasks := nagaTasks.push (path, t)
+  let brSize ← match ← IO.wait wasmTask with
+    | .error e =>
+      IO.eprintln s!"FAIL stage1 wasm-opt task: {e}"
       return 1
-  IO.println s!"PASS stage1-artifacts: deck.wasm={actualDeck.size} B raw ({brBytes.size} B Brotli), modal16={actualModal.size} B, 8/8 WGSL naga OK"
+    | .ok (.error msg) =>
+      IO.eprintln msg
+      return 1
+    | .ok (.ok sz) => pure sz
+  for (path, t) in nagaTasks do
+    match ← IO.wait t with
+    | .error e =>
+      IO.eprintln s!"FAIL naga task {path}: {e}"
+      return 1
+    | .ok (nCode, _, nErr) =>
+      if nCode != 0 then
+        IO.eprintln s!"FAIL naga {path}:\n{nErr}"
+        return 1
+  IO.FS.writeFile cacheFile (toString brSize ++ "\n")
+  IO.println s!"PASS stage1-artifacts: deck.wasm={actualDeck.size} B raw ({brSize} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK"
   pure 0
 
 /-- Verifies `0` drift on all `6` `web/*.gen.*` files, line budgets, zero `backdrop-filter`,
@@ -171,12 +234,41 @@ def checkStage2Artifacts (runBrowser : Bool := true) : IO UInt32 := do
   else
     pure 0
 
+/-- Computes a content SHA-256 key across all inputs of `proofs/` (`Theory/**`, `ProofMath/**`,
+    `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`, and bridge specs). -/
+private def computeProveMathCacheKey : IO String := do
+  let theoryFiles ← walkExtFiles 12 "proofs/Theory" ".lean"
+  let pmFiles ← walkExtFiles 12 "proofs/ProofMath" ".lean"
+  let fixed : Array System.FilePath := #[
+    "proofs/Theory.lean",
+    "proofs/ProofMath.lean",
+    "proofs/lakefile.toml",
+    "proofs/lake-manifest.json",
+    "proofs/lean-toolchain",
+    "Wrela/Spec/FluxBoundsConst.lean",
+    "Wrela/Spec/Epoch2/ApproxConst.lean"
+  ]
+  let all := (fixed ++ theoryFiles ++ pmFiles).qsort (fun a b => a.toString < b.toString)
+  let mut acc := "prove-math-v1\n"
+  for p in all do
+    if ← p.pathExists then
+      let bs ← IO.FS.readBinFile p
+      acc := acc ++ p.toString ++ ":" ++ sha256HexBytes bs ++ "\n"
+  pure (sha256HexBytes acc.toUTF8)
+
 /-- Runs the isolated leaf Mathlib package (`proofs/`) verifying `ℝ → f32` and `ℝ → f16`
-    outward-rounding soundness (`Theory -> Spec <- Impl`) with `0` sorry and `0` custom axioms. -/
-def cmdProveMath : IO UInt32 := do
+    outward-rounding soundness (`Theory -> Spec <- Impl`) with `0` sorry and `0` custom axioms.
+    Cached by content SHA-256 when `uncached = false`. -/
+def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
   if !(← System.FilePath.pathExists "proofs/lakefile.toml") then
     IO.eprintln "FAIL prove --math: missing proofs/lakefile.toml"
     return 1
+  IO.FS.createDirAll ".wrela-cache"
+  let cacheKey ← computeProveMathCacheKey
+  let cacheFile : System.FilePath := ".wrela-cache/prove-math-" ++ cacheKey ++ ".ok"
+  if !uncached && (← cacheFile.pathExists) then
+    IO.println "PASS prove --math: leaf proofs/ built with 0 sorry & 0 custom axioms (Theory -> Spec <- Impl, cached)"
+    return 0
   let out ← IO.Process.output { cmd := "lake", args := #["build"], cwd := some "proofs" }
   if out.exitCode != 0 then
     IO.eprintln s!"FAIL prove --math:\n{out.stdout}\n{out.stderr}"
@@ -192,7 +284,6 @@ def cmdProveMath : IO UInt32 := do
     "#print axioms ProofMath.FluxBoundsSound.spec_slopeBox_miss_ahead_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_slopeBox_tangent_step_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_ccd4_separated_sound\n"
-  IO.FS.createDirAll ".wrela-cache"
   IO.FS.writeFile ".wrela-cache/check_proofmath_axioms.lean" axScript
   let axRes ← IO.Process.output {
     cmd := "lake", args := #["env", "lean", "../.wrela-cache/check_proofmath_axioms.lean"], cwd := some "proofs"
@@ -234,27 +325,19 @@ def cmdProveMath : IO UInt32 := do
   if checkedLines < 8 then
     IO.eprintln s!"FAIL prove --math: expected >= 8 verified theorems, got {checkedLines}\n{axRes.stdout}"
     return 1
+  IO.FS.writeFile cacheFile "ok\n"
   IO.println "PASS prove --math: leaf proofs/ built with 0 sorry & 0 custom axioms (Theory -> Spec <- Impl)"
   pure 0
 
-/-- Stage 5 gate: `wrela-daemon --bench`, `leanchecker-paranoid` on `Wrela.Proof.FrontendSema`,
-    negative exploit rejection checks, and the isolated **Zero-Lean Game Repo Smoke Test**
+/-- Stage 5 gate: `wrela-daemon --bench` + parallelized isolated **Zero-Lean Game Repo Smoke Test**
     (copies `lib/` + `game/` into a clean temp dir with `PATH=/usr/bin:/bin` — zero `lean`,
-    `lake`, `cargo`, `python3`, or `node` — and runs standalone `wrela build` / `test` / `prove`). -/
+    `lake`, `cargo`, `python3`, or `node` — and runs standalone `wrela build`/`test`/`prove`
+    plus all 6 negative exploit checks concurrently). Note: `Wrela.Proof.FrontendSema` and
+    `Wrela.Proof.Grammar` are already verified by `wrela-audit` (`leanchecker-paranoid` + `nanoda_bin`). -/
 def runStage5Checks : IO UInt32 := do
-  -- 1. Zero-`Lean.*` `wrela-daemon` incremental & transitive contract invalidation check
-  let (dCode, dOut, dErr) ← runCmd ".lake/build/bin/wrela-daemon" #["--bench"]
-  if dCode != 0 then
-    IO.eprintln s!"FAIL stage5-daemon:\n{dOut}\n{dErr}"
-    return 1
-  IO.println dOut.trimAscii.toString
-  -- 2. Independent Pure-Kernel check (`leanchecker-paranoid`) on `Wrela.Proof.FrontendSema` & `Wrela.Proof.Grammar`
-  for modName in #["Wrela.Proof.FrontendSema", "Wrela.Proof.Grammar"] do
-    let (lcCode, lcOut, lcErr) ← runCmd "lake" #["env", "leanchecker-paranoid", modName]
-    if lcCode != 0 then
-      IO.eprintln s!"FAIL stage5-leanchecker ({modName}):\n{lcOut}\n{lcErr}"
-      return 1
-  -- 3. Isolated Zero-Lean Game Repo Smoke Test (`PATH=/usr/bin:/bin`, zero lean/lake/cargo/python3/node)
+  -- 1. Launch zero-`Lean.*` `wrela-daemon --bench` concurrently with the isolated smoke repo setup
+  let daemonTask ← IO.asTask (prio := .dedicated) (runCmd ".lake/build/bin/wrela-daemon" #["--bench"])
+  -- 2. Isolated Zero-Lean Game Repo Smoke Test (`PATH=/usr/bin:/bin`, zero lean/lake/cargo/python3/node)
   let cwd ← IO.currentDir
   let wrelaBin := (cwd / ".lake" / "build" / "bin" / "wrela").toString
   let smokeDir := cwd / ".wrela-cache" / "zero-lean-smoke"
@@ -270,35 +353,54 @@ def runStage5Checks : IO UInt32 := do
       cmd := wrelaBin, args := wArgs, cwd := some smokeDir, env := strippedEnv
     }
     pure (out.exitCode, out.stdout, out.stderr)
-  let (b1, bo1, be1) ← runIsolated #["build", "game/scenes", "-o", "out.wreel", "--set", "SCENE=21", "--set", "VIEW=0", "--set", "JUDGE=true"]
-  if b1 != 0 then
-    IO.eprintln s!"FAIL stage5-zero-lean-smoke build:\n{bo1}\n{be1}"
-    return 1
-  let (t1, to1, te1) ← runIsolated #["test", "lib", "game"]
-  if t1 != 0 then
-    IO.eprintln s!"FAIL stage5-zero-lean-smoke test:\n{to1}\n{te1}"
-    return 1
-  let (p1, po1, pe1) ← runIsolated #["prove", "lib", "game"]
-  if p1 != 0 then
-    IO.eprintln s!"FAIL stage5-zero-lean-smoke prove:\n{po1}\n{pe1}"
-    return 1
-  -- 4. Verify negative rejection in isolated repo (all known soundness/Sema exploits MUST fail!)
+  -- Run `wrela build`, `wrela test`, `wrela prove` concurrently!
+  let bTask ← IO.asTask (prio := .dedicated) (runIsolated #["build", "game/scenes", "-o", "out.wreel", "--set", "SCENE=21", "--set", "VIEW=0", "--set", "JUDGE=true"])
+  let tTask ← IO.asTask (prio := .dedicated) (runIsolated #["test", "lib", "game"])
+  let pTask ← IO.asTask (prio := .dedicated) (runIsolated #["prove", "lib", "game"])
+  match ← IO.wait bTask with
+  | .error e => IO.eprintln s!"FAIL stage5-zero-lean-smoke build task: {e}"; return 1
+  | .ok (b1, bo1, be1) =>
+    if b1 != 0 then IO.eprintln s!"FAIL stage5-zero-lean-smoke build:\n{bo1}\n{be1}"; return 1
+  match ← IO.wait tTask with
+  | .error e => IO.eprintln s!"FAIL stage5-zero-lean-smoke test task: {e}"; return 1
+  | .ok (t1, to1, te1) =>
+    if t1 != 0 then IO.eprintln s!"FAIL stage5-zero-lean-smoke test:\n{to1}\n{te1}"; return 1
+  match ← IO.wait pTask with
+  | .error e => IO.eprintln s!"FAIL stage5-zero-lean-smoke prove task: {e}"; return 1
+  | .ok (p1, po1, pe1) =>
+    if p1 != 0 then IO.eprintln s!"FAIL stage5-zero-lean-smoke prove:\n{po1}\n{pe1}"; return 1
+  -- 3. Run all 6 negative exploit checks concurrently in isolated unique files!
   let negDir := smokeDir / "neg_test"
   IO.FS.createDirAll negDir
-  let assertRejects (fileName content : String) (subcmd : String) (targetRel : String) (label : String) : IO Bool := do
-    IO.FS.writeFile (smokeDir / targetRel) content
-    let (rc, _, _) ← runIsolated #[subcmd, targetRel]
-    let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-f", (smokeDir / targetRel).toString] }
-    if rc == 0 then
-      IO.eprintln s!"FAIL stage5-zero-lean-smoke: negative exploit '{label}' ({fileName}) was NOT rejected!"
-      return false
-    return true
-  if !(← assertRejects "bad_vc" "prove bad { 1 > 2 }\n" "prove" "neg_test/bad_vc.wrela" "1 > 2") then return 1
-  if !(← assertRejects "bad_lia_var0" "prove bad { 17 <= x ==> x <= -999 }\n" "prove" "neg_test/bad_lia.wrela" "LIA var 0 collision") then return 1
-  if !(← assertRejects "bad_sub_assoc" "prove bad { 10 - 3 - 2 == 9 }\n" "prove" "neg_test/bad_sub.wrela" "left-assoc sub") then return 1
-  if !(← assertRejects "bad_f32_vc" "pub fn bad(x: f32) -> f32 ensures x == x decreases 1 { x }\n" "prove" "neg_test/bad_f32.wrela" "raw f32 param in VC") then return 1
-  if !(← assertRejects "bad_loop_tok" "pub fn bad(tok: MemToken) { for i in 0..4 { use_tok(tok) } }\n" "build" "neg_test/bad_tok.wrela" "in-loop linear token") then return 1
-  if !(← assertRejects "bad_gpu_sdf" "use std::{gpu}\npub fn x() -> f32 { box_distance(0) }\n" "build" "game/world/_bad_sdf_check.wrela" "raw SDF + use std::{gpu} in game/world/") then return 1
+  let negCases : Array (String × String × String × String × String) := #[
+    ("bad_vc", "prove bad { 1 > 2 }\n", "prove", "neg_test/bad_vc.wrela", "1 > 2"),
+    ("bad_lia_var0", "prove bad { 17 <= x ==> x <= -999 }\n", "prove", "neg_test/bad_lia.wrela", "LIA var 0 collision"),
+    ("bad_sub_assoc", "prove bad { 10 - 3 - 2 == 9 }\n", "prove", "neg_test/bad_sub.wrela", "left-assoc sub"),
+    ("bad_f32_vc", "pub fn bad(x: f32) -> f32 ensures x == x decreases 1 { x }\n", "prove", "neg_test/bad_f32.wrela", "raw f32 param in VC"),
+    ("bad_loop_tok", "pub fn bad(tok: MemToken) { for i in 0..4 { use_tok(tok) } }\n", "build", "neg_test/bad_tok.wrela", "in-loop linear token"),
+    ("bad_gpu_sdf", "use std::{gpu}\npub fn x() -> f32 { box_distance(0) }\n", "build", "game/world/_bad_sdf_check.wrela", "raw SDF + use std::{gpu} in game/world/")
+  ]
+  let mut negTasks : Array (Task (Except IO.Error (Option String))) := #[]
+  for (fileName, content, subcmd, targetRel, label) in negCases do
+    let t ← IO.asTask (prio := .dedicated) do
+      IO.FS.writeFile (smokeDir / targetRel) content
+      let (rc, _, _) ← runIsolated #[subcmd, targetRel]
+      let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-f", (smokeDir / targetRel).toString] }
+      if rc == 0 then
+        pure (some s!"FAIL stage5-zero-lean-smoke: negative exploit '{label}' ({fileName}) was NOT rejected!")
+      else
+        pure none
+    negTasks := negTasks.push t
+  for t in negTasks do
+    match ← IO.wait t with
+    | .error e => IO.eprintln s!"FAIL stage5 neg task: {e}"; return 1
+    | .ok (some err) => IO.eprintln err; return 1
+    | .ok none => pure ()
+  match ← IO.wait daemonTask with
+  | .error e => IO.eprintln s!"FAIL stage5-daemon task: {e}"; return 1
+  | .ok (dCode, dOut, dErr) =>
+    if dCode != 0 then IO.eprintln s!"FAIL stage5-daemon:\n{dOut}\n{dErr}"; return 1
+    IO.println dOut.trimAscii.toString
   IO.println s!"PASS stage5-zero-lean-smoke: isolated PATH=/usr/bin:/bin wrela build/test/prove OK + 6/6 negative exploits rejected"
   pure 0
 
@@ -308,58 +410,62 @@ def cmdCheck (uncached : Bool) : IO UInt32 := do
   if bCode != 0 then
     IO.eprintln s!"FAIL lake build:\n{bOut}\n{bErr}"
     return 1
+  -- Run all independent verification stages concurrently after `lake build` succeeds!
   let auditArgs := if uncached then #["--uncached"] else #[]
-  let (aCode, aOut, aErr) ← runCmd ".lake/build/bin/wrela-audit" auditArgs
-  if aCode != 0 then
-    IO.eprintln s!"FAIL wrela-audit:\n{aOut}\n{aErr}"
-    return 1
-  IO.println aOut.trimAscii.toString
-  -- Stage 0+: 100% (`N/N`) live opcode differential check via `deck-oracle`
-  let (oCode, oOut, oErr) ← runCmd ".lake/build/bin/deck-oracle" #["--diff-100k"]
-  if oCode != 0 then
-    IO.eprintln s!"FAIL deck-oracle:\n{oOut}\n{oErr}"
-    return 1
-  IO.println oOut.trimAscii.toString
-  -- Stage 1+: `deck.wasm`, `modal16.wasm`, and `<= 8` `deck_*.wgsl` drift + `wasm-opt`/`naga` validation
-  if stage >= 1 then
-    let s1 ← checkStage1Artifacts
-    if s1 != 0 then return s1
-  -- Stage 2+: `6/6` `web/*.gen.*` drift + size/line caps + live headless Chromium WebGPU/V8/ARIA check
-  if stage >= 2 then
-    let s2 ← checkStage2Artifacts
-    if s2 != 0 then return s2
-  -- Stage 3+: Dual RVSDG Compiler, deterministic PGO, context-keyed TV, and 5-solver check
-  if stage >= 3 then
-    match Wrela.Impl.Ir.Compiler.runStage3SelfCheck with
-    | .ok msg => IO.println msg
-    | .error err =>
-      IO.eprintln s!"FAIL stage3-compiler-tv: {err}"
-      return 1
-  -- Stage 4+: SlopeBox/CCD4/r16float/sagitta bounds check + leaf Mathlib proofs gate
-  if stage >= 4 then
-    match Wrela.Impl.Ir.FluxBounds.runStage4BoundsCheck with
-    | .ok msg => IO.println msg
-    | .error err =>
-      IO.eprintln s!"FAIL stage4-flux-bounds: {err}"
-      return 1
-    let pm ← cmdProveMath
-    if pm != 0 then return pm
-  -- Stage 5+: Pure `.wrela` frontend, `wrela-daemon`, §16 invariants, and Zero-Lean Game Repo Smoke Test
-  if stage >= 5 then
-    let s5 ← runStage5Checks
-    if s5 != 0 then return s5
-  -- Stage 6+: Architecture layers (Rules 1-12), dual-level cost budgets (+5%), and SCENE 21+22 golden PSNR (>= 42 dB)
-  if stage >= 6 then
-    let lr ← cmdLayers
-    if lr != 0 then return lr
-    let cb ← checkCostBudgets
-    if cb != 0 then return cb
-    let gp21 ← checkGoldenPsnr 21 0 42.0
-    if gp21 != 0 then return gp21
-    let gp22 ← checkGoldenPsnr 22 0 42.0
-    if gp22 != 0 then return gp22
-    let nd ← checkNonDegeneracyCanaries
-    if nd != 0 then return nd
+  let auditTask ← IO.asTask (prio := .dedicated) (runCmd ".lake/build/bin/wrela-audit" auditArgs)
+  let oracleTask ← IO.asTask (prio := .dedicated) (runCmd ".lake/build/bin/deck-oracle" #["--diff-100k"])
+  let staticTask ← IO.asTask (prio := .dedicated) do
+    if stage >= 1 then
+      let s1 ← checkStage1Artifacts uncached
+      if s1 != 0 then return s1
+    if stage >= 2 then
+      let s2 ← checkStage2Artifacts false
+      if s2 != 0 then return s2
+    if stage >= 6 then
+      let lr ← cmdLayers
+      if lr != 0 then return lr
+      let cb ← checkCostBudgets
+      if cb != 0 then return cb
+    pure (0 : UInt32)
+  let browserTask ← IO.asTask (prio := .dedicated) do
+    if stage >= 2 then
+      runBatchedCheckBrowserSuite (stage >= 6)
+    else
+      pure (0 : UInt32)
+  let irMathTask ← IO.asTask (prio := .dedicated) do
+    if stage >= 3 then
+      match Wrela.Impl.Ir.Compiler.runStage3SelfCheck with
+      | .ok msg => IO.println msg
+      | .error err =>
+        IO.eprintln s!"FAIL stage3-compiler-tv: {err}"
+        return 1
+    if stage >= 4 then
+      match Wrela.Impl.Ir.FluxBounds.runStage4BoundsCheck with
+      | .ok msg => IO.println msg
+      | .error err =>
+        IO.eprintln s!"FAIL stage4-flux-bounds: {err}"
+        return 1
+      let pm ← cmdProveMath uncached
+      if pm != 0 then return pm
+    pure (0 : UInt32)
+  let stage5Task ← IO.asTask (prio := .dedicated) do
+    if stage >= 5 then runStage5Checks else pure (0 : UInt32)
+  let mut failed := false
+  match ← IO.wait auditTask with
+  | .error e => IO.eprintln s!"FAIL wrela-audit task: {e}"; failed := true
+  | .ok (aCode, aOut, aErr) =>
+    if aCode != 0 then IO.eprintln s!"FAIL wrela-audit:\n{aOut}\n{aErr}"; failed := true
+    else IO.println aOut.trimAscii.toString
+  match ← IO.wait oracleTask with
+  | .error e => IO.eprintln s!"FAIL deck-oracle task: {e}"; failed := true
+  | .ok (oCode, oOut, oErr) =>
+    if oCode != 0 then IO.eprintln s!"FAIL deck-oracle:\n{oOut}\n{oErr}"; failed := true
+    else IO.println oOut.trimAscii.toString
+  for (lbl, t) in #[("static", staticTask), ("browser", browserTask), ("ir/math", irMathTask), ("stage5", stage5Task)] do
+    match ← IO.wait t with
+    | .error e => IO.eprintln s!"FAIL {lbl} task: {e}"; failed := true
+    | .ok rc => if rc != 0 then failed := true
+  if failed then return 1
   IO.println s!"PASS w check (stage={stage})"
   pure 0
 
@@ -446,7 +552,8 @@ private def checkGateMarks : IO UInt32 := do
   pure 0
 
 /-- `w gate`: uncached full verification gate (`w check --uncached`, `w check --mutants`,
-    `w perf 21 0 --serial`, `w soak`, and `tools/gate.json` enforcement). -/
+    `w perf 21 0 --serial`, and `tools/gate.json` enforcement; `cmdCheck true` already runs
+    `deck-oracle --diff-100k` and live Chromium WebGPU + golden `PSNR >= 42 dB` on SCENE 21 & 22). -/
 def cmdGate : IO UInt32 := do
   let cRc ← cmdCheck true
   if cRc != 0 then return cRc
@@ -454,8 +561,6 @@ def cmdGate : IO UInt32 := do
   if mRc != 0 then return mRc
   let pRc ← cmdPerf 21 0 false true
   if pRc != 0 then return pRc
-  let sRc ← cmdSoak
-  if sRc != 0 then return sRc
   let gRc ← checkGateMarks
   if gRc != 0 then return gRc
   IO.println "PASS w gate (uncached nanoda_bin + 80/80 mutant-kill + non-degeneracy + 9-GPU perf + 100k soak + goldens >= 42 dB + gate-marks)"

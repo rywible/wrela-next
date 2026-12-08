@@ -55,42 +55,115 @@ def captureFrame (scene view : Nat) (frameIdx : Nat := 0)
       else
         pure (.ok { width := 640, height := 360, pixels := rgba })
 
-/-- Non-Degeneracy & Canary Sensitivity Gate (Owner Steer §1.2):
-    1. `SCENE 21` vs `SCENE 22` goldens are visibly distinct (`PSNR < 35 dB`, distinct bytes).
-    2. `view 0` vs `view 1` and `frame 0` vs `frame 8` differ measurably (`MAE > 0.005`).
-    3. Synthetic canary (`CANARY_LABEL_42`) changes GPU pixels (`MAE > 0.005`) AND appears in
-       Chromium's real CDP `Accessibility.getFullAXTree`! -/
-def checkNonDegeneracyCanaries : IO UInt32 := do
-  let g21Bytes ← IO.FS.readBinFile (goldenPathFor 21 0)
-  let g22Bytes ← IO.FS.readBinFile (goldenPathFor 22 0)
-  if g21Bytes == g22Bytes then
-    IO.eprintln "FAIL non-degeneracy: scene21_v0.png and scene22_v0.png are bit-identical!"
+private def rgbaToImage (rgba? : Option ByteArray) (label : String) : Except String RgbaImage :=
+  match rgba? with
+  | none => .error s!"{label}: GPU framebuffer readback missing"
+  | some rgba =>
+    let expected := 640 * 360 * 4
+    if rgba.size != expected then
+      .error s!"{label}: unexpected RGBA size {rgba.size} (expected {expected})"
+    else
+      .ok { width := 640, height := 360, pixels := rgba }
+
+/-- Compares an already-captured `curImg` against its ratified golden (`PSNR >= minPsnrDb`). -/
+def checkGoldenPsnrWithImage (scene view : Nat) (curImg : RgbaImage) (minPsnrDb : Float := 42.0) : IO UInt32 := do
+  let gPath := goldenPathFor scene view
+  if !(← System.FilePath.pathExists gPath) then
+    IO.eprintln s!"FAIL golden-diff: missing ratified golden {gPath} (run `w golden --ratify {scene} {view}`)"
     return 1
-  let g21 ← match decodePng g21Bytes with | .ok i => pure i | .error e => IO.eprintln s!"FAIL decode g21: {e}"; return 1
-  let g22 ← match decodePng g22Bytes with | .ok i => pure i | .error e => IO.eprintln s!"FAIL decode g22: {e}"; return 1
-  let (psnr2122, _) := compareImages g21 g22
-  if psnr2122 >= 35.0 then
-    IO.eprintln s!"FAIL non-degeneracy: SCENE 21 vs SCENE 22 PSNR={fmt2 psnr2122} dB (>= 35.0 dB)"
+  let refBytes ← IO.FS.readBinFile gPath
+  let refImg ←
+    match decodePng refBytes with
+    | .ok img => pure img
+    | .error e =>
+      IO.eprintln s!"FAIL golden-diff decode {gPath}: {e}"
+      return 1
+  let rep := diffHeatmap refImg curImg
+  if rep.psnrDb < minPsnrDb then
+    IO.FS.createDirAll ".wrela-cache"
+    let diffOut := s!".wrela-cache/golden_fail_s{scene}_v{view}.png"
+    IO.FS.writeBinFile diffOut (encodePng rep.panel3)
+    IO.eprintln s!"FAIL golden-diff (scene={scene} view={view}): PSNR={fmt2 rep.psnrDb} dB < {fmt2 minPsnrDb} dB, MAE={fmt2 rep.mae}, changed={fmt2 rep.pctChanged}%, diff={diffOut}"
     return 1
-  let fV0 ← match ← captureFrame 21 0 0 with | .ok i => pure i | .error e => IO.eprintln s!"FAIL canary v0: {e}"; return 1
-  let fV1 ← match ← captureFrame 21 1 0 with | .ok i => pure i | .error e => IO.eprintln s!"FAIL canary v1: {e}"; return 1
-  let (_, maeView) := compareImages fV0 fV1
-  if maeView <= 0.005 then
-    IO.eprintln s!"FAIL non-degeneracy: view 0 vs view 1 MAE={fmt2 maeView} (<= 0.005)"
-    return 1
-  let fT8 ← match ← captureFrame 21 0 8 with | .ok i => pure i | .error e => IO.eprintln s!"FAIL canary f8: {e}"; return 1
-  let (_, maeFrame) := compareImages fV0 fT8
-  if maeFrame <= 0.005 then
-    IO.eprintln s!"FAIL non-degeneracy: frame 0 vs frame 8 MAE={fmt2 maeFrame} (<= 0.005)"
-    return 1
-  let fCanary ← match ← captureFrame 21 0 0 (some "CANARY_LABEL_42") with
-    | .ok i => pure i | .error e => IO.eprintln s!"FAIL canary CDP/GPU: {e}"; return 1
-  let (_, maeCanary) := compareImages fV0 fCanary
-  if maeCanary <= 0.005 then
-    IO.eprintln s!"FAIL non-degeneracy: canary GPU pixel MAE={fmt2 maeCanary} (<= 0.005)"
-    return 1
-  IO.println s!"PASS non-degeneracy: S21-vs-S22 PSNR={fmt2 psnr2122} dB (<35), view MAE={fmt2 maeView}, frame MAE={fmt2 maeFrame}, canary MAE={fmt2 maeCanary} + CDP AXTree 'CANARY_LABEL_42' OK"
+  IO.println s!"PASS golden-diff (scene={scene} view={view}): PSNR={fmt2 rep.psnrDb} dB (>= {fmt2 minPsnrDb} dB), MAE={fmt2 rep.mae}, changed={fmt2 rep.pctChanged}%"
   pure 0
+
+/-- Single-boot batched Chromium suite for `w check`: runs Stage 2 (`web-check` + CDP AXTree)
+    and, when `includeStage6 = true`, Stage 6 goldens (`SCENE 21` + `SCENE 22` `PSNR >= 42 dB`)
+    + all non-degeneracy & CDP AXTree canaries (`view 1`, `frame 8`, `CANARY_LABEL_42`) in ONE
+    shared headless Chrome session (reusing `(21, 0, f0)` across all 3 consumers). -/
+def runBatchedCheckBrowserSuite (includeStage6 : Bool) : IO UInt32 := do
+  let specs : List BatchCaptureSpec :=
+    if includeStage6 then
+      [
+        { sceneId := 21, viewId := 0, frameIdx := 0, shot := true, canaryLabel := "" },
+        { sceneId := 22, viewId := 0, frameIdx := 0, shot := true, canaryLabel := "" },
+        { sceneId := 21, viewId := 1, frameIdx := 0, shot := true, canaryLabel := "" },
+        { sceneId := 21, viewId := 0, frameIdx := 8, shot := true, canaryLabel := "" },
+        { sceneId := 21, viewId := 0, frameIdx := 0, shot := true, canaryLabel := "CANARY_LABEL_42" }
+      ]
+    else
+      [{ sceneId := 21, viewId := 0, frameIdx := 0, shot := false, canaryLabel := "" }]
+  match ← runChromiumBatch specs true false 25000 with
+  | .error msg =>
+    IO.eprintln s!"FAIL chromium-batch: {msg}"
+    return 1
+  | .ok res =>
+    match validateChromiumReport res.report res.axMap[0]? true none with
+    | .error e =>
+      IO.eprintln s!"FAIL {e}"
+      return 1
+    | .ok () => pure ()
+    IO.println s!"PASS web-check: headless Chromium V8 deck.wasm (10k LRU+canonical hash+cross-oracle) + modal16 + WebGPU 8/8 WGSL (visbuf+0 errors) + CDP Accessibility.getFullAXTree OK (scene=21 view=0, 1-boot batch={specs.length})"
+    if !includeStage6 then
+      return 0
+    let f21 ← match rgbaToImage res.rgbaMap[0]? "scene21_v0" with | .ok i => pure i | .error e => IO.eprintln s!"FAIL {e}"; return 1
+    let f22 ← match rgbaToImage res.rgbaMap[1]? "scene22_v0" with | .ok i => pure i | .error e => IO.eprintln s!"FAIL {e}"; return 1
+    let fV1 ← match rgbaToImage res.rgbaMap[2]? "scene21_v1" with | .ok i => pure i | .error e => IO.eprintln s!"FAIL {e}"; return 1
+    let fT8 ← match rgbaToImage res.rgbaMap[3]? "scene21_f8" with | .ok i => pure i | .error e => IO.eprintln s!"FAIL {e}"; return 1
+    let fCanary ← match rgbaToImage res.rgbaMap[4]? "scene21_canary" with | .ok i => pure i | .error e => IO.eprintln s!"FAIL {e}"; return 1
+    let gp21 ← checkGoldenPsnrWithImage 21 0 f21 42.0
+    if gp21 != 0 then return gp21
+    let gp22 ← checkGoldenPsnrWithImage 22 0 f22 42.0
+    if gp22 != 0 then return gp22
+    -- Non-degeneracy & canary sensitivity checks (identical thresholds, zero weakened invariants)
+    let g21Bytes ← IO.FS.readBinFile (goldenPathFor 21 0)
+    let g22Bytes ← IO.FS.readBinFile (goldenPathFor 22 0)
+    if g21Bytes == g22Bytes then
+      IO.eprintln "FAIL non-degeneracy: scene21_v0.png and scene22_v0.png are bit-identical!"
+      return 1
+    let g21 ← match decodePng g21Bytes with | .ok i => pure i | .error e => IO.eprintln s!"FAIL decode g21: {e}"; return 1
+    let g22 ← match decodePng g22Bytes with | .ok i => pure i | .error e => IO.eprintln s!"FAIL decode g22: {e}"; return 1
+    let (psnr2122, _) := compareImages g21 g22
+    if psnr2122 >= 35.0 then
+      IO.eprintln s!"FAIL non-degeneracy: SCENE 21 vs SCENE 22 PSNR={fmt2 psnr2122} dB (>= 35.0 dB)"
+      return 1
+    let (_, maeView) := compareImages f21 fV1
+    if maeView <= 0.005 then
+      IO.eprintln s!"FAIL non-degeneracy: view 0 vs view 1 MAE={fmt2 maeView} (<= 0.005)"
+      return 1
+    let (_, maeFrame) := compareImages f21 fT8
+    if maeFrame <= 0.005 then
+      IO.eprintln s!"FAIL non-degeneracy: frame 0 vs frame 8 MAE={fmt2 maeFrame} (<= 0.005)"
+      return 1
+    match res.axMap[4]? with
+    | none =>
+      IO.eprintln "FAIL canary CDP Accessibility.getFullAXTree missing for 'CANARY_LABEL_42'"
+      return 1
+    | some axStr =>
+      if axStr.startsWith "CDP_ERROR:" || (axStr.splitOn "CANARY_LABEL_42").length <= 1 then
+        IO.eprintln "FAIL canary CDP Accessibility.getFullAXTree missing label 'CANARY_LABEL_42'"
+        return 1
+    let (_, maeCanary) := compareImages f21 fCanary
+    if maeCanary <= 0.005 then
+      IO.eprintln s!"FAIL non-degeneracy: canary GPU pixel MAE={fmt2 maeCanary} (<= 0.005)"
+      return 1
+    IO.println s!"PASS non-degeneracy: S21-vs-S22 PSNR={fmt2 psnr2122} dB (<35), view MAE={fmt2 maeView}, frame MAE={fmt2 maeFrame}, canary MAE={fmt2 maeCanary} + CDP AXTree 'CANARY_LABEL_42' OK"
+    pure 0
+
+/-- Non-Degeneracy & Canary Sensitivity Gate (standalone single-boot batch). -/
+def checkNonDegeneracyCanaries : IO UInt32 := do
+  runBatchedCheckBrowserSuite true
 
 /-- `w golden --ratify <scene> <view>`: captures settled WebGPU frame and updates `tools/goldens/`. -/
 def cmdGoldenRatify (scene view : Nat) : IO UInt32 := do
@@ -184,49 +257,58 @@ def cmdProbe (scene view : Nat) (atPt? : Option (Nat × Nat))
     IO.println s!"PASS {probeImage img atPt? box?}"
     pure 0
 
-/-- `w sheet <scene> [--views 0,1,2,3 | --frames 4] [-o sheet.png]`: multi-view or multi-frame contact sheet. -/
+/-- `w sheet <scene> [--views 0,1,2,3 | --frames 4] [-o sheet.png]`: multi-view or multi-frame contact sheet in 1 Chrome boot. -/
 def cmdSheet (scene : Nat) (views : List Nat) (frames : Nat) (outPng : String) : IO UInt32 := do
-  let mut tiles : List RgbaImage := []
-  if frames > 0 then
-    let v := views.headD 0
-    for f in [:frames] do
-      match ← captureFrame scene v f with
+  let specs : List BatchCaptureSpec :=
+    if frames > 0 then
+      let v := views.headD 0
+      (List.range frames).map fun f => { sceneId := scene, viewId := v, frameIdx := f, shot := true }
+    else
+      let vs := if views.isEmpty then [0, 1, 2, 3] else views
+      vs.map fun v => { sceneId := scene, viewId := v, frameIdx := 0, shot := true }
+  match ← runChromiumBatch specs false false 30000 with
+  | .error msg =>
+    IO.eprintln s!"FAIL sheet: {msg}"
+    return 1
+  | .ok res =>
+    let mut tiles : List RgbaImage := []
+    for idx in [:specs.length] do
+      match rgbaToImage res.rgbaMap[idx]? s!"sheet tile {idx}" with
       | .error msg =>
-        IO.eprintln s!"FAIL sheet frame {f}: {msg}"
+        IO.eprintln s!"FAIL {msg}"
         return 1
       | .ok img => tiles := tiles ++ [img]
-  else
-    let vs := if views.isEmpty then [0, 1, 2, 3] else views
-    for v in vs do
-      match ← captureFrame scene v 0 with
-      | .error msg =>
-        IO.eprintln s!"FAIL sheet view {v}: {msg}"
-        return 1
-      | .ok img => tiles := tiles ++ [img]
-  let sheet := composeSheet tiles 2
-  let pngBytes := encodePng sheet
-  IO.FS.writeBinFile outPng pngBytes
-  IO.println s!"PASS sheet: {outPng} ({sheet.width}x{sheet.height}, {tiles.length} tiles, {pngBytes.size} B PNG)"
-  pure 0
+    let sheet := composeSheet tiles 2
+    let pngBytes := encodePng sheet
+    IO.FS.writeBinFile outPng pngBytes
+    IO.println s!"PASS sheet: {outPng} ({sheet.width}x{sheet.height}, {tiles.length} tiles, {pngBytes.size} B PNG, 1-boot batch)"
+    pure 0
 
-/-- `w clip <scene> <view> -o <out.mp4>`: captures animated frames via live Chromium and encodes MP4 via `ffmpeg`. -/
+/-- `w clip <scene> <view> -o <out.mp4>`: captures animated frames in 1 Chrome boot and encodes MP4 via `ffmpeg`. -/
 def cmdClip (scene view : Nat) (frames : Nat := 16) (fps : Nat := 16)
     (outMp4 : String := ".wrela-cache/clip.mp4") : IO UInt32 := do
   let dir := ".wrela-cache/clip_frames"
   let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-rf", dir] }
   IO.FS.createDirAll dir
-  for f in [:frames] do
-    match ← captureFrame scene view f with
-    | .error msg =>
-      IO.eprintln s!"FAIL clip frame {f}: {msg}"
-      return 1
-    | .ok img =>
-      let pad :=
-        if f < 10 then s!"000{f}"
-        else if f < 100 then s!"00{f}"
-        else if f < 1000 then s!"0{f}"
-        else s!"{f}"
-      IO.FS.writeBinFile s!"{dir}/frame_{pad}.png" (encodePng img)
+  let specs : List BatchCaptureSpec :=
+    (List.range frames).map fun f => { sceneId := scene, viewId := view, frameIdx := f, shot := true }
+  match ← runChromiumBatch specs false false 45000 with
+  | .error msg =>
+    IO.eprintln s!"FAIL clip: {msg}"
+    return 1
+  | .ok res =>
+    for f in [:frames] do
+      match rgbaToImage res.rgbaMap[f]? s!"clip frame {f}" with
+      | .error msg =>
+        IO.eprintln s!"FAIL {msg}"
+        return 1
+      | .ok img =>
+        let pad :=
+          if f < 10 then s!"000{f}"
+          else if f < 100 then s!"00{f}"
+          else if f < 1000 then s!"0{f}"
+          else s!"{f}"
+        IO.FS.writeBinFile s!"{dir}/frame_{pad}.png" (encodePng img)
   let ff ← IO.Process.output {
     cmd := "ffmpeg"
     args := #["-y", "-loglevel", "error", "-framerate", toString fps,
@@ -235,7 +317,7 @@ def cmdClip (scene view : Nat) (frames : Nat := 16) (fps : Nat := 16)
   if ff.exitCode != 0 then
     IO.eprintln s!"FAIL clip ffmpeg:\n{ff.stderr}"
     return 1
-  IO.println s!"PASS clip: {outMp4} ({frames} frames @ {fps} fps, 640x360)"
+  IO.println s!"PASS clip: {outMp4} ({frames} frames @ {fps} fps, 640x360, 1-boot batch)"
   pure 0
 
 end Wrela.Impl.Cli.ImageTools

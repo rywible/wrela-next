@@ -10,6 +10,7 @@ and drives pinned headless Chrome/Chromium (Dawn/Metal on macOS, Dawn/Vulkan on 
 -/
 
 import Std.Async.TCP
+import Std.Data.HashMap.Basic
 import Wrela.Impl.Codec.Png
 
 namespace Wrela.Impl.Cli.BrowserServer
@@ -49,18 +50,27 @@ private def parseContentLength (hdrStr : String) : Nat :=
     let val := (l.drop 15).trimAscii.toString
     val.toNat?.getD 0
 
-/-- Parses `(method, path)` from `GET /foo?bar HTTP/1.1`. -/
-private def parseMethodAndPath (hdrStr : String) : String × String :=
+/-- Parses `(method, path, query)` from `GET /foo?bar HTTP/1.1`. -/
+private def parseMethodAndPath (hdrStr : String) : String × String × String :=
   let firstLine := (hdrStr.splitOn "\r\n").headD ""
   let parts := firstLine.splitOn " "
   let method := if parts.length >= 1 then parts[0]! else "GET"
   let rawPath := if parts.length >= 2 then parts[1]! else "/"
-  let noQuery := (rawPath.splitOn "?").headD "/"
-  let path := if noQuery == "/" then "/index.gen.html" else noQuery
-  (method, path)
+  match rawPath.splitOn "?" with
+  | p :: q :: _ =>
+    let path := if p == "/" then "/index.gen.html" else p
+    (method, path, q)
+  | _ =>
+    let path := if rawPath == "/" then "/index.gen.html" else rawPath
+    (method, path, "")
+
+private def parseIdxQuery (query : String) : Option Nat :=
+  match query.splitOn "idx=" with
+  | _ :: rest :: _ => ((rest.takeWhile Char.isDigit).toString).toNat?
+  | _ => none
 
 /-- Reads a complete HTTP/1.1 request (headers + `Content-Length` body, bounded by `maxChunks`). -/
-private def readFullHttpRequest (client : TCP.Socket.Client) : IO (Option (String × String × ByteArray)) := do
+private def readFullHttpRequest (client : TCP.Socket.Client) : IO (Option (String × String × String × ByteArray)) := do
   let mut buf : ByteArray := ByteArray.empty
   let mut hdrEnd? : Option Nat := none
   let mut contentLen : Nat := 0
@@ -87,9 +97,9 @@ private def readFullHttpRequest (client : TCP.Socket.Client) : IO (Option (Strin
   | none => pure none
   | some he =>
     let hdrStr := (String.fromUTF8? (buf.extract 0 he)).getD ""
-    let (method, path) := parseMethodAndPath hdrStr
+    let (method, path, query) := parseMethodAndPath hdrStr
     let body := buf.extract he (min buf.size (he + contentLen))
-    pure (some (method, path, body))
+    pure (some (method, path, query, body))
 
 private def isSafeRelPath (rel : String) : Bool :=
   if rel.isEmpty || rel.contains '\\' || rel.contains '\x00' then false
@@ -98,8 +108,11 @@ private def isSafeRelPath (rel : String) : Bool :=
     segs.all (fun s => s != ".." && s != "." && !s.isEmpty)
 
 private structure ServerCallbacks where
-  reportRef : IO.Ref (Option String)
-  rgbaRef   : IO.Ref (Option ByteArray)
+  reportProm   : IO.Promise (Option String)
+  rgbaRef      : IO.Ref (Option ByteArray)
+  batchRgbaRef : IO.Ref (Std.HashMap Nat ByteArray)
+  batchAxRef   : IO.Ref (Std.HashMap Nat String)
+  fetchAx?     : Option (IO (Except String String))
 
 /-- Serves a single HTTP/1.1 connection over `Std.Async.TCP` with strict COOP/COEP headers. -/
 private def handleHttpConn (client : TCP.Socket.Client) (webRoot : System.FilePath)
@@ -107,13 +120,13 @@ private def handleHttpConn (client : TCP.Socket.Client) (webRoot : System.FilePa
   let reqOpt ← readFullHttpRequest client
   match reqOpt with
   | none => pure ()
-  | some (method, rel, reqBody) =>
+  | some (method, rel, query, reqBody) =>
     let resp ←
       if method == "POST" && rel == "/__wrela_report" then
         match cb? with
         | some cb =>
           match String.fromUTF8? reqBody with
-          | some s => cb.reportRef.set (some s)
+          | some s => cb.reportProm.resolve (some s)
           | none => pure ()
         | none => pure ()
         let msg := "ok"
@@ -123,7 +136,24 @@ private def handleHttpConn (client : TCP.Socket.Client) (webRoot : System.FilePa
           "Connection: close\r\n\r\n" ++ msg).toUTF8)
       else if method == "POST" && rel == "/__wrela_rgba" then
         match cb? with
-        | some cb => cb.rgbaRef.set (some reqBody)
+        | some cb =>
+          match parseIdxQuery query with
+          | some idx => cb.batchRgbaRef.modify (fun mp => mp.insert idx reqBody)
+          | none => cb.rgbaRef.set (some reqBody)
+        | none => pure ()
+        let msg := "ok"
+        pure ((
+          "HTTP/1.1 200 OK\r\n" ++
+          "Content-Length: 2\r\n" ++
+          "Connection: close\r\n\r\n" ++ msg).toUTF8)
+      else if method == "POST" && rel == "/__wrela_ax" then
+        match cb? with
+        | some cb =>
+          if let (some idx, some fetchAx) := (parseIdxQuery query, cb.fetchAx?) then
+            let axStr ← match ← fetchAx with
+              | .ok s => pure s
+              | .error e => pure s!"CDP_ERROR:{e}"
+            cb.batchAxRef.modify (fun mp => mp.insert idx axStr)
         | none => pure ()
         let msg := "ok"
         pure ((
@@ -361,18 +391,116 @@ private def fetchCdpAxTree (cdpPort : UInt16) : IO (Except String String) := do
   catch e =>
     pure (.error s!"CDP TCP error: {e}")
 
-/-- Drives headless Chrome against the pure-Lean COOP/COEP server, waits up to `timeoutMs` for
-    `POST /__wrela_report` (and optional `POST /__wrela_rgba`), queries real CDP
-    `Accessibility.getFullAXTree` when `queryCdpAx := true`, cleanly kills Chrome, and shuts
-    down the TCP accept loop before returning. -/
+/-- One capture entry for a single-boot batched Chromium WebGPU session. -/
+structure BatchCaptureSpec where
+  sceneId     : Nat
+  viewId      : Nat
+  frameIdx    : Nat := 0
+  shot        : Bool := true
+  canaryLabel : String := ""
+
+/-- Output of a single-boot batched Chromium WebGPU session (`report`, per-index RGBA, per-index CDP AXTree). -/
+structure BatchCaptureResult where
+  report  : String
+  rgbaMap : Std.HashMap Nat ByteArray
+  axMap   : Std.HashMap Nat String
+
+/-- Awaits `prom` with `timeoutMs` using instant `IO.Promise` wakeup (0 ms polling latency). -/
+private def awaitPromiseTimeout (prom : IO.Promise (Option String)) (timeoutMs : Nat) : IO (Option String) := do
+  let watchdog ← IO.asTask do
+    let ticks := (timeoutMs + 49) / 50
+    for _ in [:ticks] do
+      if ← prom.isResolved then
+        break
+      IO.sleep 50
+    prom.resolve none
+  let res := prom.result!.get
+  let _ := watchdog
+  pure res
+
+/-- Drives ONE headless Chrome session against a batched list of captures (`?batch=...`),
+    sharing WASM boot, WebGPU device, and all 8 compiled WGSL pipelines across every capture
+    with synchronous CDP `Accessibility.getFullAXTree` snapshots at `idx=0` and canary entries. -/
+def runChromiumBatch (specs : List BatchCaptureSpec) (queryCdpAx : Bool := false)
+    (perfMode : Bool := false) (timeoutMs : Nat := 25000) : IO (Except String BatchCaptureResult) := do
+  let some chrome ← findChromiumBin
+    | return .error "Chromium/Google Chrome not found on this host"
+  let reportProm ← IO.Promise.new
+  let rgbaRef ← IO.mkRef (none : Option ByteArray)
+  let batchRgbaRef ← IO.mkRef ({} : Std.HashMap Nat ByteArray)
+  let batchAxRef ← IO.mkRef ({} : Std.HashMap Nat String)
+  let cdpPortRef ← IO.mkRef (0 : UInt16)
+  let fetchAx? : Option (IO (Except String String)) :=
+    if queryCdpAx then some (do fetchCdpAxTree (← cdpPortRef.get)) else none
+  let cb : ServerCallbacks := { reportProm, rgbaRef, batchRgbaRef, batchAxRef, fetchAx? }
+  let (port, stopServer) ← spawnCoopServer 0 512 (some cb)
+  let cdpPort : UInt16 := if port < 55000 then port + 4000 else port - 4000
+  cdpPortRef.set cdpPort
+  let res ←
+    try
+      let batchStr := String.intercalate ";" (specs.map fun s =>
+        s!"{s.sceneId},{s.viewId},{s.frameIdx},{if s.shot then 1 else 0},{s.canaryLabel}")
+      let perfFlag := if perfMode then "&perf=1" else ""
+      let axFlag := if queryCdpAx then "&ax=1" else ""
+      let url := s!"http://127.0.0.1:{port}/index.gen.html?report=1&batch={batchStr}{axFlag}{perfFlag}"
+      let mut args : Array String := #[
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu-sandbox",
+        "--enable-unsafe-webgpu",
+        "--window-size=640,480"
+      ]
+      if queryCdpAx then
+        args := args.push s!"--remote-debugging-port={cdpPort}"
+        args := args.push "--remote-allow-origins=*"
+      if System.Platform.isOSX then
+        args := args.push "--use-angle=metal"
+      else
+        args := args.push "--enable-features=Vulkan"
+      if perfMode then
+        args := args.push "--enable-dawn-features=allow_unsafe_apis"
+      args := args.push url
+      let child ← IO.Process.spawn {
+        cmd := chrome
+        args := args
+        stdin := .null
+        stdout := .null
+        stderr := .null
+      }
+      let innerRes ←
+        try
+          match ← awaitPromiseTimeout reportProm timeoutMs with
+          | none =>
+            pure (Except.error s!"headless Chromium batch timed out after {timeoutMs} ms waiting for /__wrela_report")
+          | some rep =>
+            let rgbaMap ← batchRgbaRef.get
+            let axMap ← batchAxRef.get
+            pure (Except.ok { report := rep, rgbaMap, axMap })
+        finally
+          try
+            child.kill
+            let _ ← child.wait
+            pure ()
+          catch _ => pure ()
+      pure innerRes
+    finally
+      stopServer
+  pure res
+
+/-- Drives headless Chrome against the pure-Lean COOP/COEP server, waits up to `timeoutMs` via
+    instant `IO.Promise` wakeup for `POST /__wrela_report` (and optional `POST /__wrela_rgba`),
+    queries real CDP `Accessibility.getFullAXTree` when `queryCdpAx := true`, cleanly kills
+    Chrome, and shuts down the TCP accept loop before returning. -/
 def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : Bool := false)
     (timeoutMs : Nat := 15000) (frameIdx : Nat := 0) (canaryLabel? : Option String := none)
     (queryCdpAx : Bool := false) : IO (Except String (String × Option ByteArray × Option String)) := do
   let some chrome ← findChromiumBin
     | return .error "Chromium/Google Chrome not found on this host"
-  let reportRef ← IO.mkRef (none : Option String)
+  let reportProm ← IO.Promise.new
   let rgbaRef ← IO.mkRef (none : Option ByteArray)
-  let cb : ServerCallbacks := { reportRef, rgbaRef }
+  let batchRgbaRef ← IO.mkRef ({} : Std.HashMap Nat ByteArray)
+  let batchAxRef ← IO.mkRef ({} : Std.HashMap Nat String)
+  let cb : ServerCallbacks := { reportProm, rgbaRef, batchRgbaRef, batchAxRef, fetchAx? := none }
   let (port, stopServer) ← spawnCoopServer 0 256 (some cb)
   let cdpPort : UInt16 := if port < 55000 then port + 4000 else port - 4000
   let res ←
@@ -408,16 +536,7 @@ def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : B
       }
       let innerRes ←
         try
-          let mut gotReport : Option String := none
-          let maxPolls := timeoutMs / 25
-          for _ in [:maxPolls] do
-            match ← reportRef.get with
-            | some r =>
-              gotReport := some r
-              break
-            | none =>
-              IO.sleep 25
-          match gotReport with
+          match ← awaitPromiseTimeout reportProm timeoutMs with
           | none =>
             pure (Except.error s!"headless Chromium timed out after {timeoutMs} ms waiting for /__wrela_report")
           | some rep =>
@@ -426,9 +545,7 @@ def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : B
               if queryCdpAx then
                 match ← fetchCdpAxTree cdpPort with
                 | .ok axJson => pure (some axJson)
-                | .error e =>
-                  -- Return error via outer path by keeping none and flagging below
-                  pure (some s!"CDP_ERROR:{e}")
+                | .error e => pure (some s!"CDP_ERROR:{e}")
               else pure none
             pure (Except.ok (rep, rgba, ax?))
         finally
@@ -442,6 +559,47 @@ def runChromiumSession (sceneId viewId : Nat) (captureRgba : Bool) (perfMode : B
       stopServer
   pure res
 
+/-- Validates all Stage 2 Chromium WebGPU/V8/AudioWorklet/CDP AXTree invariants on a report. -/
+def validateChromiumReport (rep : String) (ax? : Option String) (checkAx : Bool)
+    (canaryLabel? : Option String := none) : Except String Unit :=
+  if (rep.splitOn "\"ok\":true").length <= 1 then
+    .error s!"chromium boot reported error:\n{rep}"
+  else if (rep.splitOn "\"lruCycles\":10000").length <= 1 then
+    .error s!"chromium deck.wasm self-test missing lruCycles=10000:\n{rep}"
+  else if (rep.splitOn "\"crossBoundaryOk\":true").length <= 1 then
+    .error s!"chromium cross-boundary DeckOracle<->V8<->Dawn check failed:\n{rep}"
+  else if (rep.splitOn "\"phaseVmOk\":true").length <= 1 then
+    .error s!"chromium deck_phase_run V8 self-test missing phaseVmOk=true:\n{rep}"
+  else if (rep.splitOn "\"e2eCrossBoundaryOk\":true").length <= 1 ||
+          (rep.splitOn "\"e2eCasesVerified\":5").length <= 1 then
+    .error s!"chromium Stage E compiled .wrela -> V8 deck.wasm check failed:\n{rep}"
+  else if (rep.splitOn "\"workletReady\":true").length <= 1 then
+    .error s!"chromium AudioWorklet script not verified:\n{rep}"
+  else if (rep.splitOn "\"gpuErrors\":0").length <= 1 then
+    .error s!"chromium WebGPU validation errors detected:\n{rep}"
+  else if (rep.splitOn "\"visbufPasses\":1").length <= 1 then
+    .error s!"chromium renderVisbuf pass did not execute:\n{rep}"
+  else if (rep.splitOn "\"wgslCompiled\":8").length <= 1 || (rep.splitOn "\"rendered\":true").length <= 1 then
+    .error s!"chromium WebGPU did not compile+render all 8 WGSL modules:\n{rep}"
+  else if checkAx then
+    match ax? with
+    | none => .error "chromium CDP Accessibility.getFullAXTree missing"
+    | some axStr =>
+      if axStr.startsWith "CDP_ERROR:" then
+        .error s!"chromium CDP {axStr}"
+      else if (axStr.splitOn "\"button\"").length <= 1 ||
+              (axStr.splitOn "\"textbox\"").length <= 1 ||
+              (axStr.splitOn "\"slider\"").length <= 1 ||
+              (axStr.splitOn "\"status\"").length <= 1 then
+        .error "chromium CDP Accessibility.getFullAXTree missing required ARIA roles"
+      else match canaryLabel? with
+      | some cLbl =>
+        if (axStr.splitOn cLbl).length <= 1 then
+          .error s!"chromium CDP Accessibility.getFullAXTree missing canary label '{cLbl}'"
+        else .ok ()
+      | none => .ok ()
+  else .ok ()
+
 /-- Runs headless Chromium against the pure-Lean COOP/COEP server to verify live V8 `deck.wasm`,
     `modal16.wasm`, Core WebGPU 1.0 `deck_*.wgsl` compilation & render (with `pushErrorScope`),
     real CDP `Accessibility.getFullAXTree`, cross-boundary oracle parity, and optional PNG shot. -/
@@ -453,55 +611,11 @@ def runChromiumCheck (sceneId viewId : Nat) (outPng? : Option String) (perfMode 
     IO.eprintln s!"FAIL chromium: {msg}"
     return 1
   | .ok (rep, rgba?, ax?) =>
-    if (rep.splitOn "\"ok\":true").length <= 1 then
-      IO.eprintln s!"FAIL chromium boot reported error:\n{rep}"
+    match validateChromiumReport rep ax? checkAx canaryLabel? with
+    | .error e =>
+      IO.eprintln s!"FAIL {e}"
       return 1
-    if (rep.splitOn "\"lruCycles\":10000").length <= 1 then
-      IO.eprintln s!"FAIL chromium deck.wasm self-test missing lruCycles=10000:\n{rep}"
-      return 1
-    if (rep.splitOn "\"crossBoundaryOk\":true").length <= 1 then
-      IO.eprintln s!"FAIL chromium cross-boundary DeckOracle<->V8<->Dawn check failed:\n{rep}"
-      return 1
-    if (rep.splitOn "\"phaseVmOk\":true").length <= 1 then
-      IO.eprintln s!"FAIL chromium deck_phase_run V8 self-test missing phaseVmOk=true:\n{rep}"
-      return 1
-    if (rep.splitOn "\"e2eCrossBoundaryOk\":true").length <= 1 ||
-       (rep.splitOn "\"e2eCasesVerified\":5").length <= 1 then
-      IO.eprintln s!"FAIL chromium Stage E compiled .wrela -> V8 deck.wasm check failed:\n{rep}"
-      return 1
-    if (rep.splitOn "\"workletReady\":true").length <= 1 then
-      IO.eprintln s!"FAIL chromium AudioWorklet script not verified:\n{rep}"
-      return 1
-    if (rep.splitOn "\"gpuErrors\":0").length <= 1 then
-      IO.eprintln s!"FAIL chromium WebGPU validation errors detected:\n{rep}"
-      return 1
-    if (rep.splitOn "\"visbufPasses\":1").length <= 1 then
-      IO.eprintln s!"FAIL chromium renderVisbuf pass did not execute:\n{rep}"
-      return 1
-    if checkAx then
-      match ax? with
-      | none =>
-        IO.eprintln "FAIL chromium CDP Accessibility.getFullAXTree missing"
-        return 1
-      | some axStr =>
-        if axStr.startsWith "CDP_ERROR:" then
-          IO.eprintln s!"FAIL chromium CDP {axStr}"
-          return 1
-        if (axStr.splitOn "\"button\"").length <= 1 ||
-           (axStr.splitOn "\"textbox\"").length <= 1 ||
-           (axStr.splitOn "\"slider\"").length <= 1 ||
-           (axStr.splitOn "\"status\"").length <= 1 then
-          IO.eprintln s!"FAIL chromium CDP Accessibility.getFullAXTree missing required ARIA roles"
-          return 1
-        if let some cLbl := canaryLabel? then
-          if (axStr.splitOn cLbl).length <= 1 then
-            IO.eprintln s!"FAIL chromium CDP Accessibility.getFullAXTree missing canary label '{cLbl}'"
-            return 1
-    let gpuCompiled := (rep.splitOn "\"wgslCompiled\":8").length > 1
-    let gpuRendered := (rep.splitOn "\"rendered\":true").length > 1
-    if !gpuCompiled || !gpuRendered then
-      IO.eprintln s!"FAIL chromium WebGPU did not compile+render all 8 WGSL modules:\n{rep}"
-      return 1
+    | .ok () => pure ()
     match outPng? with
     | some pngPath =>
       match rgba? with

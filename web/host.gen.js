@@ -111,10 +111,17 @@ export async function bootWrela() {
   const t0 = performance.now();
   const params = new URLSearchParams(location.search);
   const perfMode = params.get('perf') === '1';
+  const batchParam = params.get('batch') || '';
+  const axSync = params.get('ax') === '1';
   const sceneId = Number(params.get('scene') || '21');
   const viewId = Number(params.get('view') || '0');
   const frameIdx = Number(params.get('frame') || '0');
   const canaryLabel = params.get('canary') || '';
+  const entries = batchParam ? batchParam.split(';').filter(Boolean).map((s) => {
+    const p = s.split(',');
+    return { sceneId: Number(p[0] || '21'), viewId: Number(p[1] || '0'), frameIdx: Number(p[2] || '0'), shot: p[3] === '1', canaryLabel: p.slice(4).join(',') };
+  }) : [{ sceneId, viewId, frameIdx, shot: params.get('shot') === '1', canaryLabel }];
+  const anyShot = entries.some((e) => e.shot);
 
   const deckResp = await fetch('./deck.wasm');
   const deckBytes = await deckResp.arrayBuffer();
@@ -124,23 +131,24 @@ export async function bootWrela() {
   const modalTest = await runModal16SelfTest();
   const workletSrc = await fetchText('./audio-worklet.gen.js');
   const workletReady = workletSrc.includes('registerProcessor') && workletSrc.includes('mpQueue');
-
-  const ringCount = deck.deck_tick_render(sceneId, viewId, frameIdx);
   const view = new DataView(deck.memory.buffer);
-  const uiCount = view.getUint32(MEM_UI_COMMIT_BASE, true);
-  const uiLabels = ['Viewport HUD', 'Primary Action', 'Command Input', 'Scene ' + sceneId + ' Status', 'Audio Gain'];
-  const uiNodesList = [];
-  for (let u = 0; u < uiCount && u < 32; u++) {
-    const uOff = MEM_UI_COMMIT_BASE + 16 + u * 12;
-    uiNodesList.push({ id: view.getUint32(uOff, true), op: view.getUint32(uOff + 4, true), label: uiLabels[view.getUint32(uOff + 8, true) % uiLabels.length] });
-  }
-  if (canaryLabel.length > 0) uiNodesList.push({ id: 99, op: 2, label: canaryLabel });
   const io = new WrelaIO();
   const uiRoot = document.getElementById('wrela-ui-root');
   const ui = new UiProjector(uiRoot);
-  const uiPatchT0 = performance.now();
-  ui.applyCommit(uiNodesList);
-  const uiPatchMs = performance.now() - uiPatchT0;
+  let uiPatchMs = 0;
+  function applyEntryUi(cur) {
+    const uiCount = view.getUint32(MEM_UI_COMMIT_BASE, true);
+    const uiLabels = ['Viewport HUD', 'Primary Action', 'Command Input', 'Scene ' + cur.sceneId + ' Status', 'Audio Gain'];
+    const uiNodesList = [];
+    for (let u = 0; u < uiCount && u < 32; u++) {
+      const uOff = MEM_UI_COMMIT_BASE + 16 + u * 12;
+      uiNodesList.push({ id: view.getUint32(uOff, true), op: view.getUint32(uOff + 4, true), label: uiLabels[view.getUint32(uOff + 8, true) % uiLabels.length] });
+    }
+    if (cur.canaryLabel.length > 0) uiNodesList.push({ id: 99, op: 2, label: cur.canaryLabel });
+    const pt0 = performance.now();
+    ui.applyCommit(uiNodesList);
+    uiPatchMs = performance.now() - pt0;
+  }
 
   let gpuStatus = { available: false, wgslCompiled: 0, rendered: false, visbufPasses: 0, gpuErrors: 0, canvasHash: 0, readbackWord0: 0, gpuWallMs: 0, gpuTimestampMs: -1 };
   const canvas = document.getElementById('wrela-canvas');
@@ -152,11 +160,9 @@ export async function bootWrela() {
       const device = await adapter.requestDevice({ requiredFeatures });
       const gpuErrs = [];
       device.addEventListener('uncapturederror', (ev) => gpuErrs.push(String(ev.error && ev.error.message || ev)));
-      device.pushErrorScope('validation');
       const ctx = canvas.getContext('webgpu');
       const fmt = navigator.gpu.getPreferredCanvasFormat();
       ctx.configure({ device, format: fmt, alphaMode: 'opaque' });
-
       const codes = await Promise.all(wgslNames.map((n) => fetchText('./' + n + '.wgsl')));
       const mods = {};
       for (let i = 0; i < wgslNames.length; i++) {
@@ -168,7 +174,6 @@ export async function bootWrela() {
       }
       gpuStatus.available = true;
       gpuStatus.wgslCompiled = wgslNames.length;
-
       const roSlab = device.createBuffer({ size: 65536, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       const pingSlab = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       const pongSlab = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT });
@@ -180,7 +185,6 @@ export async function bootWrela() {
       const stagingBufs = [0, 1].map(() => device.createBuffer({ size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
       const stagingState = [0, 0];
       let stagingIdx = 0;
-
       const tex3dA = device.createTexture({ size: [4, 4, 4], dimension: '3d', format: 'r16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       const tex3dB = device.createTexture({ size: [4, 4, 4], dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       const tex2dArr = device.createTexture({ size: [4, 4, 2], dimension: '2d', format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -188,7 +192,6 @@ export async function bootWrela() {
       const visbufTex1 = device.createTexture({ size: [640, 360, 1], format: 'rgba32uint', usage: GPUTextureUsage.RENDER_ATTACHMENT });
       const visbufDepth = device.createTexture({ size: [640, 360, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
       const smp = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-
       const g0Layout = device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { viewDimension: '3d' } },
@@ -204,9 +207,9 @@ export async function bootWrela() {
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', hasDynamicOffset: true } }
       ]});
       const cLayout = device.createPipelineLayout({ bindGroupLayouts: [g0Layout, g1Layout] });
-      const shotMode = params.get('shot') === '1';
-      const presentFmt = shotMode ? 'rgba8unorm' : fmt;
-      const shotTex = shotMode ? device.createTexture({ size: [640, 360, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }) : null;
+      const presentFmt = anyShot ? 'rgba8unorm' : fmt;
+      const shotTex = anyShot ? device.createTexture({ size: [640, 360, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }) : null;
+      const fbReadBuf = anyShot ? device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
       const pipelines = {
         micro12: device.createComputePipeline({ layout: cLayout, compute: { module: mods.deck_micro12, entryPoint: 'main' } }),
         fast32:  device.createComputePipeline({ layout: cLayout, compute: { module: mods.deck_fast32, entryPoint: 'main' } }),
@@ -236,19 +239,8 @@ export async function bootWrela() {
         { binding: 0, resource: { buffer: pongSlab } },
         { binding: 1, resource: { buffer: presentUniBuf } }
       ]});
-
-      // Pre-stage per-frame uniforms & upload_belt slices BEFORE CommandEncoder (zero mid-encoder writeBuffer!)
-      const yaw = viewId * 0.65 + (canaryLabel.length > 0 ? 0.35 : 0.0);
-      const camX = Math.sin(yaw) * 2.3, camZ = Math.cos(yaw) * 2.3;
-      const frameF32 = new Float32Array([640, 360, 0, 0, camX, 0.9, camZ, 0, -Math.sin(yaw), -0.1, -Math.cos(yaw), 0, 0.4, 0.8, 0.3, 0, frameIdx / 16.0, sceneId, viewId, 0]);
-      const presentF32 = new Float32Array([640, 360, 0, 0, sceneId, viewId, 0, 0]);
-      const beltStage = new Uint32Array(UPLOAD_BELT_CAP / 4);
-      beltStage[0] = sceneId >>> 0; beltStage[1] = viewId >>> 0; beltStage[2] = frameIdx >>> 0;
       const queue = device.queue;
-      queue.writeBuffer(frameUniBuf, 0, frameF32);
-      queue.writeBuffer(presentUniBuf, 0, presentF32);
-      queue.writeBuffer(uploadBelt, 0, beltStage, 0, 1024);
-      const stats = { visbufPasses: 0 };
+      const beltStage = new Uint32Array(UPLOAD_BELT_CAP / 4);
       function runComputePass(enc, pipe, gx, gy, gz, dynOff, tsWrites) {
         const p = enc.beginComputePass(tsWrites ? { timestampWrites: tsWrites } : undefined);
         p.setPipeline(pipe); p.setBindGroup(0, bg0); p.setBindGroup(1, bg1, [dynOff]);
@@ -274,22 +266,33 @@ export async function bootWrela() {
         const p = enc.beginRenderPass({ colorAttachments: [{ view: viewTarget, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.05, g: 0.07, b: 0.12, a: 1 } }] });
         p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3, 1, 0, 0); p.end();
       }
-      let beltOff = 0;
-      let activeUboOff = 0;
-      let nextUboOff = 0;
-      const pendingSlots = [];
       const hasTs = perfMode && device.features.has('timestamp-query');
       const tsSet = hasTs ? device.createQuerySet({ type: 'timestamp', count: 2 }) : null;
-      let tsAttached = false;
       const tsResolve = hasTs ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
       const tsRead = hasTs ? device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
-      const gpuT0 = performance.now();
-      const encoder = device.createCommandEncoder();
-      for (let i = 0; i < ringCount; i++) {
-        const off = MEM_GPU_RING_BASE + i * 32;
-        const op = view.getUint8(off);
-        const slotArg = view.getUint8(off + 1);
-        const arg0 = view.getUint32(off + 24, true);
+      for (let bi = 0; bi < entries.length; bi++) {
+        const cur = entries[bi];
+        const ringCount = deck.deck_tick_render(cur.sceneId, cur.viewId, cur.frameIdx);
+        applyEntryUi(cur);
+        device.pushErrorScope('validation');
+        const yaw = cur.viewId * 0.65 + (cur.canaryLabel.length > 0 ? 0.35 : 0.0);
+        const camX = Math.sin(yaw) * 2.3, camZ = Math.cos(yaw) * 2.3;
+        const frameF32 = new Float32Array([640, 360, 0, 0, camX, 0.9, camZ, 0, -Math.sin(yaw), -0.1, -Math.cos(yaw), 0, 0.4, 0.8, 0.3, 0, cur.frameIdx / 16.0, cur.sceneId, cur.viewId, 0]);
+        const presentF32 = new Float32Array([640, 360, 0, 0, cur.sceneId, cur.viewId, 0, 0]);
+        beltStage[0] = cur.sceneId >>> 0; beltStage[1] = cur.viewId >>> 0; beltStage[2] = cur.frameIdx >>> 0;
+        queue.writeBuffer(frameUniBuf, 0, frameF32);
+        queue.writeBuffer(presentUniBuf, 0, presentF32);
+        queue.writeBuffer(uploadBelt, 0, beltStage, 0, 1024);
+        const stats = { visbufPasses: 0 };
+        let beltOff = 0, activeUboOff = 0, nextUboOff = 0, tsAttached = false;
+        const pendingSlots = [];
+        const gpuT0 = performance.now();
+        const encoder = device.createCommandEncoder();
+        for (let i = 0; i < ringCount; i++) {
+          const off = MEM_GPU_RING_BASE + i * 32;
+          const op = view.getUint8(off);
+          const slotArg = view.getUint8(off + 1);
+          const arg0 = view.getUint32(off + 24, true);
 switch (op) {
 case 0: {
   // RingOp.nop
@@ -379,50 +382,54 @@ default: {
   break;
 }
 }
-      }
-      let fbReadBuf = null;
-      if (shotMode && shotTex) {
-        fbReadBuf = device.createBuffer({ size: 640 * 360 * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-        encoder.copyTextureToBuffer({ texture: shotTex }, { buffer: fbReadBuf, bytesPerRow: 2560, rowsPerImage: 360 }, [640, 360, 1]);
-      }
-      if (tsSet && tsResolve && tsRead) {
-        encoder.resolveQuerySet(tsSet, 0, 2, tsResolve, 0);
-        encoder.copyBufferToBuffer(tsResolve, 0, tsRead, 0, 16);
-      }
-      queue.submit([encoder.finish()]);
-      const valErr = await device.popErrorScope();
-      if (valErr) gpuErrs.push(valErr.message);
-      await queue.onSubmittedWorkDone();
-      gpuStatus.gpuWallMs = Number((performance.now() - gpuT0).toFixed(4));
-      gpuStatus.visbufPasses = stats.visbufPasses;
-      gpuStatus.gpuErrors = gpuErrs.length;
-      if (gpuErrs.length > 0) throw new Error('WebGPU validation error: ' + gpuErrs[0]);
-      if (tsRead) {
-        await tsRead.mapAsync(GPUMapMode.READ);
-        const tsVals = new BigUint64Array(tsRead.getMappedRange().slice(0));
-        tsRead.unmap();
-        const ns = Number(tsVals[1] - tsVals[0]);
-        if (ns >= 0) gpuStatus.gpuTimestampMs = Number((ns / 1e6).toFixed(4));
-      }
-      for (const sIdx of pendingSlots) {
-        if (stagingState[sIdx] === 1) {
-          stagingState[sIdx] = 2;
-          await stagingBufs[sIdx].mapAsync(GPUMapMode.READ);
-          stagingState[sIdx] = 3;
-          gpuStatus.readbackWord0 = new Uint32Array(stagingBufs[sIdx].getMappedRange())[0] >>> 0;
-          stagingBufs[sIdx].unmap();
-          stagingState[sIdx] = 0;
         }
-      }
-      gpuStatus.rendered = true;
-      if (fbReadBuf) {
-        await fbReadBuf.mapAsync(GPUMapMode.READ);
-        const rgba = new Uint8Array(fbReadBuf.getMappedRange().slice(0));
-        fbReadBuf.unmap();
-        let h = 2166136261 >>> 0;
-        for (let k = 0; k < rgba.length; k += 17) { h = Math.imul(h ^ rgba[k], 16777619) >>> 0; }
-        gpuStatus.canvasHash = h;
-        await fetch('/__wrela_rgba', { method: 'POST', body: rgba });
+        if (cur.shot && shotTex && fbReadBuf) {
+          encoder.copyTextureToBuffer({ texture: shotTex }, { buffer: fbReadBuf, bytesPerRow: 2560, rowsPerImage: 360 }, [640, 360, 1]);
+        }
+        if (tsSet && tsResolve && tsRead && bi === 0) {
+          encoder.resolveQuerySet(tsSet, 0, 2, tsResolve, 0);
+          encoder.copyBufferToBuffer(tsResolve, 0, tsRead, 0, 16);
+        }
+        queue.submit([encoder.finish()]);
+        const valErr = await device.popErrorScope();
+        if (valErr) gpuErrs.push(valErr.message);
+        await queue.onSubmittedWorkDone();
+        if (bi === 0) {
+          gpuStatus.gpuWallMs = Number((performance.now() - gpuT0).toFixed(4));
+          gpuStatus.visbufPasses = stats.visbufPasses;
+        }
+        gpuStatus.gpuErrors = gpuErrs.length;
+        if (gpuErrs.length > 0) throw new Error('WebGPU validation error: ' + gpuErrs[0]);
+        if (tsRead && bi === 0) {
+          await tsRead.mapAsync(GPUMapMode.READ);
+          const tsVals = new BigUint64Array(tsRead.getMappedRange().slice(0));
+          tsRead.unmap();
+          const ns = Number(tsVals[1] - tsVals[0]);
+          if (ns >= 0) gpuStatus.gpuTimestampMs = Number((ns / 1e6).toFixed(4));
+        }
+        for (const sIdx of pendingSlots) {
+          if (stagingState[sIdx] === 1) {
+            stagingState[sIdx] = 2;
+            await stagingBufs[sIdx].mapAsync(GPUMapMode.READ);
+            stagingState[sIdx] = 3;
+            gpuStatus.readbackWord0 = new Uint32Array(stagingBufs[sIdx].getMappedRange())[0] >>> 0;
+            stagingBufs[sIdx].unmap();
+            stagingState[sIdx] = 0;
+          }
+        }
+        gpuStatus.rendered = true;
+        if (cur.shot && fbReadBuf) {
+          await fbReadBuf.mapAsync(GPUMapMode.READ);
+          const rgba = new Uint8Array(fbReadBuf.getMappedRange().slice(0));
+          fbReadBuf.unmap();
+          let h = 2166136261 >>> 0;
+          for (let k = 0; k < rgba.length; k += 17) { h = Math.imul(h ^ rgba[k], 16777619) >>> 0; }
+          gpuStatus.canvasHash = h;
+          await fetch(batchParam ? '/__wrela_rgba?idx=' + bi : '/__wrela_rgba', { method: 'POST', body: rgba });
+        }
+        if (batchParam && axSync && (bi === 0 || cur.canaryLabel.length > 0)) {
+          await fetch('/__wrela_ax?idx=' + bi, { method: 'POST', body: cur.canaryLabel || 'base' });
+        }
       }
     }
   }
@@ -431,7 +438,7 @@ default: {
   const ariaNodes = Array.from(document.querySelectorAll('#wrela-ui-root [role]')).map((e) => ({ role: e.getAttribute('role'), label: e.getAttribute('aria-label') }));
   const crossBoundaryOk = Boolean(deckTest.ok && gpuStatus.rendered && gpuStatus.gpuErrors === 0 && gpuStatus.readbackWord0 !== 0);
   const report = {
-    ok: true, sceneId, viewId, deckBytes: deckBytes.byteLength,
+    ok: true, sceneId, viewId, batchCount: entries.length, deckBytes: deckBytes.byteLength,
     calMs: Number(calMs.toFixed(3)), uiPatchMs: Number(uiPatchMs.toFixed(3)),
     workletReady, crossBoundaryOk, deckTest, modalTest, gpuStatus, ioReady: io.ready, uiNodes: ui.nodeCount, ariaNodes
   };

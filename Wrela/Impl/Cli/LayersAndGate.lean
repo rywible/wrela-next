@@ -318,198 +318,192 @@ private def runStageEMutantGate : IO UInt32 := do
     return 1
   pure 0
 
+private inductive MutantJob where
+  | wrelaKill (name subcmd src : String)
+  | wrelaPass (name subcmd src : String)
+  | coreVerifyKill (name src : String)
+  | coreLowerKillAfterVerify (name src : String)
+  | gameWorldKill (name subcmd src : String)
+  | auditKill (modName src : String)
+  deriving Inhabited
+
 /-- Automated Mutant-Kill Self-Test (`w check --mutants`, run inside `w gate`!):
-    Temporarily injects real negative mutants in isolated scratch files (always cleaned up)
+    Runs all ~70 isolated `wrela` / `lean` / `wrela-audit` mutant & positive-control checks
+    concurrently across an 8-worker pool while keeping shared-file mutations (`web/*`) serialized,
     proving every critical verifier ACTUALLY FAILS on planted faults! -/
 def cmdMutantCheck : IO UInt32 := do
   let cwd ← IO.currentDir
   let wrelaBin := (cwd / ".lake" / "build" / "bin" / "wrela").toString
+  let auditBin := (cwd / ".lake" / "build" / "bin" / "wrela-audit").toString
+  let wBin := (cwd / ".lake" / "build" / "bin" / "w").toString
   let mutDir := cwd / ".wrela-cache" / "mutant-kill"
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
   IO.FS.createDirAll mutDir
-  let assertWrelaKills (name subcmd src : String) : IO Bool := do
-    let fp := mutDir / s!"{name}.wrela"
-    IO.FS.writeFile fp src
-    let (rc, _, _) ← runCmd wrelaBin #[subcmd, fp.toString]
-    let _ ← runCmd "/bin/rm" #["-f", fp.toString]
-    if rc == 0 then
-      IO.eprintln s!"FAIL mutant-kill: mutant '{name}' ({subcmd}) SURVIVED!"
-      return false
-    return true
-  let assertWrelaPasses (name subcmd src : String) : IO Bool := do
-    let fp := mutDir / s!"{name}_pos.wrela"
-    IO.FS.writeFile fp src
-    let (rc, out, err) ← runCmd wrelaBin #[subcmd, fp.toString]
-    let _ ← runCmd "/bin/rm" #["-f", fp.toString]
-    if rc != 0 then
-      IO.eprintln s!"FAIL mutant-kill: positive control '{name}' ({subcmd}) unexpectedly FAILED:\n{out}\n{err}"
-      return false
-    return true
-  -- 1. `ensures` body-ignoring mutant (+ positive control proving valid `ensures 0 <= result` PASSES!)
-  if !(← assertWrelaPasses "ensures_result_ok" "prove"
-      "pub fn ok(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return x }\n") then return 1
-  if !(← assertWrelaKills "ensures_ret_neg" "prove"
-      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return -999 }\n") then return 1
-  -- 2. `decreases 1` infinite recursion mutant
-  if !(← assertWrelaKills "decreases_const_rec" "prove"
-      "pub fn inf(x: i64) -> i64 decreases 1 { inf(x) }\n") then return 1
-  -- 3. Literal-only `prove { 3 < 12 }` mutant
-  if !(← assertWrelaKills "prove_literal_only" "prove"
-      "prove triv { 3 < 12 }\n") then return 1
-  -- 4. Unparseable `@test` body mutant
-  if !(← assertWrelaKills "test_unparseable" "test"
-      "@test\nfn bad_syn() { let x = ; }\n") then return 1
-  -- 5. False local-variable assert mutant
-  if !(← assertWrelaKills "test_false_local" "test"
-      "@test\nfn bad_local() { let x = 2; assert(x > 5) }\n") then return 1
-  -- 6. `#replay` returning `false` mutant
-  if !(← assertWrelaKills "replay_false" "test"
-      "#replay\n@test\npub fn bad_replay() -> bool { false }\n") then return 1
-  -- 7. `use {std::gpu}` nested brace bypass mutant (inside game/ path)
   let gameMutDir := mutDir / "game" / "world"
   IO.FS.createDirAll gameMutDir
-  let gpuMutFp := gameMutDir / "bad_gpu.wrela"
-  IO.FS.writeFile gpuMutFp "use {std::gpu}\npub fn x() -> i64 { 0 }\n"
-  let (gRc, _, _) ← runCmd wrelaBin #["build", gpuMutFp.toString]
-  if gRc == 0 then
-    IO.eprintln "FAIL mutant-kill: `use {std::gpu}` mutant SURVIVED!"
-    return 1
-  -- 8. `box_distance (` whitespace-separated SDF call mutant
-  let sdfMutFp := gameMutDir / "bad_sdf.wrela"
-  IO.FS.writeFile sdfMutFp "pub fn x() -> f32 { box_distance (0) }\n"
-  let (sRc, _, _) ← runCmd wrelaBin #["build", sdfMutFp.toString]
-  if sRc == 0 then
-    IO.eprintln "FAIL mutant-kill: `box_distance (` mutant SURVIVED!"
-    return 1
-  -- 9. `countNonTestLines` bypass mutant (`@test fn t() {}` on line 1 + 2501 lines)
+  let runWrelaFile (fp : System.FilePath) (subcmd src : String) : IO (UInt32 × String × String) := do
+    IO.FS.writeFile fp src
+    let res ← runCmd wrelaBin #[subcmd, fp.toString]
+    let _ ← runCmd "/bin/rm" #["-f", fp.toString]
+    pure res
+  let jobs : Array MutantJob := #[
+    -- 1-6. Core `prove` / `test` / `#replay` mutants + positive controls
+    .wrelaPass "ensures_result_ok" "prove"
+      "pub fn ok(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return x }\n",
+    .wrelaKill "ensures_ret_neg" "prove"
+      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return -999 }\n",
+    .wrelaKill "decreases_const_rec" "prove"
+      "pub fn inf(x: i64) -> i64 decreases 1 { inf(x) }\n",
+    .wrelaKill "prove_literal_only" "prove"
+      "prove triv { 3 < 12 }\n",
+    .wrelaKill "test_unparseable" "test"
+      "@test\nfn bad_syn() { let x = ; }\n",
+    .wrelaKill "test_false_local" "test"
+      "@test\nfn bad_local() { let x = 2; assert(x > 5) }\n",
+    .wrelaKill "replay_false" "test"
+      "#replay\n@test\npub fn bad_replay() -> bool { false }\n",
+    -- 7-8. `game/world/` layer & raw SDF mutants
+    .gameWorldKill "bad_gpu" "build" "use {std::gpu}\npub fn x() -> i64 { 0 }\n",
+    .gameWorldKill "bad_sdf" "build" "pub fn x() -> f32 { box_distance (0) }\n",
+    -- 12-16. `wrela-audit` negative mutants
+    .auditKill "MutExtern" "@[extern \"c_bad_mutant\"] def badExtMut : Unit → Unit := fun _ => ()\n",
+    .auditKill "MutCsimp" "@[csimp] theorem badCsimpMut : @Nat.add = @Nat.add := rfl\n",
+    .auditKill "MutImplBy" "def badImplTargetMut : Nat := 1\n@[implemented_by badImplTargetMut] def badImplSrcMut : Nat := 0\n",
+    .auditKill "MutMultiMatch" "import Wrela.Spec.FluxIsa\ndef badMultiMut (a b : Wrela.Spec.FluxIsa.FluxOp) : Nat := match a, b with | .add, .sub => 1 | _, _ => 0\n",
+    .auditKill "MutNamedCatchAll" "import Wrela.Spec.Genesis\ndef badNamed (law : Wrela.Spec.Genesis.GenesisLawId) (n : Nat) : Nat := match law, n with | .sandboxContained, 0 => 0 | .sandboxContained, 1 => 1 | .sandboxContained, 2 => 2 | .sandboxContained, 3 => 3 | .sandboxContained, 4 => 4 | .sandboxContained, 5 => 5 | .sandboxContained, 6 => 6 | other, _ => 99\n",
+    -- 19-26. P0-1 / P1-2 / P1-3 contract & termination mutants
+    .wrelaKill "p0_eq_bool_unsound" "prove" "prove bad_eq { (a && b && c && d) ==> (a == b) }\n",
+    .wrelaPass "ensures_implicit_ok" "prove" "pub fn ok_imp(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { x }\n",
+    .wrelaKill "ensures_implicit_ret" "prove" "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { -999 }\n",
+    .wrelaPass "ensures_multi_ok" "prove" "pub fn ok_m(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x == 999 { return x } return x }\n",
+    .wrelaKill "ensures_multi_ret" "prove" "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x == 999 { return x } return -999 }\n",
+    .wrelaKill "ensures_ifelse_tail_neg" "prove" "pub fn evil(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x >= 0 { -999 } else { -999 } }\n",
+    .wrelaKill "ensures_unparseable_ret" "prove" "pub fn evil2(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return x * x - 999 }\n",
+    .wrelaPass "loop_true_inv_ok" "prove" "pub fn ok_l() decreases 1 { for i in 0..1000 invariant 0 <= i { } }\n",
+    .wrelaKill "loop_false_inv" "prove" "pub fn bad() decreases 1 { for i in 0..1000 invariant 1 > 2 { } }\n",
+    .wrelaKill "decreases_unchanged" "prove" "pub fn inf(x: i64) -> i64 decreases x { inf(x) }\n",
+    .wrelaKill "decreases_const_ident" "prove" "const K: i64 = 1\npub fn inf(x: i64) -> i64 decreases K { inf(x) }\n",
+    .wrelaKill "decreases_multi_arg" "prove" "pub fn inf(x: i64, y: i64) -> i64 decreases x { inf(x, y) }\n",
+    .wrelaKill "decreases_increasing" "prove" "pub fn inf(x: i64) -> i64 decreases x { inf(x + 1) }\n",
+    .wrelaKill "decreases_mutual_unchanged" "prove" "pub fn a(x: i64) -> i64 decreases x { b(x) }\npub fn b(x: i64) -> i64 decreases x { a(x) }\n",
+    -- 27-33. P1-3 `@test` / `#replay` mutants
+    .wrelaKill "test_var_false" "test" "@test\nfn bad_var() { var x = 2; assert(x > 5) }\n",
+    .wrelaKill "test_float_false" "test" "@test\nfn bad_flt() { assert(1.0 > 2.0) }\n",
+    .wrelaKill "test_float_compound_false" "test" "@test\nfn bad_flt2() { assert(1.0 + 1.0 > 5.0) }\n",
+    .wrelaKill "test_float_sci_false" "test" "@test\nfn bad_flt3() { assert(1.0e5 < 2.0) }\n",
+    .wrelaKill "test_bare_false" "test" "@test\nfn bad_bool() -> bool { false }\n",
+    .wrelaKill "test_ret_expr_false" "test" "@test\nfn bad_ret() -> bool { return 1 == 2 }\n",
+    .wrelaKill "test_match_assert_false" "test" "@test\nfn bad_m() { match 0 { _ => assert(false) } }\n",
+    .wrelaKill "replay_let_false" "test" "#replay\n@test\npub fn bad_r() -> bool { let x = 0; x == 1 }\n",
+    -- 39-45. Stage A Certified WrelaCore Lexer/Parser positive + 7 negative mutants
+    .wrelaPass "core_pos" "core-parse" "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 ensures result >= 0 { let y = x + 1; return y; }\n",
+    .wrelaKill "core_illegal_char" "core-parse" "pub fn f() -> i64 { return @1; }\n",
+    .wrelaKill "core_unclosed_comment" "core-parse" "/* unclosed comment\n",
+    .wrelaKill "core_glued_int_ident" "core-parse" "pub fn f(x: i64) -> i64 ensures 0ensures { return x; }\n",
+    .wrelaKill "core_missing_rbrace" "core-parse" "pub fn f(x: i64) -> i64 { return x;\n",
+    .wrelaKill "core_dangling_op" "core-parse" "pub fn f(x: i64) -> i64 { return 1 + ; }\n",
+    .wrelaKill "core_empty_parens" "core-parse" "pub fn f(x: i64) -> i64 { return (); }\n",
+    .wrelaKill "core_trailing_garbage" "core-parse" "pub fn f(x: i64) -> i64 { return x; } let z = 1;\n",
+    -- 46-59. Stage B Verified CoreSemantics Verifier: 5 positive controls + 14 negative semantic mutants
+    .wrelaPass "core_verify_pos_clamp" "core-verify" "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 && x <= 1000000 ensures result >= 0 { let y = x + 1; return y; }\n",
+    .wrelaPass "core_verify_pos_while" "core-verify" "pub fn loop_k(n: i64) -> i64 requires 0 <= n && n <= 100 ensures result == 0 { while (n > 0) invariant n >= 0 { n = n - 1; } return n; }\n",
+    .wrelaPass "core_verify_pos_rec" "core-verify" "pub fn countdown_k(x: i64) -> i64 requires 0 <= x && x <= 100 ensures result == 0 decreases x { if (x == 0) { return 0; } else { return countdown_k(x - 1); } }\n",
+    .wrelaPass "core_verify_pos_short_circuit" "core-verify" "pub fn safe_div(b: i64) -> i64 requires b > 0 && 10 / b > 0 ensures result >= 0 { return 10 / b; }\n",
+    .wrelaPass "core_verify_pos_field_fiber" "core-verify" "field fn f(x: i64) -> i64 { return x; }\nfiber fn r(x: i64) -> i64 { return f(x); }\n",
+    .coreVerifyKill "core_verify_bad_ensures" "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n",
+    .coreVerifyKill "core_verify_div_zero" "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return 10 / x; }\n",
+    .coreVerifyKill "core_verify_trap_requires" "pub fn f(x: i64) -> i64 requires 10 / x > 0 ensures result >= 0 { return 1; }\n",
+    .coreVerifyKill "core_verify_false_invariant" "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n > 0 { n = n - 1; } return n; }\n",
+    .coreVerifyKill "core_verify_bad_callee_req" "pub fn g(y: i64) -> i64 requires y > 0 { return y; }\npub fn f(x: i64) -> i64 { return g(0); }\n",
+    .coreVerifyKill "core_verify_i64_overflow" "pub fn f(x: i64) -> i64 { return x + 1; }\n",
+    .coreVerifyKill "core_verify_trap_decreases" "pub fn f(x: i64) -> i64 requires x >= 0 decreases 10 / x { return 0; }\n",
+    .coreVerifyKill "core_verify_nonterm_rec" "pub fn f(x: i64) -> i64 requires x >= 0 decreases x { if (x == 0) { return 0; } else { return f(x); } }\n",
+    .coreVerifyKill "core_verify_nonterm_while" "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n >= 0 { n = n; } return n; }\n",
+    .coreVerifyKill "core_verify_fiber_cycle" "fiber fn a(x: i64) -> i64 decreases x { return a(x - 1); }\n",
+    .coreVerifyKill "core_verify_int64min_div_neg1" "pub fn f(x: i64) -> i64 { return x / (-1); }\n",
+    .coreVerifyKill "core_verify_neg_decreases" "pub fn f(x: i64) -> i64 decreases x { return 0; }\n",
+    .coreVerifyKill "core_verify_shadowed_loop_var" "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n >= 0 { let n = n - 1; } return n; }\n",
+    .coreVerifyKill "core_verify_field_calls_fiber" "fiber fn g(x: i64) -> i64 { return x; }\nfield fn f(x: i64) -> i64 { return g(x); }\n",
+    -- 60-65. Stage C Verified Lowering Refinement (`core-lower`): 4 positive + 6 negative mutants
+    .wrelaPass "core_lower_pos_clamp" "core-lower" "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 && x <= 1000000 ensures result >= 0 { let y = x + 1; return y; }\n",
+    .wrelaPass "core_lower_pos_while" "core-lower" "pub fn loop_k(n: i64) -> i64 requires 0 <= n && n <= 100 ensures result == 0 { while (n > 0) invariant n >= 0 { n = n - 1; } return n; }\n",
+    .wrelaPass "core_lower_pos_branch" "core-lower" "pub fn branch_ok(x: i64) -> i64 requires 0 <= x && x <= 1000000 { if (x > 5) { return x - 5; } else { return x + 5; } }\n",
+    .wrelaPass "core_lower_pos_bool" "core-lower" "pub fn bool_ok(a: bool, b: bool) -> bool { let c = (a && !b) || (a == b); return c; }\n",
+    .wrelaPass "core_lower_bad_stageb_parses" "core-parse" "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n",
+    .wrelaKill "core_lower_bad_stageb" "core-lower" "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n",
+    .coreLowerKillAfterVerify "core_lower_rec_call" "pub fn countdown_k(x: i64) -> i64 requires 0 <= x && x <= 100 ensures result == 0 decreases x { if (x == 0) { return 0; } else { return countdown_k(x - 1); } }\n",
+    .coreLowerKillAfterVerify "core_lower_cross_call" "field fn f(x: i64) -> i64 { return x; }\nfiber fn r(x: i64) -> i64 { return f(x); }\n",
+    .coreLowerKillAfterVerify "core_lower_f32_param" "pub fn idf(x: f32) -> f32 { return x; }\n",
+    .coreLowerKillAfterVerify "core_lower_oversized_body" s!"pub fn big(x: i64) -> i64 \{ {String.intercalate " " ((List.range 28).map (fun i => s!"let v{i} = 0;"))} return x; }\n",
+    .coreLowerKillAfterVerify "core_lower_empty_module" "// comment-only empty module\n"
+  ]
+  -- Spawn bounded 8-worker pool across all ~74 independent subprocess mutant jobs!
+  let nextIdx ← IO.mkRef (0 : Nat)
+  let workerCount := min 8 jobs.size
+  let mut workerTasks : Array (Task (Except IO.Error (Array String))) := #[]
+  for _ in [:workerCount] do
+    let t ← IO.asTask (prio := .dedicated) do
+      let mut wErrs : Array String := #[]
+      for _ in [:jobs.size] do
+        let i ← nextIdx.modifyGet fun cur => (cur, cur + 1)
+        if i >= jobs.size then break
+        match jobs[i]! with
+        | .wrelaKill name subcmd src =>
+          let (rc, _, _) ← runWrelaFile (mutDir / s!"{name}.wrela") subcmd src
+          if rc == 0 then
+            wErrs := wErrs.push s!"FAIL mutant-kill: mutant '{name}' ({subcmd}) SURVIVED!"
+        | .wrelaPass name subcmd src =>
+          let (rc, out, err) ← runWrelaFile (mutDir / s!"{name}_pos.wrela") subcmd src
+          if rc != 0 then
+            wErrs := wErrs.push s!"FAIL mutant-kill: positive control '{name}' ({subcmd}) unexpectedly FAILED:\n{out}\n{err}"
+        | .coreVerifyKill name src =>
+          let (pRc, pOut, pErr) ← runWrelaFile (mutDir / s!"{name}_p.wrela") "core-parse" src
+          if pRc != 0 then
+            wErrs := wErrs.push s!"FAIL mutant-kill: positive control '{name}_parses' (core-parse) unexpectedly FAILED:\n{pOut}\n{pErr}"
+          else
+            let (vRc, _, _) ← runWrelaFile (mutDir / s!"{name}_v.wrela") "core-verify" src
+            if vRc == 0 then
+              wErrs := wErrs.push s!"FAIL mutant-kill: mutant '{name}' (core-verify) SURVIVED!"
+        | .coreLowerKillAfterVerify name src =>
+          let (vRc, vOut, vErr) ← runWrelaFile (mutDir / s!"{name}_v.wrela") "core-verify" src
+          if vRc != 0 then
+            wErrs := wErrs.push s!"FAIL mutant-kill: positive control '{name}_verifies' (core-verify) unexpectedly FAILED:\n{vOut}\n{vErr}"
+          else
+            let (lRc, _, _) ← runWrelaFile (mutDir / s!"{name}_l.wrela") "core-lower" src
+            if lRc == 0 then
+              wErrs := wErrs.push s!"FAIL mutant-kill: mutant '{name}' (core-lower) SURVIVED!"
+        | .gameWorldKill name subcmd src =>
+          let (rc, _, _) ← runWrelaFile (gameMutDir / s!"{name}.wrela") subcmd src
+          if rc == 0 then
+            wErrs := wErrs.push s!"FAIL mutant-kill: game/world mutant '{name}' ({subcmd}) SURVIVED!"
+        | .auditKill modName src =>
+          let leanFp := mutDir / s!"{modName}.lean"
+          let oleanFp := mutDir / s!"{modName}.olean"
+          IO.FS.writeFile leanFp src
+          let comp ← IO.Process.output {
+            cmd := "lake",
+            args := #["env", "lean", leanFp.toString, "-o", oleanFp.toString]
+          }
+          if comp.exitCode != 0 then
+            wErrs := wErrs.push s!"FAIL mutant-kill: could not compile Lean mutant {modName}:\n{comp.stdout}\n{comp.stderr}"
+          else
+            let (aRc, _, _) ← runCmd auditBin #["--audit-mutant", modName, mutDir.toString]
+            let _ ← runCmd "/bin/rm" #["-f", leanFp.toString, oleanFp.toString, oleanFp.toString ++ ".private"]
+            if aRc == 0 then
+              wErrs := wErrs.push s!"FAIL mutant-kill: wrela-audit mutant '{modName}' SURVIVED!"
+      pure wErrs
+    workerTasks := workerTasks.push t
+  -- Concurrently execute fast in-memory checks (9-10, 34-36, Stage D/E) + serialized shared `web/*` mutations (11, 17-18)!
   let hugeSrc := "@test\nfn t() {}\n" ++ String.join (List.replicate 2501 "let a = 1\n")
   if countNonTestLines hugeSrc <= 2500 then
     IO.eprintln s!"FAIL mutant-kill: countNonTestLines({countNonTestLines hugeSrc}) bypassed 2500-line cap!"
     return 1
-  -- 10. `w layers` regex checks on `use {std::gpu}` and `box_distance (`
   if !hasStdGpuUse "use {std::gpu}\n" then
     IO.eprintln "FAIL mutant-kill: hasStdGpuUse missed `use {std::gpu}`!"
     return 1
   if !hasCallWithOptionalSpace "fn x() { box_distance (0) }" "box_distance" then
     IO.eprintln "FAIL mutant-kill: hasCallWithOptionalSpace missed `box_distance (`!"
     return 1
-  -- 11. Broken WGSL entrypoint mutant (proves `pushErrorScope` + `onuncapturederror` fails Chrome!)
-  let origVisbuf ← IO.FS.readFile "web/deck_visbuf.wgsl"
-  let brokenVisbuf := origVisbuf.replace "fn vs_vis_box" "fn vs_broken_mutant"
-  let wgslKilled ←
-    try
-      IO.FS.writeFile "web/deck_visbuf.wgsl" brokenVisbuf
-      let rc ← runChromiumCheck 21 0 none false none
-      pure (rc != 0)
-    finally
-      IO.FS.writeFile "web/deck_visbuf.wgsl" origVisbuf
-  if !wgslKilled then
-    IO.eprintln "FAIL mutant-kill: broken WGSL entrypoint SURVIVED `w web --check`!"
-    return 1
-  -- 12-15. `wrela-audit` negative mutants (`@[extern]`, `@[csimp]`, `@[implemented_by]`, multi-discriminant wildcard!)
-  let auditBin := (cwd / ".lake" / "build" / "bin" / "wrela-audit").toString
-  let assertAuditKills (modName src : String) : IO Bool := do
-    let leanFp := mutDir / s!"{modName}.lean"
-    let oleanFp := mutDir / s!"{modName}.olean"
-    IO.FS.writeFile leanFp src
-    let comp ← IO.Process.output {
-      cmd := "lake",
-      args := #["env", "lean", leanFp.toString, "-o", oleanFp.toString]
-    }
-    if comp.exitCode != 0 then
-      IO.eprintln s!"FAIL mutant-kill: could not compile Lean mutant {modName}:\n{comp.stdout}\n{comp.stderr}"
-      return false
-    let (aRc, _, _) ← runCmd auditBin #["--audit-mutant", modName, mutDir.toString]
-    let _ ← runCmd "/bin/rm" #["-f", leanFp.toString, oleanFp.toString, oleanFp.toString ++ ".private"]
-    if aRc == 0 then
-      IO.eprintln s!"FAIL mutant-kill: wrela-audit mutant '{modName}' SURVIVED!"
-      return false
-    return true
-  if !(← assertAuditKills "MutExtern"
-      "@[extern \"c_bad_mutant\"] def badExtMut : Unit → Unit := fun _ => ()\n") then return 1
-  if !(← assertAuditKills "MutCsimp"
-      "@[csimp] theorem badCsimpMut : @Nat.add = @Nat.add := rfl\n") then return 1
-  if !(← assertAuditKills "MutImplBy"
-      "def badImplTargetMut : Nat := 1\n@[implemented_by badImplTargetMut] def badImplSrcMut : Nat := 0\n") then return 1
-  if !(← assertAuditKills "MutMultiMatch"
-      "import Wrela.Spec.FluxIsa\ndef badMultiMut (a b : Wrela.Spec.FluxIsa.FluxOp) : Nat := match a, b with | .add, .sub => 1 | _, _ => 0\n") then return 1
-  -- 16. Named catch-all multi-discriminant matcher with `8 >= 7` alts on `GenesisLawId`!
-  if !(← assertAuditKills "MutNamedCatchAll"
-      "import Wrela.Spec.Genesis\ndef badNamed (law : Wrela.Spec.Genesis.GenesisLawId) (n : Nat) : Nat := match law, n with | .sandboxContained, 0 => 0 | .sandboxContained, 1 => 1 | .sandboxContained, 2 => 2 | .sandboxContained, 3 => 3 | .sandboxContained, 4 => 4 | .sandboxContained, 5 => 5 | .sandboxContained, 6 => 6 | other, _ => 99\n") then return 1
-  -- 17-18. `w check` missing `web/deck.wasm` and missing `web/host.gen.js` mutants (no `if pathExists` skip!)
-  let wBin := (cwd / ".lake" / "build" / "bin" / "w").toString
-  let deckBak := mutDir / "deck.wasm.bak"
-  let deckBytes ← IO.FS.readBinFile "web/deck.wasm"
-  IO.FS.writeBinFile deckBak deckBytes
-  let deckMissingKilled ←
-    try
-      let _ ← runCmd "/bin/rm" #["-f", "web/deck.wasm"]
-      let (rc, _, _) ← runCmd wBin #["check", "--stage12-only"]
-      pure (rc != 0)
-    finally
-      IO.FS.writeBinFile "web/deck.wasm" deckBytes
-  if !deckMissingKilled then
-    IO.eprintln "FAIL mutant-kill: missing web/deck.wasm SURVIVED `w check`!"
-    return 1
-  let hostSrc ← IO.FS.readFile "web/host.gen.js"
-  let hostMissingKilled ←
-    try
-      let _ ← runCmd "/bin/rm" #["-f", "web/host.gen.js"]
-      let (rc, _, _) ← runCmd wBin #["check", "--stage12-only"]
-      pure (rc != 0)
-    finally
-      IO.FS.writeFile "web/host.gen.js" hostSrc
-  if !hostMissingKilled then
-    IO.eprintln "FAIL mutant-kill: missing web/host.gen.js SURVIVED `w check`!"
-    return 1
-  -- 19. P0-1 4-variable integer-equality boolean-Tseitin soundness exploit mutant (bypasses 3-var CEX probe -> hits isStrictBoolVc/CdclLrat!)
-  if !(← assertWrelaKills "p0_eq_bool_unsound" "prove"
-      "prove bad_eq { (a && b && c && d) ==> (a == b) }\n") then return 1
-  -- 20-26. P1-2 & P1-3 contract/termination bypass mutants (all with valid `decreases` + positive controls!)
-  if !(← assertWrelaPasses "ensures_implicit_ok" "prove"
-      "pub fn ok_imp(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { x }\n") then return 1
-  if !(← assertWrelaKills "ensures_implicit_ret" "prove"
-      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { -999 }\n") then return 1
-  if !(← assertWrelaPasses "ensures_multi_ok" "prove"
-      "pub fn ok_m(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x == 999 { return x } return x }\n") then return 1
-  if !(← assertWrelaKills "ensures_multi_ret" "prove"
-      "pub fn f(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x == 999 { return x } return -999 }\n") then return 1
-  if !(← assertWrelaKills "ensures_ifelse_tail_neg" "prove"
-      "pub fn evil(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { if x >= 0 { -999 } else { -999 } }\n") then return 1
-  if !(← assertWrelaKills "ensures_unparseable_ret" "prove"
-      "pub fn evil2(x: i64) -> i64 requires 0 <= x ensures 0 <= result decreases 1 { return x * x - 999 }\n") then return 1
-  if !(← assertWrelaPasses "loop_true_inv_ok" "prove"
-      "pub fn ok_l() decreases 1 { for i in 0..1000 invariant 0 <= i { } }\n") then return 1
-  if !(← assertWrelaKills "loop_false_inv" "prove"
-      "pub fn bad() decreases 1 { for i in 0..1000 invariant 1 > 2 { } }\n") then return 1
-  if !(← assertWrelaKills "decreases_unchanged" "prove"
-      "pub fn inf(x: i64) -> i64 decreases x { inf(x) }\n") then return 1
-  if !(← assertWrelaKills "decreases_const_ident" "prove"
-      "const K: i64 = 1\npub fn inf(x: i64) -> i64 decreases K { inf(x) }\n") then return 1
-  if !(← assertWrelaKills "decreases_multi_arg" "prove"
-      "pub fn inf(x: i64, y: i64) -> i64 decreases x { inf(x, y) }\n") then return 1
-  if !(← assertWrelaKills "decreases_increasing" "prove"
-      "pub fn inf(x: i64) -> i64 decreases x { inf(x + 1) }\n") then return 1
-  if !(← assertWrelaKills "decreases_mutual_unchanged" "prove"
-      "pub fn a(x: i64) -> i64 decreases x { b(x) }\npub fn b(x: i64) -> i64 decreases x { a(x) }\n") then return 1
-  -- 27-33. P1-3 `@test` / `#replay` rubber-stamping mutants (var, float compound/sci, bare false, return expr, match-arm assert)
-  if !(← assertWrelaKills "test_var_false" "test"
-      "@test\nfn bad_var() { var x = 2; assert(x > 5) }\n") then return 1
-  if !(← assertWrelaKills "test_float_false" "test"
-      "@test\nfn bad_flt() { assert(1.0 > 2.0) }\n") then return 1
-  if !(← assertWrelaKills "test_float_compound_false" "test"
-      "@test\nfn bad_flt2() { assert(1.0 + 1.0 > 5.0) }\n") then return 1
-  if !(← assertWrelaKills "test_float_sci_false" "test"
-      "@test\nfn bad_flt3() { assert(1.0e5 < 2.0) }\n") then return 1
-  if !(← assertWrelaKills "test_bare_false" "test"
-      "@test\nfn bad_bool() -> bool { false }\n") then return 1
-  if !(← assertWrelaKills "test_ret_expr_false" "test"
-      "@test\nfn bad_ret() -> bool { return 1 == 2 }\n") then return 1
-  if !(← assertWrelaKills "test_match_assert_false" "test"
-      "@test\nfn bad_m() { match 0 { _ => assert(false) } }\n") then return 1
-  if !(← assertWrelaKills "replay_let_false" "test"
-      "#replay\n@test\npub fn bad_r() -> bool { let x = 0; x == 1 }\n") then return 1
-  -- 34-36. P1-4 comment-brace (`// {` & `/* { */` INSIDE `@test`!) & `.lean` `@test` bypass mutants + multi-line `use std::{\n gpu \n}`
   let lineCommentInsideTest := "@test\nfn t() {\n// {\n}\n" ++ String.join (List.replicate 2501 "let a = 1\n")
   if countNonTestLines lineCommentInsideTest true <= 2500 then
     IO.eprintln s!"FAIL mutant-kill: countNonTestLines line-comment brace bypass SURVIVED ({countNonTestLines lineCommentInsideTest true})!"
@@ -525,96 +519,44 @@ def cmdMutantCheck : IO UInt32 := do
   if !hasStdGpuUse "use std::{\n  gpu\n}\n" then
     IO.eprintln "FAIL mutant-kill: multi-line `use std::{ gpu }` bypass SURVIVED!"
     return 1
-  -- 39-45. Stage A Certified WrelaCore Lexer/Parser positive control + 7 negative syntax mutants
-  let corePosSrc := "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 ensures result >= 0 { let y = x + 1; return y; }\n"
-  if !(← assertWrelaPasses "core_pos" "core-parse" corePosSrc) then return 1
-  if !(← assertWrelaKills "core_illegal_char" "core-parse"
-      "pub fn f() -> i64 { return @1; }\n") then return 1
-  if !(← assertWrelaKills "core_unclosed_comment" "core-parse"
-      "/* unclosed comment\n") then return 1
-  if !(← assertWrelaKills "core_glued_int_ident" "core-parse"
-      "pub fn f(x: i64) -> i64 ensures 0ensures { return x; }\n") then return 1
-  if !(← assertWrelaKills "core_missing_rbrace" "core-parse"
-      "pub fn f(x: i64) -> i64 { return x;\n") then return 1
-  if !(← assertWrelaKills "core_dangling_op" "core-parse"
-      "pub fn f(x: i64) -> i64 { return 1 + ; }\n") then return 1
-  if !(← assertWrelaKills "core_empty_parens" "core-parse"
-      "pub fn f(x: i64) -> i64 { return (); }\n") then return 1
-  if !(← assertWrelaKills "core_trailing_garbage" "core-parse"
-      "pub fn f(x: i64) -> i64 { return x; } let z = 1;\n") then return 1
-  -- 46-55. Stage B Verified CoreSemantics Verifier: 5 positive controls + 10 negative semantic mutants
-  -- Every Stage B negative mutant MUST first pass Stage A `core-parse` (proving semantic kill, never a syntax error!).
-  let assertCoreVerifyKills := fun (label : String) (src : String) => do
-    if !(← assertWrelaPasses s!"{label}_parses" "core-parse" src) then return false
-    assertWrelaKills label "core-verify" src
-  if !(← assertWrelaPasses "core_verify_pos_clamp" "core-verify"
-      "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 && x <= 1000000 ensures result >= 0 { let y = x + 1; return y; }\n") then return 1
-  if !(← assertWrelaPasses "core_verify_pos_while" "core-verify"
-      "pub fn loop_k(n: i64) -> i64 requires 0 <= n && n <= 100 ensures result == 0 { while (n > 0) invariant n >= 0 { n = n - 1; } return n; }\n") then return 1
-  if !(← assertWrelaPasses "core_verify_pos_rec" "core-verify"
-      "pub fn countdown_k(x: i64) -> i64 requires 0 <= x && x <= 100 ensures result == 0 decreases x { if (x == 0) { return 0; } else { return countdown_k(x - 1); } }\n") then return 1
-  if !(← assertWrelaPasses "core_verify_pos_short_circuit" "core-verify"
-      "pub fn safe_div(b: i64) -> i64 requires b > 0 && 10 / b > 0 ensures result >= 0 { return 10 / b; }\n") then return 1
-  if !(← assertWrelaPasses "core_verify_pos_field_fiber" "core-verify"
-      "field fn f(x: i64) -> i64 { return x; }\nfiber fn r(x: i64) -> i64 { return f(x); }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_bad_ensures"
-      "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_div_zero"
-      "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return 10 / x; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_trap_requires"
-      "pub fn f(x: i64) -> i64 requires 10 / x > 0 ensures result >= 0 { return 1; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_false_invariant"
-      "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n > 0 { n = n - 1; } return n; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_bad_callee_req"
-      "pub fn g(y: i64) -> i64 requires y > 0 { return y; }\npub fn f(x: i64) -> i64 { return g(0); }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_i64_overflow"
-      "pub fn f(x: i64) -> i64 { return x + 1; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_trap_decreases"
-      "pub fn f(x: i64) -> i64 requires x >= 0 decreases 10 / x { return 0; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_nonterm_rec"
-      "pub fn f(x: i64) -> i64 requires x >= 0 decreases x { if (x == 0) { return 0; } else { return f(x); } }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_nonterm_while"
-      "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n >= 0 { n = n; } return n; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_fiber_cycle"
-      "fiber fn a(x: i64) -> i64 decreases x { return a(x - 1); }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_int64min_div_neg1"
-      "pub fn f(x: i64) -> i64 { return x / (-1); }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_neg_decreases"
-      "pub fn f(x: i64) -> i64 decreases x { return 0; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_shadowed_loop_var"
-      "pub fn f(n: i64) -> i64 requires 0 <= n && n <= 10 { while (n > 0) invariant n >= 0 { let n = n - 1; } return n; }\n") then return 1
-  if !(← assertCoreVerifyKills "core_verify_field_calls_fiber"
-      "fiber fn g(x: i64) -> i64 { return x; }\nfield fn f(x: i64) -> i64 { return g(x); }\n") then return 1
-  -- 60-65. Stage C Verified Lowering Refinement (`core-lower`): 4 positive controls + 6 negative mutants
-  -- Every Stage C lowering-rejection mutant MUST first pass Stage B `core-verify` (proving Stage C kill, never a syntax/sema/Stage B error!).
-  let assertCoreLowerKillsAfterVerify := fun (label : String) (src : String) => do
-    if !(← assertWrelaPasses s!"{label}_verifies" "core-verify" src) then return false
-    assertWrelaKills label "core-lower" src
-  if !(← assertWrelaPasses "core_lower_pos_clamp" "core-lower"
-      "pub fn clamp_nonneg(x: i64) -> i64 requires x >= 0 && x <= 1000000 ensures result >= 0 { let y = x + 1; return y; }\n") then return 1
-  if !(← assertWrelaPasses "core_lower_pos_while" "core-lower"
-      "pub fn loop_k(n: i64) -> i64 requires 0 <= n && n <= 100 ensures result == 0 { while (n > 0) invariant n >= 0 { n = n - 1; } return n; }\n") then return 1
-  if !(← assertWrelaPasses "core_lower_pos_branch" "core-lower"
-      "pub fn branch_ok(x: i64) -> i64 requires 0 <= x && x <= 1000000 { if (x > 5) { return x - 5; } else { return x + 5; } }\n") then return 1
-  if !(← assertWrelaPasses "core_lower_pos_bool" "core-lower"
-      "pub fn bool_ok(a: bool, b: bool) -> bool { let c = (a && !b) || (a == b); return c; }\n") then return 1
-  if !(← assertWrelaPasses "core_lower_bad_stageb_parses" "core-parse"
-      "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n") then return 1
-  if !(← assertWrelaKills "core_lower_bad_stageb" "core-lower"
-      "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n") then return 1
-  if !(← assertCoreLowerKillsAfterVerify "core_lower_rec_call"
-      "pub fn countdown_k(x: i64) -> i64 requires 0 <= x && x <= 100 ensures result == 0 decreases x { if (x == 0) { return 0; } else { return countdown_k(x - 1); } }\n") then return 1
-  if !(← assertCoreLowerKillsAfterVerify "core_lower_cross_call"
-      "field fn f(x: i64) -> i64 { return x; }\nfiber fn r(x: i64) -> i64 { return f(x); }\n") then return 1
-  if !(← assertCoreLowerKillsAfterVerify "core_lower_f32_param"
-      "pub fn idf(x: f32) -> f32 { return x; }\n") then return 1
-  let hugeBody := String.intercalate " " ((List.range 28).map (fun i => s!"let v{i} = 0;"))
-  if !(← assertCoreLowerKillsAfterVerify "core_lower_oversized_body"
-      s!"pub fn big(x: i64) -> i64 \{ {hugeBody} return x; }\n") then return 1
-  if !(← assertCoreLowerKillsAfterVerify "core_lower_empty_module"
-      "// comment-only empty module\n") then return 1
-  -- 66-73. Stage D Verified WASM/WGSL VM-Emitter Refinement: 2 positive controls + 8 negative mutants
-  -- Positive 15: real emitted `deck.wasm` & `modal16.wasm` decode, validate, and `deck_phase_run` executes a 2-op PhaseIsa program (`movI r1, 42; halt`).
+  -- Serialized shared-file mutations on `web/deck_visbuf.wgsl`, `web/deck.wasm`, `web/host.gen.js`
+  let origVisbuf ← IO.FS.readFile "web/deck_visbuf.wgsl"
+  let brokenVisbuf := origVisbuf.replace "fn vs_vis_box" "fn vs_broken_mutant"
+  let wgslKilled ←
+    try
+      IO.FS.writeFile "web/deck_visbuf.wgsl" brokenVisbuf
+      let rc ← runChromiumCheck 21 0 none false none
+      pure (rc != 0)
+    finally
+      IO.FS.writeFile "web/deck_visbuf.wgsl" origVisbuf
+  if !wgslKilled then
+    IO.eprintln "FAIL mutant-kill: broken WGSL entrypoint SURVIVED `w web --check`!"
+    return 1
+  let deckBak := mutDir / "deck.wasm.bak"
+  let deckBytesFs ← IO.FS.readBinFile "web/deck.wasm"
+  IO.FS.writeBinFile deckBak deckBytesFs
+  let deckMissingKilled ←
+    try
+      let _ ← runCmd "/bin/rm" #["-f", "web/deck.wasm"]
+      let (rc, _, _) ← runCmd wBin #["check", "--stage12-only"]
+      pure (rc != 0)
+    finally
+      IO.FS.writeBinFile "web/deck.wasm" deckBytesFs
+  if !deckMissingKilled then
+    IO.eprintln "FAIL mutant-kill: missing web/deck.wasm SURVIVED `w check`!"
+    return 1
+  let hostSrc ← IO.FS.readFile "web/host.gen.js"
+  let hostMissingKilled ←
+    try
+      let _ ← runCmd "/bin/rm" #["-f", "web/host.gen.js"]
+      let (rc, _, _) ← runCmd wBin #["check", "--stage12-only"]
+      pure (rc != 0)
+    finally
+      IO.FS.writeFile "web/host.gen.js" hostSrc
+  if !hostMissingKilled then
+    IO.eprintln "FAIL mutant-kill: missing web/host.gen.js SURVIVED `w check`!"
+    return 1
+  -- Stage D Verified WASM/WGSL VM-Emitter Refinement: 2 positive controls + 8 negative mutants
   let deckBytes := runtimeWasmEmitterImpl.deckWasmBytes
   let modalBytes := runtimeWasmEmitterImpl.modal16WasmBytes
   match decodeWasmModule deckBytes, decodeWasmModule modalBytes with
@@ -626,7 +568,6 @@ def cmdMutantCheck : IO UInt32 := do
     IO.eprintln "FAIL positive-control stageD_wasm_pos: emitted deck.wasm/modal16.wasm failed decodeWasmModule!"
     return 1
   let phaseMem0 : WasmMem := emptyWasmMem 16
-  -- Encode `constI13 r1, 42` (`op=64 | rd=1<<7 | imm13=42<<19`) + `retOp` (`op=100`) into `wasmMemPhaseProgBase`
   let wMov42 : BitVec 32 := 64#32 ||| (1#32 <<< 7) ||| (42#32 <<< 19)
   let wHalt : BitVec 32 := 100#32
   let phaseMem1 :=
@@ -644,22 +585,18 @@ def cmdMutantCheck : IO UInt32 := do
   | .outOfFuel =>
     IO.eprintln "FAIL positive-control stageD_wasm_pos: deck_phase_run ran out of fuel on valid program!"
     return 1
-  -- Positive 16: all 8 real emitted WGSL modules pass `checkEmittedWgslSource`.
   for m in allDeckModuleSpecs do
     if !checkEmittedWgslSource m (runtimeWgslEmitterImpl.emitSource m) then
       IO.eprintln s!"FAIL positive-control stageD_wgsl_pos: checkEmittedWgslSource failed on {m.id.filename}!"
       return 1
-  -- Mutant 66: corrupt byte 0 (WASM magic) of `deck.wasm`
   let badMagicBytes := match deckBytes with | _ :: rest => ((0x01 : UInt8)) :: rest | [] => []
   if (decodeWasmModule badMagicBytes).isSome then
     IO.eprintln "FAIL mutant-kill stageD_wasm_bad_magic: corrupted WASM magic SURVIVED decodeWasmModule!"
     return 1
-  -- Mutant 67: truncate `deck.wasm` by 1 byte
   let truncBytes := deckBytes.dropLast
   if (decodeWasmModule truncBytes).isSome then
     IO.eprintln "FAIL mutant-kill stageD_wasm_truncated: truncated deck.wasm SURVIVED decodeWasmModule!"
     return 1
-  -- Mutant 68: unassigned PhaseIsa opcode (code 63) traps in `deck_phase_run` (returns 0 and sets trap flag = 1)
   let phaseMemBad := (wasmWriteU32LE phaseMem0 wasmMemPhaseProgBase 63#32).getD phaseMem0
   match evalWasmBytesCall deckBytes "deck_phase_run" [.vI32 1#32, .vI32 4#32] phaseMemBad 4000 with
   | .ok vals mTrap =>
@@ -672,7 +609,6 @@ def cmdMutantCheck : IO UInt32 := do
   | .outOfFuel =>
     IO.eprintln "FAIL mutant-kill stageD_wasm_phase_bad_opcode: out of fuel on unassigned opcode 63!"
     return 1
-  -- Mutants 69-73: WGSL structural / safety mutants on real emitted `deck_tile.wgsl`
   let tileSpec := deckModuleSpec .deckTile
   let tileSrc := runtimeWgslEmitterImpl.emitSource tileSpec
   let tileNoBarrier := tileSrc.replace "workgroupBarrier();" "// barrier removed"
@@ -698,7 +634,19 @@ def cmdMutantCheck : IO UInt32 := do
   let e2eRc ← runStageEMutantGate
   if e2eRc != 0 then
     return e2eRc
+  -- Join all 8 parallel mutant-kill workers
+  let mut workerFailed := false
+  for t in workerTasks do
+    match ← IO.wait t with
+    | .error e =>
+      IO.eprintln s!"FAIL mutant-kill worker error: {e}"
+      workerFailed := true
+    | .ok wErrs =>
+      for err in wErrs do
+        IO.eprintln err
+        workerFailed := true
   let _ ← runCmd "/bin/rm" #["-rf", mutDir.toString]
+  if workerFailed then return 1
   IO.println "PASS mutant-kill: 80/80 negative mutants killed (+ 18/18 positive controls PASS)"
   pure 0
 
@@ -720,19 +668,21 @@ def cmdTest (pkgs : List String) : IO UInt32 := do
   IO.println "PASS w test (zero GPU)"
   pure 0
 
-/-- `w soak`: runs 100,000-bundle differential check (`deck-oracle`) + multi-scene headless Chromium
-    WebGPU soak (`SCENE 21` + `SCENE 22` + golden PSNR >= 42 dB + 10k LRU/rollback cycles). -/
+/-- `w soak`: runs 100,000-bundle differential check (`deck-oracle`) concurrently with a
+    single-boot multi-scene headless Chromium WebGPU soak (`SCENE 21` + `SCENE 22` + golden `PSNR >= 42 dB`). -/
 def cmdSoak : IO UInt32 := do
-  let (oCode, oOut, oErr) ← runCmd ".lake/build/bin/deck-oracle" #["--diff-100k"]
-  if oCode != 0 then
-    IO.eprintln s!"FAIL soak deck-oracle:\n{oOut}\n{oErr}"
+  let oracleTask ← IO.asTask (prio := .dedicated) (runCmd ".lake/build/bin/deck-oracle" #["--diff-100k"])
+  let browserRc ← runBatchedCheckBrowserSuite true
+  if browserRc != 0 then return browserRc
+  match ← IO.wait oracleTask with
+  | .error e =>
+    IO.eprintln s!"FAIL soak deck-oracle task: {e}"
     return 1
-  IO.println oOut.trimAscii.toString
-  for (s, v) in [(21, 0), (22, 0)] do
-    let rc ← runChromiumCheck s v none false
-    if rc != 0 then return rc
-    let gRc ← checkGoldenPsnr s v 42.0
-    if gRc != 0 then return gRc
+  | .ok (oCode, oOut, oErr) =>
+    if oCode != 0 then
+      IO.eprintln s!"FAIL soak deck-oracle:\n{oOut}\n{oErr}"
+      return 1
+    IO.println oOut.trimAscii.toString
   IO.println "PASS w soak: 100000 differential checks + SCENE 21/22 Chromium WebGPU + golden PSNR >= 42 dB OK"
   pure 0
 
