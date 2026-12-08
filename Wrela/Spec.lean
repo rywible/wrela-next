@@ -23,3 +23,7 @@ import Wrela.Spec.EndToEnd
 import Wrela.Spec.Epoch2.ApproxConst
 import Wrela.Spec.Epoch2.FluxV2Isa
 import Wrela.Spec.Epoch2.CryptoWreel
+import Wrela.Spec.Epoch2.SimRollback
+import Wrela.Spec.Epoch2.AudioRing
+import Wrela.Spec.Epoch2.DeckWasm
+import Wrela.Spec.Epoch2.WasmSemantics
