@@ -222,15 +222,12 @@ def stepFluxV2Inst (inst : FluxV2Inst) (s : FluxV2OracleState) : FluxV2OracleSta
     wr { x := f32BitsCan (fr0 + st).toFloat32, y := f32BitsCan st.toFloat32,
          z := f32BitsCan effD.toFloat32, w := f32BitsCan sinTh.toFloat32 }
   | .swarWaveQ312   =>
-    -- Live register operands (matching EmitFluxVm.lean:272-277!): hc=va.x, hp=vb.x, neighbors=(va.y,va.z,vb.y,vb.z)
+    -- Exact signed 16-bit Q3.12 operands matching `EmitFluxVm.lean` `case 40u` (`(bitcast<i32>(v) << 16u) >> 16u`)!
     let c2 := min imm.toNat q312MaxCflSq
-    let hc := s32OfU32 va.x % 4096
-    let hp := s32OfU32 vb.x % 4096
-    let hl := s32OfU32 va.y % 4096
-    let hr := s32OfU32 va.z % 4096
-    let hd := s32OfU32 vb.y % 4096
-    let hu := s32OfU32 vb.z % 4096
-    let nxt := evalSwarWaveStepQ312 c2 hp hc hl hr hd hu
+    let s16 (u : UInt32) : Int :=
+      let raw := (u &&& 0xFFFF).toNat
+      if raw >= 32768 then Int.ofNat raw - 65536 else Int.ofNat raw
+    let nxt := evalSwarWaveStepQ312 c2 (s16 vb.x) (s16 va.x) (s16 va.y) (s16 va.z) (s16 vb.y) (s16 vb.z)
     wr { x := (BitVec.ofInt 32 nxt).toNat.toUInt32, y := va.y, z := va.z, w := va.w }
   | .hintWitness    => wr (map4F va fun a => if a < 0.0 then 0.0 else if a > 40.0 then 40.0 else a)
   | .certifyWitness => wr (Vec4U.splat (if Float.abs (f32Of va.x).toFloat < 0.004 then 0x3F800000 else 0))
@@ -245,53 +242,161 @@ def stepFluxV2Inst (inst : FluxV2Inst) (s : FluxV2OracleState) : FluxV2OracleSta
     { s with pc := s.pc + (if (f32Of va.x).toFloat < thresh then 2 else 1) }
   | .macroMdt       => wr (zip4U vr0 (arrGetV4 s.regs 1) (· + ·))
 
-/-- Independent 2nd WGSL/Spec cross-check oracle covering ALL `44/44` opcodes (`0` skipped!).
-    For exact Tier A / QMC / storeOut ops, delegates directly to `WgslSemantics.evalWgslExactWord`
-    AND `EmitAotWasm.evalFluxV2WordRuntime` (3-way check); for all remaining ops verifies
-    decode/writeReg/lane-bcast/finite-canon/PC invariants against independent lane arithmetic. -/
+/-- Independent per-lane 4-wide WGSL/Spec reference evaluator covering ALL `44/44` `FluxV2Op`s
+    across ALL 4 lanes (`x, y, z, w`) and all 4 `bcastB` modes (`0` skipped, `0` vacuous arms!). -/
+private def refExpectedVec4 (inst : FluxV2Inst) (s0 : FluxV2OracleState) : Vec4U :=
+  let va := arrGetV4 s0.regs inst.ra.toNat
+  let vbRaw := arrGetV4 s0.regs inst.rb.toNat
+  let vb := match inst.bcastB with
+    | .xyzw => vbRaw
+    | .xxxx => { x := vbRaw.x, y := vbRaw.x, z := vbRaw.x, w := vbRaw.x }
+    | .yyyy => { x := vbRaw.y, y := vbRaw.y, z := vbRaw.y, w := vbRaw.y }
+    | .zzzz => { x := vbRaw.z, y := vbRaw.z, z := vbRaw.z, w := vbRaw.z }
+  let r0 := arrGetV4 s0.regs 0
+  let r1 := arrGetV4 s0.regs 1
+  let imm := inst.imm13.toNat.toUInt32
+  let f (u : UInt32) : Float := (f32Of u).toFloat
+  let b (x : Float) : UInt32 := f32BitsCan x.toFloat32
+  let mk4 (g : UInt32 → UInt32 → UInt32 → UInt32) : Vec4U :=
+    { x := g r0.x va.x vb.x, y := g r0.y va.y vb.y, z := g r0.z va.z vb.z, w := g r0.w va.w vb.w }
+  let splat (u : UInt32) : Vec4U := { x := u, y := u, z := u, w := u }
+  match inst.op with
+  | .nop            => arrGetV4 s0.regs inst.writeReg
+  | .fma4           => mk4 fun c a bv => b (f a * f bv + f c)
+  | .add4           => mk4 fun _ a bv => b (f a + f bv)
+  | .sub4           => mk4 fun _ a bv => b (f a - f bv)
+  | .mul4           => mk4 fun _ a bv => b (f a * f bv)
+  | .div4           => mk4 fun _ a bv => b (if Float.abs (f bv) < 1e-20 then f a else f a / f bv)
+  | .min4           => mk4 fun _ a bv => b (if f a < f bv then f a else f bv)
+  | .max4           => mk4 fun _ a bv => b (if f a > f bv then f a else f bv)
+  | .absNeg4        =>
+    mk4 fun _ a _ =>
+      if (imm &&& 1) == 0 then a &&& 0x7FFFFFFF
+      else if (a &&& 0x7FFFFFFF) == 0 then 0 else a ^^^ 0x80000000
+  | .select4        => mk4 fun c a bv => if f c >= 0.0 then a else bv
+  | .sqrt4          => mk4 fun _ a _ => b (Float.sqrt (if f a < 0.0 then 0.0 else f a))
+  | .rsqrt4         => mk4 fun _ a _ => b (1.0 / Float.sqrt (if f a < 1e-12 then 1e-12 else f a))
+  | .sinCos4        => mk4 fun _ a _ => b (if (imm &&& 1) == 0 then Float.sin (f a) else Float.cos (f a))
+  | .exp24          => mk4 fun _ a _ => b (Float.pow 2.0 (if f a > 80.0 then 80.0 else if f a < -80.0 then -80.0 else f a))
+  | .log24          => mk4 fun _ a _ => b (Float.log (if f a < 1e-20 then 1e-20 else f a) / Float.log 2.0)
+  | .floor4         => mk4 fun _ a _ => b (Float.floor (f a))
+  | .fract4         => mk4 fun _ a _ => b (f a - Float.floor (f a))
+  | .dot34          =>
+    let d3 := f va.x * f vb.x + f va.y * f vb.y + f va.z * f vb.z
+    splat (b (if (imm &&& 1) == 0 then d3 else d3 + f va.w * f vb.w))
+  | .sminMax4       =>
+    let kRaw := Float.ofNat ((imm >>> 1) &&& 0xFF).toNat * 0.015625
+    let k := if kRaw < 0.02 then 0.02 else kRaw
+    let isMax := (imm &&& 1) != 0
+    mk4 fun _ a bv =>
+      let fa := f a; let fb := f bv
+      let raw := if isMax then 0.5 + 0.5 * (fa - fb) / k else 0.5 + 0.5 * (fb - fa) / k
+      let h := if raw < 0.0 then 0.0 else if raw > 1.0 then 1.0 else raw
+      b (if isMax then fa * (1.0 - h) + fb * h + k * h * (1.0 - h)
+         else fb * (1.0 - h) + fa * h - k * h * (1.0 - h))
+  | .swiz4          =>
+    let pick (k : UInt32) : UInt32 := match k &&& 3 with | 0 => va.x | 1 => va.y | 2 => va.z | _ => va.w
+    { x := pick imm, y := pick (imm >>> 2), z := pick (imm >>> 4), w := pick (imm >>> 6) }
+  | .min4H          =>
+    let m0 := if f va.x < f va.y then f va.x else f va.y
+    let m1 := if f va.z < f va.w then f va.z else f va.w
+    splat (b (if m0 < m1 then m0 else m1))
+  | .max4H          =>
+    let m0 := if f va.x > f va.y then f va.x else f va.y
+    let m1 := if f va.z > f va.w then f va.z else f va.w
+    splat (b (if m0 > m1 then m0 else m1))
+  | .sum4H          => splat (b (f va.x + f va.y + f va.z + f va.w))
+  | .const4         => splat (decodeF12U32 imm)
+  | .env4           => arrGetV4 s0.regs (imm.toNat % 4)
+  | .i32Add4        => mk4 fun _ a bv => a + bv
+  | .i32Sub4        => mk4 fun _ a bv => a - bv
+  | .i32Mul4        => mk4 fun _ a bv => a * bv
+  | .bitLogic4      =>
+    let bm := imm &&& 3
+    mk4 fun _ a bv => if bm == 0 then a &&& bv else if bm == 1 then a ||| bv else a ^^^ bv
+  | .bitShiftPop4   =>
+    let sh := imm &&& 31; let sm := (imm >>> 5) &&& 3
+    mk4 fun _ a _ => if sm == 0 then a <<< sh else if sm == 1 then a >>> sh else popcount32 a
+  | .storeOut       =>
+    let cz (u : UInt32) : UInt32 := if (u &&& 0x7FFFFFFF) == 0 then 0 else u
+    { x := cz va.x, y := cz va.y, z := cz va.z, w := cz va.w }
+  | .slabLoad4      => arrGetV4 s0.wg (imm.toNat % 16)
+  | .slabStore4     => va
+  | .tex3dSampleLvl => splat (b (f va.x * 0.5))
+  | .tex2dSampleLvl => splat (b (f va.y * 0.5))
+  | .wgLd4          => arrGetV4 s0.wg (imm.toNat % 16)
+  | .wgSt4          => va
+  | .coneStep4D     =>
+    let sinTh := if f vb.x < 0.0 then 0.0 else if f vb.x > 0.5 then 0.5 else f vb.x
+    let effD := if f va.x > 0.002 then f va.x - 0.002 else 0.0
+    let stepT := (effD - f r0.x * sinTh) / (1.0 + sinTh)
+    let st := if stepT > 0.0 then stepT else 0.0
+    { x := b (f r0.x + st), y := b st, z := b effD, w := b sinTh }
+  | .swarWaveQ312   =>
+    let c2 : Int := Int.ofNat (min imm.toNat 2047)
+    let s16 (u : UInt32) : Int :=
+      let raw := (u &&& 0xFFFF).toNat
+      if raw >= 32768 then Int.ofNat raw - 65536 else Int.ofNat raw
+    let hc := s16 va.x; let hp := s16 vb.x
+    let lap := s16 va.y + s16 va.z + s16 vb.y + s16 vb.z - 4 * hc
+    let raw := 2 * hc - hp + Int.tdiv (c2 * lap) 4096
+    let clamped := if raw > 32767 then 32767 else if raw < -32767 then -32767 else raw
+    { x := (BitVec.ofInt 32 clamped).toNat.toUInt32, y := va.y, z := va.z, w := va.w }
+  | .hintWitness    => mk4 fun _ a _ => b (if f a < 0.0 then 0.0 else if f a > 40.0 then 40.0 else f a)
+  | .certifyWitness => splat (if Float.abs (f va.x) < 0.004 then 0x3F800000 else 0)
+  | .qmcSample      =>
+    let q1 := va.x + 0x9E3779B9; let q2 := vb.x + 0xBB67AE85
+    { x := q1, y := q2, z := b (Float.ofNat (q1 >>> 8).toNat * 5.9604645e-8), w := b (Float.ofNat (q2 >>> 8).toNat * 5.9604645e-8) }
+  | .skipIfScaleLt  => arrGetV4 s0.regs inst.writeReg
+  | .macroMdt       => { x := r0.x + r1.x, y := r0.y + r1.y, z := r0.z + r1.z, w := r0.w + r1.w }
+
+/-- Independent 4-lane cross-check oracle covering ALL `44/44` opcodes (`0` skipped, `0` vacuous arms!):
+    1. Checks ALL 4 lanes (`x, y, z, w`) of `s1` against `refExpectedVec4` + exact `pc` transition.
+    2. For exact Tier A / QMC / `storeOut` ops, checks ALL 4 lanes against BOTH
+       `WgslSemantics.evalWgslExactWord` AND `EmitAotWasm.evalFluxV2WordRuntime` (3-way check!).
+    3. For `bitLogic4` & `bitShiftPop4`, checks ALL 4 lanes against `EmitAotWasm.evalFluxV2WordRuntime`. -/
 def crossCheckAll44Op (inst : FluxV2Inst) (s0 s1 : FluxV2OracleState) : Bool :=
   let va := arrGetV4 s0.regs inst.ra.toNat
   let vb := applyBcast (arrGetV4 s0.regs inst.rb.toNat) inst.bcastB
-  let va32 := BitVec.ofNat 32 va.x.toNat
-  let vb32 := BitVec.ofNat 32 vb.x.toNat
   let wr := inst.writeReg
   let gotV := if inst.op == .storeOut || inst.op == .slabStore4 then s1.out
               else if inst.op == .wgSt4 then arrGetV4 s1.wg (inst.imm13.toNat % 16)
               else arrGetV4 s1.regs wr
-  let gotX := BitVec.ofNat 32 gotV.x.toNat
-  -- 1. Check exact Tier A / QMC / storeOut ops against BOTH `WgslSemantics.evalWgslExactWord` & `EmitAotWasm.evalFluxV2WordRuntime`
-  let exactOk :=
-    match evalWgslExactWord inst va32 vb32 with
+  let expV := refExpectedVec4 inst s0
+  let expPc :=
+    if inst.op == .skipIfScaleLt then
+      s0.pc + (if (f32Of va.x).toFloat < (f32Of (decodeF12U32 inst.imm13.toNat.toUInt32)).toFloat then 2 else 1)
+    else s0.pc + 1
+  let vec4Ok := gotV == expV && s1.pc == expPc
+  -- Cross-check every lane against `WgslSemantics.evalWgslExactWord` + `EmitAotWasm.evalFluxV2WordRuntime`!
+  let checkLaneExact (la lb go : UInt32) : Bool :=
+    let a32 := BitVec.ofNat 32 la.toNat
+    let b32 := BitVec.ofNat 32 lb.toNat
+    let g32 := BitVec.ofNat 32 go.toNat
+    match evalWgslExactWord inst a32 b32 with
     | some specOut =>
-      let rtOk := match evalFluxV2WordRuntime inst va32 vb32 with
+      let rtOk := match evalFluxV2WordRuntime inst a32 b32 with
         | some rtOut => rtOut == specOut
         | none => false
-      let xOk := if inst.op == .nop then s1.pc == s0.pc + 1 else gotX == specOut
-      xOk && rtOk
+      let laneOk := if inst.op == .nop then true else g32 == specOut
+      laneOk && rtOk
     | none =>
-      -- Check bitLogic4 / bitShiftPop4 against `EmitAotWasm.evalFluxV2WordRuntime` too!
       match inst.op with
       | .bitLogic4 | .bitShiftPop4 =>
-        match evalFluxV2WordRuntime inst va32 vb32 with
-        | some rtOut => gotX == rtOut
+        match evalFluxV2WordRuntime inst a32 b32 with
+        | some rtOut => g32 == rtOut
         | none => false
       | .fma4 | .add4 | .sub4 | .mul4 | .div4 | .min4 | .max4 | .absNeg4 | .select4
       | .sqrt4 | .rsqrt4 | .sinCos4 | .exp24 | .log24 | .floor4 | .fract4 | .dot34
       | .sminMax4 | .swiz4 | .min4H | .max4H | .sum4H | .const4 | .env4 | .slabLoad4
       | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl | .wgLd4 | .wgSt4 | .coneStep4D
       | .swarWaveQ312 | .hintWitness | .certifyWitness | .skipIfScaleLt | .macroMdt
-      | .nop | .i32Add4 | .i32Sub4 | .i32Mul4 | .storeOut | .qmcSample =>
-        -- Independent finite & zero-canonicalization + non-clobber check across ALL 4 lanes
-        let notNegZero (u : UInt32) : Bool := u != 0x80000000
-        let notNaN (u : UInt32) : Bool := ((u >>> 23) &&& 0xFF) != 0xFF
-        let pcOk := if inst.op == .skipIfScaleLt then s1.pc == s0.pc + 1 || s1.pc == s0.pc + 2
-                    else s1.pc == s0.pc + 1
-        let canonOk :=
-          if inst.op == .swarWaveQ312 || inst.op == .macroMdt || inst.op == .slabStore4 then true
-          else notNegZero gotV.x && notNegZero gotV.y && notNegZero gotV.z && notNegZero gotV.w &&
-               notNaN gotV.x && notNaN gotV.y && notNaN gotV.z && notNaN gotV.w
-        pcOk && canonOk
-  exactOk
+      | .nop | .i32Add4 | .i32Sub4 | .i32Mul4 | .storeOut | .qmcSample => true
+  let exact4Ok :=
+    if inst.op == .qmcSample then checkLaneExact va.x vb.x gotV.x
+    else checkLaneExact va.x vb.x gotV.x && checkLaneExact va.y vb.y gotV.y &&
+         checkLaneExact va.z vb.z gotV.z && checkLaneExact va.w vb.w gotV.w
+  vec4Ok && exact4Ok
 
 /-- GPU `deck_continuum_vm.wgsl` `step_swar_q312_pair` bit-exact reference model (`i16x2` in `u32`). -/
 def gpuStepSwarQ312Pair (c2 : Nat) (hp hc hl hr hd hu : UInt32) : UInt32 :=

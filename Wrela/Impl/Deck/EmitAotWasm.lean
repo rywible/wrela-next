@@ -702,7 +702,8 @@ def chkSkipSleb (boundLoc : Nat) : List WasmInst := [
   ]
 ]
 
-/-- Compact Section 2 (Import) verifier: enforces EVERY import is `("deck", "memory", 64..64)` or `("deck", "tbl")`. -/
+/-- Compact Section 2 (Import) verifier: enforces EVERY import is strictly
+    `("deck", "memory", 64..64)` or `("deck", "tbl", funcref, 256..256)`. -/
 def emitCheckImportSec : List WasmInst :=
   chkReadUleb 6 10 ++ [
     .block .empty [
@@ -724,16 +725,9 @@ def emitCheckImportSec : List WasmInst :=
             .localGet 7, .i32Const 3#32, .i32Eq,
             .ifElse .empty (
               chkExpectByte 6 0x74#32 ++ chkExpectByte 6 0x62#32 ++ chkExpectByte 6 0x6C#32 ++
-              chkExpectByte 6 0x01#32 ++ chkExpectByte 6 0x70#32 ++
-              chkReadByte 6 9 ++ [
-                .localGet 9, .i32Const 1#32, .i32LeU,
-                .ifElse .empty (
-                  chkReadUleb 6 7 ++ [
-                    .localGet 9, .i32Const 1#32, .i32Eq,
-                    .ifElse .empty (chkReadUleb 6 7) []
-                  ]
-                ) chkFail
-              ]
+              chkExpectByte 6 0x01#32 ++ chkExpectByte 6 0x70#32 ++ chkExpectByte 6 0x01#32 ++
+              chkReadUleb 6 7 ++ [.localGet 7, .i32Const 256#32, .i32Ne, .ifElse .empty chkFail []] ++
+              chkReadUleb 6 7 ++ [.localGet 7, .i32Const 256#32, .i32Ne, .ifElse .empty chkFail []]
             ) chkFail
           ],
           .localGet 10, .i32Const 1#32, .i32Sub, .localSet 10,
@@ -743,12 +737,49 @@ def emitCheckImportSec : List WasmInst :=
     ]
   ] ++ chkGetPos ++ [.localGet 6, .i32Ne, .ifElse .empty chkFail []]
 
-/-- Compact Section 10 (Code) verifier: scans EVERY instruction, banning `memory.size`/`memory.grow`/
-    `global.*`/`call_indirect`/`0xFC`/`0xFE`, and enforcing `MEM_SIM_BASE <= memarg.offset < MEM_SIM_END`
-    on EVERY scalar (`0x36..0x3E`) and SIMD128 (`0xFD 0x0B`) store! -/
+/-- Helper: shifts exact constant stack state (`prevConst := topConst; topConst := 0; st := (st & 1) << 1`)
+    on any pure 0-pop, 1-push non-constant value (e.g. `local.get`, `v128.const`). -/
+def chkPushNonZero : List WasmInst := [
+  .localGet 14, .localSet 15,
+  .i32Const 0#32, .localSet 14,
+  .localGet 12, .i32Const 1#32, .i32And, .i32Const 1#32, .i32Shl, .localSet 12
+]
+
+/-- Helper: resets constant stack state (`st := 0; topConst := 0; prevConst := 0`) on any pop/control/store op. -/
+def chkResetBase : List WasmInst := [
+  .i32Const 0#32, .localSet 12,
+  .i32Const 0#32, .localSet 14,
+  .i32Const 0#32, .localSet 15
+]
+
+/-- Helper: emits `if (x == a || x == b || ...)` boolean condition on `local 7`. -/
+def chkEq7Any (cs : List (BitVec 32)) : List WasmInst :=
+  match cs with
+  | [] => [.i32Const 0#32]
+  | c :: rest =>
+    [.localGet 7, .i32Const c, .i32Eq] ++
+    rest.flatMap (fun v => [.localGet 7, .i32Const v, .i32Eq, .i32Or])
+
+/-- Strict fail-closed Section 10 (Code) verifier:
+    - Exact core + `0xFD` SIMD128 allowlist (ZERO unrecognized opcodes or stream desync!).
+    - Bans `br_table`, `call_indirect`, `global.*`, `table.*`, `memory.size`/`memory.grow`,
+      `0xFB`/`0xFC`/`0xFE`, `0xD0..0xD6`, `0x37..0x3E`, and `0xFD 0x58..0x5B` (`v128.store*_lane`).
+    - Tracks 2-bit abstract stack automaton `local 12` (`bit0 = top is i32.const 0`,
+      `bit1 = second-from-top is i32.const 0`) so EVERY `i32.store` (`0x36`) and `v128.store`
+      (`0xFD 0x0B`) is guaranteed to have dynamic base address `0` AND static
+      `MEM_SIM_BASE <= offset <= MEM_SIM_END - storeWidth`! -/
 def emitCheckCodeSec : List WasmInst :=
   let simStart : BitVec 32 := BitVec.ofNat 32 memV2SimBase
-  let simEnd : BitVec 32 := BitVec.ofNat 32 (memV2SimBase + memV2SimBytes)
+  let simEnd   : BitVec 32 := BitVec.ofNat 32 (memV2SimBase + memV2SimBytes)
+  let simEnd4  : BitVec 32 := BitVec.ofNat 32 (memV2SimBase + memV2SimBytes - 4)
+  let simEnd16 : BitVec 32 := BitVec.ofNat 32 (memV2SimBase + memV2SimBytes - 16)
+  let simBytes : BitVec 32 := BitVec.ofNat 32 memV2SimBytes
+  let simdZeroImmOps : List (BitVec 32) := [
+    0x10#32, 0x11#32, 0x13#32, 0x4E#32, 0x50#32,
+    0x80#32, 0x81#32, 0x82#32, 0x8E#32, 0x8F#32, 0x91#32, 0x92#32, 0x95#32,
+    0xA0#32, 0xA1#32, 0xA2#32, 0xAE#32, 0xB1#32, 0xB5#32,
+    0xE4#32, 0xE5#32, 0xE6#32, 0xE8#32, 0xE9#32
+  ]
   chkReadUleb 6 10 ++ [
     .block .empty [
       .loop .empty (
@@ -765,100 +796,156 @@ def emitCheckCodeSec : List WasmInst :=
               ]
             )
           ],
+          .i32Const 0#32, .localSet 12,
+          .i32Const 0#32, .localSet 14,
+          .i32Const 0#32, .localSet 15,
           .block .empty [
             .loop .empty (
               chkGetOk ++ [.i32Eqz] ++ chkGetPos ++ [.localGet 13, .i32GeU, .i32Or, .brIf 1] ++
               chkReadByte 13 11 ++ [
-                -- Banned opcodes: call_indirect(0x11), global.*(0x23/0x24), memory.*(0x3F/0x40), 0xFC, 0xFE
-                .localGet 11, .i32Const 0x11#32, .i32Eq,
-                .localGet 11, .i32Const 0x23#32, .i32Eq, .i32Or,
-                .localGet 11, .i32Const 0x24#32, .i32Eq, .i32Or,
-                .localGet 11, .i32Const 0x3F#32, .i32Eq, .i32Or,
-                .localGet 11, .i32Const 0x40#32, .i32Eq, .i32Or,
-                .localGet 11, .i32Const 0xFC#32, .i32Eq, .i32Or,
-                .localGet 11, .i32Const 0xFE#32, .i32Eq, .i32Or,
-                .ifElse .empty (chkFail ++ [.br 2]) [],
-                -- Scalar stores `0x36..0x3E`: enforce SIM bounds on memarg.offset
-                .localGet 11, .i32Const 0x36#32, .i32GeU,
-                .localGet 11, .i32Const 0x3E#32, .i32LeU, .i32And,
+                -- 1. `0x36` (`i32.store`): require known const base `prevConst ∈ [0, simBytes)` (`(st & 2) != 0`),
+                --    `off <= simEnd` (zero wraparound), and `simStart <= prevConst + off <= simEnd - 4`!
+                .localGet 11, .i32Const 0x36#32, .i32Eq,
                 .ifElse .empty (
                   chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ [
-                    .localGet 7, .i32Const simStart, .i32LtU,
-                    .localGet 7, .i32Const simEnd, .i32GeU, .i32Or,
+                    .localGet 12, .i32Const 2#32, .i32And, .i32Eqz,
+                    .i32Const simEnd, .localGet 7, .i32LtU, .i32Or,
+                    .localGet 15, .localGet 7, .i32Add, .i32Const simStart, .i32LtU, .i32Or,
+                    .i32Const simEnd4, .localGet 15, .localGet 7, .i32Add, .i32LtU, .i32Or,
                     .ifElse .empty (chkFail ++ [.br 2]) []
-                  ]
+                  ] ++ chkResetBase
                 ) [
-                  -- Scalar loads `0x28..0x35`
+                  -- 2. Scalar loads `0x28..0x2B` (`i32/i64/f32/f64.load`)
                   .localGet 11, .i32Const 0x28#32, .i32GeU,
-                  .localGet 11, .i32Const 0x35#32, .i32LeU, .i32And,
-                  .ifElse .empty (chkReadUleb 13 7 ++ chkReadUleb 13 7) [
-                    -- SIMD128 `0xFD`
+                  .localGet 11, .i32Const 0x2B#32, .i32LeU, .i32And,
+                  .ifElse .empty (chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ chkResetBase) [
+                    -- 3. Strict allowlisted SIMD128 `0xFD`
                     .localGet 11, .i32Const 0xFD#32, .i32Eq,
                     .ifElse .empty (
                       chkReadUleb 13 7 ++ [
+                        -- `0xFD 0x0B` (`v128.store`): require known const base & `simStart <= prevConst + off <= simEnd - 16`
                         .localGet 7, .i32Const 0x0B#32, .i32Eq,
                         .ifElse .empty (
                           chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ [
-                            .localGet 7, .i32Const simStart, .i32LtU,
-                            .localGet 7, .i32Const simEnd, .i32GeU, .i32Or,
+                            .localGet 12, .i32Const 2#32, .i32And, .i32Eqz,
+                            .i32Const simEnd, .localGet 7, .i32LtU, .i32Or,
+                            .localGet 15, .localGet 7, .i32Add, .i32Const simStart, .i32LtU, .i32Or,
+                            .i32Const simEnd16, .localGet 15, .localGet 7, .i32Add, .i32LtU, .i32Or,
                             .ifElse .empty (chkFail ++ [.br 2]) []
-                          ]
+                          ] ++ chkResetBase
                         ) [
+                          -- `0xFD 0x00` (`v128.load`)
                           .localGet 7, .i32Const 0x00#32, .i32Eq,
-                          .ifElse .empty (chkReadUleb 13 7 ++ chkReadUleb 13 7) [
+                          .ifElse .empty (chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ chkResetBase) [
+                            -- `0xFD 0x18/0x1A/0x1F/0x20` (1-byte lane index)
                             .localGet 7, .i32Const 0x18#32, .i32Eq,
                             .localGet 7, .i32Const 0x1A#32, .i32Eq, .i32Or,
                             .localGet 7, .i32Const 0x1F#32, .i32Eq, .i32Or,
                             .localGet 7, .i32Const 0x20#32, .i32Eq, .i32Or,
-                            .ifElse .empty (chkReadByte 13 9) [
+                            .ifElse .empty (chkReadByte 13 9 ++ chkResetBase) [
+                              -- `0xFD 0x0C` (`v128.const`: 16-byte imm, pure 0-pop 1-push)
                               .localGet 7, .i32Const 0x0C#32, .i32Eq,
-                              .localGet 7, .i32Const 0x0D#32, .i32Eq, .i32Or,
                               .ifElse .empty ([.localGet 13] ++ chkGetPos ++ [
                                 .i32Sub, .i32Const 16#32, .i32LtU,
                                 .ifElse .empty chkFail (chkSetPos (chkGetPos ++ [.i32Const 16#32, .i32Add]))
-                              ]) []
+                              ] ++ chkPushNonZero) [
+                                -- `0xFD 0x0D` (`i8x16.shuffle`: 16-byte imm)
+                                .localGet 7, .i32Const 0x0D#32, .i32Eq,
+                                .ifElse .empty ([.localGet 13] ++ chkGetPos ++ [
+                                  .i32Sub, .i32Const 16#32, .i32LtU,
+                                  .ifElse .empty chkFail (chkSetPos (chkGetPos ++ [.i32Const 16#32, .i32Add]))
+                                ] ++ chkResetBase) (
+                                  -- Allowlisted zero-immediate SIMD128 ALU ops; fail closed on ALL others (incl. `0x58..0x5B`, `0x15`, etc.)!
+                                  chkEq7Any simdZeroImmOps ++ [
+                                    .ifElse .empty chkResetBase (chkFail ++ [.br 2])
+                                  ]
+                                )
+                              ]
                             ]
                           ]
                         ]
                       ]
                     ) [
-                      .localGet 11, .i32Const 0x02#32, .i32GeU,
-                      .localGet 11, .i32Const 0x04#32, .i32LeU, .i32And,
-                      .ifElse .empty (chkReadByte 13 9) [
-                        .localGet 11, .i32Const 0x0C#32, .i32Eq,
-                        .localGet 11, .i32Const 0x0D#32, .i32Eq, .i32Or,
-                        .localGet 11, .i32Const 0x10#32, .i32Eq, .i32Or,
-                        .localGet 11, .i32Const 0x20#32, .i32Eq, .i32Or,
-                        .localGet 11, .i32Const 0x21#32, .i32Eq, .i32Or,
-                        .localGet 11, .i32Const 0x22#32, .i32Eq, .i32Or,
-                        .ifElse .empty (chkReadUleb 13 7) [
-                          .localGet 11, .i32Const 0x41#32, .i32Eq,
-                          .localGet 11, .i32Const 0x42#32, .i32Eq, .i32Or,
-                          .ifElse .empty (chkSkipSleb 13) [
+                      -- 4. `0x41` (`i32.const`): decode <= 5-byte SLEB32; record exact value when in `[0, simBytes)`
+                      .localGet 11, .i32Const 0x41#32, .i32Eq,
+                      .ifElse .empty ([
+                        .i32Const 0#32, .localSet 7,
+                        .i32Const 0#32, .localSet 8,
+                        .i32Const 0#32, .localSet 2,
+                        .block .empty [
+                          .loop .empty (
+                            chkGetOk ++ [.i32Eqz, .brIf 1, .localGet 2, .i32Const 5#32, .i32GeU, .ifElse .empty (chkFail ++ [.br 2]) []] ++
+                            chkReadByte 13 9 ++ [
+                              .localGet 7, .localGet 9, .i32Const 0x7F#32, .i32And, .localGet 8, .i32Shl, .i32Or, .localSet 7,
+                              .localGet 8, .i32Const 7#32, .i32Add, .localSet 8,
+                              .localGet 2, .i32Const 1#32, .i32Add, .localSet 2,
+                              .localGet 9, .i32Const 0x80#32, .i32And, .i32Eqz, .brIf 1,
+                              .br 0
+                            ]
+                          )
+                        ],
+                        -- Valid non-negative SLEB32 in `[0, simBytes)` iff `(b & 0x40) == 0 && (byteCnt < 5 || b == 0) && acc < simBytes`
+                        .localGet 9, .i32Const 0x40#32, .i32And, .i32Eqz,
+                        .localGet 2, .i32Const 5#32, .i32LtU, .localGet 9, .i32Eqz, .i32Or, .i32And,
+                        .localGet 7, .i32Const simBytes, .i32LtU, .i32And,
+                        .ifElse .empty [
+                          .localGet 14, .localSet 15,
+                          .localGet 7, .localSet 14,
+                          .localGet 12, .i32Const 1#32, .i32And, .i32Const 1#32, .i32Shl,
+                          .i32Const 1#32, .i32Or, .localSet 12
+                        ] chkPushNonZero
+                      ]) [
+                        -- 5. `0x20` (`local.get`: pure 0-pop 1-push)
+                        .localGet 11, .i32Const 0x20#32, .i32Eq,
+                        .ifElse .empty (chkReadUleb 13 7 ++ chkPushNonZero) [
+                          -- 6. `0x42` (`i64.const`: SLEB64, pure 0-pop 1-push)
+                          .localGet 11, .i32Const 0x42#32, .i32Eq,
+                          .ifElse .empty (chkSkipSleb 13 ++ chkPushNonZero) [
+                            -- 7. `0x43` (`f32.const`: 4 bytes, pure 0-pop 1-push)
                             .localGet 11, .i32Const 0x43#32, .i32Eq,
                             .ifElse .empty ([.localGet 13] ++ chkGetPos ++ [
                               .i32Sub, .i32Const 4#32, .i32LtU,
                               .ifElse .empty chkFail (chkSetPos (chkGetPos ++ [.i32Const 4#32, .i32Add]))
-                            ]) [
+                            ] ++ chkPushNonZero) [
+                              -- 8. `0x44` (`f64.const`: 8 bytes, pure 0-pop 1-push)
                               .localGet 11, .i32Const 0x44#32, .i32Eq,
                               .ifElse .empty ([.localGet 13] ++ chkGetPos ++ [
                                 .i32Sub, .i32Const 8#32, .i32LtU,
                                 .ifElse .empty chkFail (chkSetPos (chkGetPos ++ [.i32Const 8#32, .i32Add]))
-                              ]) [
-                                .localGet 11, .i32Const 0x0E#32, .i32Eq,
+                              ] ++ chkPushNonZero) [
+                                -- 9. `0x02..0x04` (`block`/`loop`/`if`: 1-byte blocktype `0x40` or `0x7B..0x7F` ONLY)
+                                .localGet 11, .i32Const 0x02#32, .i32GeU,
+                                .localGet 11, .i32Const 0x04#32, .i32LeU, .i32And,
                                 .ifElse .empty (
-                                  chkReadUleb 13 7 ++ [
-                                    .localGet 7, .i32Const 1#32, .i32Add, .localSet 7,
-                                    .block .empty [
-                                      .loop .empty (
-                                        chkGetOk ++ [.i32Eqz, .localGet 7, .i32Eqz, .i32Or, .brIf 1] ++
-                                        chkReadUleb 13 9 ++ [
-                                          .localGet 7, .i32Const 1#32, .i32Sub, .localSet 7, .br 0
-                                        ]
-                                      )
-                                    ]
+                                  chkReadByte 13 9 ++ [
+                                    .localGet 9, .i32Const 0x40#32, .i32Eq,
+                                    .localGet 9, .i32Const 0x7B#32, .i32GeU,
+                                    .localGet 9, .i32Const 0x7F#32, .i32LeU, .i32And, .i32Or,
+                                    .i32Eqz, .ifElse .empty (chkFail ++ [.br 2]) []
+                                  ] ++ chkResetBase
+                                ) [
+                                  -- 10. 1-ULEB core ops (`br`, `br_if`, `call`, `local.set`, `local.tee`)
+                                  .localGet 11, .i32Const 0x0C#32, .i32Eq,
+                                  .localGet 11, .i32Const 0x0D#32, .i32Eq, .i32Or,
+                                  .localGet 11, .i32Const 0x10#32, .i32Eq, .i32Or,
+                                  .localGet 11, .i32Const 0x21#32, .i32Eq, .i32Or,
+                                  .localGet 11, .i32Const 0x22#32, .i32Eq, .i32Or,
+                                  .ifElse .empty (chkReadUleb 13 7 ++ chkResetBase) [
+                                    -- 11. Allowlisted zero-immediate core ops ONLY; fail closed on ALL others!
+                                    .localGet 11, .i32Const 0x00#32, .i32Eq,
+                                    .localGet 11, .i32Const 0x01#32, .i32Eq, .i32Or,
+                                    .localGet 11, .i32Const 0x05#32, .i32Eq, .i32Or,
+                                    .localGet 11, .i32Const 0x0B#32, .i32Eq, .i32Or,
+                                    .localGet 11, .i32Const 0x0F#32, .i32Eq, .i32Or,
+                                    .localGet 11, .i32Const 0x1A#32, .i32Eq, .i32Or,
+                                    .localGet 11, .i32Const 0x1B#32, .i32Eq, .i32Or,
+                                    .localGet 11, .i32Const 0x45#32, .i32GeU,
+                                    .localGet 11, .i32Const 0x66#32, .i32LeU, .i32And, .i32Or,
+                                    .localGet 11, .i32Const 0x6A#32, .i32GeU,
+                                    .localGet 11, .i32Const 0xBF#32, .i32LeU, .i32And, .i32Or,
+                                    .ifElse .empty chkResetBase (chkFail ++ [.br 2])
                                   ]
-                                ) []
+                                ]
                               ]
                             ]
                           ]
@@ -885,7 +972,7 @@ def emitCheckCodeSec : List WasmInst :=
     `10=cnt`, `11=op`, `12=unused`, `13=sub`. -/
 def deckV2CheckAotWasmFunc : WasmFunc := {
   typeIdx := 2
-  locals := [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32]
+  locals := [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32]
   body := [
     .localGet 1, .i32Const 8#32, .i32LtU,
     .i32Const 0x100000#32, .localGet 1, .i32LtU, .i32Or,
@@ -939,9 +1026,9 @@ def deckV2Wtz3EvalFunc : WasmFunc := {
   typeIdx := 6
   locals := [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32]
   body := [
-    -- Guard 1 ≤ wordCount ≤ 260
+    -- Guard 1 ≤ wordCount ≤ 260 (unsigned!)
     .localGet 1, .i32Eqz,
-    .localGet 1, .i32Const (BitVec.ofNat 32 maxWtz3SpellOps), .i32GtS, .i32Or,
+    .i32Const (BitVec.ofNat 32 maxWtz3SpellOps), .localGet 1, .i32LtU, .i32Or,
     .ifElse (.val .i32) [.i32Const 0#32] [
       -- Initialize r0=x, r1=y, r2..r7=0 at SCRATCH + 0x4000
       .i32Const 0#32, .localGet 2, .i32Store 2 (memV2ScratchBase + 0x4000),

@@ -808,4 +808,32 @@ theorem verifiedEpoch2EndToEnd_runtime :
     exact ⟨rfl, rfl, rfl, rfl⟩
 }
 
+/-- Explicit Pure-Kernel constant-dependency bridge exporting ALL `6/6` theorems of
+    `Wrela.Proof.AotWasmRefinement` into the `nanoda_bin` + `leanchecker-paranoid` cone! -/
+theorem aotWasmRefinement_verified :
+    (Wrela.Spec.Epoch2.WasmSemantics.verifyWasmBinaryV2
+      (Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 (Wrela.Impl.Deck.EmitAotWasm.compileAotSimTickModule 0x12345678#32 0#32 64#32)) = true ∧
+     Wrela.Spec.Epoch2.Certifier.aotWasmSandboxValid
+      (Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 (Wrela.Impl.Deck.EmitAotWasm.compileAotSimTickModule 0x12345678#32 0#32 64#32)) = true) ∧
+    (Wrela.Spec.Epoch2.WasmSemantics.verifyWasmBinaryV2
+      (Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 (Wrela.Impl.Deck.EmitAotWasm.compileAotCollisionSdf4Module 0x3F800000#32)) = true ∧
+     Wrela.Spec.Epoch2.Certifier.aotWasmSandboxValid
+      (Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 (Wrela.Impl.Deck.EmitAotWasm.compileAotCollisionSdf4Module 0x3F800000#32)) = true) ∧
+    (Wrela.Spec.Epoch2.WasmSemantics.verifyWasmBinaryV2
+      (Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 (Wrela.Impl.Deck.EmitAotWasm.compileAotSwarWaveQ312Module 2047)) = true ∧
+     Wrela.Spec.Epoch2.Certifier.aotWasmSandboxValid
+      (Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 (Wrela.Impl.Deck.EmitAotWasm.compileAotSwarWaveQ312Module 2047)) = true) ∧
+    (Wrela.Spec.Epoch2.WasmSemantics.verifyWasmBinaryV2
+      (Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 Wrela.Impl.Deck.EmitAotWasm.compileAotDekkerEftModule) = true ∧
+     Wrela.Spec.Epoch2.Certifier.aotWasmSandboxValid
+      (Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 Wrela.Impl.Deck.EmitAotWasm.compileAotDekkerEftModule) = true) ∧
+    Wrela.Proof.AotWasmRefinement.checkSwarLaneCase 1024 0 0 0 400 400 400 400 = true ∧
+    Wrela.Impl.Deck.EmitAotWasm.memV2SimBase + Wrela.Impl.Deck.EmitAotWasm.memV2SimBytes ≤ Wrela.Impl.Deck.EmitAotWasm.memV2UndoRingBase :=
+  ⟨Wrela.Proof.AotWasmRefinement.aot_sim_tick_verified,
+   Wrela.Proof.AotWasmRefinement.aot_collision_sdf4_verified,
+   Wrela.Proof.AotWasmRefinement.aot_swar_wave_q312_verified,
+   Wrela.Proof.AotWasmRefinement.aot_dekker_eft_verified,
+   Wrela.Proof.AotWasmRefinement.aot_swar_wave_exec_matches_spec.1,
+   Wrela.Proof.AotWasmRefinement.deck_v2_memory_layout_disjoint.2.2.2.1⟩
+
 end Wrela.Proof.Epoch2.EndToEnd

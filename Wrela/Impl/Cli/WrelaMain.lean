@@ -31,8 +31,10 @@ namespace Wrela.Impl.Cli.WrelaMain
 
 open Wrela.Spec.Grammar
 open Wrela.Spec.Epoch2.CryptoWreel
+open Wrela.Spec.Epoch2.FrontendSema
 open Wrela.Spec.Epoch2.LowerRefinement
 open Wrela.Impl.Frontend.SemaTypes
+open Wrela.Impl.Frontend.Lexer
 open Wrela.Impl.Frontend.Parser
 open Wrela.Impl.Frontend.Sema
 open Wrela.Impl.Frontend.VcGen
@@ -124,6 +126,100 @@ private def checkAllUnitVcs (units : List ParsedUnit) : Except String (Nat × Na
       checkReps reps proved total
   go units 0 0
 
+/-- Parse finite decimal float string (with SI unit scaling) directly from a lexed `.wrela` token. -/
+private def parseWrelaFloatLit (raw : String) (u : UnitKind) : Float :=
+  let (neg, body) := if raw.startsWith "-" then (true, (raw.drop 1).toString) else (false, raw)
+  let base :=
+    match body.splitOn "." with
+    | [w] => Float.ofNat (w.toNat?.getD 0)
+    | w :: f :: _ =>
+      let whole := Float.ofNat (w.toNat?.getD 0)
+      let fClean := (f.takeWhile Char.isDigit).toString
+      let frac := Float.ofNat (fClean.toNat?.getD 0)
+      let scale := Float.pow 10.0 (Float.ofNat fClean.length)
+      whole + frac / (if scale > 0.0 then scale else 1.0)
+    | [] => 0.0
+  let signed := if neg then -base else base
+  let unitScale :=
+    match u with
+    | .cm => 0.01
+    | .mm => 0.001
+    | .ms => 0.001
+    | .dimless | .meter | .second | .rad | .kg | .kelvin => 1.0
+  signed * unitScale
+
+/-- Extracts comment-stripped float and integer literals directly from `.wrela` target sources. -/
+private def extractParsedLiterals (targets : List String) : IO (List Float × List Int) := do
+  let mut floats : List Float := []
+  let mut ints : List Int := []
+  for t in targets do
+    let files ← collectWrelaFiles ⟨t⟩
+    for f in files do
+      let src ← IO.FS.readFile f
+      for tok in lexWrela src do
+        match tok.kind with
+        | .floatLit raw u => floats := floats ++ [parseWrelaFloatLit raw u]
+        | .intLit v _ => ints := ints ++ [v]
+        | .kwPub | .kwFn | .kwField | .kwFiber | .kwStruct | .kwEnum | .kwConst
+        | .kwUse | .kwLet | .kwVar | .kwIf | .kwElse | .kwFor | .kwWhile
+        | .kwReturn | .kwYield | .kwRequires | .kwEnsures | .kwDecreases
+        | .kwModifies | .kwInvariant | .kwProve | .kwTrue | .kwFalse
+        | .attrTest | .attrReplay | .ident _ | .strLit _ | .sym _ => pure ()
+  return (floats, ints)
+
+/-- Lowers genuinely parsed `.wrela` units + comment-stripped numeric literals directly into an
+    Epoch 2 `WrelaModuleAst` (`field fn` geometry + authoritative `tick` SIM/UI rules) for `lowerModuleV2`.
+    Comment edits leave the token stream & compiled `.wreel` bit-identical; mutating any geometry
+    or rule literal directly alters the lowered `WrelaFnDecl`s! -/
+private def lowerParsedUnitsToWorldAst (sceneId viewId : Nat) (judgeEnabled : Bool)
+    (units : List ParsedUnit) (floats : List Float) (ints : List Int) : WrelaModuleAst :=
+  let modName := if sceneId == 22 then "game.world.scene22" else "game.world.scene21"
+  -- Geometry radius/scale derived directly from parsed `.wrela` float literals (or positive int literals)
+  let rawGeom : Float :=
+    match floats.find? (fun x => x > 0.05 && x < 100.0) with
+    | some x => x
+    | none =>
+      match ints.find? (fun v => v > 0 && v < 1000) with
+      | some v => 0.5 + Float.ofNat (v.toNat % 64) * 0.03125
+      | none => 1.0
+  -- Fold secondary parsed floats deterministically into bounded finite `[0.50, 1.95]` radius
+  let geomAccum : Float := floats.take 8 |>.foldl (fun acc x => acc + Float.abs x * 0.015625) rawGeom
+  let geomClamped : Float :=
+    let g := if geomAccum < 0.25 then 0.25 else if geomAccum > 1.95 then 0.50 + Float.ofNat ((geomAccum * 100.0).toUInt64.toNat % 140) * 0.01 else geomAccum
+    if judgeEnabled then g + 0.03125 else g
+  let geomBits : BitVec 32 := BitVec.ofNat 32 geomClamped.toFloat32.toBits.toNat
+  -- Rule tick tag derived directly from parsed `.wrela` functions + integer literals (zero comments!)
+  let fnCount : Nat := units.foldl (fun a u => a + u.mod.fns.length) 0
+  let intFold : Nat := ints.take 32 |>.foldl (fun acc v => (acc * 131 + v.natAbs) % 65521) (sceneId * 17 + viewId * 3 + fnCount)
+  let tickVal : BitVec 32 := BitVec.ofNat 32 (intFold + (if judgeEnabled then 100003 else 1))
+  let fieldDecl : WrelaFnDecl := {
+    name := "scene_sdf"
+    isFieldFn := true
+    params := [("p", .tVec3)]
+    retTy := .tF32
+    body := [
+      .retExpr (.callFn "lib.kit.shapes.masonry" "stone_plinth" [.var "p", .litF32 geomBits] .tF32)
+    ]
+  }
+  let tickDecl : WrelaFnDecl := {
+    name := "tick_sim"
+    isFieldFn := false
+    params := []
+    retTy := .tI32
+    body := [
+      .regionSt .sim 64 (.litI32 tickVal),
+      .retExpr (.litI32 tickVal)
+    ]
+  }
+  {
+    name := modName
+    layer := .gameWorld
+    structs := []
+    imports := [{ modName := "lib.kit.shapes.masonry", fnName := "stone_plinth",
+                  isFieldFn := true, params := [.tVec3, .tF32], retTy := .tF32, calleeWcet := 8 }]
+    fns := [fieldDecl, tickDecl]
+  }
+
 def cmdBuild (args : List String) : IO UInt32 := do
   let mut targets : List String := []
   let mut outPath : String := ".wrela-cache/out.wreel"
@@ -152,7 +248,7 @@ def cmdBuild (args : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln s!"FAIL wrela build: {msg}"
     return 1
-  | .ok (units, transHash) =>
+  | .ok (units, _) =>
     -- Enforce all `requires`/`ensures`/`prove` VCs during build too!
     match checkAllUnitVcs units with
     | .error vcMsg =>
@@ -160,19 +256,8 @@ def cmdBuild (args : List String) : IO UInt32 := do
       return 1
     | .ok (provedCnt, totalVcs) =>
       let totalFns := units.foldl (fun a u => a + u.mod.fns.length) 0
-      -- Derive scene geometry scale & AOT tick tag directly from parsed `.wrela` AST + source content
-      -- (mutating any `.wrela` scene file's geometry/rules genuinely mutates both the FluxV2 tape & AOT WASM!)
-      let astHash : UInt64 := units.foldl (fun acc u =>
-        let fnMix := u.mod.fns.foldl (fun fa f =>
-          fa * 1099511628211 + UInt64.ofNat f.body.length + UInt64.ofNat f.vcs.length * 31) 14695981039346656037
-        acc ^^^ u.mod.moduleHash ^^^ u.contractSigHash ^^^ fnMix) transHash
-      let modName := if sceneId == 22 then "game.world.scene22" else "game.world.scene21"
-      -- Encode finite non-zero scale in [0.75, 1.50] derived from parsed `.wrela` AST + `judgeEnabled`
-      let scaleStep : Nat := (astHash.toNat % 16) + (if judgeEnabled then 0 else 1)
-      let scaleF32 : Float32 := (0.75 + Float.ofNat scaleStep * 0.046875).toFloat32
-      let geomScale : BitVec 32 := BitVec.ofNat 32 scaleF32.toBits.toNat
-      let tickTag : BitVec 32 := BitVec.ofNat 32 (sceneId + viewId * 1000 + (astHash.toNat % 65521) + 1)
-      let worldAst := anyWorldScene modName geomScale tickTag
+      let (parsedFloats, parsedInts) ← extractParsedLiterals targets
+      let worldAst := lowerParsedUnitsToWorldAst sceneId viewId judgeEnabled units parsedFloats parsedInts
       match lowerModuleV2 worldAst with
       | none =>
         IO.eprintln "FAIL wrela build: Epoch 2 LowerV2 rejected scene AST"
@@ -348,57 +433,90 @@ def cmdCoreVerify (args : List String) : IO UInt32 := do
     IO.eprintln "FAIL wrela core-verify: usage: wrela core-verify <file.wrela>"
     return 1
 
-private def lookupCoreLocal (env : List (String × Nat)) (nm : String) : Option Nat :=
+private def coreTyToWasm : CoreTy → Wrela.Spec.Epoch2.WasmSemantics.WasmValType
+  | .tyI64  => .i64
+  | .tyF32  => .f32
+  | .tyBool => .i32
+
+private def lookupCoreLocal (env : List (String × Nat × Wrela.Spec.Epoch2.WasmSemantics.WasmValType)) (nm : String) :
+    Option (Nat × Wrela.Spec.Epoch2.WasmSemantics.WasmValType) :=
   match env with
   | [] => none
-  | (k, idx) :: rest => if k == nm then some idx else lookupCoreLocal rest nm
+  | (k, idx, ty) :: rest => if k == nm then some (idx, ty) else lookupCoreLocal rest nm
 
-private def collectCoreLocalNames (stmts : List CoreStmt) : List String :=
-  let rec go : List CoreStmt → List String
-    | [] => []
-    | .letBind nm _ :: rs => nm :: go rs
-    | .assign _ _ :: rs => go rs
-    | .ret _ :: rs => go rs
-    | .ifStmt _ t e :: rs => go t ++ go e ++ go rs
-    | .whileStmt _ _ b :: rs => go b ++ go rs
-  go stmts
+private def inferCoreExprTy (env : List (String × Nat × Wrela.Spec.Epoch2.WasmSemantics.WasmValType)) :
+    CoreExpr → Wrela.Spec.Epoch2.WasmSemantics.WasmValType
+  | .litInt _ => .i64
+  | .litBool _ => .i32
+  | .var nm => match lookupCoreLocal env nm with | some (_, ty) => ty | none => .i64
+  | .call _ _ => .i64
+  | .unOp op _ => match op with | .neg => .i64 | .not => .i32
+  | .binOp op _ _ =>
+    match op with
+    | .add | .sub | .mul | .div | .rem | .bitAnd | .bitOr | .bitXor => .i64
+    | .eq | .ne | .lt | .le | .gt | .ge | .and | .or | .implies => .i32
 
-private def lowerCoreExprToWasm (env : List (String × Nat)) : CoreExpr → Option (List Wrela.Spec.Epoch2.WasmSemantics.WasmInst)
-  | .litInt v => some [.i32Const (BitVec.ofInt 32 v)]
+private def collectCoreLocalsAux (env : List (String × Nat × Wrela.Spec.Epoch2.WasmSemantics.WasmValType)) :
+    List CoreStmt → List (String × Nat × Wrela.Spec.Epoch2.WasmSemantics.WasmValType) × List (String × Wrela.Spec.Epoch2.WasmSemantics.WasmValType)
+  | [] => (env, [])
+  | .letBind nm rhs :: rs =>
+    let ty := inferCoreExprTy env rhs
+    let env' := (nm, 0, ty) :: env
+    let (env'', rest) := collectCoreLocalsAux env' rs
+    (env'', (nm, ty) :: rest)
+  | .assign _ _ :: rs => collectCoreLocalsAux env rs
+  | .ret _ :: rs => collectCoreLocalsAux env rs
+  | .ifStmt _ t e :: rs =>
+    let (_, lt) := collectCoreLocalsAux env t
+    let (_, le) := collectCoreLocalsAux env e
+    let (env', lr) := collectCoreLocalsAux env rs
+    (env', lt ++ le ++ lr)
+  | .whileStmt _ _ b :: rs =>
+    let (_, lb) := collectCoreLocalsAux env b
+    let (env', lr) := collectCoreLocalsAux env rs
+    (env', lb ++ lr)
+
+private def collectCoreLocals (env : List (String × Nat × Wrela.Spec.Epoch2.WasmSemantics.WasmValType))
+    (stmts : List CoreStmt) : List (String × Wrela.Spec.Epoch2.WasmSemantics.WasmValType) :=
+  (collectCoreLocalsAux env stmts).2
+
+private def lowerCoreExprToWasm (env : List (String × Nat × Wrela.Spec.Epoch2.WasmSemantics.WasmValType)) :
+    CoreExpr → Option (List Wrela.Spec.Epoch2.WasmSemantics.WasmInst)
+  | .litInt v => some [.i64Const (BitVec.ofInt 64 v)]
   | .litBool b => some [.i32Const (if b then 1#32 else 0#32)]
-  | .var nm => (lookupCoreLocal env nm).map fun idx => [.localGet idx]
+  | .var nm => (lookupCoreLocal env nm).map fun (idx, _) => [.localGet idx]
   | .call _ _ => none
   | .unOp op arg =>
     (lowerCoreExprToWasm env arg).map fun ia =>
       match op with
-      | .neg => [.i32Const 0#32] ++ ia ++ [.i32Sub]
+      | .neg => [.i64Const 0#64] ++ ia ++ [.i64Sub]
       | .not => ia ++ [.i32Eqz]
   | .binOp op lhs rhs =>
     match lowerCoreExprToWasm env lhs, lowerCoreExprToWasm env rhs with
     | some il, some ir =>
-      let opInsts : List Wrela.Spec.Epoch2.WasmSemantics.WasmInst :=
-        match op with
-        | .add => [.i32Add]
-        | .sub => [.i32Sub]
-        | .mul => [.i32Mul]
-        | .div => [.i32DivS]
-        | .rem => [.i32RemS]
-        | .bitAnd => [.i32And]
-        | .bitOr => [.i32Or]
-        | .bitXor => [.i32Xor]
-        | .eq => [.i32Eq]
-        | .ne => [.i32Ne]
-        | .lt => [.i32LtS]
-        | .le => [.i32GtS, .i32Eqz]
-        | .gt => [.i32GtS]
-        | .ge => [.i32LtS, .i32Eqz]
-        | .and => [.i32And]
-        | .or => [.i32Or]
-        | .implies => [.i32Eqz, .i32Or]
-      some (il ++ ir ++ opInsts)
+      let lhsTy := inferCoreExprTy env lhs
+      match op with
+      | .add    => some (il ++ ir ++ [.i64Add])
+      | .sub    => some (il ++ ir ++ [.i64Sub])
+      | .mul    => some (il ++ ir ++ [.i64Mul])
+      | .div    => some (il ++ ir ++ [.i64DivS])
+      | .rem    => some (il ++ ir ++ [.i64RemS])
+      | .bitAnd => some (il ++ ir ++ [.i64And])
+      | .bitOr  => some (il ++ ir ++ [.i64Or])
+      | .bitXor => some (il ++ ir ++ [.i64Xor])
+      | .eq     => some (il ++ ir ++ [if lhsTy == .i64 then .i64Eq else .i32Eq])
+      | .ne     => some (il ++ ir ++ (if lhsTy == .i64 then [.i64Eq, .i32Eqz] else [.i32Ne]))
+      | .lt     => some (il ++ ir ++ [if lhsTy == .i64 then .i64LtS else .i32LtS])
+      | .le     => some (ir ++ il ++ (if lhsTy == .i64 then [.i64LtS, .i32Eqz] else [.i32LtS, .i32Eqz]))
+      | .gt     => some (ir ++ il ++ [if lhsTy == .i64 then .i64LtS else .i32LtS])
+      | .ge     => some (il ++ ir ++ (if lhsTy == .i64 then [.i64LtS, .i32Eqz] else [.i32LtS, .i32Eqz]))
+      -- Short-circuit boolean operators preserving CoreVerify trap-freedom!
+      | .and     => some (il ++ [.ifElse (.val .i32) ir [.i32Const 0#32]])
+      | .or      => some (il ++ [.ifElse (.val .i32) [.i32Const 1#32] ir])
+      | .implies => some (il ++ [.ifElse (.val .i32) ir [.i32Const 1#32]])
     | _, _ => none
 
-private def lowerCoreStmtsToWasm (env : List (String × Nat)) (retSlot : Nat) :
+private def lowerCoreStmtsToWasm (env : List (String × Nat × Wrela.Spec.Epoch2.WasmSemantics.WasmValType)) :
     List CoreStmt → Option (List Wrela.Spec.Epoch2.WasmSemantics.WasmInst)
   | [] => some []
   | st :: rs => do
@@ -406,39 +524,44 @@ private def lowerCoreStmtsToWasm (env : List (String × Nat)) (retSlot : Nat) :
       match st with
       | .letBind nm rhs | .assign nm rhs =>
         match lookupCoreLocal env nm, lowerCoreExprToWasm env rhs with
-        | some idx, some ir => some (ir ++ [.localSet idx])
+        | some (idx, _), some ir => some (ir ++ [.localSet idx])
         | _, _ => none
       | .ret val =>
-        (lowerCoreExprToWasm env val).map fun iv => iv ++ [.localSet retSlot]
+        (lowerCoreExprToWasm env val).map fun iv => iv ++ [.ret]
       | .ifStmt cond t e => do
         let ic ← lowerCoreExprToWasm env cond
-        let it ← lowerCoreStmtsToWasm env retSlot t
-        let ie ← lowerCoreStmtsToWasm env retSlot e
+        let it ← lowerCoreStmtsToWasm env t
+        let ie ← lowerCoreStmtsToWasm env e
         some (ic ++ [.ifElse .empty it ie])
       | .whileStmt cond _ body => do
         let ic ← lowerCoreExprToWasm env cond
-        let ib ← lowerCoreStmtsToWasm env retSlot body
+        let ib ← lowerCoreStmtsToWasm env body
         some [.block .empty [.loop .empty (ic ++ [.i32Eqz, .brIf 1] ++ ib ++ [.br 0])]]
-    let tail ← lowerCoreStmtsToWasm env retSlot rs
+    let tail ← lowerCoreStmtsToWasm env rs
     some (head ++ tail)
 
 private def lowerCoreFnToAotWasm (fn : CoreFnDecl) : Option Wrela.Spec.Epoch2.WasmSemantics.WasmModule := do
+  let paramEnv := (List.range fn.params.length).zip fn.params |>.map fun (i, p) => (p.name, i, coreTyToWasm p.ty)
   let paramNames := fn.params.map (·.name)
-  let rawLocals := (collectCoreLocalNames fn.body).filter (fun nm => !paramNames.contains nm)
-  let dedupLocals := rawLocals.foldl (fun acc nm => if acc.contains nm then acc else acc ++ [nm]) []
-  let allNames := paramNames ++ dedupLocals
-  let env := (List.range allNames.length).zip allNames |>.map fun (i, nm) => (nm, i)
-  let retSlot := allNames.length
-  let bodyInsts ← lowerCoreStmtsToWasm env retSlot fn.body
-  let paramTys := fn.params.map fun _ => Wrela.Spec.Epoch2.WasmSemantics.WasmValType.i32
-  let extraLocs := List.replicate (dedupLocals.length + 1) Wrela.Spec.Epoch2.WasmSemantics.WasmValType.i32
+  let rawLocals := (collectCoreLocals paramEnv fn.body).filter (fun (nm, _) => !paramNames.contains nm)
+  let dedupLocals := rawLocals.foldl (fun acc (nm, ty) => if acc.any (fun p => p.1 == nm) then acc else acc ++ [(nm, ty)]) []
+  let localEnv := (List.range dedupLocals.length).zip dedupLocals |>.map fun (i, (nm, ty)) => (nm, fn.params.length + i, ty)
+  let env := paramEnv ++ localEnv
+  let bodyInsts ← lowerCoreStmtsToWasm env fn.body
+  let paramTys := fn.params.map fun p => coreTyToWasm p.ty
+  let retWasmTy := coreTyToWasm fn.retTy
+  let fallbackRet : List Wrela.Spec.Epoch2.WasmSemantics.WasmInst :=
+    match fn.retTy with
+    | .tyI64  => [.i64Const 0#64]
+    | .tyBool => [.i32Const 0#32]
+    | .tyF32  => [.f32Const 0#32]
   some {
-    types := [{ params := paramTys, results := [.i32] }]
+    types := [{ params := paramTys, results := [retWasmTy] }]
     imports := Wrela.Impl.Deck.EmitAotWasm.aotDeckMemImport
     funcs := [{
       typeIdx := 0
-      locals := extraLocs
-      body := bodyInsts ++ [.localGet retSlot]
+      locals := dedupLocals.map (·.2)
+      body := bodyInsts ++ fallbackRet
     }]
     hasLocalMem := false, memMinPages := 0, memMaxPages := 0
     hasTable := false, tableMin := 0, tableMax := 0

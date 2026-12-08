@@ -16,6 +16,7 @@ open Theory.Approx.BrickPrune
 open Theory.Approx.ConeStep4D
 open Theory.Approx.SwarWaveQ312
 open Theory.Approx.TropicalQmcEft
+open Theory.Approx.RawCanonical
 
 /-- Converts a micro-unit `MicroInterval` into a Mathlib `RealInterval` (`lo/1e6 .. hi/1e6`). -/
 noncomputable def microToRealInterval (iv : MicroInterval) : RealInterval :=
@@ -241,5 +242,27 @@ theorem spec_tropicalSminCutoffSound_exact (aMicro bMicro kMicro : Int) (wgslErr
       rw [abs_of_nonpos hneg]
       linarith
   exact sminPoly_cutoff_exact htri
+
+/-- `RawCanonical` bridge: on `FluxBounds`-certified finite outputs, single-exit `-0.0 -> +0.0`
+    canonicalization is bit-identical to full guarded sanitization (zero NaN/Inf/signed-zero escape). -/
+theorem spec_rawExitCanonical_eq_guarded (bits : BitVec 32) (hfin : isFiniteBits32 bits = true) :
+    canonicalizeNegZero32 bits = guardedSanitize32 bits ∧
+    canonicalizeNegZero32 bits ≠ 0x80000000#32 :=
+  ⟨raw_exit_canonical_eq_guarded bits hfin, canonicalizeNegZero32_no_neg_zero bits⟩
+
+/-- `RawCanonical` division closure bridge over `ℝ`: positive divisor lower bound `δ > 0`
+    certifies finite hardware output bound `|q_hw| ≤ A / δ + ε`. -/
+theorem spec_rawDivFiniteClosure {a b q_hw A δ ε : ℝ}
+    (hA : |a| ≤ A) (hδPos : 0 < δ) (hδ : δ ≤ |b|) (herr : |q_hw - a / b| ≤ ε) :
+    |q_hw| ≤ A / δ + ε :=
+  raw_div_finite_closure hA hδPos hδ herr
+
+/-- `RawCanonical` FMA closure bridge over `ℝ`: bounded operands certify finite hardware output
+    `|r_hw| ≤ A * B + C + ε`. -/
+theorem spec_rawFmaFiniteClosure {a b c r_hw A B C ε : ℝ}
+    (hA : |a| ≤ A) (hB : |b| ≤ B) (hC : |c| ≤ C)
+    (herr : |r_hw - (a * b + c)| ≤ ε) :
+    |r_hw| ≤ A * B + C + ε :=
+  raw_fma_finite_closure hA hB hC herr
 
 end ProofMath.ApproxSound

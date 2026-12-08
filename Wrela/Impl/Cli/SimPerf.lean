@@ -181,14 +181,16 @@ private def countTapeMetrics : List UInt8 → Nat → Nat → Nat × Nat
     countTapeMetrics rest (wCnt + 1) (if isFold then fCnt + 1 else fCnt)
   | _, wCnt, fCnt => (max 1 wCnt, fCnt)
 
-/-- Reads the compiled `.wreel` v2 bundle on disk and returns its decoded `(fluxWords, domainFoldOps)`. -/
-def loadSceneTapeMetrics (scene : Nat) : IO (Nat × Nat) := do
+/-- Reads the compiled `.wreel` v2 bundle on disk and returns its decoded `(fluxWords, domainFoldOps)`.
+    Fails loudly if the bundle is missing or corrupt (zero silent fallback). -/
+def loadSceneTapeMetrics (scene : Nat) : IO (Except String (Nat × Nat)) := do
   let path := if scene == 22 then "web/scene22.wreel" else "web/scene21.wreel"
-  if !(← System.FilePath.pathExists path) then return (20, 2)
+  if !(← System.FilePath.pathExists path) then
+    return .error s!"missing compiled .wreel v2 bundle: {path} (run `w emit`)"
   let raw ← IO.FS.readBinFile path
   match parseWreelV2 raw.data.toList with
-  | some b => return countTapeMetrics b.fluxV2Bytes 0 0
-  | none => return (20, 2)
+  | some b => return .ok (countTapeMetrics b.fluxV2Bytes 0 0)
+  | none => return .error s!"corrupt/unparseable .wreel v2 bundle: {path}"
 
 /-- Derives Epoch 2 O(1) fixed-pipeline HBL `FluxV2` frame-graph workloads (`640×360 = 230,400` px)
     directly from the compiled `.wreel` v2 `FluxV2` instruction stream `(fluxWords, domainFoldOps)`. -/
@@ -277,7 +279,12 @@ def checkCostBudgets : IO UInt32 := do
   -- Level 2: Verify `flux_passes` budgets derived from actual parsed `web/scene21.wreel` & `web/scene22.wreel`!
   let mut passChecks : Nat := 0
   for sceneId in [21, 22] do
-    let (wCnt, fCnt) ← loadSceneTapeMetrics sceneId
+    let (wCnt, fCnt) ←
+      match ← loadSceneTapeMetrics sceneId with
+      | .ok m => pure m
+      | .error e =>
+        IO.eprintln s!"FAIL cost-budget: {e}"
+        return 1
     for pass in sceneWorkloadsForTape wCnt fCnt do
       passChecks := passChecks + 1
       let pKey := "\"" ++ pass.name ++ "\":"
@@ -327,9 +334,18 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
         jsonExtractFloat rep "presMs" (-1.0),
         jsonExtractFloat rep "aotSimMs" (-1.0)
       )
-  let (s21Words, s21Folds) ← loadSceneTapeMetrics 21
-  let (s22Words, s22Folds) ← loadSceneTapeMetrics 22
-  let (curWords, curFolds) ← loadSceneTapeMetrics scene
+  let (s21Words, s21Folds) ←
+    match ← loadSceneTapeMetrics 21 with
+    | .ok m => pure m
+    | .error e => IO.eprintln s!"FAIL perf: {e}"; return 1
+  let (s22Words, s22Folds) ←
+    match ← loadSceneTapeMetrics 22 with
+    | .ok m => pure m
+    | .error e => IO.eprintln s!"FAIL perf: {e}"; return 1
+  let (curWords, curFolds) ←
+    match ← loadSceneTapeMetrics scene with
+    | .ok m => pure m
+    | .error e => IO.eprintln s!"FAIL perf: {e}"; return 1
   let workloads := sceneWorkloadsForTape curWords curFolds
   let serialStr := if serial then "serial=true" else "serial=false"
   let tsStr := if gpuTsMs >= 0.0 then s!"{fmt2 gpuTsMs} ms" else "n/a"
@@ -389,7 +405,13 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
 def cmdPgoTune (scene view : Nat) : IO UInt32 := do
   let rc ← cmdPerf scene view false true
   if rc != 0 then return rc
-  let workloads := sceneWorkloads scene
+  let (curWords, curFolds) ←
+    match ← loadSceneTapeMetrics scene with
+    | .ok m => pure m
+    | .error e =>
+      IO.eprintln s!"FAIL pgo --tune: {e}"
+      return 1
+  let workloads := sceneWorkloadsForTape curWords curFolds
   IO.FS.createDirAll ".wrela-cache"
   let profPath := s!".wrela-cache/wprof2_s{scene}_v{view}.json"
   let passLines := workloads.map fun w =>

@@ -265,6 +265,11 @@ def cmdSheet (scene : Nat) (views : List Nat) (frames : Nat) (outPng : String) :
     IO.eprintln s!"FAIL sheet: {msg}"
     return 1
   | .ok res =>
+    match validateChromiumReport res.report none false none with
+    | .error ve =>
+      IO.eprintln s!"FAIL sheet: {ve}"
+      return 1
+    | .ok () => pure ()
     let mut tiles : List RgbaImage := []
     for idx in [:specs.length] do
       match rgbaToImage res.rgbaMap[idx]? s!"sheet tile {idx}" with
@@ -291,6 +296,11 @@ def cmdClip (scene view : Nat) (frames : Nat := 16) (fps : Nat := 16)
     IO.eprintln s!"FAIL clip: {msg}"
     return 1
   | .ok res =>
+    match validateChromiumReport res.report none false none with
+    | .error ve =>
+      IO.eprintln s!"FAIL clip: {ve}"
+      return 1
+    | .ok () => pure ()
     for f in [:frames] do
       match rgbaToImage res.rgbaMap[f]? s!"clip frame {f}" with
       | .error msg =>

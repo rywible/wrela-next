@@ -318,14 +318,17 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
      ({ canonicalEpoch2Layout with simBase := canonicalEpoch2Layout.undoRingBase } : RegionLayout).valid then
     return .error "FAIL mutant-kill #11 sim_memory_oob: OOB/overlapping SIM layout SURVIVED RegionLayout.valid!"
   killed := killed + 2
-  -- Section 7.2 Mutant #12 (`ring1_stub_cmd`): invalid Ring 1 command (zero dispatch / unknown code) rejected!
+  -- Section 7.2 Mutant #12 (`ring1_stub_cmd` & `oracle_opcode_skip`): invalid Ring 1 cmd AND incomplete opcode coverage rejected!
   let badRingCmd : RingCmd := {
     op := .dispatchPass, pass := .traceVm, srcSlab := 0#32, dstSlab := 0#32,
     offset := 0#32, sizeOrX := 0#32, dimY := 0#32, dimZ := 0#32
   }
   if badRingCmd.valid || (RingOp.ofCode 99#32).isSome then
     return .error "FAIL mutant-kill #12 ring1_stub_cmd: invalid Ring 1 cmd/code SURVIVED!"
-  killed := killed + 1
+  if allOpsParityCovered (allFluxV2Ops.filter (· != .coneStep4D)) ||
+     allOpsParityCovered (allFluxV2Ops.filter (· != .swarWaveQ312)) then
+    return .error "FAIL mutant-kill #12 oracle_opcode_skip: incomplete FluxV2 opcode list SURVIVED allOpsParityCovered!"
+  killed := killed + 3
   -- Section 7.2 Mutant #13 (`wreel_scene_bypass`):
   -- #13a: In-memory LowerV2 + CertifierV2 + static bypass rejection
   let m21 := anyWorldScene "game.world.scene21" 0x3F800000#32 21#32
@@ -360,19 +363,26 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     killed := killed + 1
   | _, _, _ =>
     return .error "FAIL positive-control epoch2_lower_v2: lowerModuleV2 failed on canonical scenes!"
-  -- #13c (REAL `.wrela` FILE MUTATION -> `wrela build` -> DISTINCT `.wreel` v2 TAPE & AOT WASM!):
+  -- #13c (REAL `.wrela` FILE MUTATION -> `wrela build` -> DISTINCT `.wreel` v2 TAPE & AOT WASM + COMMENT INVARIANCE!):
   let scA := mutDir / "scene_a.wrela"
+  let scAComment := mutDir / "scene_a_comment.wrela"
   let scB := mutDir / "scene_b.wrela"
   let outA := mutDir / "scene_a.wreel"
+  let outAComment := mutDir / "scene_a_comment.wreel"
   let outB := mutDir / "scene_b.wreel"
   IO.FS.writeFile scA "fn scene_scale() -> i64 {\n  let h = 10\n  return h\n}\n"
+  IO.FS.writeFile scAComment "// purely a comment change\nfn scene_scale() -> i64 {\n  let h = 10\n  return h\n}\n"
   IO.FS.writeFile scB "fn scene_scale() -> i64 {\n  let h = 27\n  return h\n}\n"
   let (rcA, _, errA) ← runCmd wrelaBin #["build", scA.toString, "--set", "SCENE=21", "-o", outA.toString]
+  let (rcAC, _, errAC) ← runCmd wrelaBin #["build", scAComment.toString, "--set", "SCENE=21", "-o", outAComment.toString]
   let (rcB, _, errB) ← runCmd wrelaBin #["build", scB.toString, "--set", "SCENE=21", "-o", outB.toString]
-  if rcA != 0 || rcB != 0 then
-    return .error s!"FAIL positive-control #13c wrela build failed:\n{errA}\n{errB}"
+  if rcA != 0 || rcAC != 0 || rcB != 0 then
+    return .error s!"FAIL positive-control #13c wrela build failed:\n{errA}\n{errAC}\n{errB}"
   let bytesA ← IO.FS.readBinFile outA
+  let bytesAC ← IO.FS.readBinFile outAComment
   let bytesB ← IO.FS.readBinFile outB
+  if bytesA != bytesAC then
+    return .error "FAIL positive-control #13c: comment-only edit changed compiled .wreel v2 bytes!"
   match parseWreelV2 bytesA.data.toList, parseWreelV2 bytesB.data.toList with
   | some bA, some bB =>
     if bA.fluxV2Bytes == bB.fluxV2Bytes || bA.aotWasmBytes == bB.aotWasmBytes then

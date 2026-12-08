@@ -154,7 +154,7 @@ theorem aot_dekker_eft_verified :
     `Epoch2.ApproxConst.evalSwarWaveStepQ312` bit-for-bit on every lane (`0..7`)!
     Each lane is evaluated directly via `evalWasmFuncV2` on `emitSwarWaveLane` (avoiding
     exponential call-by-name closure nesting across 8 sequential `.localSet`s). -/
-private def checkSwarLaneCase (c2 lane : Nat) (hp hc hl hr hd hu : Int) : Bool :=
+def checkSwarLaneCase (c2 lane : Nat) (hp hc hl hr hd hu : Int) : Bool :=
   let fn : WasmFunc := {
     typeIdx := 0
     locals := [.v128, .i32, .i32, .i32]
@@ -207,7 +207,7 @@ theorem deck_v2_memory_layout_disjoint :
     memV2UiCommitBase + 131072 ≤ epoch2FixedMemBytes ∧
     emitDeckWasmV2Bytes.length ≤ targetDeckWasmRawBytes ∧
     emitModal16WasmV2Bytes.length ≤ maxModal16WasmBytes := by
-  have hl1 : emitDeckWasmV2Bytes.length = 4332 := by set_option maxRecDepth 65536 in rfl
+  have hl1 : emitDeckWasmV2Bytes.length = 5012 := by set_option maxRecDepth 65536 in rfl
   have hl2 : emitModal16WasmV2Bytes.length = 226 := by set_option maxRecDepth 65536 in rfl
   rw [hl1, hl2]
   decide

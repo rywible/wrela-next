@@ -214,7 +214,7 @@ private theorem validWtz3_mono_top (cert : RawCert) (ws : List (BitVec 32))
 
 theorem emitDeckWasmV2_under_24kib :
     emitDeckWasmV2Bytes.length ≤ targetDeckWasmRawBytes := by
-  have hlen : emitDeckWasmV2Bytes.length = 4332 := by set_option maxRecDepth 65536 in rfl
+  have hlen : emitDeckWasmV2Bytes.length = 5012 := by set_option maxRecDepth 65536 in rfl
   rw [hlen]; decide
 
 set_option maxHeartbeats 2000000 in
@@ -323,26 +323,26 @@ private theorem checkFn10 : deckCheckFn deckV2CheckAotWasmFunc = true := by
   have hi : (WasmValType.i32 == WasmValType.i32) = true := rfl
   have hImp : ∀ lbls,
       checkInstListV2 (64 * 65536) deckWasmV2Ast.types deckWasmV2Ast.funcs
-        [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32]
+        [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32]
         ([] :: [] :: [] :: lbls)
         emitCheckImportSec { vals := [], unr := false } = some { vals := [], unr := false } := by
     intro lbls
     rw [deck_types_eq]
     simp [emitCheckImportSec, chkGetPos, chkGetOk, chkFail, chkReadUleb,
-          chkExpectByte, chkReadByte, deck_fn15_get, deck_fn16_get, deck_fn17_get,
-          deckV2ChkReadUlebFunc, deckV2ChkExpectByteFunc, deckV2ChkReadByteFunc,
+          chkExpectByte, deck_fn15_get, deck_fn16_get,
+          deckV2ChkReadUlebFunc, deckV2ChkExpectByteFunc,
           checkInstListV2, checkInstV2, popPolyTys, popPolyTy, popPolyAny,
           pushPolyTys, checkPolyEnd, WasmBlockType.resultTypes,
           deck_chk_off1, deck_chk_off2, deck_bt_empty, hi]
   have hCode : ∀ lbls,
       checkInstListV2 (64 * 65536) deckWasmV2Ast.types deckWasmV2Ast.funcs
-        [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32]
+        [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32]
         ([] :: [] :: [] :: lbls)
         emitCheckCodeSec { vals := [], unr := false } = some { vals := [], unr := false } := by
     intro lbls
     rw [deck_types_eq]
     simp [emitCheckCodeSec, chkGetPos, chkSetPos, chkGetOk, chkFail, chkReadUleb,
-          chkReadByte, chkSkipSleb, deck_fn15_get, deck_fn17_get,
+          chkReadByte, chkSkipSleb, chkPushNonZero, chkResetBase, chkEq7Any, deck_fn15_get, deck_fn17_get,
           deckV2ChkReadUlebFunc, deckV2ChkReadByteFunc,
           checkInstListV2, checkInstV2, popPolyTys, popPolyTy,
           pushPolyTys, checkPolyEnd, WasmBlockType.resultTypes,
@@ -454,7 +454,7 @@ set_option maxHeartbeats 2000000 in
 theorem verifiedDeckWasmV2Witness : VerifiedDeckWasmV2 runtimeDeckWasmV2Impl := {
   kernelDescWf        := by
     unfold runtimeDeckWasmV2Impl DeckKernelDesc.wf
-    have hl1 : emitDeckWasmV2Bytes.length = 4332 := by set_option maxRecDepth 65536 in rfl
+    have hl1 : emitDeckWasmV2Bytes.length = 5012 := by set_option maxRecDepth 65536 in rfl
     have hl2 : emitModal16WasmV2Bytes.length = 226 := by set_option maxRecDepth 65536 in rfl
     simp only [hl1, hl2]; decide
   deckBinaryVerified  := by

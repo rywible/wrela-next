@@ -11,6 +11,11 @@ const WREEL_ED25519_PUB = new Uint8Array([212,142,219,127,9,3,206,148,101,35,46,
 const AOT_SIM_BENCH_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,12,1,8,115,105,109,95,116,105,99,107,0,0,10,79,1,77,1,2,127,65,0,40,2,128,128,16,65,248,172,209,145,1,115,32,0,106,33,1,65,0,33,2,2,64,3,64,32,2,65,16,79,13,1,32,1,65,185,243,221,241,121,106,32,1,65,5,116,115,33,1,32,2,65,1,106,33,2,12,0,11,11,65,0,32,1,54,2,128,128,16,32,1,11]);
 const AOT_BAD_STORE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,13,1,11,0,65,0,65,1,54,2,0,65,0,11]);
 const AOT_BAD_IMP_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,14,1,3,101,110,118,4,101,118,105,108,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,6,1,4,0,65,0,11]);
+const AOT_BAD_DYN_BASE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,15,1,13,0,32,0,65,1,54,2,128,128,16,65,0,11]);
+const AOT_BAD_OOB_BASE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,18,1,16,0,65,128,128,128,1,65,1,54,2,128,128,16,65,0,11]);
+const AOT_BAD_STRADDLE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,16,1,14,0,65,0,65,1,54,2,254,255,143,1,65,0,11]);
+const AOT_BAD_LANE_STORE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,31,1,29,0,65,0,253,12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,253,90,2,0,0,65,0,11]);
+const AOT_BAD_DESYNC_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,14,1,12,0,65,0,253,21,14,0,65,1,64,0,11]);
 const WREEL_DOMAIN_TAG = new TextEncoder().encode('WRELA-WREEL-V2');
 
 async function fetchText(url) {
@@ -135,16 +140,17 @@ async function runDeckWasmSelfTest(exports) {
   const wOutR0 = (32 | (0 << 11)) >>> 0;
   sView.setUint32(MEM_SCRATCH_BASE, wOutR0, true);
   if (exports.deck_wtz3_eval(0, 1, -2147483648, 0) !== 0) throw new Error('WTZ3 -0.0 canonicalization failed');
-  // Real O(N) deck_check_aot_wasm sandbox tests (positive + 4 negative attacks!)
+  if (exports.deck_wtz3_eval(0, -1, 0, 0) !== 0) throw new Error('WTZ3 signed wordCount=-1 DoS accepted');
+  // Real O(N) deck_check_aot_wasm sandbox tests (positive + 8 negative exploits!)
   memU8.set(AOT_SIM_BENCH_WASM, MEM_AOT_SCRATCH_BASE);
   if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, AOT_SIM_BENCH_WASM.length) !== 1) throw new Error('deck_check_aot_wasm rejected valid AOT SIM module');
   if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, -1) !== 0) throw new Error('deck_check_aot_wasm accepted signedness len=-1');
   sView.setUint32(MEM_AOT_SCRATCH_BASE, 0xDEADBEEF, true);
   if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, 16) !== 0) throw new Error('deck_check_aot_wasm accepted bad magic');
-  memU8.set(AOT_BAD_STORE_WASM, MEM_AOT_SCRATCH_BASE);
-  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, AOT_BAD_STORE_WASM.length) !== 0) throw new Error('deck_check_aot_wasm accepted out-of-SIM store');
-  memU8.set(AOT_BAD_IMP_WASM, MEM_AOT_SCRATCH_BASE);
-  if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, AOT_BAD_IMP_WASM.length) !== 0) throw new Error('deck_check_aot_wasm accepted unauthorized env.evil import');
+  for (const [nm, bad] of [['store', AOT_BAD_STORE_WASM], ['imp', AOT_BAD_IMP_WASM], ['dyn_base', AOT_BAD_DYN_BASE_WASM], ['oob_base', AOT_BAD_OOB_BASE_WASM], ['straddle', AOT_BAD_STRADDLE_WASM], ['lane_store', AOT_BAD_LANE_STORE_WASM], ['desync', AOT_BAD_DESYNC_WASM]]) {
+    memU8.set(bad, MEM_AOT_SCRATCH_BASE);
+    if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, bad.length) !== 0) throw new Error('deck_check_aot_wasm accepted exploit: ' + nm);
+  }
   // Live V8 AOT WASM SIM benchmark (Exit Criterion #6: <= 0.20 ms/frame, >= 25x faster than Stage D PhaseVM)
   const { instance: benchInst } = await WebAssembly.instantiate(AOT_SIM_BENCH_WASM.slice(), { deck: { memory: exports.memory, tbl: exports.tbl } });
   for (let w = 0; w < 50; w++) benchInst.exports.sim_tick();
@@ -299,15 +305,15 @@ export async function bootWrela() {
         wreelVerified = true; aotTickOk = true; lastAotTick = bundle.tickRet; lastSimWord = bundle.simWord64;
         deck.deck_tick_render(cur.sceneId, cur.viewId, cur.frameIdx);
         applyEntryUi(cur);
-        roStage.fill(0, 0, 2048);
+        roStage.fill(0, 0, 2560);
         roStage.set(bundle.fluxWords, 0);
         const brickWordOff = 1024;
         roStage.set(bundle.hdrWords, brickWordOff);
-        const dataWordOff = 1536;
+        const dataWordOff = 2048;
         const f32Bits = (v) => { const b = new ArrayBuffer(4); new Float32Array(b)[0] = v; return new Uint32Array(b)[0]; };
-        const matRgb = bundle.sceneId === 22 ? [0.56, 0.68, 0.78] : [0.76, 0.56, 0.36];
+        const matRgb = bundle.fluxWords.length > 24 ? [0.56, 0.68, 0.78] : [0.76, 0.56, 0.36];
         roStage[dataWordOff] = f32Bits(matRgb[0]); roStage[dataWordOff + 1] = f32Bits(matRgb[1]); roStage[dataWordOff + 2] = f32Bits(matRgb[2]);
-        queue.writeBuffer(roSlab, 0, roStage, 0, 2048);
+        queue.writeBuffer(roSlab, 0, roStage, 0, 2560);
         const yaw = cur.viewId * 0.65 + cur.frameIdx * 0.06;
         const camX = Math.sin(yaw) * 4.6, camY = 1.45, camZ = Math.cos(yaw) * 4.6;
         const frameF32 = new Float32Array([640, 360, 0, 0, cur.frameIdx / 16.0, cur.sceneId, cur.viewId, 0, camX, camY, camZ, 0, -Math.sin(yaw), -0.24, -Math.cos(yaw), 0]);

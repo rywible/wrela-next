@@ -203,7 +203,9 @@ fn eval_flux_v2_tape(start_pc: u32, op_count: u32, env0: vec4<f32>) -> vec4<f32>
         res = guard_finite_v4(fract(va), raw_bit);
       }
       case 17u: {
-        res = vec4<f32>(dot(va.xyz, vb.xyz));
+        let d3 = dot(va.xyz, vb.xyz);
+        let d4 = dot(va, vb);
+        res = vec4<f32>(select(d3, d4, (imm13 & 1u) != 0u));
       }
       case 18u: {
         res = guard_finite_v4(eval_sminmax4(va, vb, imm13), raw_bit);
@@ -294,9 +296,13 @@ fn eval_flux_v2_tape(start_pc: u32, op_count: u32, env0: vec4<f32>) -> vec4<f32>
       }
       case 40u: {
         let c2 = min(i32(imm13), 2047i);
-        let hc = bitcast<i32>(va.x);
-        let hp = bitcast<i32>(vb.x);
-        let lap = bitcast<i32>(va.y) + bitcast<i32>(va.z) + bitcast<i32>(vb.y) + bitcast<i32>(vb.z) - 4i * hc;
+        let hc = (bitcast<i32>(va.x) << 16u) >> 16u;
+        let hp = (bitcast<i32>(vb.x) << 16u) >> 16u;
+        let hl = (bitcast<i32>(va.y) << 16u) >> 16u;
+        let hr = (bitcast<i32>(va.z) << 16u) >> 16u;
+        let hd = (bitcast<i32>(vb.y) << 16u) >> 16u;
+        let hu = (bitcast<i32>(vb.z) << 16u) >> 16u;
+        let lap = hl + hr + hd + hu - 4i * hc;
         let nxt = clamp(2i * hc - hp + (c2 * lap) / 4096i, -32767i, 32767i);
         res = vec4<f32>(bitcast<f32>(nxt), va.y, va.z, va.w);
       }

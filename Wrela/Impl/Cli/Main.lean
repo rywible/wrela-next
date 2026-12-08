@@ -306,7 +306,10 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
     "#print axioms ProofMath.ApproxSound.spec_safeConeStep4DMicro_le_real\n" ++
     "#print axioms ProofMath.ApproxSound.spec_safeConeBackoffMicro_sound\n" ++
     "#print axioms ProofMath.ApproxSound.spec_swarWaveConfig_symplectic_sound\n" ++
-    "#print axioms ProofMath.ApproxSound.spec_tropicalSminCutoffSound_exact\n"
+    "#print axioms ProofMath.ApproxSound.spec_tropicalSminCutoffSound_exact\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_rawExitCanonical_eq_guarded\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_rawDivFiniteClosure\n" ++
+    "#print axioms ProofMath.ApproxSound.spec_rawFmaFiniteClosure\n"
   IO.FS.writeFile ".wrela-cache/check_proofmath_axioms.lean" axScript
   let axRes ← IO.Process.output {
     cmd := "lake", args := #["env", "lean", "../.wrela-cache/check_proofmath_axioms.lean"], cwd := some "proofs"
@@ -345,8 +348,8 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
       | _ =>
         IO.eprintln s!"FAIL prove --math: missing '[' in #print axioms output:\n{axRes.stdout}"
         return 1
-  if checkedLines < 16 then
-    IO.eprintln s!"FAIL prove --math: expected >= 16 verified theorems, got {checkedLines}\n{axRes.stdout}"
+  if checkedLines < 19 then
+    IO.eprintln s!"FAIL prove --math: expected >= 19 verified theorems, got {checkedLines}\n{axRes.stdout}"
     return 1
   IO.FS.writeFile cacheFile "ok\n"
   IO.println "PASS prove --math: leaf proofs/ built with 0 sorry & 0 custom axioms (Theory -> Spec <- Impl)"

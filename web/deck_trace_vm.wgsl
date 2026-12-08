@@ -185,7 +185,9 @@ fn eval_flux_v2_tape(start_pc: u32, op_count: u32, env0: vec4<f32>) -> vec4<f32>
         res = guard_finite_v4(fract(va), raw_bit);
       }
       case 17u: {
-        res = vec4<f32>(dot(va.xyz, vb.xyz));
+        let d3 = dot(va.xyz, vb.xyz);
+        let d4 = dot(va, vb);
+        res = vec4<f32>(select(d3, d4, (imm13 & 1u) != 0u));
       }
       case 18u: {
         res = guard_finite_v4(eval_sminmax4(va, vb, imm13), raw_bit);
