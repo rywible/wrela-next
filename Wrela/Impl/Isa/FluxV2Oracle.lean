@@ -120,7 +120,7 @@ private def evalSminMaxLane (fa fb k : Float) (isMax : Bool) : Float :=
   let sm := fb * (1.0 - h) + fa * h - k * h * (1.0 - h)
   if isMax then
     let h2 := let r := 0.5 + 0.5 * (fa - fb) / k; if r < 0.0 then 0.0 else if r > 1.0 then 1.0 else r
-    fa * (1.0 - h2) + fb * h2 + k * h2 * (1.0 - h2)
+    fb * (1.0 - h2) + fa * h2 + k * h2 * (1.0 - h2)
   else sm
 
 private def laneOf (v : Vec4U) (idx : UInt32) : UInt32 :=
@@ -289,11 +289,14 @@ private def refExpectedVec4 (inst : FluxV2Inst) (s0 : FluxV2OracleState) : Vec4U
     let k := if kRaw < 0.02 then 0.02 else kRaw
     let isMax := (imm &&& 1) != 0
     mk4 fun _ a bv =>
+      -- Independent algebraic form matching GPU WGSL `EmitFluxVm.lean:132-134` (`eval_sminmax4`)
       let fa := f a; let fb := f bv
-      let raw := if isMax then 0.5 + 0.5 * (fa - fb) / k else 0.5 + 0.5 * (fb - fa) / k
-      let h := if raw < 0.0 then 0.0 else if raw > 1.0 then 1.0 else raw
-      b (if isMax then fa * (1.0 - h) + fb * h + k * h * (1.0 - h)
-         else fb * (1.0 - h) + fa * h - k * h * (1.0 - h))
+      let gap := k - Float.abs (fa - fb)
+      let h := (if gap > 0.0 then gap else 0.0) / k
+      let blend := h * h * k * 0.25
+      let hi := if fa > fb then fa else fb
+      let lo := if fa < fb then fa else fb
+      b (if isMax then hi + blend else lo - blend)
   | .swiz4          =>
     let pick (k : UInt32) : UInt32 := match k &&& 3 with | 0 => va.x | 1 => va.y | 2 => va.z | _ => va.w
     { x := pick imm, y := pick (imm >>> 2), z := pick (imm >>> 4), w := pick (imm >>> 6) }
