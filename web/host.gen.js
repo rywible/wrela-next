@@ -362,13 +362,20 @@ export async function bootWrela() {
         };
         let gpuWallMsVal = 0;
         if (perfMode && bi === 0) {
+          const warmStart = performance.now();
+          while (performance.now() - warmStart < 140) {
+            const wCmds = [];
+            for (let w = 0; w < 32; w++) wCmds.push(runOneFrame(-1, false));
+            queue.submit(wCmds);
+            await queue.onSubmittedWorkDone();
+          }
           const cmds = [];
-          for (let w = 0; w < 64; w++) cmds.push(runOneFrame(-1, false));
+          for (let w = 0; w < 16; w++) cmds.push(runOneFrame(-1, false));
           for (let s = 0; s < tsFrames; s++) cmds.push(runOneFrame(s, s === tsFrames - 1));
           const gpuT0 = performance.now();
           queue.submit(cmds);
           await queue.onSubmittedWorkDone();
-          gpuWallMsVal = (performance.now() - gpuT0) / (64 + tsFrames);
+          gpuWallMsVal = (performance.now() - gpuT0) / (16 + tsFrames);
         } else {
           const gpuT0 = performance.now();
           queue.submit([runOneFrame(-1, true)]);

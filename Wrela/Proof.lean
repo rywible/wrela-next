@@ -35,3 +35,4 @@ import Wrela.Proof.Epoch3.FluxDomain
 import Wrela.Proof.Epoch3.RvsdgRewrites
 import Wrela.Proof.Epoch3.RvsdgEmit
 import Wrela.Proof.Epoch3.RvsdgCompiler
+import Wrela.Proof.Epoch3.GpuSim

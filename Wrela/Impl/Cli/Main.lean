@@ -716,6 +716,18 @@ def dispatchClip (rest : List String) : IO UInt32 := do
   let (pos, frames, fps, out) := parse [] 16 16 ".wrela-cache/clip.mp4" rest
   cmdClip (pos.headD 21) ((pos.drop 1).headD 0) frames fps out
 
+def dispatchSim (rest : List String) : IO UInt32 := do
+  let rec parse (pos : List Nat) (fullMode calMode : Bool) : List String → (List Nat × Bool × Bool)
+    | [] => (pos, fullMode, calMode)
+    | "--full" :: xs => parse pos true calMode xs
+    | "--calibrate" :: xs => parse pos fullMode true xs
+    | x :: xs =>
+      match x.toNat? with
+      | some n => parse (pos ++ [n]) fullMode calMode xs
+      | none => parse pos fullMode calMode xs
+  let (pos, fullMode, calMode) := parse [] false false rest
+  cmdSim (pos.headD 21) ((pos.drop 1).headD 0) fullMode calMode
+
 def dispatchPerf (rest : List String) : IO UInt32 := do
   let rec parse (pos : List Nat) (diffMode serial : Bool) : List String → (List Nat × Bool × Bool)
     | [] => (pos, diffMode, serial)
@@ -773,6 +785,7 @@ def main (args : List String) : IO UInt32 :=
   | "probe" :: rest => Wrela.Impl.Cli.Main.dispatchProbe rest
   | "sheet" :: rest => Wrela.Impl.Cli.Main.dispatchSheet rest
   | "clip" :: rest => Wrela.Impl.Cli.Main.dispatchClip rest
+  | "sim" :: rest => Wrela.Impl.Cli.Main.dispatchSim rest
   | "perf" :: rest => Wrela.Impl.Cli.Main.dispatchPerf rest
   | "golden" :: "--ratify" :: rest => Wrela.Impl.Cli.Main.dispatchGoldenRatify rest
   | "pgo" :: "--tune" :: rest => Wrela.Impl.Cli.Main.dispatchPgoTune rest
@@ -786,5 +799,5 @@ def main (args : List String) : IO UInt32 :=
   | ["prune"] => Wrela.Impl.Cli.LayersAndGate.cmdPrune
   | ["stop"] => Wrela.Impl.Cli.LayersAndGate.cmdStop
   | _ => do
-    IO.eprintln "usage: w (check [--uncached] | emit | spec [--ratify|--retire] | web [--check|--serve|--shot|--diff|--stop] | shot | clip | diff | sheet | probe | perf [--diff|--serial] | golden --ratify | pgo --tune | prove --math | test | layers | soak | gate | status | trim | prune | stop)"
+    IO.eprintln "usage: w (check [--uncached] | emit | spec [--ratify|--retire] | web [--check|--serve|--shot|--diff|--stop] | shot | clip | diff | sheet | probe | sim [--full|--calibrate] | perf [--diff|--serial] | golden --ratify | pgo --tune | prove --math | test | layers | soak | gate | status | trim | prune | stop)"
     pure 2

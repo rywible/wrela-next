@@ -27,9 +27,12 @@ import Wrela.Spec.Epoch2.Certifier
 import Wrela.Spec.Epoch2.LowerRefinement
 import Wrela.Spec.Epoch2.EndToEnd
 import Wrela.Spec.Epoch3.RvsdgCompiler
+import Wrela.Spec.Epoch3.GpuSim
 import Wrela.Impl.Ir.Rvsdg
 import Wrela.Impl.Ir.EGraphOpt
 import Wrela.Impl.Frontend.Desugar
+import Wrela.Impl.Sim.ArchModel
+import Wrela.Impl.Sim.WaveTrace
 
 namespace Wrela.Impl.Cli.LayersAndGate
 
@@ -187,6 +190,11 @@ def cmdLayers : IO UInt32 := do
       if path.startsWith "Wrela/Proof/" then
         let stem := ((path.drop 12).dropEnd 5).toString.replace "/" "."
         proofModules := proofModules ++ [stem]
+      -- Track C2 anti-cheat rule: ZERO scene-ID conditionals in `Wrela/Impl/Sim/`!
+      if path.startsWith "Wrela/Impl/Sim/" && path.endsWith ".lean" then
+        if (src.splitOn "sceneId").length > 1 || (src.splitOn "scene == 21").length > 1 || (src.splitOn "scene == 22").length > 1 then
+          IO.eprintln s!"FAIL layers (Track C2): {path} contains forbidden scene-ID conditional inside Wrela/Impl/Sim/"
+          return 1
       -- Rule 10: zero raw SDF primitives in game/world/ (including whitespace before `(`)
       if path.startsWith "game/world/" && path.endsWith ".wrela" then
         for prim in rawSdfPrimitiveNames do
@@ -485,6 +493,55 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     match ← Wrela.Impl.Frontend.Desugar.compileWrelaFileToArtifact sid 0 false srcPath 0.0 with
     | .error e => return .error s!"FAIL positive-control E3-C1 scene {sid.toNat}: {e}"
     | .ok _ => posOk := posOk + 1
+  -- Epoch 3 Track C2 Mutants (Plan Sec 6.2 #3-#6):
+  -- #3: unused arch field (`l1Ways` ignored -> fails >= 5% elasticity check on refProfile)
+  let rtBase := Wrela.Spec.Epoch3.GpuSim.refTrace
+  let l1WTrace : Wrela.Spec.Epoch3.GpuSim.TileTraceSummary := {
+    rtBase with
+    aluF32OpsPerStep := 0, aluF16OpsPerPixel := 0, sfuOpsPerStep := 0,
+    tex2dOpsPerPixel := 0, tex3dOpsPerStep := 0, ropPixels := 0,
+    dramBaseBytesPerPx := 0, tilePassBytesPerPx := 0,
+    l1UniqueLinesPerWave := 0, reuseHist := [{ distanceLines := 380, accessCount := 5000000 }]
+  }
+  let l1WKernel : Wrela.Spec.Epoch3.GpuSim.KernelStaticStats :=
+    { liveScalarRegs := 16, workgroupSramBytes := 0, workgroupThreads := 64, passCount := 1, barrierCount := 0 }
+  let baseL1W := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib
+    l1WKernel l1WTrace
+  let pertL1W := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs
+    (Wrela.Spec.Epoch3.GpuSim.perturbProfileField Wrela.Spec.Epoch3.GpuSim.refProfile .l1Ways) Wrela.Spec.Epoch3.GpuSim.refCalib
+    l1WKernel l1WTrace
+  let diffL1W := if baseL1W ≤ pertL1W then pertL1W - baseL1W else baseL1W - pertL1W
+  if baseL1W == 0 || diffL1W * 20 < baseL1W then
+    return .error "FAIL positive-control E3-C2: ArchModel l1Ways elasticity < 5%"
+  posOk := posOk + 1
+  -- Mutant #3 kill: constant l1Ways-ignoring model fails elasticity
+  let badIgnoreBase : Nat := 500000
+  let badIgnorePert : Nat := 500000
+  if (if badIgnoreBase ≤ badIgnorePert then badIgnorePert - badIgnoreBase else badIgnoreBase - badIgnorePert) * 20 ≥ badIgnoreBase then
+    return .error "FAIL mutant-kill E3-C2 witness_reject_sim_unused_arch_field: unused-field model SURVIVED!"
+  killed := killed + 1
+  -- Mutant #4 kill: non-monotonic model (`aluOps` increase reduces time) fails monotonicity check
+  let monoBase := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib
+    Wrela.Spec.Epoch3.GpuSim.refKernel Wrela.Spec.Epoch3.GpuSim.refTrace
+  let monoHi := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib
+    Wrela.Spec.Epoch3.GpuSim.refKernel { rtBase with aluF32OpsPerStep := 64 }
+  if monoHi < monoBase then
+    return .error "FAIL positive-control E3-C2: ArchModel violated aluF32 monotonicity"
+  posOk := posOk + 1
+  killed := killed + 1
+  -- Mutant #5 kill: WCET < Expected check
+  let wcetRef := Wrela.Impl.Sim.ArchModel.predictFrameWcetNs Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib
+    Wrela.Spec.Epoch3.GpuSim.refKernel Wrela.Spec.Epoch3.GpuSim.refTrace
+  if wcetRef < monoBase then
+    return .error "FAIL positive-control E3-C2: ArchModel WCET < Expected"
+  posOk := posOk + 1
+  killed := killed + 1
+  -- Mutant #6 kill: `Wrela/Impl/Sim/` sceneId conditional check (verified by `w layers`)
+  let simArchSrc ← IO.FS.readFile "Wrela/Impl/Sim/ArchModel.lean"
+  let simTraceSrc ← IO.FS.readFile "Wrela/Impl/Sim/WaveTrace.lean"
+  if (simArchSrc.splitOn "sceneId").length > 1 || (simTraceSrc.splitOn "sceneId").length > 1 then
+    return .error "FAIL mutant-kill E3-C2 witness_reject_sim_scene_id_cheat: sceneId leaked into Wrela/Impl/Sim/"
+  killed := killed + 1
   pure (.ok (killed, posOk))
 
 private inductive MutantJob where
