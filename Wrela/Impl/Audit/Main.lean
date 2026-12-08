@@ -563,6 +563,20 @@ private def sha256FileMemo (cache : IO.Ref (Std.HashMap String String)) (path : 
     cache.modify (fun mp => mp.insert key h)
     pure h
 
+/-- Computes a per-module cache key for external `leanchecker-paranoid` + `nanoda_bin` strictly
+    over `(moduleName, lean-toolchain, transitive Wrela.* import closure .olean + .olean.private SHA-256)`.
+    An edit to `Wrela/Impl/*` or `SyntaxAudit.lean` never invalidates `Wrela.Spec.*` external kernel caches! -/
+private def computeNanodaCacheKey (env : Environment) (toolchainHash : String)
+    (fileCache : IO.Ref (Std.HashMap String String)) (modStr : String) : IO String := do
+  let mut acc := "v4-nanoda\n" ++ modStr ++ "\ntc:" ++ toolchainHash ++ "\n"
+  let transMods := collectTransitiveWrelaImports env modStr
+  for m in transMods do
+    let (ol, priv) := oleanPathsForMod m
+    let hOl ← sha256FileMemo fileCache ol
+    let hPriv ← sha256FileMemo fileCache priv
+    acc := acc ++ m ++ ":" ++ hOl ++ ":" ++ hPriv ++ "\n"
+  pure (sha256String acc)
+
 /-- Computes a per-module cache key strictly over `(moduleName, auditor source SHA-256,
     transitive Wrela.* import closure .olean + .olean.private SHA-256)`.
     An edit to `Wrela/Impl/*` never invalidates `Wrela.Spec.*` cache keys! -/
@@ -964,13 +978,12 @@ private def runFullAudit (uncached : Bool) : IO UInt32 := do
       errs := errs ++ aErrs ++ mErrs
       if aErrs.isEmpty && mErrs.isEmpty then
         IO.FS.writeFile auditCacheFile "ok\n"
-  -- 7. Pure-Kernel `leanchecker-paranoid` (parallel pool) + in-process `LeanExport.dumpEnv` -> `nanoda_bin`
+  -- 7. Pure-Kernel `leanchecker-paranoid` (parallel pool) + sharded `nanoda_bin`
+  let tcHash ← sha256File "lean-toolchain"
   let mut dirtyPkMods : Array (String × String) := #[]
   for m in libModNames do
     if isPureKernelModule m then
-      let ck ← match modKeyMap[m]? with
-        | some k => pure k
-        | none => computeModuleCacheKey env selfHash fileCache m
+      let ck ← computeNanodaCacheKey env tcHash fileCache m
       let cacheFile := cacheDir / (ck ++ ".ok")
       if uncached || !(← cacheFile.pathExists) then
         dirtyPkMods := dirtyPkMods.push (m, ck)

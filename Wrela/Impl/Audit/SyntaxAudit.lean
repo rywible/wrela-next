@@ -231,7 +231,7 @@ def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name)
     let mut closedInductives : Std.HashMap Name Nat := {}
     for idx in [:env.header.moduleNames.size] do
       let modName := env.header.moduleNames[idx]!
-      if projectPrefixes.contains modName.getRoot then
+      if projectPrefixes.contains modName.getRoot || modName.getRoot == `Wrela then
         let modData := env.header.moduleData[idx]!
         for n in modData.constNames do
           if let some (.inductInfo ind) := env.find? n then
