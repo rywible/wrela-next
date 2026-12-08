@@ -221,28 +221,35 @@ private def isSpecNamespace (n : Name) : Bool :=
     for ALL `numDiscrs >= 1` (zero single- OR multi-discriminant wildcard collapses!).
     Anti-vacuity floor: fails if `requireNonZero == true` and `matchersScanned == 0`! -/
 def auditElaboratedMatchers (env : Environment) (projectPrefixes : List Name)
-    (requireNonZero : Bool := true) : Array String :=
+    (requireNonZero : Bool := true) (onlyModules? : Option NameSet := none) : Array String :=
   Id.run do
     let mut errs : Array String := #[]
     let mut matchersScanned : Nat := 0
     -- Dynamically discover EVERY non-recursive closed enum (`numCtors >= 2 && !isRec`) in
     -- `Wrela.Spec.*` plus explicit `closedEnumNames` (`DeckIR`, `WgslIR`, `VcExpr`, `TokKind`, etc.)
+    -- by iterating strictly `projectPrefixes` module `constNames` (never scanning 150k+ `Lean.*` constants!).
     let mut closedInductives : Std.HashMap Name Nat := {}
-    for (n, info) in env.constants.map₁.toList do
-      match info with
-      | .inductInfo ind =>
-        if ind.numCtors >= 2 then
-          match n with
-          | .str _ base =>
-            if (isSpecNamespace n && !ind.isRec) || closedEnumNames.contains base then
-              closedInductives := closedInductives.insert n ind.numCtors
-          | _ => pure ()
-      | _ => pure ()
+    for idx in [:env.header.moduleNames.size] do
+      let modName := env.header.moduleNames[idx]!
+      if projectPrefixes.contains modName.getRoot then
+        let modData := env.header.moduleData[idx]!
+        for n in modData.constNames do
+          if let some (.inductInfo ind) := env.find? n then
+            if ind.numCtors >= 2 then
+              match n with
+              | .str _ base =>
+                if (isSpecNamespace n && !ind.isRec) || closedEnumNames.contains base then
+                  closedInductives := closedInductives.insert n ind.numCtors
+              | _ => pure ()
     -- Walk EVERY project module's `Match.Extension.extension` `.olean` / `.olean.private` entries directly
     -- (works with zero `unsafe enableInitializersExecution`, scanning 100% of elaborated matchers!)
     for idx in [:env.header.moduleNames.size] do
       let modName := env.header.moduleNames[idx]!
-      if projectPrefixes.contains modName.getRoot then
+      let modAllowed :=
+        match onlyModules? with
+        | none => true
+        | some allowed => allowed.contains modName
+      if projectPrefixes.contains modName.getRoot && modAllowed then
         let entries := Lean.Meta.Match.Extension.extension.getModuleEntries env idx
         for entry in entries do
           let n := entry.name

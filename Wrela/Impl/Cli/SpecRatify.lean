@@ -26,9 +26,9 @@ private def modNameOfSpecPath (path : String) : String :=
   let noExt := if path.endsWith ".lean" then (path.dropEnd 5).toString else path
   String.intercalate "." (noExt.splitOn "/")
 
-private def specBasename (path : String) : String :=
-  let base := (path.splitOn "/").getLastD path
-  if base.endsWith ".lean" then (base.dropEnd 5).toString else base
+private def specAuditRelPath (path : String) : String :=
+  let noPrefix := if path.startsWith "Wrela/Spec/" then (path.drop 11).toString else (path.splitOn "/").getLastD path
+  if noPrefix.endsWith ".lean" then (noPrefix.dropEnd 5).toString else noPrefix
 
 private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String × String) := do
   let out ← IO.Process.output { cmd := cmd, args := args }
@@ -137,6 +137,35 @@ private def appendWitnessRejectsJson (raw : String) (extraRejects : List String)
           else "\n    " ++ String.intercalate ",\n    " allEntries
         .ok (prefixPart ++ needle ++ formatted ++ "\n  ]" ++ tail)
 
+/-- Removes all `"<modPrefix>.*"` entries from `"witness_rejects": [` of `tools/spec-lock.json`
+    so retiring a superseded spec keeps `pinnedRejects == discoveredRejects` exact. -/
+private def removeWitnessRejectsByPrefixJson (raw : String) (modPrefix : String) : Except String String :=
+  let needle := "\"witness_rejects\": ["
+  let parts := raw.splitOn needle
+  if parts.length != 2 then
+    .error "tools/spec-lock.json missing canonical `\"witness_rejects\": [` header"
+  else
+    let prefixPart := parts[0]!
+    let rest := parts[1]!
+    let closeParts := rest.splitOn "\n  ]"
+    if closeParts.length < 2 then
+      .error "tools/spec-lock.json missing canonical `witness_rejects` closing bracket"
+    else
+      let body := closeParts[0]!
+      let tail := String.intercalate "\n  ]" closeParts.tail!
+      let matchPrefix := s!"\"{modPrefix}."
+      let remaining :=
+        (body.splitOn "\n").filterMap fun l =>
+          let t := l.trimAscii.toString
+          if t.isEmpty then none
+          else
+            let clean := if t.endsWith "," then (t.dropEnd 1).toString else t
+            if clean.startsWith matchPrefix then none else some clean
+      let formatted :=
+        if remaining.isEmpty then ""
+        else "\n    " ++ String.intercalate ",\n    " remaining
+      .ok (prefixPart ++ needle ++ formatted ++ "\n  ]" ++ tail)
+
 /-- Executes `w spec --retire <Spec.lean>` (owner-approved Greenfield Epoch retirement). -/
 def retireSpec (specPath : String) : IO UInt32 := do
   if immutablePaths.contains specPath then
@@ -153,13 +182,19 @@ def retireSpec (specPath : String) : IO UInt32 := do
         IO.eprintln s!"FAIL: spec retirement requires a spec-lock-only commit; dirty non-spec file: {f}"
         return 1
   let lockRaw ← IO.FS.readFile "tools/spec-lock.json"
-  let updated ← match removeLockedSpecJson lockRaw specPath with
+  let updated1 ← match removeLockedSpecJson lockRaw specPath with
+    | .ok s => pure s
+    | .error e =>
+      IO.eprintln s!"FAIL: {e}"
+      return 1
+  let modName := modNameOfSpecPath specPath
+  let updated ← match removeWitnessRejectsByPrefixJson updated1 modName with
     | .ok s => pure s
     | .error e =>
       IO.eprintln s!"FAIL: {e}"
       return 1
   IO.FS.writeFile "tools/spec-lock.json" updated
-  IO.println s!"PASS retired {specPath} from tools/spec-lock.json"
+  IO.println s!"PASS retired {specPath} (and pruned {modName}.* witness_rejects) from tools/spec-lock.json"
   pure 0
 
 /-- Executes `w spec --ratify <Spec.lean> [--add-reject <constName> ...]`. -/
@@ -182,7 +217,7 @@ def ratifySpec (specPath : String) (extraRejects : List String := []) : IO UInt3
         IO.eprintln s!"FAIL: spec ratification requires a spec-lock-only commit; dirty non-spec file: {f}"
         return 1
   -- 2. Verify >= 2 independent Red-Team sign-offs in `docs/audits/<Spec>.md`
-  let logPath : System.FilePath := s!"docs/audits/{specBasename specPath}.md"
+  let logPath : System.FilePath := s!"docs/audits/{specAuditRelPath specPath}.md"
   let signoffs ← countRedTeamSignoffs logPath
   if signoffs < 2 then
     IO.eprintln s!"FAIL: {specPath} requires >= 2 independent Red-Team sign-offs in {logPath} (found {signoffs})"

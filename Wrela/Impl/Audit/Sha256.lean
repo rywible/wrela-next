@@ -28,13 +28,17 @@ private def readBe32 (bs : ByteArray) (off : Nat) : UInt32 :=
   let b3 := (bs.get! (off + 3)).toUInt32
   (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
 
-private def padMessage (msg : ByteArray) : ByteArray :=
-  let bitLen : UInt64 := (msg.size.toUInt64) * 8
-  let rem := (msg.size + 1) % 64
-  let padZeros := if rem <= 56 then 56 - rem else 120 - rem
+private def makeTailBlocks (msg : ByteArray) : ByteArray :=
+  let n := msg.size
+  let fullBytes := (n / 64) * 64
+  let remLen := n - fullBytes
+  let bitLen : UInt64 := n.toUInt64 * 8
+  let totalTail := if remLen < 56 then 64 else 128
+  let padZeros := totalTail - remLen - 1 - 8
   Id.run do
-    let mut out := ByteArray.emptyWithCapacity (msg.size + 1 + padZeros + 8)
-    out := out ++ msg
+    let mut out := ByteArray.emptyWithCapacity totalTail
+    for i in [:remLen] do
+      out := out.push (msg.get! (fullBytes + i))
     out := out.push 0x80
     for _ in [:padZeros] do
       out := out.push 0x00
@@ -43,59 +47,68 @@ private def padMessage (msg : ByteArray) : ByteArray :=
       out := out.push ((bitLen >>> shift) &&& 0xFF).toUInt8
     pure out
 
-private def compressBlock (st : Array UInt32) (bs : ByteArray) (blockOff : Nat) : Array UInt32 :=
-  Id.run do
-    let mut w : Array UInt32 := Array.replicate 64 0
-    for i in [:16] do
-      w := w.set! i (readBe32 bs (blockOff + i * 4))
-    for i in [16:64] do
-      let w15 := w.getD (i - 15) 0
-      let w2 := w.getD (i - 2) 0
-      let s0 := (rotr32 w15 7) ^^^ (rotr32 w15 18) ^^^ (w15 >>> 3)
-      let s1 := (rotr32 w2 17) ^^^ (rotr32 w2 19) ^^^ (w2 >>> 10)
-      let val := w.getD (i - 16) 0 + s0 + w.getD (i - 7) 0 + s1
-      w := w.set! i val
-    let mut a := st.getD 0 0
-    let mut b := st.getD 1 0
-    let mut c := st.getD 2 0
-    let mut d := st.getD 3 0
-    let mut e := st.getD 4 0
-    let mut f := st.getD 5 0
-    let mut g := st.getD 6 0
-    let mut h := st.getD 7 0
-    for i in [:64] do
-      let s1 := (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
-      let ch := (e &&& f) ^^^ ((~~~e) &&& g)
-      let temp1 := h + s1 + ch + kTable.getD i 0 + w.getD i 0
-      let s0 := (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
-      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-      let temp2 := s0 + maj
-      h := g
-      g := f
-      f := e
-      e := d + temp1
-      d := c
-      c := b
-      b := a
-      a := temp1 + temp2
-    pure #[
-      st.getD 0 0 + a, st.getD 1 0 + b, st.getD 2 0 + c, st.getD 3 0 + d,
-      st.getD 4 0 + e, st.getD 5 0 + f, st.getD 6 0 + g, st.getD 7 0 + h
-    ]
-
-/-- Computes raw 32-byte SHA-256 digest of `msg`. -/
+/-- Zero-copy streaming FIPS 180-4 SHA-256 over `msg`: reuses one 64-word schedule buffer
+    and 8 scalar registers across all 64-byte blocks with zero full-message copy. -/
 def sha256Bytes (msg : ByteArray) : ByteArray :=
-  let padded := padMessage msg
-  let nBlocks := padded.size / 64
+  let fullBlocks := msg.size / 64
+  let tail := makeTailBlocks msg
+  let tailBlocks := tail.size / 64
   Id.run do
-    let mut st : Array UInt32 := #[
-      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-    ]
-    for b in [:nBlocks] do
-      st := compressBlock st padded (b * 64)
+    let mut h0 : UInt32 := 0x6a09e667
+    let mut h1 : UInt32 := 0xbb67ae85
+    let mut h2 : UInt32 := 0x3c6ef372
+    let mut h3 : UInt32 := 0xa54ff53a
+    let mut h4 : UInt32 := 0x510e527f
+    let mut h5 : UInt32 := 0x9b05688c
+    let mut h6 : UInt32 := 0x1f83d9ab
+    let mut h7 : UInt32 := 0x5be0cd19
+    let mut w : Array UInt32 := Array.replicate 64 0
+    for pass in [:2] do
+      let src := if pass == 0 then msg else tail
+      let nBlocks := if pass == 0 then fullBlocks else tailBlocks
+      for blk in [:nBlocks] do
+        let blockOff := blk * 64
+        for i in [:16] do
+          w := w.set! i (readBe32 src (blockOff + i * 4))
+        for i in [16:64] do
+          let w15 := w.getD (i - 15) 0
+          let w2 := w.getD (i - 2) 0
+          let s0 := (rotr32 w15 7) ^^^ (rotr32 w15 18) ^^^ (w15 >>> 3)
+          let s1 := (rotr32 w2 17) ^^^ (rotr32 w2 19) ^^^ (w2 >>> 10)
+          w := w.set! i (w.getD (i - 16) 0 + s0 + w.getD (i - 7) 0 + s1)
+        let mut a := h0
+        let mut b := h1
+        let mut c := h2
+        let mut d := h3
+        let mut e := h4
+        let mut f := h5
+        let mut g := h6
+        let mut hh := h7
+        for i in [:64] do
+          let s1 := (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
+          let ch := (e &&& f) ^^^ ((~~~e) &&& g)
+          let temp1 := hh + s1 + ch + kTable.getD i 0 + w.getD i 0
+          let s0 := (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
+          let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+          let temp2 := s0 + maj
+          hh := g
+          g := f
+          f := e
+          e := d + temp1
+          d := c
+          c := b
+          b := a
+          a := temp1 + temp2
+        h0 := h0 + a
+        h1 := h1 + b
+        h2 := h2 + c
+        h3 := h3 + d
+        h4 := h4 + e
+        h5 := h5 + f
+        h6 := h6 + g
+        h7 := h7 + hh
     let mut out := ByteArray.emptyWithCapacity 32
-    for word in st do
+    for word in #[h0, h1, h2, h3, h4, h5, h6, h7] do
       out := out.push ((word >>> 24) &&& 0xFF).toUInt8
       out := out.push ((word >>> 16) &&& 0xFF).toUInt8
       out := out.push ((word >>> 8) &&& 0xFF).toUInt8
