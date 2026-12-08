@@ -296,14 +296,15 @@ private def zipParamEnv (envBase : BitVec 32) (idx : Nat) : List (String × Wrel
   | [] => []
   | (nm, _) :: rest => (nm, envBase + BitVec.ofNat 32 idx) :: zipParamEnv envBase (idx + 1) rest
 
-/-- Evaluates a bounded (`≤ 8` stmts, `≤ 16` expr nodes/stmt, `≤ 4` indexed params) pure algebraic
-    `field fn` (fitting comfortably inside `8` regs and `maxTraceVmProgOps = 768` -> ZERO Pigeonhole
-    contradiction!) with distinct indexed `env4` parameter slots `envBase + idx`. -/
+/-- Evaluates a bounded (`≤ 7` stmts = `≤ 6` `letBind`s + `retExpr`, `≤ 16` expr nodes/stmt,
+    `≤ 4` indexed params) pure algebraic `field fn` (exact tight 8-register black-pebble bound inside
+    `r0..r7` and `maxTraceVmProgOps = 768` -> ZERO Pigeonhole contradiction; `8` stmts admits a
+    9-register pebbling lower bound!) with distinct indexed `env4` parameter slots `envBase + idx`. -/
 def evalModuleFieldFnAt (envBase : BitVec 32) (m : WrelaModuleAst) : Option (BitVec 32) :=
   match m.fns.find? (fun f => f.isFieldFn && f.retTy == .tF32) with
   | none => none
   | some fn =>
-    if fn.params.length ≤ 4 && fn.body.length ≤ 8 && fieldStmtsSmall fn.body then
+    if fn.params.length ≤ 4 && fn.body.length ≤ 7 && fieldStmtsSmall fn.body then
       evalWrelaFieldStmts (zipParamEnv envBase 0 fn.params) fn.body
     else none
 
