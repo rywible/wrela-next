@@ -564,23 +564,26 @@ def validateChromiumReport (rep : String) (ax? : Option String) (checkAx : Bool)
     (canaryLabel? : Option String := none) : Except String Unit :=
   if (rep.splitOn "\"ok\":true").length <= 1 then
     .error s!"chromium boot reported error:\n{rep}"
+  else if (rep.splitOn "\"epoch\":2").length <= 1 then
+    .error s!"chromium report missing Epoch 2 marker:\n{rep}"
   else if (rep.splitOn "\"lruCycles\":10000").length <= 1 then
     .error s!"chromium deck.wasm self-test missing lruCycles=10000:\n{rep}"
+  else if (rep.splitOn "\"wtz3Ok\":true").length <= 1 || (rep.splitOn "\"aotGateOk\":true").length <= 1 then
+    .error s!"chromium deck.wasm WTZ3/AOT-gate self-test failed:\n{rep}"
+  else if (rep.splitOn "\"wreelVerified\":true").length <= 1 || (rep.splitOn "\"aotTickOk\":true").length <= 1 then
+    .error s!"chromium .wreel v2 verification or AOT WASM tick execution failed:\n{rep}"
   else if (rep.splitOn "\"crossBoundaryOk\":true").length <= 1 then
     .error s!"chromium cross-boundary DeckOracle<->V8<->Dawn check failed:\n{rep}"
-  else if (rep.splitOn "\"phaseVmOk\":true").length <= 1 then
-    .error s!"chromium deck_phase_run V8 self-test missing phaseVmOk=true:\n{rep}"
-  else if (rep.splitOn "\"e2eCrossBoundaryOk\":true").length <= 1 ||
-          (rep.splitOn "\"e2eCasesVerified\":5").length <= 1 then
-    .error s!"chromium Stage E compiled .wrela -> V8 deck.wasm check failed:\n{rep}"
   else if (rep.splitOn "\"workletReady\":true").length <= 1 then
     .error s!"chromium AudioWorklet script not verified:\n{rep}"
   else if (rep.splitOn "\"gpuErrors\":0").length <= 1 then
     .error s!"chromium WebGPU validation errors detected:\n{rep}"
+  else if (rep.splitOn "\"perSceneWgslCnt\":0").length <= 1 then
+    .error s!"chromium per-scene WGSL compile detected (must be 0):\n{rep}"
   else if (rep.splitOn "\"visbufPasses\":1").length <= 1 then
     .error s!"chromium renderVisbuf pass did not execute:\n{rep}"
-  else if (rep.splitOn "\"wgslCompiled\":8").length <= 1 || (rep.splitOn "\"rendered\":true").length <= 1 then
-    .error s!"chromium WebGPU did not compile+render all 8 WGSL modules:\n{rep}"
+  else if (rep.splitOn "\"wgslCompiled\":5").length <= 1 || (rep.splitOn "\"rendered\":true").length <= 1 then
+    .error s!"chromium WebGPU did not compile+render all 5 Epoch 2 WGSL modules:\n{rep}"
   else if checkAx then
     match ax? with
     | none => .error "chromium CDP Accessibility.getFullAXTree missing"
@@ -637,7 +640,7 @@ def runChromiumCheck (sceneId viewId : Nat) (outPng? : Option String) (perfMode 
           IO.eprintln s!"FAIL invalid PNG header written to {pngPath}"
           return 1
     | none =>
-      IO.println s!"PASS web-check: headless Chromium V8 deck.wasm (10k LRU+canonical hash+cross-oracle) + modal16 + WebGPU 8/8 WGSL (visbuf+0 errors) + CDP Accessibility.getFullAXTree OK (scene={sceneId} view={viewId})"
+      IO.println s!"PASS web-check: headless Chromium V8 Epoch 2 deck.wasm (10k LRU+WTZ3+AOT tick+.wreel v2 verified) + modal16 + WebGPU 5/5 WGSL (0 per-scene compiles, visbuf+0 errors) + CDP Accessibility.getFullAXTree OK (scene={sceneId} view={viewId})"
       return 0
 
 end Wrela.Impl.Cli.BrowserServer

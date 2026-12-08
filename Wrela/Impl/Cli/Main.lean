@@ -6,15 +6,15 @@ Spawns standalone `wrela-audit` executable for kernel/spec/deps auditing.
 -/
 
 import Wrela.Spec.Genesis
-import Wrela.Spec.DeckWasm
-import Wrela.Spec.WgslVm
+import Wrela.Spec.Epoch2.DeckWasm
+import Wrela.Spec.Epoch2.WgslVm
 import Wrela.Impl.Cli.SpecRatify
 import Wrela.Impl.Cli.BrowserServer
 import Wrela.Impl.Cli.ImageTools
 import Wrela.Impl.Cli.SimPerf
 import Wrela.Impl.Cli.LayersAndGate
-import Wrela.Impl.Deck.EmitWasm
-import Wrela.Impl.Wgsl.EmitWgsl
+import Wrela.Impl.Deck.EmitAotWasm
+import Wrela.Impl.Wgsl.EmitFluxVm
 import Wrela.Impl.JsEmit.EmitJs
 import Wrela.Impl.Codec.Png
 import Wrela.Impl.Crypto.Sha256
@@ -23,15 +23,15 @@ import Wrela.Impl.Ir.FluxBounds
 
 namespace Wrela.Impl.Cli.Main
 
-open Wrela.Spec.DeckWasm
-open Wrela.Spec.WgslVm
+open Wrela.Spec.Epoch2.DeckWasm
+open Wrela.Spec.Epoch2.WgslVm
 open Wrela.Impl.Cli.SpecRatify
 open Wrela.Impl.Cli.BrowserServer
 open Wrela.Impl.Cli.ImageTools
 open Wrela.Impl.Cli.SimPerf
 open Wrela.Impl.Cli.LayersAndGate
-open Wrela.Impl.Deck.EmitWasm
-open Wrela.Impl.Wgsl.EmitWgsl
+open Wrela.Impl.Deck.EmitAotWasm
+open Wrela.Impl.Wgsl.EmitFluxVm
 open Wrela.Impl.JsEmit.EmitJs
 open Wrela.Impl.Codec.Png
 
@@ -50,12 +50,12 @@ private def readActiveStage : IO Nat := do
   let digits := rest.takeWhile Char.isDigit
   pure (digits.toString.toNat?.getD 0)
 
-/-- Emits all `@generated` Stage 1 & Stage 2 artifacts (`web/deck.wasm`, `web/modal16.wasm`,
-    `<= 8` `web/deck_*.wgsl`, and `6` `web/*.gen.*` browser shell files). -/
+/-- Emits all `@generated` Epoch 2 artifacts (`web/deck.wasm`, `web/modal16.wasm`,
+    `5/5` `web/deck_*.wgsl`, `6/6` `web/*.gen.*` browser shell files, and `3` signed `.wreel` v2 bundles). -/
 def cmdEmit : IO UInt32 := do
   IO.FS.createDirAll "web"
-  let deckRaw := emitDeckWasm
-  let modalRaw := emitModal16Wasm
+  let deckRaw := emitDeckWasmV2
+  let modalRaw := emitModal16WasmV2
   IO.FS.writeBinFile "web/deck.wasm" deckRaw
   IO.FS.writeBinFile "web/modal16.wasm" modalRaw
   let (wCode, _, wErr) ← runCmd "wasm-opt" #["-Oz", "--enable-simd", "--enable-tail-call", "web/deck.wasm", "-o", "/dev/null"]
@@ -66,12 +66,17 @@ def cmdEmit : IO UInt32 := do
   if mCode != 0 then
     IO.eprintln s!"FAIL wasm-opt validate web/modal16.wasm:\n{mErr}"
     return 1
-  for m in allDeckModuleSpecs do
-    let src := emitWgslSource m
-    IO.FS.writeFile m.id.filename src
+  for m in allEpoch2PassDescs do
+    let src := emitFluxVmWgsl m.pass
+    IO.FS.writeFile m.pass.filename src
   for (path, content, _) in allGeneratedWebFiles do
     IO.FS.writeFile path content
-  IO.println s!"PASS emit: web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allDeckModuleSpecs.length} WGSL modules, {allGeneratedWebFiles.length} web/*.gen.* files"
+  for (wPath, wBytes) in allGeneratedWreelBundles do
+    if wBytes.isEmpty then
+      IO.eprintln s!"FAIL emit: failed to compile signed Epoch 2 .wreel v2 bundle {wPath}"
+      return 1
+    IO.FS.writeBinFile wPath wBytes
+  IO.println s!"PASS emit: Epoch 2 web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allEpoch2PassDescs.length} WGSL passes, {allGeneratedWebFiles.length} web/*.gen.* files, {allGeneratedWreelBundles.length} signed .wreel v2 bundles"
   pure 0
 
 private def hexDigit (n : Nat) : Char :=
@@ -111,14 +116,14 @@ private def walkExtFiles (fuel : Nat) (dir : System.FilePath) (ext : String) : I
     when `uncached = false`; 0-drift and raw byte caps ALWAYS run on every invocation. -/
 def checkStage1Artifacts (uncached : Bool := false) : IO UInt32 := do
   IO.FS.createDirAll ".wrela-cache"
-  let expectedDeck := emitDeckWasm
-  let expectedModal := emitModal16Wasm
+  let expectedDeck := emitDeckWasmV2
+  let expectedModal := emitModal16WasmV2
   if !(← System.FilePath.pathExists "web/deck.wasm") then
     IO.eprintln "FAIL: missing web/deck.wasm (run `w emit`)"
     return 1
   let actualDeck ← IO.FS.readBinFile "web/deck.wasm"
   if actualDeck != expectedDeck then
-    IO.eprintln "FAIL: web/deck.wasm drifted from DeckIR emitter"
+    IO.eprintln "FAIL: web/deck.wasm drifted from Epoch 2 EmitAotWasm"
     return 1
   if actualDeck.size > maxDeckWasmRawBytes then
     IO.eprintln s!"FAIL: web/deck.wasm ({actualDeck.size} B) exceeds {maxDeckWasmRawBytes} B"
@@ -128,32 +133,40 @@ def checkStage1Artifacts (uncached : Bool := false) : IO UInt32 := do
     return 1
   let actualModal ← IO.FS.readBinFile "web/modal16.wasm"
   if actualModal != expectedModal then
-    IO.eprintln "FAIL: web/modal16.wasm drifted from DeckIR emitter"
+    IO.eprintln "FAIL: web/modal16.wasm drifted from Epoch 2 EmitAotWasm"
     return 1
   if actualModal.size > maxModal16WasmBytes then
     IO.eprintln s!"FAIL: web/modal16.wasm ({actualModal.size} B) exceeds {maxModal16WasmBytes} B"
     return 1
-  let mut digestAcc := "stage1-v1\ndeck:" ++ sha256HexBytes actualDeck ++ "\nmodal:" ++ sha256HexBytes actualModal ++ "\n"
+  let mut digestAcc := "stage1-epoch2-v1\ndeck:" ++ sha256HexBytes actualDeck ++ "\nmodal:" ++ sha256HexBytes actualModal ++ "\n"
   let mut wgslPaths : Array String := #[]
-  for m in allDeckModuleSpecs do
-    let path := m.id.filename
+  for m in allEpoch2PassDescs do
+    let path := m.pass.filename
     if !(← System.FilePath.pathExists path) then
       IO.eprintln s!"FAIL: missing {path} (run `w emit`)"
       return 1
     let actual ← IO.FS.readFile path
-    let expected := emitWgslSource m
+    let expected := emitFluxVmWgsl m.pass
     if actual != expected then
-      IO.eprintln s!"FAIL: {path} drifted from WgslIR emitter"
+      IO.eprintln s!"FAIL: {path} drifted from Epoch 2 EmitFluxVm"
       return 1
     digestAcc := digestAcc ++ path ++ ":" ++ sha256HexBytes actual.toUTF8 ++ "\n"
     wgslPaths := wgslPaths.push path
+  for (wPath, expectedWreel) in allGeneratedWreelBundles do
+    if !(← System.FilePath.pathExists wPath) then
+      IO.eprintln s!"FAIL: missing {wPath} (run `w emit`)"
+      return 1
+    let actualWreel ← IO.FS.readBinFile wPath
+    if actualWreel != expectedWreel then
+      IO.eprintln s!"FAIL: {wPath} drifted from Epoch 2 LowerV2"
+      return 1
+    digestAcc := digestAcc ++ wPath ++ ":" ++ sha256HexBytes actualWreel ++ "\n"
   let cacheKey := sha256HexBytes digestAcc.toUTF8
   let cacheFile : System.FilePath := ".wrela-cache/stage1-" ++ cacheKey ++ ".ok"
   if !uncached && (← cacheFile.pathExists) then
     let cachedBr := (← IO.FS.readFile cacheFile).trimAscii.toString
-    IO.println s!"PASS stage1-artifacts: deck.wasm={actualDeck.size} B raw ({cachedBr} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK (cached)"
+    IO.println s!"PASS stage1-artifacts: Epoch 2 deck.wasm={actualDeck.size} B raw ({cachedBr} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK + {allGeneratedWreelBundles.length} .wreel v2 (cached)"
     return 0
-  -- Run `wasm-opt` + `brotli` concurrently with all `naga` validations in parallel!
   let wasmTask ← IO.asTask (prio := .dedicated) do
     let (wCode, _, wErr) ← runCmd "wasm-opt" #["-Oz", "--enable-simd", "--enable-tail-call", "web/deck.wasm", "-o", ".wrela-cache/deck.opt.wasm"]
     if wCode != 0 then
@@ -162,8 +175,8 @@ def checkStage1Artifacts (uncached : Bool := false) : IO UInt32 := do
     if brCode != 0 then
       return Except.error s!"FAIL brotli web/deck.wasm:\n{brErr}"
     let brBytes ← IO.FS.readBinFile ".wrela-cache/deck.opt.wasm.br"
-    if brBytes.size > maxDeckWasmBrotliBytes then
-      return Except.error s!"FAIL: web/deck.wasm Brotli ({brBytes.size} B) exceeds {maxDeckWasmBrotliBytes} B"
+    if brBytes.size > targetDeckWasmBrotliBytes then
+      return Except.error s!"FAIL: web/deck.wasm Brotli ({brBytes.size} B) exceeds {targetDeckWasmBrotliBytes} B"
     pure (Except.ok brBytes.size)
   let mut nagaTasks : Array (String × Task (Except IO.Error (UInt32 × String × String))) := #[]
   for path in wgslPaths do
@@ -187,7 +200,7 @@ def checkStage1Artifacts (uncached : Bool := false) : IO UInt32 := do
         IO.eprintln s!"FAIL naga {path}:\n{nErr}"
         return 1
   IO.FS.writeFile cacheFile (toString brSize ++ "\n")
-  IO.println s!"PASS stage1-artifacts: deck.wasm={actualDeck.size} B raw ({brSize} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK"
+  IO.println s!"PASS stage1-artifacts: Epoch 2 deck.wasm={actualDeck.size} B raw ({brSize} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK + {allGeneratedWreelBundles.length} .wreel v2"
   pure 0
 
 /-- Verifies `0` drift on all `6` `web/*.gen.*` files, line budgets, zero `backdrop-filter`,
@@ -203,11 +216,12 @@ def checkStage2Artifacts (runBrowser : Bool := true) : IO UInt32 := do
   let deckBs ← IO.FS.readBinFile "web/deck.wasm"
   let modalBs ← IO.FS.readBinFile "web/modal16.wasm"
   totalBytes := totalBytes + deckBs.size + modalBs.size
-  for m in allDeckModuleSpecs do
-    if !(← System.FilePath.pathExists m.id.filename) then
-      IO.eprintln s!"FAIL: missing {m.id.filename} (run `w emit`)"
+  for m in allEpoch2PassDescs do
+    let fPath := m.pass.filename
+    if !(← System.FilePath.pathExists fPath) then
+      IO.eprintln s!"FAIL: missing {fPath} (run `w emit`)"
       return 1
-    let wBs ← IO.FS.readBinFile m.id.filename
+    let wBs ← IO.FS.readBinFile fPath
     totalBytes := totalBytes + wBs.size
   for (path, expected, maxLines) in allGeneratedWebFiles do
     if !(← System.FilePath.pathExists path) then

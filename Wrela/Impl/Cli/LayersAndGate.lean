@@ -10,12 +10,17 @@ import Std.Async.TCP
 import Wrela.Impl.Cli.BrowserServer
 import Wrela.Impl.Cli.ImageTools
 import Wrela.Impl.Cli.SimPerf
-import Wrela.Impl.Deck.EmitWasm
-import Wrela.Impl.Wgsl.EmitWgsl
-import Wrela.Impl.Frontend.EndToEnd
-import Wrela.Spec.WasmSemantics
-import Wrela.Spec.WgslSemantics
-import Wrela.Spec.EndToEnd
+import Wrela.Impl.Deck.EmitAotWasm
+import Wrela.Impl.Wgsl.EmitFluxVm
+import Wrela.Impl.Frontend.LowerV2
+import Wrela.Impl.Frontend.EndToEndV2
+import Wrela.Spec.Epoch2.WasmSemantics
+import Wrela.Spec.Epoch2.WgslVm
+import Wrela.Spec.Epoch2.WgslSemantics
+import Wrela.Spec.Epoch2.CryptoWreel
+import Wrela.Spec.Epoch2.Certifier
+import Wrela.Spec.Epoch2.LowerRefinement
+import Wrela.Spec.Epoch2.EndToEnd
 
 namespace Wrela.Impl.Cli.LayersAndGate
 
@@ -24,16 +29,17 @@ open Std.Net
 open Wrela.Impl.Cli.BrowserServer
 open Wrela.Impl.Cli.ImageTools
 open Wrela.Impl.Cli.SimPerf
-open Wrela.Impl.Deck.EmitWasm
-open Wrela.Impl.Wgsl.EmitWgsl
-open Wrela.Impl.Frontend.EndToEnd
-open Wrela.Spec.WasmSemantics
-open Wrela.Spec.WgslSemantics
-open Wrela.Spec.EndToEnd
-open Wrela.Spec.FluxIsa
-open Wrela.Spec.Grammar
-open Wrela.Spec.CompilerTV
-open Wrela.Spec.LowerRefinement
+open Wrela.Impl.Deck.EmitAotWasm
+open Wrela.Impl.Wgsl.EmitFluxVm
+open Wrela.Impl.Frontend.LowerV2
+open Wrela.Impl.Frontend.EndToEndV2
+open Wrela.Spec.Epoch2.WasmSemantics
+open Wrela.Spec.Epoch2.WgslVm
+open Wrela.Spec.Epoch2.WgslSemantics
+open Wrela.Spec.Epoch2.CryptoWreel
+open Wrela.Spec.Epoch2.Certifier
+open Wrela.Spec.Epoch2.LowerRefinement
+open Wrela.Spec.Epoch2.EndToEnd
 
 private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String × String) := do
   let out ← IO.Process.output { cmd := cmd, args := args }
@@ -193,128 +199,112 @@ def cmdLayers : IO UInt32 := do
   IO.println s!"PASS layers (Rules 1-12): {checkedFiles} Lean+Wrela files checked, 0 layer/SDF/size/wiring violations"
   pure 0
 
-/-- Stage E Positive Controls (+2 -> 18/18) and Negative Mutants (+7 -> 80/80) exercising
-    the real production `runtimeEndToEndPipeline` from raw `.wrela` source to `deck.wasm`
-    and `evalWgslFluxStream`. -/
-private def runStageEMutantGate : IO UInt32 := do
-  let deckBytes := runtimeWasmEmitterImpl.deckWasmBytes
-  -- Positive 17: Compile `mkAddConstSource 42` via production `runtimeEndToEndPipeline.compileCoreSource`,
-  -- load `x = 100` (with dirty scratch registers) via `loadPhaseStateMem`, execute real `deck.wasm`
-  -- bytes via `evalWasmBytesCall`, and assert bit-exact `REG64[0] = 142`, `ret = 1`, `halted = 1`,
-  -- `trapped = 0`, and out-of-`SCRATCH` sentinel preserved.
-  let e2eSentAddr : Nat := wasmMemPhaseProgBase - 4
-  let e2eBaseMem : WasmMem := (wasmWriteU32LE (emptyWasmMem 16) e2eSentAddr 0xCAFEBABE#32).getD (emptyWasmMem 16)
-  let junk32 : List (BitVec 32) := List.replicate 64 0xA5A5A5A5#32
-  let junk64 : List (BitVec 64) := List.replicate 64 0x5A5A5A5A5A5A5A5A#64
-  match runtimeEndToEndPipeline.compileCoreSource (mkAddConstSource 42) "add_k" with
-  | none =>
-    IO.eprintln "FAIL positive-control stageE_char_to_wasm: compileCoreSource failed on mkAddConstSource 42!"
+/-- Epoch 2 End-to-End Positive Controls and Negative Mutants (including Section 7.2 Mutant #13
+    `witness_reject_wreel_scene_bypass` across `LowerV2`, `CertifierV2`, `EmitAotWasm`, `EmitFluxVm`,
+    and live headless Chromium `.wreel` v2 tamper/truncation rejection!). -/
+private def runEpoch2MutantGate : IO UInt32 := do
+  -- Positive: `deck.wasm` & `modal16.wasm` decode + static validation + AOT sandbox check
+  let deckBytes := emitDeckWasmV2Bytes
+  let modalBytes := emitModal16WasmV2Bytes
+  match decodeWasmModuleV2 deckBytes, decodeWasmModuleV2 modalBytes with
+  | some dm, some mm =>
+    if !checkStaticModuleV2 dm || !checkStaticModuleWithPagesV2 1 false mm then
+      IO.eprintln "FAIL positive-control epoch2_wasm_pos: deck.wasm/modal16.wasm failed checkStaticModuleV2!"
+      return 1
+  | _, _ =>
+    IO.eprintln "FAIL positive-control epoch2_wasm_pos: deck.wasm/modal16.wasm failed decodeWasmModuleV2!"
     return 1
-  | some add42Words =>
-    let st0 := initCorePhaseStateWith junk32 junk64 [.vInt 100]
-    let mem0 := loadPhaseStateMem add42Words st0 e2eBaseMem
-    match evalWasmBytesCall deckBytes "deck_phase_run"
-        [.vI32 (BitVec.ofNat 32 add42Words.length), .vI32 64#32] mem0 80000 with
-    | .ok vals mOut =>
-      if vals != [.vI32 1#32] ||
-         wasmReadU32LE mOut (wasmMemPhaseStateBase + 4) != some 1#32 ||
-         wasmReadU32LE mOut (wasmMemPhaseStateBase + 8) != some 0#32 ||
-         wasmReadU64LE mOut wasmMemPhaseReg64Base != some (BitVec.ofInt 64 142) ||
-         wasmReadU32LE mOut e2eSentAddr != some 0xCAFEBABE#32 then
-        IO.eprintln "FAIL positive-control stageE_char_to_wasm: deck_phase_run output/frame mismatch on mkAddConstSource 42!"
-        return 1
-    | .trap =>
-      IO.eprintln "FAIL positive-control stageE_char_to_wasm: unexpected WASM trap!"
-      return 1
-    | .outOfFuel =>
-      IO.eprintln "FAIL positive-control stageE_char_to_wasm: out of fuel!"
-      return 1
-    -- Mutant 77: Corrupting word 0 of compiled `PhaseIsa` stream to `.trap` (1#32) MUST trap in `deck.wasm`
-    let badWords := match add42Words with | _ :: rest => 1#32 :: rest | [] => [1#32]
-    let badMem0 := loadPhaseStateMem badWords st0 e2eBaseMem
-    match evalWasmBytesCall deckBytes "deck_phase_run"
-        [.vI32 (BitVec.ofNat 32 badWords.length), .vI32 64#32] badMem0 40000 with
-    | .ok vals mTrap =>
-      if vals != [.vI32 0#32] || wasmReadU32LE mTrap (wasmMemPhaseStateBase + 8) != some 1#32 then
-        IO.eprintln "FAIL mutant-kill stageE_corrupt_phase_word: corrupted word 0 did not trap in deck_phase_run!"
-        return 1
-    | .trap =>
-      IO.eprintln "FAIL mutant-kill stageE_corrupt_phase_word: unexpected WASM trap!"
-      return 1
-    | .outOfFuel =>
-      IO.eprintln "FAIL mutant-kill stageE_corrupt_phase_word: out of fuel!"
-      return 1
-    -- Mutant 80: Truncating trailing `retOp` from compiled `add42Words` MUST trap on PC-OOB
-    -- in BOTH Stage C `evalPhaseStream` AND Stage D real `deck.wasm` `deck_phase_run` (`ret = 0`, `trapped = 1`)
-    let truncWords := add42Words.dropLast
-    let stTrunc := evalPhaseStream truncWords 64 st0
-    if !stTrunc.trapped then
-      IO.eprintln "FAIL mutant-kill stageE_trunc_phase_ret: truncated stream without retOp did not trap in evalPhaseStream!"
-      return 1
-    let truncMem0 := loadPhaseStateMem truncWords st0 e2eBaseMem
-    match evalWasmBytesCall deckBytes "deck_phase_run"
-        [.vI32 (BitVec.ofNat 32 truncWords.length), .vI32 64#32] truncMem0 80000 with
-    | .ok vals mOob =>
-      if vals != [.vI32 0#32] || wasmReadU32LE mOob (wasmMemPhaseStateBase + 8) != some 1#32 then
-        IO.eprintln "FAIL mutant-kill stageE_trunc_phase_ret: truncated stream did not trap in deck_phase_run!"
-        return 1
-    | .trap =>
-      IO.eprintln "FAIL mutant-kill stageE_trunc_phase_ret: unexpected WASM trap!"
-      return 1
-    | .outOfFuel =>
-      IO.eprintln "FAIL mutant-kill stageE_trunc_phase_ret: out of fuel!"
-      return 1
-  -- Positive 18: Stage E `optLowerFlux` -> Stage D `evalWgslFluxStream` for BOTH `@exact` and `@fast`
-  let e2eBudget : PgoBudget := { maxSteps := 16, maxConflicts := 32 }
-  let e2eFe : FluxExpr := .add (.mul (.var 0) (.var 1)) (.var 2)
-  let e2eEnv : List Int := [5, 5, -2, 0, 0, 0, 0, 0]
-  for acc in [AccuracyClass.exact, AccuracyClass.fast] do
-    let ctx : TvContext := { valueFacts := [], accuracy := acc, mdtHash := 0, regionMasks := 0 }
-    match runtimeEndToEndPipeline.lower.optLowerFlux runtimeEndToEndPipeline.compilerTv e2eBudget ctx e2eFe with
-    | none =>
-      IO.eprintln "FAIL positive-control stageE_flux_to_wgsl: optLowerFlux returned none!"
-      return 1
-    | some (fWords, fPool) =>
-      let vmF := evalWgslFluxStream acc fPool fWords 128
-        (initWgslFluxStateWith (List.replicate 32 99) (List.replicate 16 88) e2eEnv)
-      if !fluxWordsValid acc fWords fPool || fWords.length > 256 || fPool.length > 4096 ||
-         !vmF.halted || vmF.trapped || intListGet vmF.outs 0 != evalFlux acc e2eEnv e2eFe then
-        IO.eprintln "FAIL positive-control stageE_flux_to_wgsl: evalWgslFluxStream mismatch!"
-        return 1
-      -- Mutant 79: Injecting `.fma` into the compiled `@exact` FLUX stream MUST fail `fluxWordsValid`
-      -- AND trap inside Stage D `evalWgslFluxStream` (`trapped = true`)!
-      match acc with
-      | .exact =>
-        let fmaWord := encodeFluxWord { op := .fma, dst := 0#6, ra := 0#6, rb := 1#6, rc := 2#6, exact := true }
-        let badFWords := match fWords with | _ :: rest => fmaWord :: rest | [] => [fmaWord]
-        let vmBad := evalWgslFluxStream .exact fPool badFWords 128
-          (initWgslFluxStateWith (List.replicate 32 99) (List.replicate 16 88) e2eEnv)
-        if fluxWordsValid .exact badFWords fPool || !vmBad.trapped then
-          IO.eprintln "FAIL mutant-kill stageE_wgsl_exact_fma_trap: injected .fma under @exact SURVIVED fluxWordsValid or evalWgslFluxStream!"
-          return 1
-      | .fast => pure ()
-  -- Mutant 74: Illegal syntax character `@` rejected by `runtimeEndToEndPipeline.compileCoreSource`
-  if (runtimeEndToEndPipeline.compileCoreSource "pub fn bad(x: i64) -> i64 { return @; }" "bad").isSome then
-    IO.eprintln "FAIL mutant-kill stageE_bad_syntax: illegal `@` SURVIVED compileCoreSource!"
+  -- Negative: corrupted WASM magic & truncated binary rejected by `decodeWasmModuleV2`
+  let badMagicBytes := match deckBytes with | _ :: rest => ((0x01 : UInt8)) :: rest | [] => []
+  if (decodeWasmModuleV2 badMagicBytes).isSome then
+    IO.eprintln "FAIL mutant-kill epoch2_wasm_bad_magic: corrupted magic SURVIVED decodeWasmModuleV2!"
     return 1
-  -- Mutant 75: Unsound `ensures` (`x - 1` when `requires 0 <= x`, `ensures 0 <= result`) parses cleanly
-  -- in Stage A yet is rejected by Stage B inside `runtimeEndToEndPipeline.compileCoreSource`
-  let badEnsSrc := "pub fn bad(x: i64) -> i64 requires 0 <= x && x <= 100 ensures 0 <= result { return x - 1; }"
-  match runtimeEndToEndPipeline.grammar.parseSource badEnsSrc with
-  | .error e =>
-    IO.eprintln s!"FAIL mutant-kill stageE_unsound_ensures: Stage A unexpectedly rejected valid syntax: {e}"
+  if (decodeWasmModuleV2 deckBytes.dropLast).isSome then
+    IO.eprintln "FAIL mutant-kill epoch2_wasm_truncated: truncated deck.wasm SURVIVED decodeWasmModuleV2!"
     return 1
-  | .ok _ =>
-    if (runtimeEndToEndPipeline.compileCoreSource badEnsSrc "bad").isSome then
-      IO.eprintln "FAIL mutant-kill stageE_unsound_ensures: unsound ensures SURVIVED compileCoreSource!"
+  -- Negative: AOT WASM attempting out-of-SIM write (`memarg.off = 0`) rejected by `aotWasmSandboxValid`
+  let badAotMod : WasmModule := {
+    types := [{ params := [], results := [.i32] }]
+    imports := aotDeckMemImport
+    funcs := [{ typeIdx := 0, locals := [], body := [.i32Const 0#32, .i32Const 1#32, .i32Store 2 0, .i32Const 0#32] }]
+    hasLocalMem := false, memMinPages := 0, memMaxPages := 0
+    hasTable := false, tableMin := 0, tableMax := 0
+    exports := [{ name := "tick", kind := .func, idx := 0 }]
+  }
+  if aotWasmSandboxValid (encodeWasmModuleV2 badAotMod) then
+    IO.eprintln "FAIL mutant-kill epoch2_aot_sandbox_escape: out-of-SIM store SURVIVED aotWasmSandboxValid!"
+    return 1
+  -- Positive & Negative: 5/5 Epoch 2 WGSL modules valid, zero `enable f16;`, zero `var<private>`
+  for m in allEpoch2PassDescs do
+    let src := emitFluxVmWgsl m.pass
+    if (src.splitOn "enable f16").length > 1 || (src.splitOn "var<private>").length > 1 then
+      IO.eprintln s!"FAIL positive-control epoch2_wgsl_pos: {m.pass.filename} has forbidden f16 or var<private>!"
       return 1
-  -- Mutant 76: Missing function name rejected by `runtimeEndToEndPipeline.compileCoreSource`
-  if (runtimeEndToEndPipeline.compileCoreSource canonicalCoreSource "nonexistent_fn").isSome then
-    IO.eprintln "FAIL mutant-kill stageE_missing_fn: missing function name SURVIVED compileCoreSource!"
+  -- Positive & Negative: Epoch 2 LowerV2 + CertifierV2 + Mutant #13 (`witness_reject_wreel_scene_bypass`)
+  let m21 := anyWorldScene "game.world.scene21" 0x3F800000#32 21#32
+  let m22 := anyWorldScene "game.world.scene22" 0x3F800000#32 22#32
+  let mCan := anyWorldScene "game.world.scene21" 0x40000000#32 42#32
+  match lowerModuleV2 m21, lowerModuleV2 m22, lowerModuleV2 mCan with
+  | some a21, some a22, some aCan =>
+    let o21 := runEpoch2Scene a21
+    let o22 := runEpoch2Scene a22
+    let oCan := runEpoch2Scene aCan
+    if !sceneMutationObserved o21 o22 || !sceneMutationObserved o21 oCan then
+      IO.eprintln "FAIL positive-control epoch2_scene_mutation: S21/S22/Canary failed sceneMutationObserved!"
+      return 1
+    -- Mutant #13a: Static bypass (identical obs on mutated scene) MUST fail `sceneMutationObserved`
+    if sceneMutationObserved o21 o21 then
+      IO.eprintln "FAIL mutant-kill witness_reject_wreel_scene_bypass: identical obs SURVIVED sceneMutationObserved!"
+      return 1
+    -- Mutant #13b: Tampered `.wreel` v2 bundle rejected by `CertifierV2`
+    let raw21 := serializeWreelV2 a21.bundle
+    let tampered21 := match raw21 with | b0 :: b1 :: rest => b0 :: (b1 ^^^ 0xFF) :: rest | xs => xs
+    let badCertIn : Epoch2CertInput := {
+      pubKey := runtimeEpoch2StackImpl.pubKey
+      wreelBytes := tampered21
+      pass := a21.pass
+      fluxRegion := a21.fluxRegion
+      rawCert := a21.rawCert
+      maxWcet := a21.maxWcet
+      ringCmds := mkEpoch2RingCmds a21
+      wgslModules := allEpoch2WgslAsts
+    }
+    if runtimeCertifierV2Impl.certify badCertIn then
+      IO.eprintln "FAIL mutant-kill epoch2_tampered_wreel: tampered .wreel v2 SURVIVED CertifierV2!"
+      return 1
+  | _, _, _ =>
+    IO.eprintln "FAIL positive-control epoch2_lower_v2: lowerModuleV2 failed on canonical scenes!"
     return 1
-  -- Mutant 78: Raw `.fma` under `.exact` rejected by `runtimeEndToEndPipeline.lower.lowerFluxExpr .exact`
-  if (runtimeEndToEndPipeline.lower.lowerFluxExpr .exact (.fma (.var 0) (.var 1) (.var 2))).isSome then
-    IO.eprintln "FAIL mutant-kill stageE_exact_fma: raw .fma under @exact SURVIVED lowerFluxExpr!"
+  -- Mutant #13c (LIVE CHROMIUM Ed25519): Corrupting signature byte (SHA-256 intact) MUST fail live `w web --check`!
+  let origWreel ← IO.FS.readBinFile "web/scene21.wreel"
+  let badSigWreel :=
+    if origWreel.size > 40 then
+      origWreel.set! (origWreel.size - 10) (origWreel.get! (origWreel.size - 10) ^^^ 0xFF)
+    else origWreel
+  let wreelSigKilled ←
+    try
+      IO.FS.writeBinFile "web/scene21.wreel" badSigWreel
+      let rc ← runChromiumCheck 21 0 none false none
+      pure (rc != 0)
+    finally
+      IO.FS.writeBinFile "web/scene21.wreel" origWreel
+  if !wreelSigKilled then
+    IO.eprintln "FAIL mutant-kill witness_reject_wreel_scene_bypass: corrupted Ed25519 sig in web/scene21.wreel SURVIVED live Chromium!"
+    return 1
+  -- Mutant #13d (LIVE CHROMIUM SHA-256): Corrupting payload byte MUST fail live `w web --check`!
+  let badPayWreel :=
+    if origWreel.size > 60 then
+      origWreel.set! 36 (origWreel.get! 36 ^^^ 0xFF)
+    else origWreel
+  let wreelPayKilled ←
+    try
+      IO.FS.writeBinFile "web/scene21.wreel" badPayWreel
+      let rc ← runChromiumCheck 21 0 none false none
+      pure (rc != 0)
+    finally
+      IO.FS.writeBinFile "web/scene21.wreel" origWreel
+  if !wreelPayKilled then
+    IO.eprintln "FAIL mutant-kill witness_reject_wreel_scene_bypass: corrupted payload in web/scene21.wreel SURVIVED live Chromium!"
     return 1
   pure 0
 
@@ -369,7 +359,7 @@ def cmdMutantCheck : IO UInt32 := do
     .auditKill "MutExtern" "@[extern \"c_bad_mutant\"] def badExtMut : Unit → Unit := fun _ => ()\n",
     .auditKill "MutCsimp" "@[csimp] theorem badCsimpMut : @Nat.add = @Nat.add := rfl\n",
     .auditKill "MutImplBy" "def badImplTargetMut : Nat := 1\n@[implemented_by badImplTargetMut] def badImplSrcMut : Nat := 0\n",
-    .auditKill "MutMultiMatch" "import Wrela.Spec.FluxIsa\ndef badMultiMut (a b : Wrela.Spec.FluxIsa.FluxOp) : Nat := match a, b with | .add, .sub => 1 | _, _ => 0\n",
+    .auditKill "MutMultiMatch" "import Wrela.Spec.Epoch2.FluxV2Isa\ndef badMultiMut (a b : Wrela.Spec.Epoch2.FluxV2Isa.FluxV2Op) : Nat := match a, b with | .add4, .sub4 => 1 | _, _ => 0\n",
     .auditKill "MutNamedCatchAll" "import Wrela.Spec.Genesis\ndef badNamed (law : Wrela.Spec.Genesis.GenesisLawId) (n : Nat) : Nat := match law, n with | .sandboxContained, 0 => 0 | .sandboxContained, 1 => 1 | .sandboxContained, 2 => 2 | .sandboxContained, 3 => 3 | .sandboxContained, 4 => 4 | .sandboxContained, 5 => 5 | .sandboxContained, 6 => 6 | other, _ => 99\n",
     -- 19-26. P0-1 / P1-2 / P1-3 contract & termination mutants
     .wrelaKill "p0_eq_bool_unsound" "prove" "prove bad_eq { (a && b && c && d) ==> (a == b) }\n",
@@ -556,82 +546,7 @@ def cmdMutantCheck : IO UInt32 := do
   if !hostMissingKilled then
     IO.eprintln "FAIL mutant-kill: missing web/host.gen.js SURVIVED `w check`!"
     return 1
-  -- Stage D Verified WASM/WGSL VM-Emitter Refinement: 2 positive controls + 8 negative mutants
-  let deckBytes := runtimeWasmEmitterImpl.deckWasmBytes
-  let modalBytes := runtimeWasmEmitterImpl.modal16WasmBytes
-  match decodeWasmModule deckBytes, decodeWasmModule modalBytes with
-  | some dm, some mm =>
-    if !validateWasmModule dm || !validateWasmModule mm then
-      IO.eprintln "FAIL positive-control stageD_wasm_pos: emitted deck.wasm/modal16.wasm failed validateWasmModule!"
-      return 1
-  | _, _ =>
-    IO.eprintln "FAIL positive-control stageD_wasm_pos: emitted deck.wasm/modal16.wasm failed decodeWasmModule!"
-    return 1
-  let phaseMem0 : WasmMem := emptyWasmMem 16
-  let wMov42 : BitVec 32 := 64#32 ||| (1#32 <<< 7) ||| (42#32 <<< 19)
-  let wHalt : BitVec 32 := 100#32
-  let phaseMem1 :=
-    match wasmWriteU32LE phaseMem0 wasmMemPhaseProgBase wMov42 with
-    | some m1 => (wasmWriteU32LE m1 (wasmMemPhaseProgBase + 4) wHalt).getD phaseMem0
-    | none => phaseMem0
-  match evalWasmBytesCall deckBytes "deck_phase_run" [.vI32 2#32, .vI32 8#32] phaseMem1 8000 with
-  | .ok vals mOut =>
-    if vals != [.vI32 1#32] || wasmReadU32LE mOut (wasmMemPhaseReg32Base + 4) != some 42#32 then
-      IO.eprintln "FAIL positive-control stageD_wasm_pos: deck_phase_run did not halt cleanly with r1 = 42!"
-      return 1
-  | .trap =>
-    IO.eprintln "FAIL positive-control stageD_wasm_pos: deck_phase_run trapped on valid program!"
-    return 1
-  | .outOfFuel =>
-    IO.eprintln "FAIL positive-control stageD_wasm_pos: deck_phase_run ran out of fuel on valid program!"
-    return 1
-  for m in allDeckModuleSpecs do
-    if !checkEmittedWgslSource m (runtimeWgslEmitterImpl.emitSource m) then
-      IO.eprintln s!"FAIL positive-control stageD_wgsl_pos: checkEmittedWgslSource failed on {m.id.filename}!"
-      return 1
-  let badMagicBytes := match deckBytes with | _ :: rest => ((0x01 : UInt8)) :: rest | [] => []
-  if (decodeWasmModule badMagicBytes).isSome then
-    IO.eprintln "FAIL mutant-kill stageD_wasm_bad_magic: corrupted WASM magic SURVIVED decodeWasmModule!"
-    return 1
-  let truncBytes := deckBytes.dropLast
-  if (decodeWasmModule truncBytes).isSome then
-    IO.eprintln "FAIL mutant-kill stageD_wasm_truncated: truncated deck.wasm SURVIVED decodeWasmModule!"
-    return 1
-  let phaseMemBad := (wasmWriteU32LE phaseMem0 wasmMemPhaseProgBase 63#32).getD phaseMem0
-  match evalWasmBytesCall deckBytes "deck_phase_run" [.vI32 1#32, .vI32 4#32] phaseMemBad 4000 with
-  | .ok vals mTrap =>
-    if vals != [.vI32 0#32] || wasmReadU32LE mTrap (wasmMemPhaseStateBase + 8) != some 1#32 then
-      IO.eprintln "FAIL mutant-kill stageD_wasm_phase_bad_opcode: trap flag not set on unassigned opcode 63!"
-      return 1
-  | .trap =>
-    IO.eprintln "FAIL mutant-kill stageD_wasm_phase_bad_opcode: unexpected WASM trap on unassigned opcode 63!"
-    return 1
-  | .outOfFuel =>
-    IO.eprintln "FAIL mutant-kill stageD_wasm_phase_bad_opcode: out of fuel on unassigned opcode 63!"
-    return 1
-  let tileSpec := deckModuleSpec .deckTile
-  let tileSrc := runtimeWgslEmitterImpl.emitSource tileSpec
-  let tileNoBarrier := tileSrc.replace "workgroupBarrier();" "// barrier removed"
-  if checkEmittedWgslSource tileSpec tileNoBarrier then
-    IO.eprintln "FAIL mutant-kill stageD_wgsl_missing_barrier: removed workgroupBarrier SURVIVED checkEmittedWgslSource!"
-    return 1
-  let tileEnable := tileSrc.replace "@compute" "enable f16;\n@compute"
-  if checkEmittedWgslSource tileSpec tileEnable then
-    IO.eprintln "FAIL mutant-kill stageD_wgsl_injected_enable: injected `enable f16;` SURVIVED checkEmittedWgslSource!"
-    return 1
-  let tileRoWrite := tileSrc.replace "pong_out_slab[pix] =" "ro_slab[0u] = 1u;\n    pong_out_slab[pix] ="
-  if checkEmittedWgslSource tileSpec tileRoWrite then
-    IO.eprintln "FAIL mutant-kill stageD_wgsl_ro_slab_write: injected write to ro_slab SURVIVED checkEmittedWgslSource!"
-    return 1
-  let tileSramOvf := tileSrc.replace "array<vec4<f32>, 324>" "array<vec4<f32>, 4096>"
-  if checkEmittedWgslSource tileSpec tileSramOvf then
-    IO.eprintln "FAIL mutant-kill stageD_wgsl_sram_overflow: >16 KiB workgroup SRAM SURVIVED checkEmittedWgslSource!"
-    return 1
-  let tileNoFlux := tileSrc.replace "flux_exec_prog(prog_n," "flux_noop_prog(prog_n,"
-  if checkEmittedWgslSource tileSpec tileNoFlux then
-    IO.eprintln "FAIL mutant-kill stageD_wgsl_missing_flux_exec: corrupted flux_exec_prog call SURVIVED checkEmittedWgslSource!"
-    return 1
-  let e2eRc ← runStageEMutantGate
+  let e2eRc ← runEpoch2MutantGate
   if e2eRc != 0 then
     return e2eRc
   -- Join all 8 parallel mutant-kill workers

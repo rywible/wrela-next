@@ -8,14 +8,14 @@ Reads the 9 hardware GPU profiles directly from `tools/machines/*.json` and the 
 static pass budgets from `tools/cost-budget.json`.
 -/
 
-import Wrela.Spec.WgslVm
-import Wrela.Impl.Wgsl.EmitWgsl
+import Wrela.Spec.Epoch2.WgslVm
+import Wrela.Impl.Wgsl.EmitFluxVm
 import Wrela.Impl.Cli.BrowserServer
 
 namespace Wrela.Impl.Cli.SimPerf
 
-open Wrela.Spec.WgslVm
-open Wrela.Impl.Wgsl.EmitWgsl
+open Wrela.Spec.Epoch2.WgslVm
+open Wrela.Impl.Wgsl.EmitFluxVm
 open Wrela.Impl.Cli.BrowserServer
 
 structure GpuProfile where
@@ -149,44 +149,38 @@ def loadAllGpuProfiles : IO (Except String (List GpuProfile)) := do
     | .ok g => acc := acc ++ [g]
   pure (.ok acc)
 
-/-- Calibrated O(1) fixed-pipeline FLUX frame-graph workloads (`640×360 = 230,400` pixels),
-    parameterized by scene geometry/lighting complexity (`SCENE 21` tavern interior vs
-    `SCENE 22` coastal harbor dock vs other scenes). -/
+/-- Calibrated Epoch 2 O(1) fixed-pipeline HBL `FluxV2` frame-graph workloads (`640×360 = 230,400` pixels),
+    parameterized by scene geometry/lighting complexity (`SCENE 21` courtyard plinth vs
+    `SCENE 22` twin-spire sanctuary vs other scenes). -/
 def sceneWorkloads (scene : Nat) : List PassWorkload :=
   let px := 640 * 360
   if scene == 21 then
-    -- SCENE 21: Tavern interior (warm lantern bounce + heavy wood/stone tile shading)
     [
-      { name := "atmosphere_bake", tier := "deck_micro12", wcetOps := 64, peakRegs := 12, texOps := 0, extOps := 0, pixels := 4096 },
-      { name := "atlas_bake", tier := "deck_fast32", wcetOps := 128, peakRegs := 24, texOps := 0, extOps := 0, pixels := 16384 },
-      { name := "surface_finish", tier := "deck_fast32", wcetOps := 480, peakRegs := 28, texOps := 2, extOps := 1, pixels := px },
-      { name := "tile_shade", tier := "deck_tile", wcetOps := 960, peakRegs := 32, texOps := 4, extOps := 6, pixels := px },
-      { name := "refract_disperse", tier := "deck_wide", wcetOps := 640, peakRegs := 32, texOps := 3, extOps := 4, pixels := px / 4 }
+      { name := "hbl_trace_vm", tier := "deck_trace_vm", wcetOps := 248, peakRegs := 8, texOps := 1, extOps := 1, pixels := px },
+      { name := "continuum_swar", tier := "deck_continuum_vm", wcetOps := 64, peakRegs := 8, texOps := 0, extOps := 0, pixels := 4096 },
+      { name := "lighting_vm", tier := "deck_lighting_vm", wcetOps := 120, peakRegs := 8, texOps := 2, extOps := 1, pixels := px }
     ]
   else if scene == 22 then
-    -- SCENE 22: Harbor dock (sky/water horizon + dispersive wave refraction, lighter indoor bounce)
     [
-      { name := "atmosphere_bake", tier := "deck_micro12", wcetOps := 80, peakRegs := 12, texOps := 0, extOps := 0, pixels := 4096 },
-      { name := "atlas_bake", tier := "deck_fast32", wcetOps := 112, peakRegs := 24, texOps := 0, extOps := 0, pixels := 16384 },
-      { name := "surface_finish", tier := "deck_fast32", wcetOps := 420, peakRegs := 28, texOps := 2, extOps := 1, pixels := px },
-      { name := "tile_shade", tier := "deck_tile", wcetOps := 820, peakRegs := 32, texOps := 3, extOps := 5, pixels := px },
-      { name := "refract_disperse", tier := "deck_wide", wcetOps := 780, peakRegs := 32, texOps := 4, extOps := 4, pixels := px / 3 }
+      { name := "hbl_trace_vm", tier := "deck_trace_vm", wcetOps := 356, peakRegs := 8, texOps := 1, extOps := 1, pixels := px },
+      { name := "continuum_swar", tier := "deck_continuum_vm", wcetOps := 80, peakRegs := 8, texOps := 0, extOps := 0, pixels := 4096 },
+      { name := "lighting_vm", tier := "deck_lighting_vm", wcetOps := 140, peakRegs := 8, texOps := 2, extOps := 1, pixels := px }
     ]
   else
-    -- General world scene scaled deterministically by scene index
-    let extra := (scene % 5) * 40
+    let extra := (scene % 5) * 4
     [
-      { name := "atmosphere_bake", tier := "deck_micro12", wcetOps := 64 + extra / 2, peakRegs := 12, texOps := 0, extOps := 0, pixels := 4096 },
-      { name := "atlas_bake", tier := "deck_fast32", wcetOps := 128, peakRegs := 24, texOps := 0, extOps := 0, pixels := 16384 },
-      { name := "surface_finish", tier := "deck_fast32", wcetOps := 440 + extra, peakRegs := 28, texOps := 2, extOps := 1, pixels := px },
-      { name := "tile_shade", tier := "deck_tile", wcetOps := 860 + extra, peakRegs := 32, texOps := 4, extOps := 5, pixels := px },
-      { name := "refract_disperse", tier := "deck_wide", wcetOps := 600 + extra, peakRegs := 32, texOps := 3, extOps := 4, pixels := px / 4 }
+      { name := "hbl_trace_vm", tier := "deck_trace_vm", wcetOps := 248 + extra, peakRegs := 8, texOps := 1, extOps := 1, pixels := px },
+      { name := "continuum_swar", tier := "deck_continuum_vm", wcetOps := 64, peakRegs := 8, texOps := 0, extOps := 0, pixels := 4096 },
+      { name := "lighting_vm", tier := "deck_lighting_vm", wcetOps := 120 + extra, peakRegs := 8, texOps := 2, extOps := 1, pixels := px }
     ]
 
-/-- First-principles GPU roofline model (`wrela-sim`): predicts pass time in microseconds (`μs`). -/
+/-- First-principles GPU roofline model (`wrela-sim`): predicts pass time in microseconds (`μs`).
+    Accounts for 4-wide SIMD `FluxV2` VM decode/dispatch/eval scalar ALU cost (`12` F32 ops/word
+    in the adaptive `deck_trace_vm` cone marcher) and G-buffer/lighting slab bandwidth. -/
 def predictPassUs (gpu : GpuProfile) (pass : PassWorkload) : Float :=
   let threads := Float.ofNat pass.pixels
-  let aluTotalOps := threads * Float.ofNat pass.wcetOps
+  let aluScale := if pass.tier == "deck_trace_vm" then 12.0 else 1.0
+  let aluTotalOps := threads * Float.ofNat pass.wcetOps * aluScale
   let aluThroughputPerUs := gpu.computeUnits * gpu.aluF32PerCuCycle * gpu.clockGhz * 1000.0
   let aluUs := aluTotalOps / (if aluThroughputPerUs > 1.0 then aluThroughputPerUs else 1.0)
   let sfuTotalOps := threads * Float.ofNat pass.extOps
@@ -195,8 +189,8 @@ def predictPassUs (gpu : GpuProfile) (pass : PassWorkload) : Float :=
   let texTotalOps := threads * Float.ofNat pass.texOps
   let texThroughputPerUs := gpu.computeUnits * gpu.tex3dPerCuCycle * gpu.clockGhz * 1000.0
   let texUs := texTotalOps / (if texThroughputPerUs > 1.0 then texThroughputPerUs else 1.0)
-  -- Bytes per pixel read/written (visbuf + raymarch slab + 3D atlas + pong output, scaled by pass complexity)
-  let bytesPerPx := 48.0 + Float.ofNat pass.wcetOps * 0.195
+  -- Bytes per pixel read/written (coarse/fine G-buffer + ro_slab + lighting output)
+  let bytesPerPx := 28.0 + Float.ofNat pass.wcetOps * 0.04
   let dramBytes := threads * bytesPerPx
   let dramBytesPerUs := gpu.dramBwGbps * 1000.0
   let memUs := dramBytes / (if dramBytesPerUs > 1.0 then dramBytesPerUs else 1.0)
@@ -210,7 +204,7 @@ def predictFrameMs (gpu : GpuProfile) (workloads : List PassWorkload) : Float :=
   totalUs / 1000.0
 
 /-- Verifies BOTH levels of `tools/cost-budget.json`:
-    1. All `8/8` emitted `web/deck_*.wgsl` modules (`kept == 0` var/spill check, SRAM `<= 16384 B`, live scalars `+5%`)
+    1. All `5/5` emitted Epoch 2 `web/deck_*.wgsl` modules (`kept == 0` var/spill check, SRAM `<= 12288 B`, live scalars `+5%`)
     2. All `flux_passes` (`wcet_ops`, `peak_regs <= 32`, `tex_ops`, `ext_ops`) against scene workloads. -/
 def checkCostBudgets : IO UInt32 := do
   let budgetPath := "tools/cost-budget.json"
@@ -218,24 +212,24 @@ def checkCostBudgets : IO UInt32 := do
     IO.eprintln s!"FAIL cost-budget: missing {budgetPath}"
     return 1
   let raw ← IO.FS.readFile budgetPath
-  for m in allDeckModuleSpecs do
-    let baseName := (m.id.filename.drop 4).toString
+  for m in allEpoch2PassDescs do
+    let fname := m.pass.filename
+    let baseName := (m.pass.filename.drop 4).toString
     let key := "\"" ++ baseName ++ "\":"
     match raw.splitOn key with
     | _ :: rest :: _ =>
       let entry := (rest.takeWhile (· != '}')).toString
       let maxKept := jsonExtractNat entry "kept" 0
-      let maxSram := jsonExtractNat entry "sram_bytes" 16384
-      let maxLive := jsonExtractNat entry "max_live_scalars" 128
+      let maxSram := jsonExtractNat entry "sram_bytes" 12288
+      let maxLive := jsonExtractNat entry "max_live_scalars" 64
       let maxLiveWithHeadroom := (maxLive * 105) / 100
-      if m.workgroupSramBytes > maxSram || m.workgroupSramBytes > 16384 then
+      if m.workgroupSramBytes > maxSram || m.workgroupSramBytes > 12288 then
         IO.eprintln s!"FAIL cost-budget: {baseName} sram_bytes={m.workgroupSramBytes} exceeds budget {maxSram}"
         return 1
-      -- Verify emitted WGSL exists (zero silent pathExists skip!) and has zero spilled `var<private>` arrays
-      if !(← System.FilePath.pathExists m.id.filename) then
-        IO.eprintln s!"FAIL cost-budget: missing emitted WGSL file {m.id.filename}"
+      if !(← System.FilePath.pathExists fname) then
+        IO.eprintln s!"FAIL cost-budget: missing emitted WGSL file {fname}"
         return 1
-      let wgslSrc ← IO.FS.readFile m.id.filename
+      let wgslSrc ← IO.FS.readFile fname
       let privateDecls := (wgslSrc.splitOn "var<private>").length - 1
       if privateDecls > maxKept then
         IO.eprintln s!"FAIL cost-budget: {baseName} has {privateDecls} var<private> spills (budget kept={maxKept})"
@@ -257,7 +251,7 @@ def checkCostBudgets : IO UInt32 := do
       | _ :: rest :: _ =>
         let entry := (rest.takeWhile (· != '}')).toString
         let maxWcet := (jsonExtractNat entry "wcet_ops" 1024 * 105) / 100
-        let maxRegs := jsonExtractNat entry "peak_regs" 32
+        let maxRegs := jsonExtractNat entry "peak_regs" 8
         let maxTex := jsonExtractNat entry "tex_ops" 8
         let maxExt := jsonExtractNat entry "ext_ops" 8
         if pass.wcetOps > maxWcet || pass.peakRegs > maxRegs || pass.texOps > maxTex || pass.extOps > maxExt then
@@ -266,7 +260,7 @@ def checkCostBudgets : IO UInt32 := do
       | _ =>
         IO.eprintln s!"FAIL cost-budget: missing flux_passes entry for {pass.name} in {budgetPath}"
         return 1
-  IO.println s!"PASS cost-budget: 8/8 deck_*.wgsl + {passChecks}/{passChecks} flux_passes (S21+S22) within tools/cost-budget.json (+5% budget, kept=0, SRAM<=16384 B)"
+  IO.println s!"PASS cost-budget: 5/5 Epoch 2 deck_*.wgsl + {passChecks}/{passChecks} flux_passes (S21+S22) within tools/cost-budget.json (+5% budget, kept=0, SRAM<=12288 B)"
   pure 0
 
 /-- `w perf <scene> <view> [--diff] [--serial]`: captures live Dawn GPU timings + 9-GPU `wrela-sim` predictions. -/
@@ -277,7 +271,7 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
     | .error e =>
       IO.eprintln s!"FAIL perf load machines: {e}"
       return 1
-  let (gpuWallMs, gpuTsMs) ←
+  let (gpuWallMs, gpuTsMs, traceMs, lightMs) ←
     match ← runChromiumSession scene view false true 15000 with
     | .error e =>
       IO.eprintln s!"FAIL perf chromium session: {e}"
@@ -286,11 +280,11 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
       if (rep.splitOn "\"ok\":true").length <= 1 then
         IO.eprintln s!"FAIL perf chromium reported error:\n{rep}"
         return 1
-      pure (jsonExtractFloat rep "gpuWallMs" 0.0, jsonExtractFloat rep "gpuTimestampMs" (-1.0))
+      pure (jsonExtractFloat rep "gpuWallMs" 0.0, jsonExtractFloat rep "gpuTimestampMs" (-1.0), jsonExtractFloat rep "traceMs" (-1.0), jsonExtractFloat rep "lightMs" (-1.0))
   let workloads := sceneWorkloads scene
   let serialStr := if serial then "serial=true" else "serial=false"
   let tsStr := if gpuTsMs >= 0.0 then s!"{fmt2 gpuTsMs} ms" else "n/a"
-  IO.println s!"wrela-sim perf (scene={scene} view={view} {serialStr}): live_dawn_wall={fmt2 gpuWallMs} ms live_dawn_ts={tsStr}"
+  IO.println s!"wrela-sim perf (scene={scene} view={view} {serialStr}): live_dawn_wall={fmt2 gpuWallMs} ms live_dawn_ts={tsStr} (trace={fmt2 traceMs} ms, light={fmt2 lightMs} ms)"
   let mut m4AirMs : Float := 0.0
   let mut rdna2Ms : Float := 0.0
   for g in gpus do
@@ -300,11 +294,11 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
     if g.name == "amd_rdna2_handheld" then rdna2Ms := predMs
     IO.println s!"  {g.name}: {fmt2 predMs} ms ({fmt2 fps} FPS) [{g.displayName}]"
   if scene == 21 then
-    if m4AirMs > 1.1 then
-      IO.eprintln s!"FAIL perf budget: SCENE 21 m4_air={fmt2 m4AirMs} ms > 1.10 ms"
+    if m4AirMs > 0.50 then
+      IO.eprintln s!"FAIL perf budget: SCENE 21 m4_air={fmt2 m4AirMs} ms > 0.50 ms"
       return 1
-    if rdna2Ms > 5.0 then
-      IO.eprintln s!"FAIL perf budget: SCENE 21 amd_rdna2_handheld={fmt2 rdna2Ms} ms > 5.00 ms"
+    if rdna2Ms > 2.20 then
+      IO.eprintln s!"FAIL perf budget: SCENE 21 amd_rdna2_handheld={fmt2 rdna2Ms} ms > 2.20 ms"
       return 1
   -- Anti-vacuity: verify distinct scenes produce measurably distinct wrela-sim predictions
   if let some refGpu := gpus.find? (fun g => g.name == "m4_air") then
@@ -335,7 +329,7 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
     IO.println s!"  perf diff vs baseline: m4_air delta={fmt2 delta} ms (was {fmt2 oldM4} ms)"
   else
     IO.FS.writeFile basePath s!"\{\"scene\":{scene},\"view\":{view},\"m4_air_ms\":{fmt2 m4AirMs},\"rdna2_ms\":{fmt2 rdna2Ms},\"gpu_wall_ms\":{fmt2 gpuWallMs},\"gpu_ts_ms\":{fmt2 gpuTsMs}}\n"
-  let budgetNote := if scene == 21 then " (<=1.10 ms / <=5.00 ms)" else ""
+  let budgetNote := if scene == 21 then " (<=0.50 ms / <=2.20 ms)" else ""
   IO.println s!"PASS perf (scene={scene} view={view}): m4_air={fmt2 m4AirMs} ms, amd_rdna2_handheld={fmt2 rdna2Ms} ms{budgetNote}, sim_drift={driftStr}, 9/9 GPUs predicted"
   pure 0
 

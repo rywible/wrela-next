@@ -114,7 +114,7 @@ def runBatchedCheckBrowserSuite (includeStage6 : Bool) : IO UInt32 := do
       IO.eprintln s!"FAIL {e}"
       return 1
     | .ok () => pure ()
-    IO.println s!"PASS web-check: headless Chromium V8 deck.wasm (10k LRU+canonical hash+cross-oracle) + modal16 + WebGPU 8/8 WGSL (visbuf+0 errors) + CDP Accessibility.getFullAXTree OK (scene=21 view=0, 1-boot batch={specs.length})"
+    IO.println s!"PASS web-check: headless Chromium V8 Epoch 2 deck.wasm (10k LRU+WTZ3+AOT tick+.wreel v2 verified) + modal16 + WebGPU 5/5 WGSL (0 per-scene compiles, visbuf+0 errors) + CDP Accessibility.getFullAXTree OK (scene=21 view=0, 1-boot batch={specs.length})"
     if !includeStage6 then
       return 0
     let f21 ← match rgbaToImage res.rgbaMap[0]? "scene21_v0" with | .ok i => pure i | .error e => IO.eprintln s!"FAIL {e}"; return 1

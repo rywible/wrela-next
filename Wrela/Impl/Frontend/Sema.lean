@@ -6,12 +6,11 @@ zero wildcards on closed `VcExpr`, wired directly to the proven decidable VC eva
 explicit masked byte-address `SimStore`, and canonical `Frontend -> FluxIR/PhaseIR` lowering.
 -/
 
-import Wrela.Spec.FrontendSema
+import Wrela.Impl.Frontend.SemaTypes
 
 namespace Wrela.Impl.Frontend.Sema
 
-open Wrela.Spec.Genesis
-open Wrela.Spec.FrontendSema
+open Wrela.Impl.Frontend.SemaTypes
 
 /-- Collect free variable IDs appearing in a `VcExpr` (deduplicated). -/
 def vcFreeVars : VcExpr → List Nat
@@ -114,20 +113,5 @@ def verifyVcSound (vc : VcExpr) : VerifyResult :=
       if evalVc vc cex == false then .refutedConcrete cex
       else .failedAbstract "counterexample re-check failed"
     | none => .failedAbstract "abstract obligation requires domain solver or --export-lean"
-
-/-- Canonical runtime `FrontendImpl` satisfying `VerifiedFrontendSema`. -/
-def runtimeFrontendImpl : FrontendImpl := {
-  checkModule := semaCheckModule
-  verifyVc := verifyVcSound
-  acceptsResult := verdictAccepted
-  simWrite := simWriteMasked
-  lowerFn := specLowerFn
-  cacheKeyOf := fun m => vcCacheKey m.moduleHash m.transitiveContractHash
-  supportedSolvers := allVcSolvers
-  observe := fun m =>
-    let provedCnt := (m.fns.flatMap (fun f => f.vcs)).foldl
-      (fun acc vc => if verdictAccepted (verifyVcSound vc) then acc + 1 else acc) 0
-    specObserveFrontend m provedCnt
-}
 
 end Wrela.Impl.Frontend.Sema

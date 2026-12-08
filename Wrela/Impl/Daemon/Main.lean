@@ -11,14 +11,14 @@ hashes FULL imported contract clauses (`requires`, `ensures`, `prove`, `modifies
 -/
 
 import Std.Async.TCP
-import Wrela.Spec.FrontendSema
+import Wrela.Impl.Frontend.SemaTypes
 import Wrela.Impl.Frontend.Parser
 import Wrela.Impl.Frontend.Sema
 import Wrela.Impl.Frontend.VcGen
 
 namespace Wrela.Impl.Daemon.Main
 
-open Wrela.Spec.FrontendSema
+open Wrela.Impl.Frontend.SemaTypes
 open Wrela.Impl.Frontend.Parser
 open Wrela.Impl.Frontend.Sema
 open Wrela.Impl.Frontend.VcGen

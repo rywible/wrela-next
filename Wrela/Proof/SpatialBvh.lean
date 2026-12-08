@@ -7,13 +7,13 @@ Verified-SAT Tier (`bv_decide` on 30-bit Morton bit-interleaving disjointness & 
 
 import Std.Tactic.BVDecide
 import Wrela.Spec.SpatialBvh
-import Wrela.Impl.Wgsl.EmitWgsl
+import Wrela.Impl.Wgsl.EmitFluxVm
 
 namespace Wrela.Proof.SpatialBvh
 
 open Wrela.Spec.Genesis
 open Wrela.Spec.SpatialBvh
-open Wrela.Impl.Wgsl.EmitWgsl
+open Wrela.Impl.Wgsl.EmitFluxVm
 
 theorem morton3D_channels_disjoint (x y z : BitVec 32) :
     ((expandBits10 x <<< 2) &&& (expandBits10 y <<< 1) = 0#32) ∧
@@ -35,11 +35,11 @@ theorem verifiedSpatialBvhWitness : VerifiedSpatialBvh runtimeSpatialBvhImpl := 
   sound := bvhQuery_sound
 }
 
-/-- Structural Impl binding: both LBVH/visibility WGSL pipelines (`deck_trace.wgsl`, `deck_visbuf.wgsl`)
-    exist in the fixed `EmitWgsl.allDeckModuleSpecs` table and satisfy the `16 KiB` SRAM budget. -/
+/-- Structural Impl binding: both LBVH/visibility Epoch 2 WGSL pipelines (`deck_trace_vm.wgsl`, `deck_visbuf.wgsl`)
+    exist in the fixed `EmitFluxVm.allEpoch2PassDescs` table and satisfy the SRAM budget. -/
 theorem bvh_wgsl_modules_present_and_bounded :
-    allDeckModuleSpecs.any (fun m => m.id == .deckTrace && m.workgroupSramBytes ≤ 16384) = true ∧
-    allDeckModuleSpecs.any (fun m => m.id == .deckVisbuf && m.workgroupSramBytes ≤ 16384) = true := by
+    allEpoch2PassDescs.any (fun m => m.pass == .traceVm && m.workgroupSramBytes ≤ 4096) = true ∧
+    allEpoch2PassDescs.any (fun m => m.pass == .visbuf && m.workgroupSramBytes == 0) = true := by
   decide
 
 end Wrela.Proof.SpatialBvh

@@ -9,12 +9,12 @@ ZERO silent `.litBool true` VC fallbacks, deterministic collision-free variable 
 and top-level `const` raw SDF calls.
 -/
 
-import Wrela.Spec.FrontendSema
+import Wrela.Impl.Frontend.SemaTypes
 import Wrela.Impl.Frontend.Lexer
 
 namespace Wrela.Impl.Frontend.Parser
 
-open Wrela.Spec.FrontendSema
+open Wrela.Impl.Frontend.SemaTypes
 open Wrela.Impl.Frontend.Lexer
 
 /-- Parsed `@test` / `#replay` test assertion entry with zero-skip tracking. -/

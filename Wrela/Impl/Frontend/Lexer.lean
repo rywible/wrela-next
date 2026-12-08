@@ -8,11 +8,11 @@ scientific notation (`1.0e-5`, `1e6`), SI numeric suffixes (`cm`, `mm`, `m`, `ms
 `prove`), attributes (`@test`, `#replay`), and `//` / `/* */` comments.
 -/
 
-import Wrela.Spec.FrontendSema
+import Wrela.Impl.Frontend.SemaTypes
 
 namespace Wrela.Impl.Frontend.Lexer
 
-open Wrela.Spec.FrontendSema
+open Wrela.Impl.Frontend.SemaTypes
 
 inductive TokKind where
   | kwPub

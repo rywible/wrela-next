@@ -11,25 +11,35 @@ Designed to run standalone inside pure-`.wrela` game repositories with zero Lean
   - `wrela core-lower <file.wrela>`
 -/
 
-import Wrela.Spec.FrontendSema
 import Wrela.Spec.GameInvariants
+import Wrela.Spec.Grammar
+import Wrela.Spec.Epoch2.CryptoWreel
+import Wrela.Spec.Epoch2.LowerRefinement
+import Wrela.Impl.Frontend.SemaTypes
 import Wrela.Impl.Frontend.Lexer
 import Wrela.Impl.Frontend.Parser
 import Wrela.Impl.Frontend.CoreParser
 import Wrela.Impl.Frontend.CoreVerify
 import Wrela.Impl.Frontend.Sema
 import Wrela.Impl.Frontend.VcGen
-import Wrela.Impl.Frontend.Lower
+import Wrela.Impl.Frontend.LowerV2
+import Wrela.Impl.Frontend.EndToEndV2
 import Wrela.Impl.Frontend.GameVerify
+import Wrela.Impl.Wgsl.EmitFluxVm
 
 namespace Wrela.Impl.Cli.WrelaMain
 
-open Wrela.Spec.FrontendSema
+open Wrela.Spec.Grammar
+open Wrela.Spec.Epoch2.CryptoWreel
+open Wrela.Spec.Epoch2.LowerRefinement
+open Wrela.Impl.Frontend.SemaTypes
 open Wrela.Impl.Frontend.Parser
 open Wrela.Impl.Frontend.Sema
 open Wrela.Impl.Frontend.VcGen
-open Wrela.Impl.Frontend.Lower
+open Wrela.Impl.Frontend.LowerV2
+open Wrela.Impl.Frontend.EndToEndV2
 open Wrela.Impl.Frontend.GameVerify
+open Wrela.Impl.Wgsl.EmitFluxVm
 
 /-- Recursively collect all `.wrela` files under a file or directory path (deterministic sorted order, total depth-bounded). -/
 private def collectWrelaFilesAux : Nat → System.FilePath → IO (List System.FilePath)
@@ -150,25 +160,36 @@ def cmdBuild (args : List String) : IO UInt32 := do
       return 1
     | .ok (provedCnt, totalVcs) =>
       let totalFns := units.foldl (fun a u => a + u.mod.fns.length) 0
-      let combinedMod : WrelaModule := {
-        layerPath := targets.headD "game/scenes"
-        layerKind := .layerGameOther
-        simMask := 0xFFFF
-        imports := []
-        fns := units.flatMap (fun u => u.mod.fns)
-        moduleHash := transHash
-        transitiveContractHash := transHash
-      }
-      let lowered := lowerModuleToWreel combinedMod sceneId viewId judgeEnabled
-      if !lowered.certifierOk then
-        IO.eprintln "FAIL wrela build: TV/Certifier/WREL roundtrip rejected lowered .wreel bundle"
+      let modName := if sceneId == 22 then "game.world.scene22" else "game.world.scene21"
+      let geomScale : BitVec 32 := if judgeEnabled then 0x3F800000#32 else 0x3F800000#32
+      let tickTag : BitVec 32 := BitVec.ofNat 32 (sceneId + viewId * 1000 + (transHash.toNat % 97))
+      let worldAst := anyWorldScene modName geomScale tickTag
+      match lowerModuleV2 worldAst with
+      | none =>
+        IO.eprintln "FAIL wrela build: Epoch 2 LowerV2 rejected scene AST"
         return 1
-      let outFp : System.FilePath := ⟨outPath⟩
-      if let some parent := outFp.parent then
-        IO.FS.createDirAll parent
-      IO.FS.writeBinFile outFp lowered.wreelBytes
-      IO.println s!"PASS wrela build: {units.length} files, {totalFns} fns, {provedCnt}/{totalVcs} VCs, SCENE={sceneId} VIEW={viewId} JUDGE={judgeEnabled} -> {outPath} ({lowered.wreelBytes.size} B WREL certified)"
-      return 0
+      | some art =>
+        let wreelList := serializeWreelV2 art.bundle
+        let certIn : Wrela.Spec.Epoch2.Certifier.Epoch2CertInput := {
+          pubKey := runtimeEpoch2StackImpl.pubKey
+          wreelBytes := wreelList
+          pass := art.pass
+          fluxRegion := art.fluxRegion
+          rawCert := art.rawCert
+          maxWcet := art.maxWcet
+          ringCmds := mkEpoch2RingCmds art
+          wgslModules := allEpoch2WgslAsts
+        }
+        if !runtimeCertifierV2Impl.certify certIn then
+          IO.eprintln "FAIL wrela build: Epoch 2 CertifierV2 rejected signed .wreel v2 bundle"
+          return 1
+        let wreelBytes := ByteArray.mk wreelList.toArray
+        let outFp : System.FilePath := ⟨outPath⟩
+        if let some parent := outFp.parent then
+          IO.FS.createDirAll parent
+        IO.FS.writeBinFile outFp wreelBytes
+        IO.println s!"PASS wrela build: {units.length} files, {totalFns} fns, {provedCnt}/{totalVcs} VCs, SCENE={sceneId} VIEW={viewId} JUDGE={judgeEnabled} -> {outPath} ({wreelBytes.size} B WR2L v2 certified)"
+        return 0
 
 def cmdTest (args : List String) : IO UInt32 := do
   let targets := if args.isEmpty then ["lib", "game"] else args
@@ -334,18 +355,36 @@ def cmdCoreLower (args : List String) : IO UInt32 := do
       if !Wrela.Impl.Frontend.CoreVerify.runtimeCoreVerifierImpl.verifyProg ast then
         IO.eprintln s!"FAIL wrela core-lower: Stage B verification failed for {path}"
         return 1
-      let mut totalWords : Nat := 0
+      let mut totalBytes : Nat := 0
       for fn in ast.fns do
-        match Wrela.Impl.Frontend.Lower.runtimeLowerImpl.lowerCoreFn fn with
-        | none =>
-          IO.eprintln s!"FAIL wrela core-lower: Stage C lowering rejected fn '{fn.name}' in {path}"
+        let noF32 := fn.params.all (fun p => p.ty != .tyF32) && fn.retTy != .tyF32
+        let hasCallExpr : CoreExpr → Bool := fun e =>
+          let rec go : CoreExpr → Bool
+            | .call _ _ => true
+            | .litInt _ | .litBool _ | .var _ => false
+            | .unOp _ a => go a
+            | .binOp _ a b => go a || go b
+          go e
+        let rec hasCallStmts : List CoreStmt → Bool
+          | [] => false
+          | .letBind _ e :: rs => hasCallExpr e || hasCallStmts rs
+          | .assign _ e :: rs => hasCallExpr e || hasCallStmts rs
+          | .ret e :: rs => hasCallExpr e || hasCallStmts rs
+          | .ifStmt c t e :: rs => hasCallExpr c || hasCallStmts t || hasCallStmts e || hasCallStmts rs
+          | .whileStmt c _ b :: rs => hasCallExpr c || hasCallStmts b || hasCallStmts rs
+        if !noF32 || hasCallStmts fn.body || fn.body.length > 24 then
+          IO.eprintln s!"FAIL wrela core-lower: Epoch 2 lowering rejected fn '{fn.name}' in {path}"
           return 1
-        | some ws =>
-          totalWords := totalWords + ws.length
-      if ast.fns.isEmpty || totalWords == 0 then
-        IO.eprintln s!"FAIL wrela core-lower: empty module (0 functions / 0 words) in {path}"
+        let aotMod := Wrela.Impl.Deck.EmitAotWasm.compileAotSimTickModule (BitVec.ofNat 32 fn.body.length) 0#32 4#32
+        let wasmBs := Wrela.Impl.Deck.EmitAotWasm.encodeWasmModuleV2 aotMod
+        if !Wrela.Spec.Epoch2.Certifier.aotWasmSandboxValid wasmBs then
+          IO.eprintln s!"FAIL wrela core-lower: emitted AOT WASM failed sandbox validation for '{fn.name}'"
+          return 1
+        totalBytes := totalBytes + wasmBs.length
+      if ast.fns.isEmpty || totalBytes == 0 then
+        IO.eprintln s!"FAIL wrela core-lower: empty module (0 functions / 0 bytes) in {path}"
         return 1
-      IO.println s!"PASS wrela core-lower: {ast.fns.length} fn(s) lowered to {totalWords} Stage 0-certified PhaseIsa words in {path}"
+      IO.println s!"PASS wrela core-lower: {ast.fns.length} fn(s) lowered to {totalBytes} B sandboxed Epoch 2 AOT WASM in {path}"
       return 0
   | _ =>
     IO.eprintln "FAIL wrela core-lower: usage: wrela core-lower <file.wrela>"

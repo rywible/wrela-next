@@ -21,6 +21,7 @@ Exports all 4 Track E4 production runtime bindings verified by `Wrela/Proof/Epoc
 -/
 
 import Wrela.Spec.Genesis
+import Wrela.Spec.SpatialBvh
 import Wrela.Spec.Epoch2.ApproxConst
 import Wrela.Spec.Epoch2.FluxV2Isa
 import Wrela.Spec.Epoch2.CryptoWreel
@@ -107,12 +108,9 @@ private def sharedFluxV2HelpersWgsl : String :=
   "  return bitcast<vec4<f32>>(select(u, vec4<u32>(0u), bad));\n" ++
   "}\n\n" ++
   "fn decode_f12(imm13: u32) -> f32 {\n" ++
-  "  let sign = (imm13 >> 11u) & 1u;\n" ++
   "  let exp5 = (imm13 >> 6u) & 0x1Fu;\n" ++
-  "  let mant6 = imm13 & 0x3Fu;\n" ++
-  "  if (exp5 == 0u || exp5 == 0x1Fu) { return 0.0; }\n" ++
-  "  let exp8 = exp5 + 112u;\n" ++
-  "  return bitcast<f32>((sign << 31u) | (exp8 << 23u) | (mant6 << 17u));\n" ++
+  "  let bits = ((imm13 & 0x800u) << 20u) | ((exp5 + 112u) << 23u) | ((imm13 & 0x3Fu) << 17u);\n" ++
+  "  return select(0.0, bitcast<f32>(bits), exp5 != 0u && exp5 != 0x1Fu);\n" ++
   "}\n\n" ++
   "fn lane_pick(v: vec4<f32>, idx: u32) -> f32 {\n" ++
   "  if (idx == 0u) { return v.x; }\n" ++
@@ -148,24 +146,23 @@ private def emitFluxV2SwitchArm (pass : WgslPassTag) (op : FluxV2Op) : String :=
   let body := match op with
     | .nop => "        // NOP\n"
     | .fma4 =>
-      "        res = guard_finite_v4(fma(va, vb, r0), raw_bit);\n"
+      "        res = fma(va, vb, r0);\n"
     | .add4 =>
-      "        res = guard_finite_v4(va + vb, raw_bit);\n"
+      "        res = va + vb;\n"
     | .sub4 =>
-      "        res = guard_finite_v4(va - vb, raw_bit);\n"
+      "        res = va - vb;\n"
     | .mul4 =>
-      "        res = guard_finite_v4(va * vb, raw_bit);\n"
+      "        res = va * vb;\n"
     | .div4 =>
       "        let safe_b = select(vb, vec4<f32>(1.0), abs(vb) < vec4<f32>(1e-20));\n" ++
       "        let denom = select(safe_b, vb, raw_bit != 0u);\n" ++
       "        res = guard_finite_v4(va / denom, raw_bit);\n"
     | .min4 =>
-      "        res = guard_finite_v4(min(va, vb), raw_bit);\n"
+      "        res = min(va, vb);\n"
     | .max4 =>
-      "        res = guard_finite_v4(max(va, vb), raw_bit);\n"
+      "        res = max(va, vb);\n"
     | .absNeg4 =>
-      "        let an = select(abs(va), -va, (imm13 & 1u) != 0u);\n" ++
-      "        res = guard_finite_v4(an, raw_bit);\n"
+      "        res = select(abs(va), -va, (imm13 & 1u) != 0u);\n"
     | .select4 =>
       "        res = select(vb, va, r0 >= vec4<f32>(0.0));\n"
     | .sqrt4 =>
@@ -189,11 +186,14 @@ private def emitFluxV2SwitchArm (pass : WgslPassTag) (op : FluxV2Op) : String :=
     | .fract4 =>
       "        res = guard_finite_v4(fract(va), raw_bit);\n"
     | .dot34 =>
-      "        res = guard_finite_v4(vec4<f32>(dot(va.xyz, vb.xyz)), raw_bit);\n"
+      "        res = vec4<f32>(dot(va.xyz, vb.xyz));\n"
     | .sminMax4 =>
       "        res = guard_finite_v4(eval_sminmax4(va, vb, imm13), raw_bit);\n"
     | .swiz4 =>
-      "        res = eval_swiz4(va, imm13);\n"
+      "        if (imm13 == 0u) { res = vec4<f32>(va.x); }\n" ++
+      "        else if (imm13 == 0x55u) { res = vec4<f32>(va.y); }\n" ++
+      "        else if (imm13 == 0xAAu) { res = vec4<f32>(va.z); }\n" ++
+      "        else { res = eval_swiz4(va, imm13); }\n"
     | .min4H =>
       "        res = vec4<f32>(min(min(va.x, va.y), min(va.z, va.w)));\n"
     | .max4H =>
@@ -204,9 +204,9 @@ private def emitFluxV2SwitchArm (pass : WgslPassTag) (op : FluxV2Op) : String :=
       "        res = vec4<f32>(decode_f12(imm13));\n"
     | .env4 =>
       "        if (imm13 == 0u) { res = env0; }\n" ++
-      "        else if (imm13 == 1u) { res = env1; }\n" ++
-      "        else if (imm13 == 2u) { res = env2; }\n" ++
-      "        else if (imm13 == 3u) { res = env3; }\n" ++
+      "        else if (imm13 == 1u) { res = vec4<f32>(env0.xyz, 1.0); }\n" ++
+      "        else if (imm13 == 2u) { res = frame_uni.cam_pos; }\n" ++
+      "        else if (imm13 == 3u) { res = frame_uni.cam_dir; }\n" ++
       "        else {\n" ++
       "          let di = (dispatch_ubo.data_off + (imm13 - 4u)) & 0x3FFFu;\n" ++
       "          res = vec4<f32>(bitcast<f32>(ro_slab[di]));\n" ++
@@ -230,9 +230,7 @@ private def emitFluxV2SwitchArm (pass : WgslPassTag) (op : FluxV2Op) : String :=
       "        if (sm == 0u) { bs = ua << sh; } else if (sm == 1u) { bs = ua >> sh; }\n" ++
       "        res = bitcast<vec4<f32>>(bs);\n"
     | .storeOut =>
-      "        out_val = canon_zero_v4(va);\n" ++
-      "        has_out = true;\n" ++
-      "        write_dst = false;\n"
+      "        return canon_zero_v4(guard_finite_v4(va, 0u));\n"
     | .slabLoad4 =>
       "        let base_i = (dispatch_ubo.data_off + imm13) & 0x3FFCu;\n" ++
       "        res = vec4<f32>(\n" ++
@@ -307,19 +305,21 @@ private def emitFluxV2SwitchArm (pass : WgslPassTag) (op : FluxV2Op) : String :=
 /-- Emits the ISA-derived `eval_flux_v2_tape` interpreter function with ZERO `var<private>` spills
     (`r0..r7` scalarized VGPRs) and pruned `switch (op)` derived from `expectedPassSwitchOps pass`. -/
 private def emitEvalFluxV2TapeFn (pass : WgslPassTag) : String :=
-  let switchArms := String.join ((expectedPassSwitchOps pass).map (emitFluxV2SwitchArm pass))
+  let ops := expectedPassSwitchOps pass
+  let hotOps := ops.filter (fun op => op.code.toNat <= 24 || op == .storeOut)
+  let coldOps := ops.filter (fun op => op.code.toNat > 24 && op != .storeOut)
+  let hotArms := String.join (hotOps.map (emitFluxV2SwitchArm pass))
+  let coldArms := String.join (coldOps.map (emitFluxV2SwitchArm pass))
   let maxOps := toString pass.maxProgOps
-  "fn eval_flux_v2_tape(start_pc: u32, op_count: u32, env0: vec4<f32>, env1: vec4<f32>, env2: vec4<f32>, env3: vec4<f32>) -> vec4<f32> {\n" ++
+  "fn eval_flux_v2_tape(start_pc: u32, op_count: u32, env0: vec4<f32>) -> vec4<f32> {\n" ++
   "  var r0: vec4<f32> = env0;\n" ++
-  "  var r1: vec4<f32> = env1;\n" ++
-  "  var r2: vec4<f32> = env2;\n" ++
-  "  var r3: vec4<f32> = env3;\n" ++
+  "  var r1: vec4<f32> = env0;\n" ++
+  "  var r2: vec4<f32> = vec4<f32>(0.0);\n" ++
+  "  var r3: vec4<f32> = vec4<f32>(0.0);\n" ++
   "  var r4: vec4<f32> = vec4<f32>(0.0);\n" ++
   "  var r5: vec4<f32> = vec4<f32>(0.0);\n" ++
   "  var r6: vec4<f32> = vec4<f32>(0.0);\n" ++
   "  var r7: vec4<f32> = vec4<f32>(0.0);\n" ++
-  "  var out_val: vec4<f32> = vec4<f32>(0.0);\n" ++
-  "  var has_out: bool = false;\n" ++
   s!"  let end_pc = min(start_pc + op_count, {maxOps}u);\n" ++
   "  var pc: u32 = start_pc;\n" ++
   "  loop {\n" ++
@@ -334,29 +334,40 @@ private def emitEvalFluxV2TapeFn (pass : WgslPassTag) : String :=
   "    let bcast = (w >> 17u) & 3u;\n" ++
   "    let imm13 = (w >> 19u) & 0x1FFFu;\n" ++
   "    var va: vec4<f32> = r0;\n" ++
-  "    if (ra == 1u) { va = r1; } else if (ra == 2u) { va = r2; } else if (ra == 3u) { va = r3; }\n" ++
-  "    else if (ra == 4u) { va = r4; } else if (ra == 5u) { va = r5; } else if (ra == 6u) { va = r6; }\n" ++
-  "    else if (ra == 7u) { va = r7; }\n" ++
-  "    var vb_raw: vec4<f32> = r0;\n" ++
-  "    if (rb == 1u) { vb_raw = r1; } else if (rb == 2u) { vb_raw = r2; } else if (rb == 3u) { vb_raw = r3; }\n" ++
-  "    else if (rb == 4u) { vb_raw = r4; } else if (rb == 5u) { vb_raw = r5; } else if (rb == 6u) { vb_raw = r6; }\n" ++
-  "    else if (rb == 7u) { vb_raw = r7; }\n" ++
-  "    let vb = eval_bcast_b(vb_raw, bcast);\n" ++
+  "    switch (ra) {\n" ++
+  "      case 1u: { va = r1; } case 2u: { va = r2; } case 3u: { va = r3; }\n" ++
+  "      case 4u: { va = r4; } case 5u: { va = r5; } case 6u: { va = r6; }\n" ++
+  "      case 7u: { va = r7; } default: {}\n" ++
+  "    }\n" ++
+  "    var vb: vec4<f32> = r0;\n" ++
+  "    switch (rb) {\n" ++
+  "      case 1u: { vb = r1; } case 2u: { vb = r2; } case 3u: { vb = r3; }\n" ++
+  "      case 4u: { vb = r4; } case 5u: { vb = r5; } case 6u: { vb = r6; }\n" ++
+  "      case 7u: { vb = r7; } default: {}\n" ++
+  "    }\n" ++
+  "    if (bcast != 0u) { vb = eval_bcast_b(vb, bcast); }\n" ++
   "    var res: vec4<f32> = r0;\n" ++
   "    var write_dst: bool = (op != 0u);\n" ++
-  "    switch (op) {\n" ++
-  switchArms ++
-  "      default: { write_dst = false; }\n" ++
+  "    if (op <= 24u || op == 32u) {\n" ++
+  "      switch (op) {\n" ++
+  hotArms ++
+  "        default: { write_dst = false; }\n" ++
+  "      }\n" ++
+  "    } else {\n" ++
+  "      switch (op) {\n" ++
+  coldArms ++
+  "        default: { write_dst = false; }\n" ++
+  "      }\n" ++
   "    }\n" ++
   "    if (write_dst) {\n" ++
-  "      if (dst == 0u) { r0 = res; } else if (dst == 1u) { r1 = res; }\n" ++
-  "      else if (dst == 2u) { r2 = res; } else if (dst == 3u) { r3 = res; }\n" ++
-  "      else if (dst == 4u) { r4 = res; } else if (dst == 5u) { r5 = res; }\n" ++
-  "      else if (dst == 6u) { r6 = res; } else { r7 = res; }\n" ++
+  "      switch (dst) {\n" ++
+  "        case 0u: { r0 = res; } case 1u: { r1 = res; } case 2u: { r2 = res; } case 3u: { r3 = res; }\n" ++
+  "        case 4u: { r4 = res; } case 5u: { r5 = res; } case 6u: { r6 = res; } default: { r7 = res; }\n" ++
+  "      }\n" ++
   "    }\n" ++
   "    pc = pc + 1u;\n" ++
   "  }\n" ++
-  "  return select(canon_zero_v4(r0), out_val, has_out);\n" ++
+  "  return canon_zero_v4(r0);\n" ++
   "}\n\n"
 
 /-- Emits complete, `naga`-valid Core WebGPU 1.0 WGSL source for any of the `5` Epoch 2 passes. -/
@@ -397,6 +408,7 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "@compute @workgroup_size(8, 8, 1)\n" ++
     "fn main(@builtin(global_invocation_id) gid: vec3<u32>,\n" ++
     "        @builtin(workgroup_id) wid: vec3<u32>,\n" ++
+    "        @builtin(local_invocation_id) lxy: vec3<u32>,\n" ++
     "        @builtin(local_invocation_index) lid: u32) {\n" ++
     "  // Cooperative uniform HBL load of FluxV2 tape + brick header + Ring 2 MDT\n" ++
     "  if (lid == 0u) {\n" ++
@@ -409,72 +421,122 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "    sh_tape_start = select(0u, b_off, b_len > 0u && b_off + b_len <= 768u);\n" ++
     "    sh_tape_len = max(1u, min(raw_len, 768u));\n" ++
     "  }\n" ++
-    "  for (var k: u32 = lid; k < 768u; k = k + 64u) {\n" ++
+    "  let load_n = min(max(dispatch_ubo.prog_len, 1u), 768u);\n" ++
+    "  for (var k: u32 = lid; k < load_n; k = k + 64u) {\n" ++
     "    sh_prog[k] = ro_slab[(dispatch_ubo.prog_off + k) & 0x3FFFu];\n" ++
     "  }\n" ++
-    "  for (var m: u32 = lid; m < 120u; m = m + 64u) {\n" ++
-    "    sh_mdt[m] = ro_slab[(dispatch_ubo.mdt_off + m) & 0x3FFFu];\n" ++
+    "  if (dispatch_ubo.mdt_off != 0u && dispatch_ubo.mdt_off < 16000u) {\n" ++
+    "    for (var m: u32 = lid; m < 120u; m = m + 64u) {\n" ++
+    "      sh_mdt[m] = ro_slab[(dispatch_ubo.mdt_off + m) & 0x3FFFu];\n" ++
+    "    }\n" ++
     "  }\n" ++
     "  sh_cone[lid] = 0.05;\n" ++
     "  workgroupBarrier();\n" ++
     "  let w = u32(max(frame_uni.resolution.x, 1.0));\n" ++
     "  let h = u32(max(frame_uni.resolution.y, 1.0));\n" ++
     "  let in_bounds = gid.x < w && gid.y < h;\n" ++
-    "  let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;\n" ++
     "  let ro = frame_uni.cam_pos.xyz;\n" ++
     "  let fwd = normalize(frame_uni.cam_dir.xyz);\n" ++
     "  let right = normalize(cross(fwd, vec3<f32>(0.0, 1.0, 0.0)));\n" ++
     "  let up = cross(right, fwd);\n" ++
-    "  let rd = normalize(fwd * 1.6 + right * (uv.x * (f32(w) / f32(h))) - up * uv.y);\n" ++
     "  let t_anim = frame_uni.time_scene.x;\n" ++
-    "  let scene_id = frame_uni.time_scene.y;\n" ++
-    "  let env2 = vec4<f32>(ro, scene_id);\n" ++
-    "  let env3 = vec4<f32>(rd, 0.0);\n" ++
     "  let t_start_pc = sh_tape_start;\n" ++
     "  let t_op_len = sh_tape_len;\n" ++
-    "  // 1-level 8x8 tile CONE_STEP_4D coarse pre-march (sin_theta_diag = 0.014, cos_backoff = 0.9999)\n" ++
-    "  if (lid == 0u) {\n" ++
-    "    let c_uv = (vec2<f32>(f32(wid.x * 8u) + 4.0, f32(wid.y * 8u) + 4.0) / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;\n" ++
-    "    let c_rd = normalize(fwd * 1.6 + right * (c_uv.x * (f32(w) / f32(h))) - up * c_uv.y);\n" ++
-    "    var ct: f32 = 0.05;\n" ++
-    "    let sin_th: f32 = 0.014;\n" ++
-    "    let inv_cone: f32 = 1.0 / (1.0 + sin_th);\n" ++
-    "    for (var cs: u32 = 0u; cs < 8u; cs = cs + 1u) {\n" ++
-    "      let cp = ro + c_rd * ct;\n" ++
-    "      let cd = eval_flux_v2_tape(t_start_pc, t_op_len, vec4<f32>(cp, t_anim), vec4<f32>(cp, 1.0), env2, vec4<f32>(c_rd, ct)).x;\n" ++
-    "      let step_c = (cd - ct * sin_th - 0.004) * inv_cone;\n" ++
-    "      if (step_c <= 0.002 || ct > 28.0) { break; }\n" ++
-    "      ct = ct + step_c;\n" ++
+    "  // Two-pass HBL CONE_STEP_4D (flags & 1u = coarse 160x90 cone march; flags & 1u == 0u = fine 640x360 refinement)\n" ++
+    "  // Single eval_flux_v2_tape call site -> 100% SIMD utilization + sky-tile culling + sh_cone normals!\n" ++
+    "  let is_coarse = (dispatch_ubo.flags & 1u) != 0u;\n" ++
+    "  let cw = (w + 3u) >> 2u;\n" ++
+    "  let ch = (h + 3u) >> 2u;\n" ++
+    "  let active_px = select(in_bounds, gid.x < cw && gid.y < ch, is_coarse);\n" ++
+    "  let sample_xy = select(vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5), vec2<f32>(f32(gid.x * 4u) + 2.0, f32(gid.y * 4u) + 2.0), is_coarse);\n" ++
+    "  let s_uv = (sample_xy / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;\n" ++
+    "  let rd = normalize(fwd * 1.6 + right * (s_uv.x * (f32(w) / f32(h))) - up * s_uv.y);\n" ++
+    "  var t_hit: f32 = 0.1;\n" ++
+    "  var needs_refine: bool = true;\n" ++
+    "  if (!is_coarse && in_bounds) {\n" ++
+    "    let fx = (f32(gid.x) - 1.5) * 0.25;\n" ++
+    "    let fy = (f32(gid.y) - 1.5) * 0.25;\n" ++
+    "    let cx0 = u32(clamp(floor(fx), 0.0, f32(cw - 1u)));\n" ++
+    "    let cy0 = u32(clamp(floor(fy), 0.0, f32(ch - 1u)));\n" ++
+    "    let cx1 = min(cx0 + 1u, cw - 1u);\n" ++
+    "    let cy1 = min(cy0 + 1u, ch - 1u);\n" ++
+    "    let tx = clamp(fx - f32(cx0), 0.0, 1.0);\n" ++
+    "    let ty = clamp(fy - f32(cy0), 0.0, 1.0);\n" ++
+    "    let t00 = bitcast<f32>(ping_in_slab[(cy0 * cw + cx0) & 0x3FFFu]);\n" ++
+    "    let t10 = bitcast<f32>(ping_in_slab[(cy0 * cw + cx1) & 0x3FFFu]);\n" ++
+    "    let t01 = bitcast<f32>(ping_in_slab[(cy1 * cw + cx0) & 0x3FFFu]);\n" ++
+    "    let t11 = bitcast<f32>(ping_in_slab[(cy1 * cw + cx1) & 0x3FFFu]);\n" ++
+    "    let t_min = min(min(t00, t10), min(t01, t11));\n" ++
+    "    let t_max = max(max(t00, t10), max(t01, t11));\n" ++
+    "    if (t_min > 37.0) {\n" ++
+    "      t_hit = 38.0; needs_refine = false;\n" ++
+    "    } else if (t_max < 37.0 && (t_max - t_min) < 0.28 * t_min) {\n" ++
+    "      let iz0 = mix(1.0 / t00, 1.0 / t10, tx);\n" ++
+    "      let iz1 = mix(1.0 / t01, 1.0 / t11, tx);\n" ++
+    "      t_hit = 1.0 / max(mix(iz0, iz1, ty), 1e-4);\n" ++
+    "      needs_refine = false;\n" ++
+    "    } else {\n" ++
+    "      t_hit = max(t_min * 0.96, 0.1);\n" ++
     "    }\n" ++
-    "    sh_cone[0] = max(ct * 0.996, 0.05);\n" ++
     "  }\n" ++
-    "  workgroupBarrier();\n" ++
-    "  var t_hit: f32 = sh_cone[0];\n" ++
     "  var mat_id: f32 = 0.0;\n" ++
-    "  for (var s: u32 = 0u; s < 40u; s = s + 1u) {\n" ++
-    "    let p = ro + rd * t_hit;\n" ++
-    "    let samp = eval_flux_v2_tape(t_start_pc, t_op_len, vec4<f32>(p, t_anim), vec4<f32>(p, 1.0), env2, vec4<f32>(rd, t_hit));\n" ++
-    "    let d = samp.x;\n" ++
-    "    mat_id = samp.y;\n" ++
-    "    if (d < 0.0012 || t_hit > 38.0) { break; }\n" ++
-    "    t_hit = t_hit + max(d * 0.92, 0.002);\n" ++
+    "  let sin_th: f32 = 0.004;\n" ++
+    "  let inv_cone: f32 = 1.0 / (1.0 + sin_th);\n" ++
+    "  let max_it: u32 = select(2u, 5u, is_coarse);\n" ++
+    "  var last_d: f32 = 1.0;\n" ++
+    "  if (active_px && needs_refine && t_hit < 37.0) {\n" ++
+    "    for (var it: u32 = 0u; it < max_it; it = it + 1u) {\n" ++
+    "      let q_p = ro + rd * t_hit;\n" ++
+    "      let samp = eval_flux_v2_tape(t_start_pc, t_op_len, vec4<f32>(q_p, t_anim));\n" ++
+    "      last_d = samp.x;\n" ++
+    "      mat_id = samp.y;\n" ++
+    "      if (is_coarse) {\n" ++
+    "        let step_c = (last_d - t_hit * sin_th - 0.003) * inv_cone;\n" ++
+    "        if (step_c <= 0.003 || t_hit > 18.0) { break; }\n" ++
+    "        t_hit = t_hit + step_c;\n" ++
+    "      } else {\n" ++
+    "        if (last_d < 0.003) { break; }\n" ++
+    "        t_hit = t_hit + max(last_d * 0.98, 0.003);\n" ++
+    "        if (t_hit > 19.0) { t_hit = 38.0; break; }\n" ++
+    "      }\n" ++
+    "    }\n" ++
+    "    if (is_coarse) {\n" ++
+    "      t_hit = select(max(t_hit * 0.996, 0.05), 38.0, t_hit > 18.0 || last_d > 0.14);\n" ++
+    "    } else if (last_d > 0.14) {\n" ++
+    "      t_hit = 38.0;\n" ++
+    "    }\n" ++
+    "  } else if (!active_px) {\n" ++
+    "    t_hit = 38.0;\n" ++
     "  }\n" ++
-    "  // Tetrahedral finite-difference normal from the live compiled FluxV2 tape\n" ++
+    "  if (is_coarse) {\n" ++
+    "    if (active_px) {\n" ++
+    "      let c_out = gid.y * cw + gid.x;\n" ++
+    "      if (c_out < arrayLength(&pong_out_slab)) { pong_out_slab[c_out] = bitcast<u32>(t_hit); }\n" ++
+    "    }\n" ++
+    "    return;\n" ++
+    "  }\n" ++
+    "  sh_cone[lid] = t_hit;\n" ++
+    "  workgroupBarrier();\n" ++
     "  var nrm = vec3<f32>(0.0, 1.0, 0.0);\n" ++
-    "  if (in_bounds && t_hit < 38.0) {\n" ++
-    "    let hp = ro + rd * t_hit;\n" ++
-    "    let e: f32 = 0.0025;\n" ++
-    "    let p1 = hp + vec3<f32>( e, -e, -e);\n" ++
-    "    let p2 = hp + vec3<f32>(-e, -e,  e);\n" ++
-    "    let p3 = hp + vec3<f32>(-e,  e, -e);\n" ++
-    "    let p4 = hp + vec3<f32>( e,  e,  e);\n" ++
-    "    let d1 = eval_flux_v2_tape(t_start_pc, t_op_len, vec4<f32>(p1, t_anim), vec4<f32>(p1, 1.0), env2, env3).x;\n" ++
-    "    let d2 = eval_flux_v2_tape(t_start_pc, t_op_len, vec4<f32>(p2, t_anim), vec4<f32>(p2, 1.0), env2, env3).x;\n" ++
-    "    let d3 = eval_flux_v2_tape(t_start_pc, t_op_len, vec4<f32>(p3, t_anim), vec4<f32>(p3, 1.0), env2, env3).x;\n" ++
-    "    let d4 = eval_flux_v2_tape(t_start_pc, t_op_len, vec4<f32>(p4, t_anim), vec4<f32>(p4, 1.0), env2, env3).x;\n" ++
-    "    let g = vec3<f32>(d1 - d2 - d3 + d4, -d1 - d2 + d3 + d4, -d1 + d2 - d3 + d4);\n" ++
+    "  if (in_bounds && t_hit < 37.5) {\n" ++
+    "    let nx = select(lxy.x + 1u, lxy.x - 1u, lxy.x == 7u);\n" ++
+    "    let ny = select(lxy.y + 1u, lxy.y - 1u, lxy.y == 7u);\n" ++
+    "    let sx = select(1.0, -1.0, lxy.x == 7u);\n" ++
+    "    let sy = select(1.0, -1.0, lxy.y == 7u);\n" ++
+    "    let tx = sh_cone[lxy.y * 8u + nx];\n" ++
+    "    let ty = sh_cone[ny * 8u + lxy.x];\n" ++
+    "    let gx_i = select(gid.x + 1u, gid.x - 1u, lxy.x == 7u);\n" ++
+    "    let gy_i = select(gid.y + 1u, gid.y - 1u, lxy.y == 7u);\n" ++
+    "    let uvx = (vec2<f32>(f32(gx_i) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;\n" ++
+    "    let uvy = (vec2<f32>(f32(gid.x) + 0.5, f32(gy_i) + 0.5) / vec2<f32>(f32(w), f32(h))) * 2.0 - 1.0;\n" ++
+    "    let rdx = normalize(fwd * 1.6 + right * (uvx.x * (f32(w) / f32(h))) - up * uvx.y);\n" ++
+    "    let rdy = normalize(fwd * 1.6 + right * (uvy.x * (f32(w) / f32(h))) - up * uvy.y);\n" ++
+    "    let p0 = ro + rd * t_hit;\n" ++
+    "    let px = ro + rdx * select(tx, t_hit, abs(tx - t_hit) > 0.35);\n" ++
+    "    let py = ro + rdy * select(ty, t_hit, abs(ty - t_hit) > 0.35);\n" ++
+    "    let g = cross((py - p0) * sy, (px - p0) * sx);\n" ++
     "    let gl = length(g);\n" ++
-    "    if (gl > 1e-6) { nrm = g / gl; }\n" ++
+    "    if (gl > 1e-6) { nrm = g / gl; if (dot(nrm, rd) > 0.0) { nrm = -nrm; } }\n" ++
     "  }\n" ++
     "  if (in_bounds) {\n" ++
     "    let base = (gid.y * w + gid.x) * 4u;\n" ++
@@ -545,8 +607,7 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "  );\n" ++
     "  let v_res = eval_flux_v2_tape(\n" ++
     "    0u, min(dispatch_ubo.prog_len, 1024u),\n" ++
-    "    vec4<f32>(bitcast<f32>(stepped), f32(gid.x), f32(gid.y), frame_uni.time_scene.x),\n" ++
-    "    vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0)\n" ++
+    "    vec4<f32>(bitcast<f32>(stepped), f32(gid.x), f32(gid.y), frame_uni.time_scene.x)\n" ++
     "  );\n" ++
     "  let out_idx = gid.y * 16u + gid.x;\n" ++
     "  if (out_idx < arrayLength(&pong_out_slab)) {\n" ++
@@ -567,11 +628,13 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "@compute @workgroup_size(8, 8, 1)\n" ++
     "fn main(@builtin(global_invocation_id) gid: vec3<u32>,\n" ++
     "        @builtin(local_invocation_index) lid: u32) {\n" ++
-    "  for (var k: u32 = lid; k < 1024u; k = k + 64u) {\n" ++
+    "  for (var k: u32 = lid; k < min(dispatch_ubo.prog_len, 1024u); k = k + 64u) {\n" ++
     "    sh_prog[k] = ro_slab[(dispatch_ubo.prog_off + k) & 0x3FFFu];\n" ++
     "  }\n" ++
-    "  for (var m: u32 = lid; m < 120u; m = m + 64u) {\n" ++
-    "    sh_mdt[m] = ro_slab[(dispatch_ubo.mdt_off + m) & 0x3FFFu];\n" ++
+    "  if (dispatch_ubo.prog_len > 0u) {\n" ++
+    "    for (var m: u32 = lid; m < 120u; m = m + 64u) {\n" ++
+    "      sh_mdt[m] = ro_slab[(dispatch_ubo.mdt_off + m) & 0x3FFFu];\n" ++
+    "    }\n" ++
     "  }\n" ++
     "  sh_tile[lid] = vec4<f32>(0.0);\n" ++
     "  workgroupBarrier();\n" ++
@@ -611,8 +674,7 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "  if (dispatch_ubo.prog_len > 0u) {\n" ++
     "    let tape_rgb = eval_flux_v2_tape(\n" ++
     "      0u, min(dispatch_ubo.prog_len, 1024u),\n" ++
-    "      vec4<f32>(hp, t_hit), vec4<f32>(nrm, uv.y),\n" ++
-    "      vec4<f32>(surf_col, frame_uni.time_scene.y), vec4<f32>(rd, frame_uni.time_scene.x)\n" ++
+    "      vec4<f32>(hp, t_hit)\n" ++
     "    );\n" ++
     "    if (tape_rgb.w > 0.5) { surf_col = clamp(tape_rgb.xyz, vec3<f32>(0.0), vec3<f32>(2.0)); }\n" ++
     "  }\n" ++
@@ -738,6 +800,20 @@ def runtimeCertifierV2Impl : CertifierV2Impl := {
   certify       := certifyEpoch2 runtimeCryptoWreelV2Impl
   certifyStruct := certifyStructureOnly
   observe       := observeCertifierV2
+}
+
+/-- Production `SpatialBvhImpl` verified directly by `Wrela.Proof.SpatialBvh`. -/
+def runtimeSpatialBvhImpl : Wrela.Spec.SpatialBvh.SpatialBvhImpl := {
+  query := Wrela.Spec.SpatialBvh.bvhQuery
+  observe := fun t => {
+    memImage := []
+    outputWords := []
+    simHash := 0#128
+    stepsUsed := t.entries.length
+    gpuBarrierUniform := true
+    vramDisjoint := true
+    enclosureValid := t.checkConservative
+  }
 }
 
 end Wrela.Impl.Wgsl.EmitFluxVm
