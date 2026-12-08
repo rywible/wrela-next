@@ -14,11 +14,17 @@ Implements:
 
 import Wrela.Impl.Codec.Png
 import Wrela.Impl.Cli.BrowserServer
+import Wrela.Impl.Sim.CpuRefImage
+import Wrela.Spec.Epoch2.CryptoWreel
+import Wrela.Spec.Epoch3.VisualCert
 
 namespace Wrela.Impl.Cli.ImageTools
 
 open Wrela.Impl.Codec.Png
 open Wrela.Impl.Cli.BrowserServer
+open Wrela.Impl.Sim.CpuRefImage
+open Wrela.Spec.Epoch2.CryptoWreel
+open Wrela.Spec.Epoch3.VisualCert
 
 def goldenPathFor (scene view : Nat) : String :=
   s!"tools/goldens/scene{scene}_v{view}.png"
@@ -250,6 +256,57 @@ def cmdProbe (scene view : Nat) (atPt? : Option (Nat × Nat))
   | .ok img =>
     IO.println s!"PASS {probeImage img atPt? box?}"
     pure 0
+
+/-- Renders a compiled `web/scene<N>.wreel` bundle offline on CPU via `CpuRefImage` (`0` Chromium!). -/
+def renderCpuOracleScene (scene view : Nat) (frameIdx : Nat := 0) : IO (Except String CpuOracleFrame) := do
+  let path := s!"web/scene{scene}.wreel"
+  if !(← System.FilePath.pathExists path) then
+    return .error s!"missing compiled .wreel v2 bundle: {path} (run `w emit`)"
+  let raw ← IO.FS.readBinFile path
+  match parseWreelV2 raw.data.toList with
+  | none => pure (.error s!"corrupt/unparseable .wreel v2 bundle: {path}")
+  | some b => pure (.ok (renderCpuOracleFrame b view frameIdx))
+
+/-- `w shot <scene> <view> --cpu-oracle -o <out.png>`: offline CPU reference PNG capture (`0` Chromium). -/
+def cmdShotCpuOracle (scene view : Nat) (outPng : String) : IO UInt32 := do
+  match ← renderCpuOracleScene scene view 0 with
+  | .error e =>
+    IO.eprintln s!"FAIL shot --cpu-oracle: {e}"
+    return 1
+  | .ok frame =>
+    let img : RgbaImage := { width := frame.width, height := frame.height, pixels := frame.rgba }
+    IO.FS.writeBinFile outPng (encodePng img)
+    IO.println s!"PASS shot --cpu-oracle (scene={scene} view={view}): {outPng} ({img.width}x{img.height}, 0 Chromium)"
+    pure 0
+
+/-- `w probe <scene> <view> --cpu-oracle [--at X,Y] [--box X,Y,W,H]`: offline CPU-oracle pixel probe. -/
+def cmdProbeCpuOracle (scene view : Nat) (atPt? : Option (Nat × Nat))
+    (box? : Option (Nat × Nat × Nat × Nat)) : IO UInt32 := do
+  match ← renderCpuOracleScene scene view 0 with
+  | .error e =>
+    IO.eprintln s!"FAIL probe --cpu-oracle: {e}"
+    return 1
+  | .ok frame =>
+    let img : RgbaImage := { width := frame.width, height := frame.height, pixels := frame.rgba }
+    IO.println s!"PASS probe --cpu-oracle (scene={scene} view={view}, 0 Chromium): {probeImage img atPt? box?}"
+    pure 0
+
+/-- Two-part ULP-aware CPU-oracle vs live Dawn WebGPU parity check (`>= 44 dB` smooth interior,
+    `>= 42 dB` `1 px` envelope, `< 1.5%` boundary pixels). -/
+def checkCpuOracleDawnParity (scene view : Nat) : IO UInt32 := do
+  let cpu ← match ← renderCpuOracleScene scene view 0 with
+    | .ok f => pure f
+    | .error e => IO.eprintln s!"FAIL cpu-oracle parity (scene={scene}): {e}"; return 1
+  let dawnImg ← match ← captureFrame scene view 0 with
+    | .ok img => pure img
+    | .error e => IO.eprintln s!"FAIL cpu-oracle parity Dawn capture (scene={scene}): {e}"; return 1
+  let m := compareCpuOracleToDawnRgba cpu dawnImg.pixels
+  let bndPct := Float.ofNat m.boundaryPxBps / 100.0
+  if m.interiorPsnrCentiDb < 4400 || m.envelopePsnrCentiDb < 4200 || m.boundaryPxBps >= 150 then
+    IO.eprintln s!"FAIL cpu-oracle parity (scene={scene} view={view}): interior={fmt2 m.interiorPsnrDb} dB (need >=44.00), envelope={fmt2 m.envelopePsnrDb} dB (need >=42.00), boundary={fmt2 bndPct}% (need <1.50%)"
+    return 1
+  IO.println s!"PASS cpu-oracle parity (scene={scene} view={view}): interior={fmt2 m.interiorPsnrDb} dB (>=44), envelope={fmt2 m.envelopePsnrDb} dB (>=42), boundary={fmt2 bndPct}% (<1.5%)"
+  pure 0
 
 /-- `w sheet <scene> [--views 0,1,2,3 | --frames 4] [-o sheet.png]`: multi-view or multi-frame contact sheet in 1 Chrome boot. -/
 def cmdSheet (scene : Nat) (views : List Nat) (frames : Nat) (outPng : String) : IO UInt32 := do

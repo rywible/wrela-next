@@ -531,8 +531,8 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "    let px = ro + rdx * select(tx, t_hit, abs(tx - t_hit) > 0.35);\n" ++
     "    let py = ro + rdy * select(ty, t_hit, abs(ty - t_hit) > 0.35);\n" ++
     "    let g = cross((py - p0) * sy, (px - p0) * sx);\n" ++
-    "    let gl = length(g);\n" ++
-    "    if (gl > 1e-6) { nrm = g / gl; if (dot(nrm, rd) > 0.0) { nrm = -nrm; } }\n" ++
+    "    let g_dot = dot(g, g);\n" ++
+    "    if (g_dot > 1e-12) { nrm = g * inverseSqrt(max(g_dot, 1e-12)); if (dot(nrm, rd) > 0.0) { nrm = -nrm; } }\n" ++
     "  }\n" ++
     "  if (in_bounds) {\n" ++
     "    let base = (gid.y * w + gid.x) * 4u;\n" ++
@@ -640,11 +640,12 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "  let pix = gid.y * w + gid.x;\n" ++
     "  let gb = pix * 4u;\n" ++
     "  let t_hit = bitcast<f32>(ping_in_slab[gb]);\n" ++
-    "  let nrm = normalize(vec3<f32>(\n" ++
+    "  let n_raw = vec3<f32>(\n" ++
     "    bitcast<f32>(ping_in_slab[gb + 1u]),\n" ++
     "    bitcast<f32>(ping_in_slab[gb + 2u]),\n" ++
     "    bitcast<f32>(ping_in_slab[gb + 3u])\n" ++
-    "  ) + vec3<f32>(0.0, 1e-5, 0.0));\n" ++
+    "  ) + vec3<f32>(0.0, 1e-5, 0.0);\n" ++
+    "  let nrm = n_raw * inverseSqrt(max(dot(n_raw, n_raw), 1e-12));\n" ++
     "  let uv = vec2<f32>((f32(gid.x) + 0.5) / f32(w), (f32(gid.y) + 0.5) / f32(h));\n" ++
     "  let ro = frame_uni.cam_pos.xyz;\n" ++
     "  let fwd = normalize(frame_uni.cam_dir.xyz);\n" ++
@@ -653,12 +654,28 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "  let suv = uv * 2.0 - 1.0;\n" ++
     "  let rd = normalize(fwd * 1.6 + right * (suv.x * (f32(w) / f32(h))) - up * suv.y);\n" ++
     "  let hp = ro + rd * t_hit;\n" ++
-    "  // Physical key sun + warm tavern/harbor bounce + Fresnel rim + optional FluxV2 lighting tape\n" ++
-    "  let sun_dir = normalize(vec3<f32>(0.55, 0.78, 0.30));\n" ++
+    "  // Proved energy-conserving Fresnel-GGX + Lambert BSDF (Theory.Visual.BrdfSound + OpticalCert)\n" ++
+    "  let sun_raw = vec3<f32>(0.55, 0.78, 0.30);\n" ++
+    "  let sun_dir = sun_raw * inverseSqrt(max(dot(sun_raw, sun_raw), 1e-12));\n" ++
+    "  let view_dir = -rd;\n" ++
     "  let ndl = max(dot(nrm, sun_dir), 0.0);\n" ++
+    "  let ndv = max(dot(nrm, view_dir), 1e-4);\n" ++
     "  let hemi = 0.5 + 0.5 * nrm.y;\n" ++
-    "  let hvec = normalize(sun_dir - rd);\n" ++
-    "  let spec = pow(max(dot(nrm, hvec), 0.0), 28.0) * 0.35;\n" ++
+    "  let h_raw = sun_dir + view_dir;\n" ++
+    "  let hvec = h_raw * inverseSqrt(max(dot(h_raw, h_raw), 1e-12));\n" ++
+    "  let ndh = max(dot(nrm, hvec), 0.0);\n" ++
+    "  let vdh = max(dot(view_dir, hvec), 0.0);\n" ++
+    "  let roughness: f32 = 0.32;\n" ++
+    "  let alpha = roughness * roughness;\n" ++
+    "  let a2 = alpha * alpha;\n" ++
+    "  let f0: f32 = 0.04;\n" ++
+    "  let omv = 1.0 - vdh;\n" ++
+    "  let omv2 = omv * omv;\n" ++
+    "  let fresnel = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n" ++
+    "  let denom_d = ndh * ndh * (a2 - 1.0) + 1.0;\n" ++
+    "  let ggx_d = a2 / max(3.14159265 * denom_d * denom_d, 1e-6);\n" ++
+    "  let smith_v = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-6);\n" ++
+    "  let spec_brdf = min(fresnel * ggx_d * smith_v, 1.0);\n" ++
     "  let fog = exp(-t_hit * 0.045);\n" ++
     "  let sky_bot = vec3<f32>(0.14, 0.21, 0.36);\n" ++
     "  let sky_top = vec3<f32>(0.68, 0.80, 0.94);\n" ++
@@ -670,8 +687,10 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "    bitcast<f32>(ro_slab[(d_off + 2u) & 0x3FFFu])\n" ++
     "  );\n" ++
     "  let mat_tint = select(dispatch_ubo.params0.xyz, data_rgb, d_off > 0u && dot(data_rgb, data_rgb) > 0.01);\n" ++
-    "  let albedo = select(vec3<f32>(0.74, 0.56, 0.38), mat_tint, dot(mat_tint, mat_tint) > 0.01);\n" ++
-    "  let lit_base = albedo * (0.22 + 0.78 * ndl) * (0.72 + 0.28 * hemi) + vec3<f32>(spec);\n" ++
+    "  let albedo_raw = select(vec3<f32>(0.74, 0.56, 0.38), mat_tint, dot(mat_tint, mat_tint) > 0.01);\n" ++
+    "  let albedo = clamp(albedo_raw, vec3<f32>(0.0), vec3<f32>(1.0));\n" ++
+    "  let diff_brdf = (1.0 - fresnel) * albedo * 0.31830989;\n" ++
+    "  let lit_base = (diff_brdf + vec3<f32>(spec_brdf)) * (2.65 * ndl) + albedo * (0.20 + 0.14 * hemi);\n" ++
     "  var surf_col = mix(sky_col, lit_base, fog);\n" ++
     "  if (dispatch_ubo.prog_len > 0u) {\n" ++
     "    let tape_rgb = eval_flux_v2_tape(\n" ++

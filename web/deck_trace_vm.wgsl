@@ -432,8 +432,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     let px = ro + rdx * select(tx, t_hit, abs(tx - t_hit) > 0.35);
     let py = ro + rdy * select(ty, t_hit, abs(ty - t_hit) > 0.35);
     let g = cross((py - p0) * sy, (px - p0) * sx);
-    let gl = length(g);
-    if (gl > 1e-6) { nrm = g / gl; if (dot(nrm, rd) > 0.0) { nrm = -nrm; } }
+    let g_dot = dot(g, g);
+    if (g_dot > 1e-12) { nrm = g * inverseSqrt(max(g_dot, 1e-12)); if (dot(nrm, rd) > 0.0) { nrm = -nrm; } }
   }
   if (in_bounds) {
     let base = (gid.y * w + gid.x) * 4u;

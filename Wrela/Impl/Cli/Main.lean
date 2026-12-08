@@ -21,7 +21,10 @@ import Wrela.Impl.Crypto.Sha256
 import Wrela.Impl.Ir.Compiler
 import Wrela.Impl.Ir.FluxBounds
 import Wrela.Impl.Frontend.Desugar
+import Wrela.Impl.Verify
+import Wrela.Impl.Sim.CpuRefImage
 import Wrela.Spec.Epoch2.CryptoWreel
+import Wrela.Spec.Epoch3.VisualCert
 
 namespace Wrela.Impl.Cli.Main
 
@@ -37,7 +40,12 @@ open Wrela.Impl.Wgsl.EmitFluxVm
 open Wrela.Impl.JsEmit.EmitJs
 open Wrela.Impl.Codec.Png
 open Wrela.Impl.Frontend.Desugar
+open Wrela.Impl.Verify.FieldCert
+open Wrela.Impl.Verify.OpticalCert
+open Wrela.Impl.Verify.SpatialCert
+open Wrela.Impl.Sim.CpuRefImage
 open Wrela.Spec.Epoch2.CryptoWreel
+open Wrela.Spec.Epoch3.VisualCert
 
 private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String × String) := do
   let out ← IO.Process.output { cmd := cmd, args := args }
@@ -93,6 +101,12 @@ def cmdEmit : IO UInt32 := do
     IO.FS.writeFile m.pass.filename src
   for (path, content, _) in allGeneratedWebFiles do
     IO.FS.writeFile path content
+  let matCount ← match certifyAllKitMaterials with
+    | .ok n => pure n
+    | .error e => IO.eprintln e; return 1
+  let spCount ← match certifyBaselineSpatialScene with
+    | .ok n => pure n
+    | .error e => IO.eprintln e; return 1
   let wreelBundles ← match ← compileAllEpoch3WreelBundles with
     | .ok bs => pure bs
     | .error e =>
@@ -103,7 +117,7 @@ def cmdEmit : IO UInt32 := do
       IO.eprintln s!"FAIL emit: empty .wreel v2 bundle {wPath}"
       return 1
     IO.FS.writeBinFile wPath wBytes
-  IO.println s!"PASS emit: web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allEpoch2PassDescs.length} WGSL passes, {allGeneratedWebFiles.length} web/*.gen.* files, {wreelBundles.length} Dual-RVSDG signed .wreel v2 bundles"
+  IO.println s!"PASS emit: web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allEpoch2PassDescs.length} WGSL passes, {allGeneratedWebFiles.length} web/*.gen.* files, {wreelBundles.length} Dual-RVSDG FieldCert-verified .wreel v2 bundles, OpticalCert ({matCount} kits) + SpatialCert ({spCount} checks) OK"
   pure 0
 
 private def hexDigit (n : Nat) : Char :=
@@ -326,6 +340,9 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
     "import ProofMath.FluxBoundsSound\n" ++
     "import ProofMath.ApproxSound\n" ++
     "import Theory.Compiler.RewriteSound\n" ++
+    "import Theory.Visual.FieldAdSound\n" ++
+    "import Theory.Visual.BrdfSound\n" ++
+    "import Theory.Visual.SpatialOctreeSound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF32_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF16_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_r16QuantMarginMicro_sound\n" ++
@@ -349,7 +366,19 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
     "#print axioms Theory.Compiler.RewriteSound.tierC_real_error_bound\n" ++
     "#print axioms Theory.Compiler.RewriteSound.interval_add_real_sound\n" ++
     "#print axioms Theory.Compiler.RewriteSound.interval_sub_real_sound\n" ++
-    "#print axioms Theory.Compiler.RewriteSound.poly_smin_real_bounds\n"
+    "#print axioms Theory.Compiler.RewriteSound.poly_smin_real_bounds\n" ++
+    "#print axioms Theory.Visual.FieldAdSound.f12ProdLeOne_real_sound\n" ++
+    "#print axioms Theory.Visual.FieldAdSound.lebourg_sphere_trace_no_cross\n" ++
+    "#print axioms Theory.Visual.FieldAdSound.clarke_norm3_lipschitz_sound\n" ++
+    "#print axioms Theory.Visual.FieldAdSound.clarke_abs_min_max_lipschitz_sound\n" ++
+    "#print axioms Theory.Visual.BrdfSound.fresnel_schlick_bounds\n" ++
+    "#print axioms Theory.Visual.BrdfSound.ggx_ndf_smith_nonneg_reciprocal\n" ++
+    "#print axioms Theory.Visual.BrdfSound.fresnel_layer_energy_conserving\n" ++
+    "#print axioms Theory.Visual.BrdfSound.dielectric_eta_sq_reciprocity\n" ++
+    "#print axioms Theory.Visual.BrdfSound.checkBsdfCert_energy_sound\n" ++
+    "#print axioms Theory.Visual.SpatialOctreeSound.octree_leaf_separation_sound\n" ++
+    "#print axioms Theory.Visual.SpatialOctreeSound.octant_split_covers_box\n" ++
+    "#print axioms Theory.Visual.SpatialOctreeSound.lipschitz_corridor_segment_sound\n"
   IO.FS.writeFile ".wrela-cache/check_proofmath_axioms.lean" axScript
   let axRes ← IO.Process.output {
     cmd := "lake", args := #["env", "lean", "../.wrela-cache/check_proofmath_axioms.lean"], cwd := some "proofs"
@@ -468,6 +497,77 @@ def runStage5Checks : IO UInt32 := do
     if dCode != 0 then IO.eprintln s!"FAIL stage5-daemon:\n{dOut}\n{dErr}"; return 1
     IO.println dOut.trimAscii.toString
   IO.println s!"PASS stage5-zero-lean-smoke: isolated PATH=/usr/bin:/bin wrela build/test/prove OK + 6/6 negative exploits rejected"
+  pure 0
+
+/-- `w check --cpu`: CPU-only daily devloop with ZERO Chromium launches!
+    Runs `lake build`, `wrela-audit`, `deck-oracle --diff-100k`, `FieldCert`/`OpticalCert`/`SpatialCert`
+    across all 9 scenes, `wrela-sim` v2 9-GPU check, offline CPU-oracle `probe` & non-degeneracy
+    (`SCENE 21` vs `SCENE 22`), `w layers`, `cost-budget`, Stage 3/4/5, and `prove --math`. -/
+def cmdCheckCpu : IO UInt32 := do
+  let stage ← readActiveStage
+  let (bCode, bOut, bErr) ← runCmd "lake" #["build"]
+  if bCode != 0 then
+    IO.eprintln s!"FAIL lake build:\n{bOut}\n{bErr}"
+    return 1
+  let auditTask ← IO.asTask (prio := .dedicated) (runCmd ".lake/build/bin/wrela-audit" #[])
+  let oracleTask ← IO.asTask (prio := .dedicated) (runCmd ".lake/build/bin/deck-oracle" #["--diff-100k"])
+  let certCpuTask ← IO.asTask (prio := .dedicated) do
+    let matCnt ← match certifyAllKitMaterials with
+      | .ok n => pure n
+      | .error e => IO.eprintln e; return (1 : UInt32)
+    let spCnt ← match certifyBaselineSpatialScene with
+      | .ok n => pure n
+      | .error e => IO.eprintln e; return (1 : UInt32)
+    for (sid, srcPath, _) in epoch3SceneManifest do
+      match ← compileWrelaFileToArtifact sid 0 false srcPath 0.0 with
+      | .error e => IO.eprintln s!"FAIL FieldCert scene {sid.toNat}: {e}"; return (1 : UInt32)
+      | .ok _ => pure ()
+    IO.println s!"PASS visual-cert (CPU): 9/9 scenes FieldCert OK + OpticalCert ({matCnt} kits) + SpatialCert ({spCnt} checks)"
+    let simRc ← cmdSim 21 0 false false
+    if simRc != 0 then return simRc
+    let f21 ← match ← renderCpuOracleScene 21 0 0 with
+      | .ok f => pure f
+      | .error e => IO.eprintln s!"FAIL cpu-oracle S21: {e}"; return (1 : UInt32)
+    let f22 ← match ← renderCpuOracleScene 22 0 0 with
+      | .ok f => pure f
+      | .error e => IO.eprintln s!"FAIL cpu-oracle S22: {e}"; return (1 : UInt32)
+    let img21 : RgbaImage := { width := f21.width, height := f21.height, pixels := f21.rgba }
+    let img22 : RgbaImage := { width := f22.width, height := f22.height, pixels := f22.rgba }
+    let (psnr2122, _) := compareImages img21 img22
+    if psnr2122 >= 35.0 then
+      IO.eprintln s!"FAIL cpu-oracle non-degeneracy: S21-vs-S22 PSNR={psnr2122} dB (>= 35 dB)"
+      return (1 : UInt32)
+    IO.println s!"PASS cpu-oracle (0 Chromium): {probeImage img21 none none} | S21-vs-S22 PSNR={psnr2122} dB (<35)"
+    pure (0 : UInt32)
+  let staticTask ← IO.asTask (prio := .dedicated) do
+    let s1 ← checkStage1Artifacts false
+    if s1 != 0 then return s1
+    let s2 ← checkStage2Artifacts false
+    if s2 != 0 then return s2
+    let lr ← cmdLayers
+    if lr != 0 then return lr
+    let cb ← checkCostBudgets
+    if cb != 0 then return cb
+    let pm ← cmdProveMath false
+    if pm != 0 then return pm
+    pure (0 : UInt32)
+  let mut failed := false
+  match ← IO.wait auditTask with
+  | .error e => IO.eprintln s!"FAIL wrela-audit task: {e}"; failed := true
+  | .ok (aCode, aOut, aErr) =>
+    if aCode != 0 then IO.eprintln s!"FAIL wrela-audit:\n{aOut}\n{aErr}"; failed := true
+    else IO.println aOut.trimAscii.toString
+  match ← IO.wait oracleTask with
+  | .error e => IO.eprintln s!"FAIL deck-oracle task: {e}"; failed := true
+  | .ok (oCode, oOut, oErr) =>
+    if oCode != 0 then IO.eprintln s!"FAIL deck-oracle:\n{oOut}\n{oErr}"; failed := true
+    else IO.println oOut.trimAscii.toString
+  for (lbl, t) in #[("visual-cert+cpu-oracle", certCpuTask), ("static+math", staticTask)] do
+    match ← IO.wait t with
+    | .error e => IO.eprintln s!"FAIL {lbl} task: {e}"; failed := true
+    | .ok rc => if rc != 0 then failed := true
+  if failed then return 1
+  IO.println s!"PASS w check --cpu (stage={stage}, 0 Chromium launches)"
   pure 0
 
 def cmdCheck (uncached : Bool) : IO UInt32 := do
@@ -627,6 +727,10 @@ def cmdGate : IO UInt32 := do
   if pRc != 0 then return pRc
   let pRc22 ← cmdPerf 22 0 false true
   if pRc22 != 0 then return pRc22
+  let parRc21 ← checkCpuOracleDawnParity 21 0
+  if parRc21 != 0 then return parRc21
+  let parRc22 ← checkCpuOracleDawnParity 22 0
+  if parRc22 != 0 then return parRc22
   let cRc ← cmdCheck true
   if cRc != 0 then return cRc
   let mRc ← cmdMutantCheck
@@ -662,31 +766,36 @@ private def parseNatCsv (s : String) : List Nat :=
   (s.splitOn ",").filterMap (fun t => t.trimAscii.toString.toNat?)
 
 def dispatchDiff (rest : List String) : IO UInt32 := do
-  let rec parse (pos : List Nat) (ref? out? : Option String) : List String → (List Nat × Option String × Option String)
-    | [] => (pos, ref?, out?)
-    | "--ref" :: p :: xs => parse pos (some p) out? xs
-    | "-o" :: p :: xs => parse pos ref? (some p) xs
+  let rec parse (pos : List Nat) (ref? out? : Option String) (cpuOracle : Bool) :
+      List String → (List Nat × Option String × Option String × Bool)
+    | [] => (pos, ref?, out?, cpuOracle)
+    | "--ref" :: p :: xs => parse pos (some p) out? cpuOracle xs
+    | "-o" :: p :: xs => parse pos ref? (some p) cpuOracle xs
+    | "--cpu-oracle" :: xs => parse pos ref? out? true xs
     | x :: xs =>
       match x.toNat? with
-      | some n => parse (pos ++ [n]) ref? out? xs
-      | none => parse pos ref? out? xs
-  let (pos, ref?, out?) := parse [] none none rest
+      | some n => parse (pos ++ [n]) ref? out? cpuOracle xs
+      | none => parse pos ref? out? cpuOracle xs
+  let (pos, ref?, out?, cpuOracle) := parse [] none none false rest
   let scene := pos.headD 21
   let view := (pos.drop 1).headD 0
-  cmdDiff scene view ref? out?
+  if cpuOracle then checkCpuOracleDawnParity scene view
+  else cmdDiff scene view ref? out?
 
 def dispatchProbe (rest : List String) : IO UInt32 := do
-  let rec parse (pos : List Nat) (at? : Option (Nat × Nat)) (box? : Option (Nat × Nat × Nat × Nat)) :
-      List String → (List Nat × Option (Nat × Nat) × Option (Nat × Nat × Nat × Nat))
-    | [] => (pos, at?, box?)
-    | "--at" :: v :: xs => parse pos (parsePairNat v) box? xs
-    | "--box" :: v :: xs => parse pos at? (parseQuadNat v) xs
+  let rec parse (pos : List Nat) (at? : Option (Nat × Nat)) (box? : Option (Nat × Nat × Nat × Nat)) (cpuOracle : Bool) :
+      List String → (List Nat × Option (Nat × Nat) × Option (Nat × Nat × Nat × Nat) × Bool)
+    | [] => (pos, at?, box?, cpuOracle)
+    | "--at" :: v :: xs => parse pos (parsePairNat v) box? cpuOracle xs
+    | "--box" :: v :: xs => parse pos at? (parseQuadNat v) cpuOracle xs
+    | "--cpu-oracle" :: xs => parse pos at? box? true xs
     | x :: xs =>
       match x.toNat? with
-      | some n => parse (pos ++ [n]) at? box? xs
-      | none => parse pos at? box? xs
-  let (pos, at?, box?) := parse [] none none rest
-  cmdProbe (pos.headD 21) ((pos.drop 1).headD 0) at? box?
+      | some n => parse (pos ++ [n]) at? box? cpuOracle xs
+      | none => parse pos at? box? cpuOracle xs
+  let (pos, at?, box?, cpuOracle) := parse [] none none false rest
+  if cpuOracle then cmdProbeCpuOracle (pos.headD 21) ((pos.drop 1).headD 0) at? box?
+  else cmdProbe (pos.headD 21) ((pos.drop 1).headD 0) at? box?
 
 def dispatchSheet (rest : List String) : IO UInt32 := do
   let rec parse (scene : Nat) (views : List Nat) (frames : Nat) (out : String) :
@@ -741,15 +850,17 @@ def dispatchPerf (rest : List String) : IO UInt32 := do
   cmdPerf (pos.headD 21) ((pos.drop 1).headD 0) diffMode serial
 
 def dispatchShot (rest : List String) : IO UInt32 := do
-  let rec parse (pos : List Nat) (out : String) : List String → (List Nat × String)
-    | [] => (pos, out)
-    | "-o" :: p :: xs => parse pos p xs
+  let rec parse (pos : List Nat) (out : String) (cpuOracle : Bool) : List String → (List Nat × String × Bool)
+    | [] => (pos, out, cpuOracle)
+    | "-o" :: p :: xs => parse pos p cpuOracle xs
+    | "--cpu-oracle" :: xs => parse pos out true xs
     | x :: xs =>
       match x.toNat? with
-      | some n => parse (pos ++ [n]) out xs
-      | none => parse pos out xs
-  let (pos, out) := parse [] ".wrela-cache/shot.png" rest
-  runChromiumCheck (pos.headD 21) ((pos.drop 1).headD 0) (some out)
+      | some n => parse (pos ++ [n]) out cpuOracle xs
+      | none => parse pos out cpuOracle xs
+  let (pos, out, cpuOracle) := parse [] ".wrela-cache/shot.png" false rest
+  if cpuOracle then cmdShotCpuOracle (pos.headD 21) ((pos.drop 1).headD 0) out
+  else runChromiumCheck (pos.headD 21) ((pos.drop 1).headD 0) (some out)
 
 def dispatchGoldenRatify (rest : List String) : IO UInt32 := do
   let pos := rest.filterMap String.toNat?
@@ -765,6 +876,7 @@ def main (args : List String) : IO UInt32 :=
   match args with
   | ["check"] => Wrela.Impl.Cli.Main.cmdCheck false
   | ["check", "--uncached"] => Wrela.Impl.Cli.Main.cmdCheck true
+  | ["check", "--cpu"] => Wrela.Impl.Cli.Main.cmdCheckCpu
   | ["check", "--mutants"] => Wrela.Impl.Cli.LayersAndGate.cmdMutantCheck
   | ["check", "--stage12-only"] => do
     let r1 ← Wrela.Impl.Cli.Main.checkStage1Artifacts

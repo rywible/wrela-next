@@ -323,11 +323,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
   let pix = gid.y * w + gid.x;
   let gb = pix * 4u;
   let t_hit = bitcast<f32>(ping_in_slab[gb]);
-  let nrm = normalize(vec3<f32>(
+  let n_raw = vec3<f32>(
     bitcast<f32>(ping_in_slab[gb + 1u]),
     bitcast<f32>(ping_in_slab[gb + 2u]),
     bitcast<f32>(ping_in_slab[gb + 3u])
-  ) + vec3<f32>(0.0, 1e-5, 0.0));
+  ) + vec3<f32>(0.0, 1e-5, 0.0);
+  let nrm = n_raw * inverseSqrt(max(dot(n_raw, n_raw), 1e-12));
   let uv = vec2<f32>((f32(gid.x) + 0.5) / f32(w), (f32(gid.y) + 0.5) / f32(h));
   let ro = frame_uni.cam_pos.xyz;
   let fwd = normalize(frame_uni.cam_dir.xyz);
@@ -336,12 +337,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
   let suv = uv * 2.0 - 1.0;
   let rd = normalize(fwd * 1.6 + right * (suv.x * (f32(w) / f32(h))) - up * suv.y);
   let hp = ro + rd * t_hit;
-  // Physical key sun + warm tavern/harbor bounce + Fresnel rim + optional FluxV2 lighting tape
-  let sun_dir = normalize(vec3<f32>(0.55, 0.78, 0.30));
+  // Proved energy-conserving Fresnel-GGX + Lambert BSDF (Theory.Visual.BrdfSound + OpticalCert)
+  let sun_raw = vec3<f32>(0.55, 0.78, 0.30);
+  let sun_dir = sun_raw * inverseSqrt(max(dot(sun_raw, sun_raw), 1e-12));
+  let view_dir = -rd;
   let ndl = max(dot(nrm, sun_dir), 0.0);
+  let ndv = max(dot(nrm, view_dir), 1e-4);
   let hemi = 0.5 + 0.5 * nrm.y;
-  let hvec = normalize(sun_dir - rd);
-  let spec = pow(max(dot(nrm, hvec), 0.0), 28.0) * 0.35;
+  let h_raw = sun_dir + view_dir;
+  let hvec = h_raw * inverseSqrt(max(dot(h_raw, h_raw), 1e-12));
+  let ndh = max(dot(nrm, hvec), 0.0);
+  let vdh = max(dot(view_dir, hvec), 0.0);
+  let roughness: f32 = 0.32;
+  let alpha = roughness * roughness;
+  let a2 = alpha * alpha;
+  let f0: f32 = 0.04;
+  let omv = 1.0 - vdh;
+  let omv2 = omv * omv;
+  let fresnel = f0 + (1.0 - f0) * (omv2 * omv2 * omv);
+  let denom_d = ndh * ndh * (a2 - 1.0) + 1.0;
+  let ggx_d = a2 / max(3.14159265 * denom_d * denom_d, 1e-6);
+  let smith_v = 0.5 / max(ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2), 1e-6);
+  let spec_brdf = min(fresnel * ggx_d * smith_v, 1.0);
   let fog = exp(-t_hit * 0.045);
   let sky_bot = vec3<f32>(0.14, 0.21, 0.36);
   let sky_top = vec3<f32>(0.68, 0.80, 0.94);
@@ -353,8 +370,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     bitcast<f32>(ro_slab[(d_off + 2u) & 0x3FFFu])
   );
   let mat_tint = select(dispatch_ubo.params0.xyz, data_rgb, d_off > 0u && dot(data_rgb, data_rgb) > 0.01);
-  let albedo = select(vec3<f32>(0.74, 0.56, 0.38), mat_tint, dot(mat_tint, mat_tint) > 0.01);
-  let lit_base = albedo * (0.22 + 0.78 * ndl) * (0.72 + 0.28 * hemi) + vec3<f32>(spec);
+  let albedo_raw = select(vec3<f32>(0.74, 0.56, 0.38), mat_tint, dot(mat_tint, mat_tint) > 0.01);
+  let albedo = clamp(albedo_raw, vec3<f32>(0.0), vec3<f32>(1.0));
+  let diff_brdf = (1.0 - fresnel) * albedo * 0.31830989;
+  let lit_base = (diff_brdf + vec3<f32>(spec_brdf)) * (2.65 * ndl) + albedo * (0.20 + 0.14 * hemi);
   var surf_col = mix(sky_col, lit_base, fog);
   if (dispatch_ubo.prog_len > 0u) {
     let tape_rgb = eval_flux_v2_tape(

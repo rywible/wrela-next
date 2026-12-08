@@ -24,6 +24,7 @@ import Wrela.Spec.Epoch2.LowerRefinement
 import Wrela.Spec.Epoch3.RvsdgCompiler
 import Wrela.Impl.Frontend.Lexer
 import Wrela.Impl.Frontend.LowerV2
+import Wrela.Impl.Verify.FieldCert
 import Wrela.Impl.Ir.Rvsdg
 import Wrela.Impl.Ir.EGraphOpt
 
@@ -34,6 +35,7 @@ open Wrela.Spec.Epoch2.LowerRefinement
 open Wrela.Spec.Epoch3.RvsdgCompiler
 open Wrela.Impl.Frontend.Lexer
 open Wrela.Impl.Frontend.LowerV2
+open Wrela.Impl.Verify.FieldCert
 open Wrela.Impl.Ir.Rvsdg
 open Wrela.Impl.Ir.EGraphOpt
 
@@ -724,7 +726,8 @@ def compileWrelaSourceToArtifact (sceneId viewId : UInt32) (judgeEnabled : Bool)
     | some fe => fe
     | none => deriveFieldFromSimExpr u
   let bump := surfaceBump + (if judgeEnabled then 0.25 else 0.0)
-  let fluxWords := compileSurfaceFieldToFluxV2 fieldExpr bump
+  let fluxWordsRaw := compileSurfaceFieldToFluxV2 fieldExpr bump
+  let (fluxWords, _, _) ← certifyAndFoldFluxV2Tape s!"scene_{sceneId.toNat}" fluxWordsRaw
   let art := packageSignedWreelV2 sceneId aotWasm fluxWords
   if !art.valid then
     throw s!"packageSignedWreelV2 produced invalid artifact for scene {sceneId.toNat}"

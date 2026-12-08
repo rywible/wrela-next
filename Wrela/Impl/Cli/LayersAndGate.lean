@@ -32,6 +32,8 @@ import Wrela.Impl.Ir.Rvsdg
 import Wrela.Impl.Ir.EGraphOpt
 import Wrela.Impl.Frontend.Desugar
 import Wrela.Impl.Sim.ArchModel
+import Wrela.Impl.Verify
+import Wrela.Spec.Epoch3.VisualCert
 import Wrela.Impl.Sim.WaveTrace
 
 namespace Wrela.Impl.Cli.LayersAndGate
@@ -195,6 +197,15 @@ def cmdLayers : IO UInt32 := do
         if (src.splitOn "sceneId").length > 1 || (src.splitOn "scene == 21").length > 1 || (src.splitOn "scene == 22").length > 1 then
           IO.eprintln s!"FAIL layers (Track C2): {path} contains forbidden scene-ID conditional inside Wrela/Impl/Sim/"
           return 1
+      -- Track C3 web-bundle isolation rule: ZERO `CpuRefImage` / `Wrela.Impl.Sim` imports in `Deck/` or `JsEmit/`!
+      if (path.startsWith "Wrela/Impl/Deck/" || path.startsWith "Wrela/Impl/JsEmit/") && path.endsWith ".lean" then
+        for line in src.splitOn "\n" do
+          let t := line.trimAscii.toString
+          if t.startsWith "import " then
+            let impMod := (t.drop 7).toString
+            if Wrela.Spec.Epoch3.VisualCert.isCpuRefImport impMod then
+              IO.eprintln s!"FAIL layers (Track C3): {path} imports forbidden CPU oracle module `{impMod}` into web runtime"
+              return 1
       -- Rule 10: zero raw SDF primitives in game/world/ (including whitespace before `(`)
       if path.startsWith "game/world/" && path.endsWith ".wrela" then
         for prim in rawSdfPrimitiveNames do
@@ -541,6 +552,82 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   let simTraceSrc ← IO.FS.readFile "Wrela/Impl/Sim/WaveTrace.lean"
   if (simArchSrc.splitOn "sceneId").length > 1 || (simTraceSrc.splitOn "sceneId").length > 1 then
     return .error "FAIL mutant-kill E3-C2 witness_reject_sim_scene_id_cheat: sceneId leaked into Wrela/Impl/Sim/"
+  killed := killed + 1
+  -- Epoch 3 Track C3 Mutants (Plan Sec 6.2 #7-#13):
+  let boxOrigin : Wrela.Spec.Epoch3.VisualCert.DomainBox4 := {
+    xLo := -1000000, xHi := 1000000, yLo := -1000000, yHi := 1000000,
+    zLo := -1000000, zHi := 1000000, tLo := 0, tHi := 0
+  }
+  -- #7: `||d_C f|| = 2.5` without `floor_f12(1/L_b)` scaling AND discontinuous `fract`/`floor` rejected; `norm3(p)` at `p = 0` PASSES!
+  let scaled25 : Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr := .mul (.constF12 0x0410#13) (.var 0)
+  let norm3Origin : Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr := .norm3E (.var 0) (.var 1) (.var 2)
+  if Wrela.Impl.Verify.FieldCert.certifyFieldRuntime scaled25 boxOrigin none then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_field_lipschitz_overstep: unscaled 2.5*x SURVIVED FieldCert!"
+  if Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.fractE (.var 0)) boxOrigin none then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_field_lipschitz_overstep: discontinuous fract(x) SURVIVED FieldCert!"
+  if !Wrela.Impl.Verify.FieldCert.certifyFieldRuntime norm3Origin boxOrigin none then
+    return .error "FAIL positive-control E3-C3: norm3(p) containing p=0 rejected by FieldCert!"
+  if !Wrela.Impl.Verify.FieldCert.certifyFieldRuntime scaled25 boxOrigin (Wrela.Impl.Verify.FieldCert.computeInvLipRuntime 2500000) then
+    return .error "FAIL positive-control E3-C3: folded floor_f12(1/2.5) rejected by FieldCert!"
+  killed := killed + 1; posOk := posOk + 1
+  -- #8: unguarded `0 / 0` normal and `sqrt(neg)` radiance rejected
+  if Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.div (.var 0) (.var 0)) boxOrigin none then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_field_nan_radiance: 0/0 SURVIVED FieldCert!"
+  if Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.sqrtE (.var 0)) boxOrigin none then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_field_nan_radiance: sqrt(neg) SURVIVED FieldCert!"
+  killed := killed + 1
+  -- #9: uncertified additive BSDF / `rho+tau > 1` / bad `eta^2`-reciprocity rejected; production BSDF PASSES!
+  if Wrela.Impl.Verify.OpticalCert.certifyBsdfRuntime (.uncertifiedAdditive (.lambert 700000) (.ggx 500000 200000)) then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_brdf_energy_gain: additive BSDF SURVIVED OpticalCert!"
+  if Wrela.Impl.Verify.OpticalCert.certifyBsdfRuntime (.dielectricInterface 1500000 600000 500000 2250000) then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_brdf_energy_gain: rho+tau>1 SURVIVED OpticalCert!"
+  if Wrela.Impl.Verify.OpticalCert.certifyBsdfRuntime (.dielectricInterface 1500000 400000 400000 1000000) then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_brdf_energy_gain: bad eta^2-reciprocity SURVIVED OpticalCert!"
+  if !Wrela.Impl.Verify.OpticalCert.certifyBsdfRuntime Wrela.Impl.Verify.OpticalCert.productionLightingBsdf then
+    return .error "FAIL positive-control E3-C3: productionLightingBsdf rejected by OpticalCert!"
+  killed := killed + 1; posOk := posOk + 1
+  -- #10 & #11: spatial 5 mm interpenetration and 15.6 mm floating gap rejected; baseline restingOn PASSES!
+  let uBox3 : Wrela.Spec.Epoch3.VisualCert.Box3Micro := {
+    minX := -1000000, maxX := 1000000, minY := -1000000, maxY := 1000000, minZ := -1000000, maxZ := 1000000
+  }
+  let fBFloor : Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr := .var 1
+  let fAPen : Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr := .sub (.negE (.var 1)) (.constF12 0x01D2#13)
+  let fAFloat : Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr := .sub (.constF12 0x0240#13) (.var 1)
+  let octOk ← match Wrela.Impl.Verify.SpatialCert.synthesizeOctreeSeparation (.negE (.var 1)) fBFloor (-1000) 4 uBox3 with
+    | some o => pure o
+    | none => return .error "FAIL positive-control E3-C3: failed to synthesize restingOn octree!"
+  let wBase : Wrela.Spec.Epoch3.VisualCert.ContactWitness := {
+    contactPt := { x := 0, y := 0, z := 0 }, normalB := { x := 0, y := 1000000, z := 0 }, octree := octOk
+  }
+  if !Wrela.Impl.Verify.SpatialCert.certifyRestingOnRuntime (.negE (.var 1)) fBFloor uBox3 1000 wBase then
+    return .error "FAIL positive-control E3-C3: valid restingOn rejected!"
+  if Wrela.Impl.Verify.SpatialCert.certifyRestingOnRuntime fAPen fBFloor uBox3 1000 wBase then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_spatial_interpenetration: 5 mm overlap SURVIVED SpatialCert!"
+  if Wrela.Impl.Verify.SpatialCert.certifyRestingOnRuntime fAFloat fBFloor uBox3 1000 wBase then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_spatial_floating_gap: floating gap SURVIVED SpatialCert!"
+  killed := killed + 2; posOk := posOk + 1
+  -- #12: wall-blocked corridor rejected; open corridor PASSES!
+  let wallWorld : Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr :=
+    .sub (.absE (.sub (.var 0) (.constF12 0x0380#13))) (.constF12 0x02F3#13)
+  let cp0 : Wrela.Spec.Epoch3.VisualCert.Vec3Micro := { x := 0, y := 1000000, z := 0 }
+  let cp1 : Wrela.Spec.Epoch3.VisualCert.Vec3Micro := { x := 1000000, y := 1000000, z := 0 }
+  let badSeg := Wrela.Impl.Verify.SpatialCert.mkInflatedSegment cp0 cp1 300000
+  if Wrela.Impl.Verify.SpatialCert.certifyNavigableRuntime wallWorld cp0 cp1 300000 [badSeg] then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_spatial_blocked_corridor: wall-blocked corridor SURVIVED!"
+  if !Wrela.Impl.Verify.SpatialCert.certifyNavigableRuntime fBFloor cp0 cp1 300000 [badSeg] then
+    return .error "FAIL positive-control E3-C3: valid open corridor rejected!"
+  killed := killed + 1; posOk := posOk + 1
+  -- #13: CPU reference oracle import leak into Deck / JsEmit rejected!
+  let leakRep : Wrela.Spec.Epoch3.VisualCert.CpuRefParityReport := {
+    checkedPixels := 230400, interiorPsnrCentiDb := 4800, envelopePsnrCentiDb := 4500, boundaryPxBps := 50,
+    deckImports := ["Wrela.Impl.Sim.CpuRefImage"], jsEmitImports := ["Wrela.Impl.Wgsl.EmitFluxVm"]
+  }
+  if Wrela.Impl.Verify.SpatialCert.certifyCpuOracleRuntime leakRep then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_cpu_ref_web_leak: CpuRefImage leak SURVIVED!"
+  let jsEmitSrc ← IO.FS.readFile "Wrela/Impl/JsEmit/EmitJs.lean"
+  let deckSrc ← IO.FS.readFile "Wrela/Impl/Deck/EmitAotWasm.lean"
+  if (jsEmitSrc.splitOn "CpuRefImage").length > 1 || (deckSrc.splitOn "CpuRefImage").length > 1 then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_cpu_ref_web_leak: CpuRefImage imported in Deck/JsEmit!"
   killed := killed + 1
   pure (.ok (killed, posOk))
 
