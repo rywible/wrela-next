@@ -16,7 +16,17 @@ Defines the CakeML/CompCert-grade Char-to-AST front boundary of the Char-to-Byte
 -/
 
 import Wrela.Spec.Genesis
-import Wrela.Spec.FrontendSema
+
+namespace Wrela.Spec.FrontendSema
+
+/-- Function declaration kind (`fn`, `field fn`, `fiber fn`). -/
+inductive FnKind where
+  | regularFn
+  | fieldFn
+  | fiberFn
+  deriving DecidableEq
+
+end Wrela.Spec.FrontendSema
 
 namespace Wrela.Spec.Grammar
 
