@@ -172,7 +172,7 @@ def stepFluxV2Inst (inst : FluxV2Inst) (s : FluxV2OracleState) : FluxV2OracleSta
     let d4 := d3 + (f32Of va.w).toFloat * (f32Of vb.w).toFloat
     wr (Vec4U.splat (f32BitsCan (if (imm &&& 1) == 0 then d3 else d4).toFloat32))
   | .sminMax4       =>
-    let kRaw := Float.ofNat ((imm >>> 1) &&& 0xFF).toNat * 0.015625
+    let kRaw := Float.abs (f32Of (decodeF12U32 (imm >>> 1))).toFloat
     let k := if kRaw < 0.02 then 0.02 else kRaw
     let isMax := (imm &&& 1) != 0
     wr (zip4F va vb fun a b => evalSminMaxLane a b k isMax)
@@ -285,7 +285,7 @@ private def refExpectedVec4 (inst : FluxV2Inst) (s0 : FluxV2OracleState) : Vec4U
     let d3 := f va.x * f vb.x + f va.y * f vb.y + f va.z * f vb.z
     splat (b (if (imm &&& 1) == 0 then d3 else d3 + f va.w * f vb.w))
   | .sminMax4       =>
-    let kRaw := Float.ofNat ((imm >>> 1) &&& 0xFF).toNat * 0.015625
+    let kRaw := Float.abs (f32Of (decodeF12U32 (imm >>> 1))).toFloat
     let k := if kRaw < 0.02 then 0.02 else kRaw
     let isMax := (imm &&& 1) != 0
     mk4 fun _ a bv =>
@@ -317,9 +317,7 @@ private def refExpectedVec4 (inst : FluxV2Inst) (s0 : FluxV2OracleState) : Vec4U
   | .bitShiftPop4   =>
     let sh := imm &&& 31; let sm := (imm >>> 5) &&& 3
     mk4 fun _ a _ => if sm == 0 then a <<< sh else if sm == 1 then a >>> sh else popcount32 a
-  | .storeOut       =>
-    let cz (u : UInt32) : UInt32 := if (u &&& 0x7FFFFFFF) == 0 then 0 else u
-    { x := cz va.x, y := cz va.y, z := cz va.z, w := cz va.w }
+  | .storeOut       => canVec4 va
   | .slabLoad4      => arrGetV4 s0.wg (imm.toNat % 16)
   | .slabStore4     => va
   | .tex3dSampleLvl => splat (b (f va.x * 0.5))
@@ -505,9 +503,17 @@ def checkSwarWaveParity : Except String Nat := do
     throw "One of the 4 AOT Core WASM 2.0 + SIMD128 modules failed aotWasmSandboxValid"
   .ok checked
 
+/-- SplitMix64 mixing step (Steele, Lea, Flood 2014) decorrelating operand/mode/immediate fields
+    from `iter % 44` so every opcode exercises all `rawBit`, `bcastB`, sub-op, and `f12` regimes! -/
+private def splitMix64 (x : UInt64) : UInt64 :=
+  let z1 := x + 0x9E3779B97F4A7C15
+  let z2 := (z1 ^^^ (z1 >>> 30)) * 0xBF58476D1CE4E5B9
+  let z3 := (z2 ^^^ (z2 >>> 27)) * 0x94D049BB133111EB
+  z3 ^^^ (z3 >>> 31)
+
 /-- Runs `100,000` distinct randomized Epoch 2 `FluxV2Op` differential checks covering `100%` (`44/44`)
-    opcodes across full 4-lane `vec4` registers (ZERO skipped opcodes!) + 512 3-way CPU-AOT↔GPU↔Spec
-    `SWAR_WAVE_Q312` lane checks + `4/4` AOT WASM sandbox checks. -/
+    opcodes across full 4-lane `vec4` registers (ZERO skipped opcodes, ZERO phase-locked sub-modes!)
+    + 512 3-way CPU-AOT↔GPU↔Spec `SWAR_WAVE_Q312` lane checks + `4/4` AOT WASM sandbox checks. -/
 def runEpoch2Diff100k : IO (Except String (Nat × Nat)) := do
   let opsArr := allFluxV2Ops.toArray
   let mut cov : Array Bool := Array.replicate opsArr.size false
@@ -515,20 +521,22 @@ def runEpoch2Diff100k : IO (Except String (Nat × Nat)) := do
   for iter in [:100000] do
     let oi := iter % opsArr.size
     let op := opsArr.getD oi .nop
+    let h1 := splitMix64 (UInt64.ofNat iter * 0xD1B54A32D192ED03 + 1)
+    let h2 := splitMix64 (h1 ^^^ 0x9E3779B97F4A7C15)
     let st0 := mkOracleState iter
     let inst : FluxV2Inst := {
       op := op
-      rawBit := (iter % 2 == 0) && op.allowsRawBit
-      toAcc := (iter % 3 == 0)
-      dst := BitVec.ofNat 3 ((iter % 7) + 1)
-      ra := BitVec.ofNat 3 ((iter * 3 + 1) % 8)
-      rb := BitVec.ofNat 3 ((iter * 5 + 2) % 8)
-      bcastB := BcastMode.ofCode (BitVec.ofNat 2 (iter % 4))
+      rawBit := ((h1 &&& 1) == 0) && op.allowsRawBit
+      toAcc := (((h1 >>> 1) &&& 1) == 0)
+      dst := BitVec.ofNat 3 (((h1 >>> 2).toNat % 7) + 1)
+      ra := BitVec.ofNat 3 ((h1 >>> 8).toNat % 8)
+      rb := BitVec.ofNat 3 ((h1 >>> 12).toNat % 8)
+      bcastB := BcastMode.ofCode (BitVec.ofNat 2 ((h1 >>> 16).toNat % 4))
       imm13 :=
-        if op == .absNeg4 || op == .sminMax4 then BitVec.ofNat 13 (iter % 2)
-        else if op == .macroMdt then BitVec.ofNat 13 (iter % maxRing2MdtSlots)
-        else if op == .swiz4 then BitVec.ofNat 13 (iter % 256)
-        else BitVec.ofNat 13 (iter % 128)
+        if op == .absNeg4 || op == .sminMax4 then BitVec.ofNat 13 (h2.toNat % 2)
+        else if op == .macroMdt then BitVec.ofNat 13 (h2.toNat % maxRing2MdtSlots)
+        else if op == .swiz4 then BitVec.ofNat 13 (h2.toNat % 256)
+        else BitVec.ofNat 13 (h2.toNat % 128)
     }
     let w := encodeFluxV2Word inst
     match decodeFluxV2Word w with

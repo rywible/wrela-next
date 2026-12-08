@@ -775,10 +775,10 @@ def emitCheckCodeSec : List WasmInst :=
   let simEnd16 : BitVec 32 := BitVec.ofNat 32 (memV2SimBase + memV2SimBytes - 16)
   let simBytes : BitVec 32 := BitVec.ofNat 32 memV2SimBytes
   let simdZeroImmOps : List (BitVec 32) := [
-    0x10#32, 0x11#32, 0x13#32, 0x4E#32, 0x50#32,
-    0x80#32, 0x81#32, 0x82#32, 0x8E#32, 0x8F#32, 0x91#32, 0x92#32, 0x95#32,
-    0xA0#32, 0xA1#32, 0xA2#32, 0xAE#32, 0xB1#32, 0xB5#32,
-    0xE4#32, 0xE5#32, 0xE6#32, 0xE8#32, 0xE9#32
+    0x0E#32, 0x10#32, 0x11#32, 0x13#32, 0x4E#32, 0x50#32, 0x51#32,
+    0x8C#32, 0x8E#32, 0x8F#32, 0x91#32, 0x92#32, 0x95#32,
+    0xAE#32, 0xB1#32, 0xB5#32,
+    0xE0#32, 0xE1#32, 0xE3#32, 0xE4#32, 0xE5#32, 0xE6#32, 0xE7#32, 0xE8#32, 0xE9#32
   ]
   chkReadUleb 6 10 ++ [
     .block .empty [
@@ -792,6 +792,10 @@ def emitCheckCodeSec : List WasmInst :=
             .loop .empty (
               chkGetOk ++ [.i32Eqz, .localGet 11, .i32Eqz, .i32Or, .brIf 1] ++
               chkReadUleb 13 7 ++ chkReadByte 13 9 ++ [
+                -- Strictly enforce Core WASM 2.0 numeric/SIMD valtype `0x7B..0x7F` (blocks WasmGC `0x63 <s33>` desync!)
+                .localGet 9, .i32Const 0x7B#32, .i32LtU,
+                .i32Const 0x7F#32, .localGet 9, .i32LtU, .i32Or,
+                .ifElse .empty (chkFail ++ [.br 2]) [],
                 .localGet 11, .i32Const 1#32, .i32Sub, .localSet 11, .br 0
               ]
             )
@@ -803,40 +807,53 @@ def emitCheckCodeSec : List WasmInst :=
             .loop .empty (
               chkGetOk ++ [.i32Eqz] ++ chkGetPos ++ [.localGet 13, .i32GeU, .i32Or, .brIf 1] ++
               chkReadByte 13 11 ++ [
-                -- 1. `0x36` (`i32.store`): require known const base `prevConst ∈ [0, simBytes)` (`(st & 2) != 0`),
+                -- 1. `0x36` (`i32.store`): require `align <= 2` (blocks Multi-Memory `0x40` desync!),
+                --    known const base `prevConst ∈ [0, simBytes)` (`(st & 2) != 0`),
                 --    `off <= simEnd` (zero wraparound), and `simStart <= prevConst + off <= simEnd - 4`!
                 .localGet 11, .i32Const 0x36#32, .i32Eq,
                 .ifElse .empty (
-                  chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ [
-                    .localGet 12, .i32Const 2#32, .i32And, .i32Eqz,
+                  chkReadUleb 13 8 ++ chkReadUleb 13 7 ++ [
+                    .i32Const 2#32, .localGet 8, .i32LtU,
+                    .localGet 12, .i32Const 2#32, .i32And, .i32Eqz, .i32Or,
                     .i32Const simEnd, .localGet 7, .i32LtU, .i32Or,
                     .localGet 15, .localGet 7, .i32Add, .i32Const simStart, .i32LtU, .i32Or,
                     .i32Const simEnd4, .localGet 15, .localGet 7, .i32Add, .i32LtU, .i32Or,
                     .ifElse .empty (chkFail ++ [.br 2]) []
                   ] ++ chkResetBase
                 ) [
-                  -- 2. Scalar loads `0x28..0x2B` (`i32/i64/f32/f64.load`)
+                  -- 2. Scalar loads `0x28..0x2B` (`i32/i64/f32/f64.load`): require `align <= 3` (`< 0x40`, blocks Multi-Memory desync!)
                   .localGet 11, .i32Const 0x28#32, .i32GeU,
                   .localGet 11, .i32Const 0x2B#32, .i32LeU, .i32And,
-                  .ifElse .empty (chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ chkResetBase) [
+                  .ifElse .empty (
+                    chkReadUleb 13 8 ++ chkReadUleb 13 7 ++ [
+                      .i32Const 3#32, .localGet 8, .i32LtU,
+                      .ifElse .empty (chkFail ++ [.br 2]) []
+                    ] ++ chkResetBase
+                  ) [
                     -- 3. Strict allowlisted SIMD128 `0xFD`
                     .localGet 11, .i32Const 0xFD#32, .i32Eq,
                     .ifElse .empty (
                       chkReadUleb 13 7 ++ [
-                        -- `0xFD 0x0B` (`v128.store`): require known const base & `simStart <= prevConst + off <= simEnd - 16`
+                        -- `0xFD 0x0B` (`v128.store`): require `align <= 4` (`< 0x40`), known const base & `[simStart, simEnd - 16]`
                         .localGet 7, .i32Const 0x0B#32, .i32Eq,
                         .ifElse .empty (
-                          chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ [
-                            .localGet 12, .i32Const 2#32, .i32And, .i32Eqz,
+                          chkReadUleb 13 8 ++ chkReadUleb 13 7 ++ [
+                            .i32Const 4#32, .localGet 8, .i32LtU,
+                            .localGet 12, .i32Const 2#32, .i32And, .i32Eqz, .i32Or,
                             .i32Const simEnd, .localGet 7, .i32LtU, .i32Or,
                             .localGet 15, .localGet 7, .i32Add, .i32Const simStart, .i32LtU, .i32Or,
                             .i32Const simEnd16, .localGet 15, .localGet 7, .i32Add, .i32LtU, .i32Or,
                             .ifElse .empty (chkFail ++ [.br 2]) []
                           ] ++ chkResetBase
                         ) [
-                          -- `0xFD 0x00` (`v128.load`)
+                          -- `0xFD 0x00` (`v128.load`): require `align <= 4` (`< 0x40`, blocks Multi-Memory desync!)
                           .localGet 7, .i32Const 0x00#32, .i32Eq,
-                          .ifElse .empty (chkReadUleb 13 7 ++ chkReadUleb 13 7 ++ chkResetBase) [
+                          .ifElse .empty (
+                            chkReadUleb 13 8 ++ chkReadUleb 13 7 ++ [
+                              .i32Const 4#32, .localGet 8, .i32LtU,
+                              .ifElse .empty (chkFail ++ [.br 2]) []
+                            ] ++ chkResetBase
+                          ) [
                             -- `0xFD 0x18/0x1A/0x1F/0x20` (1-byte lane index)
                             .localGet 7, .i32Const 0x18#32, .i32Eq,
                             .localGet 7, .i32Const 0x1A#32, .i32Eq, .i32Or,

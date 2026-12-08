@@ -12,10 +12,12 @@ const AOT_SIM_BENCH_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1
 const AOT_BAD_STORE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,13,1,11,0,65,0,65,1,54,2,0,65,0,11]);
 const AOT_BAD_IMP_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,14,1,3,101,110,118,4,101,118,105,108,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,6,1,4,0,65,0,11]);
 const AOT_BAD_DYN_BASE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,15,1,13,0,32,0,65,1,54,2,128,128,16,65,0,11]);
-const AOT_BAD_OOB_BASE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,18,1,16,0,65,128,128,128,1,65,1,54,2,128,128,16,65,0,11]);
-const AOT_BAD_STRADDLE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,16,1,14,0,65,0,65,1,54,2,254,255,143,1,65,0,11]);
+const AOT_BAD_OOB_BASE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,17,1,15,0,65,128,128,16,65,1,54,2,128,128,16,65,0,11]);
+const AOT_BAD_STRADDLE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,15,1,13,0,65,0,65,1,54,2,254,255,31,65,0,11]);
 const AOT_BAD_LANE_STORE_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,31,1,29,0,65,0,253,12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,253,90,2,0,0,65,0,11]);
 const AOT_BAD_DESYNC_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,14,1,12,0,65,0,253,21,14,0,65,1,64,0,11]);
+const AOT_BAD_ALIGN_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,20,1,18,0,65,0,40,66,0,68,26,65,0,65,42,54,2,0,65,0,11]);
+const AOT_BAD_GC_LOC_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,17,1,4,100,101,99,107,6,109,101,109,111,114,121,2,1,64,64,3,2,1,0,7,8,1,4,116,105,99,107,0,0,10,19,1,17,1,1,99,32,65,68,26,65,0,65,42,54,2,0,65,0,11]);
 const WREEL_DOMAIN_TAG = new TextEncoder().encode('WRELA-WREEL-V2');
 
 async function fetchText(url) {
@@ -147,7 +149,7 @@ async function runDeckWasmSelfTest(exports) {
   if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, -1) !== 0) throw new Error('deck_check_aot_wasm accepted signedness len=-1');
   sView.setUint32(MEM_AOT_SCRATCH_BASE, 0xDEADBEEF, true);
   if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, 16) !== 0) throw new Error('deck_check_aot_wasm accepted bad magic');
-  for (const [nm, bad] of [['store', AOT_BAD_STORE_WASM], ['imp', AOT_BAD_IMP_WASM], ['dyn_base', AOT_BAD_DYN_BASE_WASM], ['oob_base', AOT_BAD_OOB_BASE_WASM], ['straddle', AOT_BAD_STRADDLE_WASM], ['lane_store', AOT_BAD_LANE_STORE_WASM], ['desync', AOT_BAD_DESYNC_WASM]]) {
+  for (const [nm, bad] of [['store', AOT_BAD_STORE_WASM], ['imp', AOT_BAD_IMP_WASM], ['dyn_base', AOT_BAD_DYN_BASE_WASM], ['oob_base', AOT_BAD_OOB_BASE_WASM], ['straddle', AOT_BAD_STRADDLE_WASM], ['lane_store', AOT_BAD_LANE_STORE_WASM], ['desync', AOT_BAD_DESYNC_WASM], ['memarg_align', AOT_BAD_ALIGN_WASM], ['gc_local', AOT_BAD_GC_LOC_WASM]]) {
     memU8.set(bad, MEM_AOT_SCRATCH_BASE);
     if (exports.deck_check_aot_wasm(MEM_AOT_SCRATCH_BASE, bad.length) !== 0) throw new Error('deck_check_aot_wasm accepted exploit: ' + nm);
   }

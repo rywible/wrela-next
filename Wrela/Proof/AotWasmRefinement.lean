@@ -207,7 +207,7 @@ theorem deck_v2_memory_layout_disjoint :
     memV2UiCommitBase + 131072 ≤ epoch2FixedMemBytes ∧
     emitDeckWasmV2Bytes.length ≤ targetDeckWasmRawBytes ∧
     emitModal16WasmV2Bytes.length ≤ maxModal16WasmBytes := by
-  have hl1 : emitDeckWasmV2Bytes.length = 5012 := by set_option maxRecDepth 65536 in rfl
+  have hl1 : emitDeckWasmV2Bytes.length = 5098 := by set_option maxRecDepth 65536 in rfl
   have hl2 : emitModal16WasmV2Bytes.length = 226 := by set_option maxRecDepth 65536 in rfl
   rw [hl1, hl2]
   decide

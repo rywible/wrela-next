@@ -234,35 +234,50 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   if (decodeWasmModuleV2 deckBytes.dropLast).isSome then
     return .error "FAIL mutant-kill epoch2_wasm_truncated: truncated deck.wasm SURVIVED decodeWasmModuleV2!"
   killed := killed + 1
-  -- Section 7.2 Mutant #1 (`raw_div_zero`): RAW-mode `div4` with divisor interval crossing zero rejected!
+  -- Section 7.2 Mutants #1..#3 (`raw_div_zero`, `raw_nan_input`, `raw_neg_zero_escape`) with paired positive control!
   let wDivRaw := encodeFluxV2Word { op := .div4, rawBit := true, toAcc := true, dst := 0#3, ra := 0#3, rb := 1#3, bcastB := .xyzw, imm13 := 0#13 }
   let wOut0 := encodeFluxV2Word { op := .storeOut, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
-  let badDivCert : RawCert := { defaultLowerRawCert with hasDivOp := true, divisorInterval := { lo := -10, hi := 10, finite := true } }
+  let goodDivCert : RawCert := { defaultLowerRawCert with hasDivOp := true }
+  if !validateFluxV2Stream .traceVm goodDivCert [wDivRaw, wOut0] then
+    return .error "FAIL positive-control #1-3: valid RAW div4+storeOut with goodDivCert rejected!"
+  posOk := posOk + 1
+  -- Mutant #1 (`raw_div_zero`): RAW-mode `div4` with divisor interval crossing zero rejected!
+  let badDivCert : RawCert := { goodDivCert with divisorInterval := { lo := -10, hi := 10, finite := true } }
   if validateFluxV2Stream .traceVm badDivCert [wDivRaw, wOut0] then
     return .error "FAIL mutant-kill #1 raw_div_zero: unchecked RAW div4 SURVIVED validateFluxV2Stream!"
   killed := killed + 1
-  -- Section 7.2 Mutant #2 (`raw_nan_input`): RAW-mode non-finite inputs rejected!
-  let badNanCert : RawCert := { defaultLowerRawCert with inputsFinite := false }
+  -- Mutant #2 (`raw_nan_input`): ONLY flipping `inputsFinite := false` on `goodDivCert` rejected!
+  let badNanCert : RawCert := { goodDivCert with inputsFinite := false }
   if validateFluxV2Stream .traceVm badNanCert [wDivRaw, wOut0] then
     return .error "FAIL mutant-kill #2 raw_nan_input: uncertified RAW NaN input SURVIVED validateFluxV2Stream!"
   killed := killed + 1
-  -- Section 7.2 Mutant #3 (`raw_neg_zero_escape`): RAW-mode stream missing exit `-0.0` canonicalization rejected!
-  let badNegZCert : RawCert := { defaultLowerRawCert with hasExitNegZeroCan := false }
-  if validateFluxV2Stream .traceVm badNegZCert [wDivRaw, wOut0] then
-    return .error "FAIL mutant-kill #3 raw_neg_zero_escape: uncanonicalized -0.0 SURVIVED validateFluxV2Stream!"
+  -- Mutant #3 (`raw_neg_zero_escape`): ONLY flipping `hasExitNegZeroCan := false` OR dropping `STORE_OUT` rejected!
+  let badNegZCert : RawCert := { goodDivCert with hasExitNegZeroCan := false }
+  if validateFluxV2Stream .traceVm badNegZCert [wDivRaw, wOut0] ||
+     validateFluxV2Stream .traceVm goodDivCert [wDivRaw] then
+    return .error "FAIL mutant-kill #3 raw_neg_zero_escape: uncanonicalized -0.0 or missing STORE_OUT SURVIVED!"
+  killed := killed + 2
+  -- Section 7.2 Mutant #4 (`unsound_brick_prune`) with paired disjoint positive control (`wgslErrMicro = 10 > 0`)!
+  if !brickPruneMinSound { lo := 0, hi := 500, finite := true } { lo := 600, hi := 1500, finite := true } 10 then
+    return .error "FAIL positive-control #4: valid disjoint brickPruneMinSound rejected!"
+  posOk := posOk + 1
+  if brickPruneMinSound { lo := 0, hi := 1000, finite := true } { lo := 500, hi := 1500, finite := true } 10 then
+    return .error "FAIL mutant-kill #4 unsound_brick_prune: overlapping HBL brick prune SURVIVED!"
   killed := killed + 1
-  -- Section 7.2 Mutant #4 (`unsound_brick_prune`): overlapping brick intervals cannot prune!
-  if brickPruneMinSound { lo := 0, hi := 1000, finite := true } { lo := 500, hi := 1500, finite := true } 0 then
-    return .error "FAIL mutant-kill #4 unsound_brick_prune: unsound HBL brick prune SURVIVED!"
-  killed := killed + 1
-  -- Section 7.2 Mutant #5 (`cone_step_overstep`): overstepping `CONE_STEP_4D` rejected by `coneStepProposalSound`!
+  -- Section 7.2 Mutant #5 (`cone_step_overstep`) with valid trig positive control!
   let coneQ : ConeStep4DQuery := {
     distMicro := 1000000, ccd4Margin := 5000, wgslMargin := 1000, lipMilli := 1000,
-    tMicro := 500000, sinThetaMicro := 10000, cosThetaMicro := 999900
+    tMicro := 500000, sinThetaMicro := 100000, cosThetaMicro := 994987
   }
-  if coneStepProposalSound coneQ 2000000 0 then
-    return .error "FAIL mutant-kill #5 cone_step_overstep: cone-step overstep SURVIVED!"
-  killed := killed + 1
+  let safeStep := safeConeStep4DMicro coneQ
+  let safeBack := safeConeBackoffMicro (coneQ.tMicro + safeStep) coneQ.cosThetaMicro
+  if safeStep == 0 || !coneStepProposalSound coneQ safeStep safeBack then
+    return .error s!"FAIL positive-control #5: valid CONE_STEP_4D proposal (step={safeStep}, back={safeBack}) rejected!"
+  posOk := posOk + 1
+  if coneStepProposalSound coneQ (safeStep + 1000) safeBack ||
+     coneStepProposalSound coneQ safeStep (safeBack + 1000) then
+    return .error "FAIL mutant-kill #5 cone_step_overstep: overstep or un-backed-off fine start SURVIVED!"
+  killed := killed + 2
   -- Section 7.2 Mutant #6 (`unverified_hint_bypass`): `HINT_WITNESS` without paired `CERTIFY_WITNESS` rejected!
   let wHint := encodeFluxV2Word { op := .hintWitness, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
   if validateFluxV2Stream .traceVm defaultLowerRawCert [wHint, wOut0] then
@@ -284,15 +299,19 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
       return .error "FAIL mutant-kill #8 wgsl_tier_b_fp: Tier B FP helper SURVIVED WgslModuleAst.valid!"
     killed := killed + 1
   | [] => return .error "FAIL positive-control epoch2_wgsl_asts: empty WGSL AST list!"
-  -- Section 7.2 Mutant #9 (`reg_or_sram_overflow`): `regFileVec4Count = 10` or `workgroupSramBytes > 12288` rejected!
-  match allEpoch2PassDescs with
-  | p0 :: _ =>
-    let badRegPass : WgslPassDesc := { p0 with regFileVec4Count := 10 }
-    let badSramPass : WgslPassDesc := { p0 with workgroupSramBytes := 16384 }
-    if badRegPass.valid || badSramPass.valid then
-      return .error "FAIL mutant-kill #9 reg_or_sram_overflow: VGPR/SRAM overflow SURVIVED WgslPassDesc.valid!"
-    killed := killed + 1
-  | [] => return .error "FAIL positive-control epoch2_pass_descs: empty pass list!"
+  -- Section 7.2 Mutant #9 (`reg_or_sram_overflow`): test a real VM pass (`.traceVm`) for VGPR > 9, kept > 0, SRAM > 16 KiB!
+  match allEpoch2PassDescs.find? (fun p => p.pass == .traceVm) with
+  | some pVm =>
+    if !pVm.valid then
+      return .error "FAIL positive-control #9: traceVm WgslPassDesc unexpectedly invalid!"
+    posOk := posOk + 1
+    let badRegPass : WgslPassDesc := { pVm with regFileVec4Count := 10 }
+    let badSpillPass : WgslPassDesc := { pVm with keptSpillRegs := 1 }
+    let badSramPass : WgslPassDesc := { pVm with workgroupSramBytes := 16385 }
+    if badRegPass.valid || badSpillPass.valid || badSramPass.valid then
+      return .error "FAIL mutant-kill #9 reg_or_sram_overflow: VM VGPR/spill/SRAM overflow SURVIVED WgslPassDesc.valid!"
+    killed := killed + 3
+  | none => return .error "FAIL positive-control epoch2_pass_descs: missing traceVm descriptor!"
   -- Section 7.2 Mutant #10 (`aot_wasm_unverified_import` + out-of-SIM store): rejected by `aotWasmSandboxValid`!
   let badImpMod : WasmModule := {
     types := [{ params := [], results := [.i32] }]
@@ -363,32 +382,38 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     killed := killed + 1
   | _, _, _ =>
     return .error "FAIL positive-control epoch2_lower_v2: lowerModuleV2 failed on canonical scenes!"
-  -- #13c (REAL `.wrela` FILE MUTATION -> `wrela build` -> DISTINCT `.wreel` v2 TAPE & AOT WASM + COMMENT INVARIANCE!):
+  -- #13c (REAL `.wrela` FILE MUTATION: literal + operator `+` vs `-` -> `wrela build` -> DISTINCT `.wreel` v2 + COMMENT INVARIANCE!):
   let scA := mutDir / "scene_a.wrela"
   let scAComment := mutDir / "scene_a_comment.wrela"
   let scB := mutDir / "scene_b.wrela"
+  let scOp := mutDir / "scene_op.wrela"
   let outA := mutDir / "scene_a.wreel"
   let outAComment := mutDir / "scene_a_comment.wreel"
   let outB := mutDir / "scene_b.wreel"
-  IO.FS.writeFile scA "fn scene_scale() -> i64 {\n  let h = 10\n  return h\n}\n"
-  IO.FS.writeFile scAComment "// purely a comment change\nfn scene_scale() -> i64 {\n  let h = 10\n  return h\n}\n"
-  IO.FS.writeFile scB "fn scene_scale() -> i64 {\n  let h = 27\n  return h\n}\n"
+  let outOp := mutDir / "scene_op.wreel"
+  IO.FS.writeFile scA "fn scene_scale(x: i64) -> i64 {\n  let h = x + 10\n  return h\n}\n"
+  IO.FS.writeFile scAComment "// purely a comment change\nfn scene_scale(x: i64) -> i64 {\n  let h = x + 10\n  return h\n}\n"
+  IO.FS.writeFile scB "fn scene_scale(x: i64) -> i64 {\n  let h = x + 27\n  return h\n}\n"
+  IO.FS.writeFile scOp "fn scene_scale(x: i64) -> i64 {\n  let h = x - 10\n  return h\n}\n"
   let (rcA, _, errA) ← runCmd wrelaBin #["build", scA.toString, "--set", "SCENE=21", "-o", outA.toString]
   let (rcAC, _, errAC) ← runCmd wrelaBin #["build", scAComment.toString, "--set", "SCENE=21", "-o", outAComment.toString]
   let (rcB, _, errB) ← runCmd wrelaBin #["build", scB.toString, "--set", "SCENE=21", "-o", outB.toString]
-  if rcA != 0 || rcAC != 0 || rcB != 0 then
-    return .error s!"FAIL positive-control #13c wrela build failed:\n{errA}\n{errAC}\n{errB}"
+  let (rcOp, _, errOp) ← runCmd wrelaBin #["build", scOp.toString, "--set", "SCENE=21", "-o", outOp.toString]
+  if rcA != 0 || rcAC != 0 || rcB != 0 || rcOp != 0 then
+    return .error s!"FAIL positive-control #13c wrela build failed:\n{errA}\n{errAC}\n{errB}\n{errOp}"
   let bytesA ← IO.FS.readBinFile outA
   let bytesAC ← IO.FS.readBinFile outAComment
   let bytesB ← IO.FS.readBinFile outB
+  let bytesOp ← IO.FS.readBinFile outOp
   if bytesA != bytesAC then
     return .error "FAIL positive-control #13c: comment-only edit changed compiled .wreel v2 bytes!"
-  match parseWreelV2 bytesA.data.toList, parseWreelV2 bytesB.data.toList with
-  | some bA, some bB =>
-    if bA.fluxV2Bytes == bB.fluxV2Bytes || bA.aotWasmBytes == bB.aotWasmBytes then
-      return .error "FAIL mutant-kill #13c wreel_scene_bypass: mutating .wrela scene file did NOT change compiled FluxV2 tape & AOT WASM!"
-    killed := killed + 1
-  | _, _ => return .error "FAIL positive-control #13c: wrela build emitted unparseable .wreel v2!"
+  match parseWreelV2 bytesA.data.toList, parseWreelV2 bytesB.data.toList, parseWreelV2 bytesOp.data.toList with
+  | some bA, some bB, some bOp =>
+    if bA.fluxV2Bytes == bB.fluxV2Bytes || bA.aotWasmBytes == bB.aotWasmBytes ||
+       bA.fluxV2Bytes == bOp.fluxV2Bytes || bA.aotWasmBytes == bOp.aotWasmBytes then
+      return .error "FAIL mutant-kill #13c wreel_scene_bypass: mutating .wrela literal or operator did NOT change compiled FluxV2 tape & AOT WASM!"
+    killed := killed + 2
+  | _, _, _ => return .error "FAIL positive-control #13c: wrela build emitted unparseable .wreel v2!"
   -- #13d (LIVE CHROMIUM Ed25519): Corrupting signature byte (SHA-256 intact!) MUST fail with exact Ed25519 error!
   let origWreel ← IO.FS.readBinFile "web/scene21.wreel"
   let badSigWreel := origWreel.set! (origWreel.size - 10) (origWreel.get! (origWreel.size - 10) ^^^ 0xFF)
@@ -542,6 +567,8 @@ def cmdMutantCheck : IO UInt32 := do
     .wrelaPass "core_lower_pos_while" "core-lower" "pub fn loop_k(n: i64) -> i64 requires 0 <= n && n <= 100 ensures result == 0 { while (n > 0) invariant n >= 0 { n = n - 1; } return n; }\n",
     .wrelaPass "core_lower_pos_branch" "core-lower" "pub fn branch_ok(x: i64) -> i64 requires 0 <= x && x <= 1000000 { if (x > 5) { return x - 5; } else { return x + 5; } }\n",
     .wrelaPass "core_lower_pos_bool" "core-lower" "pub fn bool_ok(a: bool, b: bool) -> bool { let c = (a && !b) || (a == b); return c; }\n",
+    .wrelaPass "core_lower_pos_shadow_param" "core-lower" "pub fn shadow_param(x: i64) -> i64 requires x >= 0 && x <= 10 ensures result >= 0 && result <= 10 { if (x >= 0) { let x = 99; } else { let y = 0; } return x; }\n",
+    .wrelaPass "core_lower_pos_branch_diff_ty" "core-lower" "pub fn branch_diff_ty(b: bool) -> i64 { if (b) { let t = 1; return t; } else { let t = true; if (t) { return 2; } else { return 3; } } }\n",
     .wrelaPass "core_lower_bad_stageb_parses" "core-parse" "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n",
     .wrelaKill "core_lower_bad_stageb" "core-lower" "pub fn f(x: i64) -> i64 requires x >= 0 ensures result >= 0 { return -1; }\n",
     .coreLowerKillAfterVerify "core_lower_rec_call" "pub fn countdown_k(x: i64) -> i64 requires 0 <= x && x <= 100 ensures result == 0 decreases x { if (x == 0) { return 0; } else { return countdown_k(x - 1); } }\n",

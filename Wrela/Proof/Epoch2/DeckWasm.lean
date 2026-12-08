@@ -214,7 +214,7 @@ private theorem validWtz3_mono_top (cert : RawCert) (ws : List (BitVec 32))
 
 theorem emitDeckWasmV2_under_24kib :
     emitDeckWasmV2Bytes.length ≤ targetDeckWasmRawBytes := by
-  have hlen : emitDeckWasmV2Bytes.length = 5012 := by set_option maxRecDepth 65536 in rfl
+  have hlen : emitDeckWasmV2Bytes.length = 5098 := by set_option maxRecDepth 65536 in rfl
   rw [hlen]; decide
 
 set_option maxHeartbeats 2000000 in
@@ -454,7 +454,7 @@ set_option maxHeartbeats 2000000 in
 theorem verifiedDeckWasmV2Witness : VerifiedDeckWasmV2 runtimeDeckWasmV2Impl := {
   kernelDescWf        := by
     unfold runtimeDeckWasmV2Impl DeckKernelDesc.wf
-    have hl1 : emitDeckWasmV2Bytes.length = 5012 := by set_option maxRecDepth 65536 in rfl
+    have hl1 : emitDeckWasmV2Bytes.length = 5098 := by set_option maxRecDepth 65536 in rfl
     have hl2 : emitModal16WasmV2Bytes.length = 226 := by set_option maxRecDepth 65536 in rfl
     simp only [hl1, hl2]; decide
   deckBinaryVerified  := by

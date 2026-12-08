@@ -203,10 +203,6 @@ def sceneWorkloadsForTape (fluxWords domainFoldOps : Nat) : List PassWorkload :=
     { name := "lighting_vm", tier := "deck_lighting_vm", wcetOps := 120, peakRegs := 8, texOps := 2, extOps := 1, pixels := px }
   ]
 
-def sceneWorkloads (scene : Nat) : List PassWorkload :=
-  let (w, f) := if scene == 22 then (28, 6) else (20, 2)
-  sceneWorkloadsForTape w f
-
 /-- First-principles GPU roofline model (`wrela-sim`): predicts pass time in microseconds (`μs`).
     Accounts for 4-wide SIMD `FluxV2` VM decode/dispatch/eval scalar ALU cost (scaled by decoded
     SDF domain-fold silhouette step density) and G-buffer/lighting slab bandwidth. -/
