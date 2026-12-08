@@ -20,3 +20,5 @@ import Wrela.Spec.Epoch2.CompilerTV
 import Wrela.Spec.Epoch2.FrontendSema
 import Wrela.Spec.Epoch2.LowerRefinement
 import Wrela.Spec.Epoch2.EndToEnd
+import Wrela.Spec.Epoch3.FluxDomain
+import Wrela.Spec.Epoch3.RvsdgCompiler
