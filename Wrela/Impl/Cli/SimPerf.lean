@@ -184,7 +184,7 @@ private def countTapeMetrics : List UInt8 → Nat → Nat → Nat × Nat
 /-- Reads the compiled `.wreel` v2 bundle on disk and returns its decoded `(fluxWords, domainFoldOps)`.
     Fails loudly if the bundle is missing or corrupt (zero silent fallback). -/
 def loadSceneTapeMetrics (scene : Nat) : IO (Except String (Nat × Nat)) := do
-  let path := if scene == 22 then "web/scene22.wreel" else "web/scene21.wreel"
+  let path := s!"web/scene{scene}.wreel"
   if !(← System.FilePath.pathExists path) then
     return .error s!"missing compiled .wreel v2 bundle: {path} (run `w emit`)"
   let raw ← IO.FS.readBinFile path

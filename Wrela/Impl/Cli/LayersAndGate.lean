@@ -26,6 +26,10 @@ import Wrela.Spec.Epoch2.CryptoWreel
 import Wrela.Spec.Epoch2.Certifier
 import Wrela.Spec.Epoch2.LowerRefinement
 import Wrela.Spec.Epoch2.EndToEnd
+import Wrela.Spec.Epoch3.RvsdgCompiler
+import Wrela.Impl.Ir.Rvsdg
+import Wrela.Impl.Ir.EGraphOpt
+import Wrela.Impl.Frontend.Desugar
 
 namespace Wrela.Impl.Cli.LayersAndGate
 
@@ -454,6 +458,33 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   if (swapErrMsg.splitOn "sceneId mismatch").length <= 1 then
     return .error s!"FAIL mutant-kill #13f: signed scene22->scene21 swap did not trigger 'sceneId mismatch': {swapErrMsg}"
   killed := killed + 1
+  -- Epoch 3 Track C1 Mutants (`witness_reject_rvsdg_unsound_rewrite`, `witness_reject_rvsdg_unbounded_loop`):
+  let badAdd := Wrela.Spec.Epoch3.RvsdgCompiler.RvsdgNode.simple (.prim .addI64)
+    [.simple (.param 0) [], .simple (.litI64 1) []]
+  let badSub := Wrela.Spec.Epoch3.RvsdgCompiler.RvsdgNode.simple (.prim .subI64)
+    [.simple (.param 0) [], .simple (.litI64 1) []]
+  if Wrela.Spec.Epoch3.RvsdgCompiler.checkRvsdgRewriteCert (fun _ => .tyI64) (.tierA .addZeroI64) badAdd badSub then
+    return .error "FAIL mutant-kill E3-C1 witness_reject_rvsdg_unsound_rewrite: x+1 -> x-1 SURVIVED checkRvsdgRewriteCert!"
+  killed := killed + 1
+  let unboundedLoopMod : Wrela.Spec.Epoch3.RvsdgCompiler.FullCoreModule := {
+    name := "mut.unbounded"
+    sceneId := 99
+    fns := [{
+      name := "bad_loop"
+      kind := .tickSimFn
+      params := []
+      retTy := .tyU32
+      body := [.whileLoop none (.litBool true) [], .ret (.litU32 0#32)]
+    }]
+  }
+  if (Wrela.Impl.Ir.Rvsdg.lowerFullCoreModule unboundedLoopMod).isSome then
+    return .error "FAIL mutant-kill E3-C1 witness_reject_rvsdg_unbounded_loop: unbounded whileLoop SURVIVED lowerFullCoreModule!"
+  killed := killed + 1
+  -- Positive control: valid Dual-RVSDG compile of all 9 Epoch 3 scenes succeeds!
+  for (sid, srcPath, _) in Wrela.Impl.Frontend.Desugar.epoch3SceneManifest do
+    match ← Wrela.Impl.Frontend.Desugar.compileWrelaFileToArtifact sid 0 false srcPath 0.0 with
+    | .error e => return .error s!"FAIL positive-control E3-C1 scene {sid.toNat}: {e}"
+    | .ok _ => posOk := posOk + 1
   pure (.ok (killed, posOk))
 
 private inductive MutantJob where

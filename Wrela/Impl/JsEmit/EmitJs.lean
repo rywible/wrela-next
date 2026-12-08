@@ -531,7 +531,7 @@ def emitHostJs : String :=
     jsStmt "      const roStage = new Uint32Array(16384);",
     jsStmt "      for (let bi = 0; bi < entries.length; bi++) {",
     jsStmt "        const cur = entries[bi];",
-    jsStmt "        const wreelUrl = cur.canaryLabel.length > 0 ? './scene21_canary.wreel' : (cur.sceneId === 22 ? './scene22.wreel' : './scene21.wreel');",
+    jsStmt "        const wreelUrl = cur.canaryLabel.length > 0 ? './scene21_canary.wreel' : ('./scene' + cur.sceneId + '.wreel');",
     jsStmt "        const bundle = await parseAndVerifyWreelV2(await fetchBytes(wreelUrl), deck, cur.sceneId);",
     jsStmt "        wreelVerified = true; aotTickOk = true; lastAotTick = bundle.tickRet; lastSimWord = bundle.simWord64;",
     jsStmt "        deck.deck_tick_render(cur.sceneId, cur.viewId, cur.frameIdx);",

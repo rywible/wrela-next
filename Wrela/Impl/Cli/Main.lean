@@ -20,6 +20,8 @@ import Wrela.Impl.Codec.Png
 import Wrela.Impl.Crypto.Sha256
 import Wrela.Impl.Ir.Compiler
 import Wrela.Impl.Ir.FluxBounds
+import Wrela.Impl.Frontend.Desugar
+import Wrela.Spec.Epoch2.CryptoWreel
 
 namespace Wrela.Impl.Cli.Main
 
@@ -34,6 +36,8 @@ open Wrela.Impl.Deck.EmitAotWasm
 open Wrela.Impl.Wgsl.EmitFluxVm
 open Wrela.Impl.JsEmit.EmitJs
 open Wrela.Impl.Codec.Png
+open Wrela.Impl.Frontend.Desugar
+open Wrela.Spec.Epoch2.CryptoWreel
 
 private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String × String) := do
   let out ← IO.Process.output { cmd := cmd, args := args }
@@ -50,8 +54,26 @@ private def readActiveStage : IO Nat := do
   let digits := rest.takeWhile Char.isDigit
   pure (digits.toString.toNat?.getD 0)
 
-/-- Emits all `@generated` Epoch 2 artifacts (`web/deck.wasm`, `web/modal16.wasm`,
-    `5/5` `web/deck_*.wgsl`, `6/6` `web/*.gen.*` browser shell files, and `3` signed `.wreel` v2 bundles). -/
+/-- Compiles all 9 Epoch 3 static/showcase scenes (`SCENE 1, 4, 12, 13, 14, 15, 19, 21, 22`)
+    plus the `SCENE 21` mutation canary directly from `game/scenes/scene_*.wrela` via the
+    verified Dual-RVSDG compiler (`Desugar.compileWrelaFileToArtifact`). -/
+private def compileAllEpoch3WreelBundles : IO (Except String (List (String × ByteArray))) := do
+  let mut out : List (String × ByteArray) := []
+  for (sid, srcPath, outPath) in epoch3SceneManifest do
+    match ← compileWrelaFileToArtifact sid 0 false srcPath 0.0 with
+    | .error e => return .error s!"scene {sid.toNat} ({srcPath}): {e}"
+    | .ok art =>
+      out := out ++ [(outPath, ByteArray.mk (serializeWreelV2 art.bundle).toArray)]
+  -- Also emit the `SCENE 21` geometry+rule mutation canary via the exact same Dual-RVSDG path!
+  match ← compileWrelaFileToArtifact 21 0 true "game/scenes/scene_21_canary.wrela" 0.5 with
+  | .error e => return .error s!"scene21_canary: {e}"
+  | .ok art =>
+    out := out ++ [("web/scene21_canary.wreel", ByteArray.mk (serializeWreelV2 art.bundle).toArray)]
+  pure (.ok out)
+
+/-- Emits all `@generated` artifacts (`web/deck.wasm`, `web/modal16.wasm`,
+    `5/5` `web/deck_*.wgsl`, `6/6` `web/*.gen.*` browser shell files, and `10` signed `.wreel` v2
+    bundles for all `9` Epoch 3 scenes + canary). -/
 def cmdEmit : IO UInt32 := do
   IO.FS.createDirAll "web"
   let deckRaw := emitDeckWasmV2
@@ -71,12 +93,17 @@ def cmdEmit : IO UInt32 := do
     IO.FS.writeFile m.pass.filename src
   for (path, content, _) in allGeneratedWebFiles do
     IO.FS.writeFile path content
-  for (wPath, wBytes) in allGeneratedWreelBundles do
+  let wreelBundles ← match ← compileAllEpoch3WreelBundles with
+    | .ok bs => pure bs
+    | .error e =>
+      IO.eprintln s!"FAIL emit Dual-RVSDG scenes: {e}"
+      return 1
+  for (wPath, wBytes) in wreelBundles do
     if wBytes.isEmpty then
-      IO.eprintln s!"FAIL emit: failed to compile signed Epoch 2 .wreel v2 bundle {wPath}"
+      IO.eprintln s!"FAIL emit: empty .wreel v2 bundle {wPath}"
       return 1
     IO.FS.writeBinFile wPath wBytes
-  IO.println s!"PASS emit: Epoch 2 web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allEpoch2PassDescs.length} WGSL passes, {allGeneratedWebFiles.length} web/*.gen.* files, {allGeneratedWreelBundles.length} signed .wreel v2 bundles"
+  IO.println s!"PASS emit: web/deck.wasm ({deckRaw.size} B), web/modal16.wasm ({modalRaw.size} B), {allEpoch2PassDescs.length} WGSL passes, {allGeneratedWebFiles.length} web/*.gen.* files, {wreelBundles.length} Dual-RVSDG signed .wreel v2 bundles"
   pure 0
 
 private def hexDigit (n : Nat) : Char :=
@@ -152,20 +179,25 @@ def checkStage1Artifacts (uncached : Bool := false) : IO UInt32 := do
       return 1
     digestAcc := digestAcc ++ path ++ ":" ++ sha256HexBytes actual.toUTF8 ++ "\n"
     wgslPaths := wgslPaths.push path
-  for (wPath, expectedWreel) in allGeneratedWreelBundles do
+  let expectedWreels ← match ← compileAllEpoch3WreelBundles with
+    | .ok bs => pure bs
+    | .error e =>
+      IO.eprintln s!"FAIL stage1 Dual-RVSDG compile: {e}"
+      return 1
+  for (wPath, expectedWreel) in expectedWreels do
     if !(← System.FilePath.pathExists wPath) then
       IO.eprintln s!"FAIL: missing {wPath} (run `w emit`)"
       return 1
     let actualWreel ← IO.FS.readBinFile wPath
     if actualWreel != expectedWreel then
-      IO.eprintln s!"FAIL: {wPath} drifted from Epoch 2 LowerV2"
+      IO.eprintln s!"FAIL: {wPath} drifted from Epoch 3 Dual-RVSDG compiler"
       return 1
     digestAcc := digestAcc ++ wPath ++ ":" ++ sha256HexBytes actualWreel ++ "\n"
   let cacheKey := sha256HexBytes digestAcc.toUTF8
   let cacheFile : System.FilePath := ".wrela-cache/stage1-" ++ cacheKey ++ ".ok"
   if !uncached && (← cacheFile.pathExists) then
     let cachedBr := (← IO.FS.readFile cacheFile).trimAscii.toString
-    IO.println s!"PASS stage1-artifacts: Epoch 2 deck.wasm={actualDeck.size} B raw ({cachedBr} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK + {allGeneratedWreelBundles.length} .wreel v2 (cached)"
+    IO.println s!"PASS stage1-artifacts: Epoch 2 deck.wasm={actualDeck.size} B raw ({cachedBr} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK + {expectedWreels.length} Dual-RVSDG .wreel v2 (cached)"
     return 0
   let wasmTask ← IO.asTask (prio := .dedicated) do
     let (wCode, _, wErr) ← runCmd "wasm-opt" #["-Oz", "--enable-simd", "--enable-tail-call", "web/deck.wasm", "-o", ".wrela-cache/deck.opt.wasm"]
@@ -200,7 +232,7 @@ def checkStage1Artifacts (uncached : Bool := false) : IO UInt32 := do
         IO.eprintln s!"FAIL naga {path}:\n{nErr}"
         return 1
   IO.FS.writeFile cacheFile (toString brSize ++ "\n")
-  IO.println s!"PASS stage1-artifacts: Epoch 2 deck.wasm={actualDeck.size} B raw ({brSize} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK + {allGeneratedWreelBundles.length} .wreel v2"
+  IO.println s!"PASS stage1-artifacts: Epoch 2 deck.wasm={actualDeck.size} B raw ({brSize} B Brotli), modal16={actualModal.size} B, {wgslPaths.size}/{wgslPaths.size} WGSL naga OK + {expectedWreels.length} Dual-RVSDG .wreel v2"
   pure 0
 
 /-- Verifies `0` drift on all `6` `web/*.gen.*` files, line budgets, zero `backdrop-filter`,
@@ -260,7 +292,9 @@ private def computeProveMathCacheKey : IO String := do
     "proofs/lake-manifest.json",
     "proofs/lean-toolchain",
     "Wrela/Spec/FluxBoundsConst.lean",
-    "Wrela/Spec/Epoch2/ApproxConst.lean"
+    "Wrela/Spec/Epoch2/ApproxConst.lean",
+    "Wrela/Spec/Epoch3/FluxDomain.lean",
+    "Wrela/Spec/Epoch3/RvsdgCompiler.lean"
   ]
   let all := (fixed ++ theoryFiles ++ pmFiles).qsort (fun a b => a.toString < b.toString)
   let mut acc := "prove-math-v1\n"
@@ -291,6 +325,7 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
   let axScript :=
     "import ProofMath.FluxBoundsSound\n" ++
     "import ProofMath.ApproxSound\n" ++
+    "import Theory.Compiler.RewriteSound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF32_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF16_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_r16QuantMarginMicro_sound\n" ++
@@ -309,7 +344,12 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
     "#print axioms ProofMath.ApproxSound.spec_tropicalSminCutoffSound_exact\n" ++
     "#print axioms ProofMath.ApproxSound.spec_rawExitCanonical_eq_guarded\n" ++
     "#print axioms ProofMath.ApproxSound.spec_rawDivFiniteClosure\n" ++
-    "#print axioms ProofMath.ApproxSound.spec_rawFmaFiniteClosure\n"
+    "#print axioms ProofMath.ApproxSound.spec_rawFmaFiniteClosure\n" ++
+    "#print axioms Theory.Compiler.RewriteSound.realEncloses_of_microEncloses\n" ++
+    "#print axioms Theory.Compiler.RewriteSound.tierC_real_error_bound\n" ++
+    "#print axioms Theory.Compiler.RewriteSound.interval_add_real_sound\n" ++
+    "#print axioms Theory.Compiler.RewriteSound.interval_sub_real_sound\n" ++
+    "#print axioms Theory.Compiler.RewriteSound.poly_smin_real_bounds\n"
   IO.FS.writeFile ".wrela-cache/check_proofmath_axioms.lean" axScript
   let axRes ← IO.Process.output {
     cmd := "lake", args := #["env", "lean", "../.wrela-cache/check_proofmath_axioms.lean"], cwd := some "proofs"
@@ -348,8 +388,8 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
       | _ =>
         IO.eprintln s!"FAIL prove --math: missing '[' in #print axioms output:\n{axRes.stdout}"
         return 1
-  if checkedLines < 19 then
-    IO.eprintln s!"FAIL prove --math: expected >= 19 verified theorems, got {checkedLines}\n{axRes.stdout}"
+  if checkedLines < 24 then
+    IO.eprintln s!"FAIL prove --math: expected >= 24 verified theorems, got {checkedLines}\n{axRes.stdout}"
     return 1
   IO.FS.writeFile cacheFile "ok\n"
   IO.println "PASS prove --math: leaf proofs/ built with 0 sorry & 0 custom axioms (Theory -> Spec <- Impl)"

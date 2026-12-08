@@ -31,3 +31,7 @@ import Wrela.Proof.Epoch2.LowerGpuCompleteBase
 import Wrela.Proof.Epoch2.LowerGpuComplete
 import Wrela.Proof.Epoch2.LowerRefinement
 import Wrela.Proof.Epoch2.EndToEnd
+import Wrela.Proof.Epoch3.FluxDomain
+import Wrela.Proof.Epoch3.RvsdgRewrites
+import Wrela.Proof.Epoch3.RvsdgEmit
+import Wrela.Proof.Epoch3.RvsdgCompiler

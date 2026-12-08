@@ -24,6 +24,7 @@ import Wrela.Impl.Frontend.Sema
 import Wrela.Impl.Frontend.VcGen
 import Wrela.Impl.Frontend.LowerV2
 import Wrela.Impl.Frontend.EndToEndV2
+import Wrela.Impl.Frontend.Desugar
 import Wrela.Impl.Frontend.GameVerify
 import Wrela.Impl.Wgsl.EmitFluxVm
 
@@ -40,6 +41,7 @@ open Wrela.Impl.Frontend.Sema
 open Wrela.Impl.Frontend.VcGen
 open Wrela.Impl.Frontend.LowerV2
 open Wrela.Impl.Frontend.EndToEndV2
+open Wrela.Impl.Frontend.Desugar
 open Wrela.Impl.Frontend.GameVerify
 open Wrela.Impl.Wgsl.EmitFluxVm
 
@@ -160,112 +162,25 @@ private def parseWrelaFloatLit (raw : String) (u : UnitKind) : Float :=
     | .dimless | .meter | .second | .rad | .kg | .kelvin => 1.0
   withExp * unitScale
 
-/-- Folds a comment-stripped token tag + string into a deterministic FNV-1a accumulator (`Nat`). -/
-private def foldTokHash (acc tag : Nat) (s : String) : Nat :=
-  let h1 := ((acc * 16777619) ^^^ (tag + 1)) % 0x7FFFFFFF
-  s.toList.foldl (fun h c => ((h * 16777619) ^^^ c.toNat) % 0x7FFFFFFF) h1
-
-/-- Extracts ALL comment-stripped float/int literals AND a full AST token-stream digest (covering
-    every operator, identifier, shape call, control-flow keyword, and literal — zero comments!). -/
-private def extractParsedAstSummary (targets : List String) : IO (List Float × List Int × Nat) := do
-  let mut floats : List Float := []
-  let mut ints : List Int := []
-  let mut tokHash : Nat := 2166136261
+/-- Selects the primary `.wrela` scene source file from `targets` and `sceneId`.
+    If a single `.wrela` file is passed, compiles that file directly; if a directory (such as
+    `game/scenes`) is passed, selects the matching `sceneSourcePathFor?` file generically. -/
+private def resolvePrimarySceneSource (targets : List String) (sceneId : Nat) : IO (Except String String) := do
+  -- If an explicit `.wrela` file was provided, compile it directly
+  for t in targets do
+    if t.endsWith ".wrela" then
+      if ← System.FilePath.pathExists t then
+        return .ok (← IO.FS.readFile t)
+  -- Otherwise check the generic Epoch 3 scene manifest relative to cwd or target directory
+  if let some relPath := sceneSourcePathFor? (UInt32.ofNat sceneId) then
+    if ← System.FilePath.pathExists relPath then
+      return .ok (← IO.FS.readFile relPath)
+  -- Fallback: first `.wrela` file in the target directories
   for t in targets do
     let files ← collectWrelaFiles ⟨t⟩
-    for f in files do
-      let src ← IO.FS.readFile f
-      for tok in lexWrela src do
-        match tok.kind with
-        | .floatLit raw u =>
-          floats := floats ++ [parseWrelaFloatLit raw u]
-          tokHash := foldTokHash tokHash 1 raw
-        | .intLit v _ =>
-          ints := ints ++ [v]
-          tokHash := foldTokHash tokHash 2 (toString v)
-        | .ident s => tokHash := foldTokHash tokHash 3 s
-        | .strLit s => tokHash := foldTokHash tokHash 4 s
-        | .sym s => tokHash := foldTokHash tokHash 5 s
-        | .kwPub => tokHash := foldTokHash tokHash 10 "pub"
-        | .kwFn => tokHash := foldTokHash tokHash 11 "fn"
-        | .kwField => tokHash := foldTokHash tokHash 12 "field"
-        | .kwFiber => tokHash := foldTokHash tokHash 13 "fiber"
-        | .kwStruct => tokHash := foldTokHash tokHash 14 "struct"
-        | .kwEnum => tokHash := foldTokHash tokHash 15 "enum"
-        | .kwConst => tokHash := foldTokHash tokHash 16 "const"
-        | .kwUse => tokHash := foldTokHash tokHash 17 "use"
-        | .kwLet => tokHash := foldTokHash tokHash 18 "let"
-        | .kwVar => tokHash := foldTokHash tokHash 19 "var"
-        | .kwIf => tokHash := foldTokHash tokHash 20 "if"
-        | .kwElse => tokHash := foldTokHash tokHash 21 "else"
-        | .kwFor => tokHash := foldTokHash tokHash 22 "for"
-        | .kwWhile => tokHash := foldTokHash tokHash 23 "while"
-        | .kwReturn => tokHash := foldTokHash tokHash 24 "return"
-        | .kwYield => tokHash := foldTokHash tokHash 25 "yield"
-        | .kwRequires => tokHash := foldTokHash tokHash 26 "requires"
-        | .kwEnsures => tokHash := foldTokHash tokHash 27 "ensures"
-        | .kwDecreases => tokHash := foldTokHash tokHash 28 "decreases"
-        | .kwModifies => tokHash := foldTokHash tokHash 29 "modifies"
-        | .kwInvariant => tokHash := foldTokHash tokHash 30 "invariant"
-        | .kwProve => tokHash := foldTokHash tokHash 31 "prove"
-        | .kwTrue => tokHash := foldTokHash tokHash 32 "true"
-        | .kwFalse => tokHash := foldTokHash tokHash 33 "false"
-        | .attrTest => tokHash := foldTokHash tokHash 34 "@test"
-        | .attrReplay => tokHash := foldTokHash tokHash 35 "#replay"
-  return (floats, ints, tokHash)
-
-/-- Lowers genuinely parsed `.wrela` units + full comment-stripped AST token stream directly into an
-    Epoch 2 `WrelaModuleAst` (`field fn` geometry + authoritative `tick` SIM/UI rules) for `lowerModuleV2`.
-    Comment edits leave the token stream & compiled `.wreel` bit-identical; mutating ANY operator,
-    expression, shape call, control-flow keyword, or literal alters BOTH `FluxV2` & AOT WASM! -/
-private def lowerParsedUnitsToWorldAst (sceneId viewId : Nat) (judgeEnabled : Bool)
-    (units : List ParsedUnit) (floats : List Float) (ints : List Int) (tokHash : Nat) : WrelaModuleAst :=
-  let modName := if sceneId == 22 then "game.world.scene22" else "game.world.scene21"
-  let rawGeom : Float :=
-    match floats.find? (fun x => x > 0.05 && x < 100.0) with
-    | some x => x
-    | none =>
-      match ints.find? (fun v => v > 0 && v < 1000) with
-      | some v => 0.5 + Float.ofNat (v.toNat % 64) * 0.03125
-      | none => 1.0
-  -- Fold ALL parsed floats + full AST token digest into bounded finite `[0.25, 1.95]` radius
-  let tokBump : Float := Float.ofNat (tokHash % 997) * 0.0005
-  let geomAccum : Float := floats.foldl (fun acc x => acc + Float.abs x * 0.0078125) (rawGeom + tokBump)
-  let geomClamped : Float :=
-    let g := if geomAccum < 0.25 then 0.25 else if geomAccum > 1.95 then 0.50 + Float.ofNat ((geomAccum * 1000.0).toUInt64.toNat % 1400) * 0.001 else geomAccum
-    if judgeEnabled then g + 0.03125 else g
-  let geomBits : BitVec 32 := BitVec.ofNat 32 geomClamped.toFloat32.toBits.toNat
-  -- Rule tick tag derived directly from ALL parsed functions, ints, AND full AST token digest (zero comments!)
-  let fnCount : Nat := units.foldl (fun a u => a + u.mod.fns.length) 0
-  let intFold : Nat := ints.foldl (fun acc v => (acc * 131 + v.natAbs) % 65521) (sceneId * 17 + viewId * 3 + fnCount)
-  let tickVal : BitVec 32 := BitVec.ofNat 32 (((intFold ^^^ (tokHash % 65521)) + (if judgeEnabled then 100003 else 1)))
-  let fieldDecl : WrelaFnDecl := {
-    name := "scene_sdf"
-    isFieldFn := true
-    params := [("p", .tVec3)]
-    retTy := .tF32
-    body := [
-      .retExpr (.callFn "lib.kit.shapes.masonry" "stone_plinth" [.var "p", .litF32 geomBits] .tF32)
-    ]
-  }
-  let tickDecl : WrelaFnDecl := {
-    name := "tick_sim"
-    isFieldFn := false
-    params := []
-    retTy := .tI32
-    body := [
-      .regionSt .sim 64 (.litI32 tickVal),
-      .retExpr (.litI32 tickVal)
-    ]
-  }
-  {
-    name := modName
-    layer := .gameWorld
-    structs := []
-    imports := [{ modName := "lib.kit.shapes.masonry", fnName := "stone_plinth",
-                  isFieldFn := true, params := [.tVec3, .tF32], retTy := .tF32, calleeWcet := 8 }]
-    fns := [fieldDecl, tickDecl]
-  }
+    if let some first := files.head? then
+      return .ok (← IO.FS.readFile first)
+  return .error s!"no .wrela source found for targets {targets} (scene={sceneId})"
 
 def cmdBuild (args : List String) : IO UInt32 := do
   let mut targets : List String := []
@@ -303,13 +218,16 @@ def cmdBuild (args : List String) : IO UInt32 := do
       return 1
     | .ok (provedCnt, totalVcs) =>
       let totalFns := units.foldl (fun a u => a + u.mod.fns.length) 0
-      let (parsedFloats, parsedInts, tokHash) ← extractParsedAstSummary targets
-      let worldAst := lowerParsedUnitsToWorldAst sceneId viewId judgeEnabled units parsedFloats parsedInts tokHash
-      match lowerModuleV2 worldAst with
-      | none =>
-        IO.eprintln "FAIL wrela build: Epoch 2 LowerV2 rejected scene AST"
+      let primarySrc ← match ← resolvePrimarySceneSource targets sceneId with
+        | .ok s => pure s
+        | .error e =>
+          IO.eprintln s!"FAIL wrela build: {e}"
+          return 1
+      match compileWrelaSourceToArtifact (UInt32.ofNat sceneId) (UInt32.ofNat viewId) judgeEnabled primarySrc with
+      | .error errMsg =>
+        IO.eprintln s!"FAIL wrela build: Dual-RVSDG compiler rejected scene: {errMsg}"
         return 1
-      | some art =>
+      | .ok art =>
         let wreelList := serializeWreelV2 art.bundle
         let certIn : Wrela.Spec.Epoch2.Certifier.Epoch2CertInput := {
           pubKey := runtimeEpoch2StackImpl.pubKey

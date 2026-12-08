@@ -8,3 +8,4 @@ import Wrela.Impl.Frontend.VcGen
 import Wrela.Impl.Frontend.GameVerify
 import Wrela.Impl.Frontend.LowerV2
 import Wrela.Impl.Frontend.EndToEndV2
+import Wrela.Impl.Frontend.Desugar
