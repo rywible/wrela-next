@@ -624,7 +624,8 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     return .error "FAIL positive-control E3-C3: folded floor_f12(1/2.5) rejected by FieldCert!"
   killed := killed + 1; posOk := posOk + 1
   -- #8: unguarded `0 / 0` normal, `sqrt(neg)` radiance, `storeOut` non-termination, `skipIfScaleLt`,
-  --     `sminMax4` shifted NaN (`0x0F80 <<< 1`), and 4D `dot34` (`imm13 = 1`) NaN ALL rejected!
+  --     genuine `f12` NaN (`0x07C1#13`, `exp5=31`) in `sminE`, invalid `sminMax4` `imm13 >= 2`,
+  --     AND paired 3D-PASS / 4D-FAIL `dot34` (`w`-only NaN) + valid `smoothMinField(0.25)` positive control!
   let badStoreOutTape : List (BitVec 32) := [
     encodeFluxV2Word { op := .div4, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 },
     Wrela.Impl.Frontend.LowerV2.mkStoreOut 0,
@@ -635,21 +636,42 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     encodeFluxV2Word { op := .skipIfScaleLt, rawBit := false, toAcc := false, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 },
     Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
   ]
-  let badSminNanTape : List (BitVec 32) := [
-    encodeFluxV2Word { op := .sminMax4, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 1#3, bcastB := .xyzw, imm13 := BitVec.ofNat 13 (0x0F80 <<< 1) },
+  let badSminImmTape : List (BitVec 32) := [
+    encodeFluxV2Word { op := .sminMax4, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 1#3, bcastB := .xyzw, imm13 := 2#13 },
     Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
   ]
-  let badDot4WTape : List (BitVec 32) := [
-    encodeFluxV2Word { op := .div4, rawBit := false, toAcc := false, dst := 2#3, ra := 2#3, rb := 2#3, bcastB := .xyzw, imm13 := 0#13 },
-    encodeFluxV2Word { op := .const4, rawBit := false, toAcc := false, dst := 3#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0x03C0#13 },
-    encodeFluxV2Word { op := .dot34, rawBit := false, toAcc := true, dst := 0#3, ra := 2#3, rb := 3#3, bcastB := .xyzw, imm13 := 1#13 },
+  let goodSminTape : List (BitVec 32) := [
+    encodeFluxV2Word { op := .sminMax4, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 1#3, bcastB := .xyzw, imm13 := 0#13 },
+    Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
+  ]
+  -- `r1 = env4 1` -> `(x, y, z, 1.0)`; `r2 = swiz4 r1, 0x3F` -> `(1.0, 1.0, 1.0, x)`; `r3 = sqrt4 r2` -> `(1.0, 1.0, 1.0, sqrt(x))`!
+  -- Lanes `x,y,z` are strictly finite `1.0`, while ONLY lane `w` is NaN (`sqrt(x)` on `[-8, 8]`)!
+  let dotWPrefix : List (BitVec 32) := [
+    encodeFluxV2Word { op := .env4, rawBit := false, toAcc := false, dst := 1#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 1#13 },
+    encodeFluxV2Word { op := .swiz4, rawBit := false, toAcc := false, dst := 2#3, ra := 1#3, rb := 0#3, bcastB := .xyzw, imm13 := 0x3F#13 },
+    encodeFluxV2Word { op := .sqrt4, rawBit := false, toAcc := false, dst := 3#3, ra := 2#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
+  ]
+  let goodDot3Tape := dotWPrefix ++ [
+    encodeFluxV2Word { op := .dot34, rawBit := false, toAcc := true, dst := 0#3, ra := 3#3, rb := 3#3, bcastB := .xyzw, imm13 := 0#13 },
+    Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
+  ]
+  let badDot4WTape := dotWPrefix ++ [
+    encodeFluxV2Word { op := .dot34, rawBit := false, toAcc := true, dst := 0#3, ra := 3#3, rb := 3#3, bcastB := .xyzw, imm13 := 1#13 },
     Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
   ]
   let fcOk (ws : List (BitVec 32)) : Bool :=
     match Wrela.Impl.Verify.FieldCert.certifyAndFoldFluxV2Tape "mut" ws with | .ok _ => true | .error _ => false
+  let smoothJoinOk : Bool :=
+    match Wrela.Impl.Frontend.Desugar.compileSurfaceFieldToFluxV2Checked
+            (.smoothMinField (.planeY 1.0) (.orbSphere 0.0 0.0 0.0 0.5) 0.25) 0.0 with
+    | .ok ws => fcOk ws
+    | .error _ => false
+  if !fcOk goodSminTape || !fcOk goodDot3Tape || !smoothJoinOk then
+    return .error "FAIL positive-control E3-C3: valid sminMax4(0), 3D dot34, or smoothMinField(0.25) rejected by FieldCert!"
   if Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.div (.var 0) (.var 0)) boxOrigin none ||
      Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.sqrtE (.var 0)) boxOrigin none ||
-     fcOk badStoreOutTape || fcOk badSkipTape || fcOk badSminNanTape || fcOk badDot4WTape then
+     Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.sminE (.var 0) (.var 1) 0x07C1#13) boxOrigin none ||
+     fcOk badStoreOutTape || fcOk badSkipTape || fcOk badSminImmTape || fcOk badDot4WTape then
     return .error "FAIL mutant-kill E3-C3 witness_reject_field_nan_radiance: NaN/storeOut/skipIfScaleLt/sminMax4/dot34-4D bypass SURVIVED FieldCert!"
   killed := killed + 1
   -- #9: uncertified additive BSDF / `rho+tau > 1` / bad `eta^2`-reciprocity rejected; production BSDF PASSES!
@@ -673,8 +695,14 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   let badBrassOk := match Wrela.Impl.Verify.OpticalCert.certifySubstanceSource "bad_brass.wrela"
     (brassSrc.replace "0.14," "0.01,") with
     | .ok _ => true | .error _ => false
-  if badAlbedoOk || badRoughOk || badBrassOk then
-    return .error "FAIL mutant-kill E3-C3 OpticalCert: albedo>1.0 or compound clamp roughness<0.045 SURVIVED certifySubstanceSource!"
+  let badMatteDefaultOk := match Wrela.Impl.Verify.OpticalCert.certifySubstanceSource "bad_matte1.wrela"
+    "pub fn matte(albedo: vec3 = vec3(5.0, 5.0, 5.0)) -> Substance { lambert(albedo) }\n" with
+    | .ok _ => true | .error _ => false
+  let badMatteLitOk := match Wrela.Impl.Verify.OpticalCert.certifySubstanceSource "bad_matte2.wrela"
+    "pub fn matte() -> Substance { lambert(vec3(5.0, 5.0, 5.0)) }\n" with
+    | .ok _ => true | .error _ => false
+  if badAlbedoOk || badRoughOk || badBrassOk || badMatteDefaultOk || badMatteLitOk then
+    return .error "FAIL mutant-kill E3-C3 OpticalCert: albedo>1.0, compound clamp roughness<0.045, or matte bypass SURVIVED certifySubstanceSource!"
   killed := killed + 1; posOk := posOk + 1
   -- #10 & #11: spatial 5 mm interpenetration and 15.6 mm floating gap rejected; baseline restingOn PASSES!
   let uBox3 : Wrela.Spec.Epoch3.VisualCert.Box3Micro := {
@@ -915,7 +943,11 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     | .ok m => pure m | .error e => return .error s!"FAIL mutant E3-C5 wbMutRet compile: {e}"
   let wbMutCykMod ← match Wrela.Impl.Frontend.Desugar.compileSpellWorkbenchWasmMod wbMutCyk with
     | .ok m => pure m | .error e => return .error s!"FAIL mutant E3-C5 wbMutCyk compile: {e}"
-  let evalWasm32 (m : WasmModule) : Option Int :=
+  let toU32 (x : Int) : Nat := (x % 4294967296 + 4294967296).toNat % 4294967296
+  let toS32 (x : Int) : Int :=
+    let u := toU32 x
+    if u >= 2147483648 then Int.ofNat u - 4294967296 else Int.ofNat u
+  let evalWasm32Call (m : WasmModule) (entryIdx : Nat) (entryArgs : List Int) : Option Int :=
     let rec runInsts (fuel : Nat) (fnIdx : Nat) (locs : Array Int) (stk : List Int)
         (insts : List WasmInst) : Option (Array Int × List Int × Option Nat) :=
       match fuel, insts with
@@ -929,27 +961,28 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
           | .localGet i => some (locs, locs.getD i 0 :: stk, none)
           | .localSet i => match stk with | v :: s => some (locs.set! i v, s, none) | _ => none
           | .localTee i => match stk with | v :: s => some (locs.set! i v, v :: s, none) | _ => none
-          | .i32Eqz => match stk with | a :: s => some (locs, (if a == 0 then 1 else 0) :: s, none) | _ => none
-          | .i32Eq => match stk with | b :: a :: s => some (locs, (if a == b then 1 else 0) :: s, none) | _ => none
-          | .i32Ne => match stk with | b :: a :: s => some (locs, (if a != b then 1 else 0) :: s, none) | _ => none
-          | .i32LtS | .i32LtU => match stk with | b :: a :: s => some (locs, (if a < b then 1 else 0) :: s, none) | _ => none
-          | .i32GtS => match stk with | b :: a :: s => some (locs, (if a > b then 1 else 0) :: s, none) | _ => none
-          | .i32LeU => match stk with | b :: a :: s => some (locs, (if a <= b then 1 else 0) :: s, none) | _ => none
-          | .i32GeU => match stk with | b :: a :: s => some (locs, (if a >= b then 1 else 0) :: s, none) | _ => none
-          | .i32Add => match stk with | b :: a :: s => some (locs, (a + b) :: s, none) | _ => none
-          | .i32Sub => match stk with | b :: a :: s => some (locs, (a - b) :: s, none) | _ => none
-          | .i32Mul => match stk with | b :: a :: s => some (locs, (a * b) :: s, none) | _ => none
-          | .i32And => match stk with | b :: a :: s => some (locs, Int.ofNat (a.toNat &&& b.toNat) :: s, none) | _ => none
-          | .i32Or => match stk with | b :: a :: s => some (locs, Int.ofNat (a.toNat ||| b.toNat) :: s, none) | _ => none
-          | .i32Shl => match stk with | b :: a :: s => some (locs, Int.ofNat (a.toNat <<< (b.toNat &&& 31)) :: s, none) | _ => none
-          | .i32ShrU => match stk with | b :: a :: s => some (locs, Int.ofNat (a.toNat >>> (b.toNat &&& 31)) :: s, none) | _ => none
+          | .i32Eqz => match stk with | a :: s => some (locs, (if toU32 a == 0 then 1 else 0) :: s, none) | _ => none
+          | .i32Eq => match stk with | b :: a :: s => some (locs, (if toU32 a == toU32 b then 1 else 0) :: s, none) | _ => none
+          | .i32Ne => match stk with | b :: a :: s => some (locs, (if toU32 a != toU32 b then 1 else 0) :: s, none) | _ => none
+          | .i32LtS => match stk with | b :: a :: s => some (locs, (if toS32 a < toS32 b then 1 else 0) :: s, none) | _ => none
+          | .i32GtS => match stk with | b :: a :: s => some (locs, (if toS32 a > toS32 b then 1 else 0) :: s, none) | _ => none
+          | .i32LtU => match stk with | b :: a :: s => some (locs, (if toU32 a < toU32 b then 1 else 0) :: s, none) | _ => none
+          | .i32LeU => match stk with | b :: a :: s => some (locs, (if toU32 a <= toU32 b then 1 else 0) :: s, none) | _ => none
+          | .i32GeU => match stk with | b :: a :: s => some (locs, (if toU32 a >= toU32 b then 1 else 0) :: s, none) | _ => none
+          | .i32Add => match stk with | b :: a :: s => some (locs, Int.ofNat ((toU32 a + toU32 b) % 4294967296) :: s, none) | _ => none
+          | .i32Sub => match stk with | b :: a :: s => some (locs, Int.ofNat ((toU32 a + 4294967296 - toU32 b) % 4294967296) :: s, none) | _ => none
+          | .i32Mul => match stk with | b :: a :: s => some (locs, Int.ofNat ((toU32 a * toU32 b) % 4294967296) :: s, none) | _ => none
+          | .i32And => match stk with | b :: a :: s => some (locs, Int.ofNat (toU32 a &&& toU32 b) :: s, none) | _ => none
+          | .i32Or => match stk with | b :: a :: s => some (locs, Int.ofNat (toU32 a ||| toU32 b) :: s, none) | _ => none
+          | .i32Shl => match stk with | b :: a :: s => some (locs, Int.ofNat ((toU32 a <<< (toU32 b &&& 31)) % 4294967296) :: s, none) | _ => none
+          | .i32ShrU => match stk with | b :: a :: s => some (locs, Int.ofNat (toU32 a >>> (toU32 b &&& 31)) :: s, none) | _ => none
           | .i32Store _ _ => match stk with | _ :: _ :: s => some (locs, s, none) | _ => none
           | .ret => some (locs, stk, some 9999)
           | .br d => some (locs, stk, some d)
-          | .brIf d => match stk with | c :: s => some (locs, s, if c != 0 then some d else none) | _ => none
+          | .brIf d => match stk with | c :: s => some (locs, s, if toU32 c != 0 then some d else none) | _ => none
           | .ifElse _ t e =>
             match stk with
-            | c :: s => runInsts fuel' fnIdx locs s (if c != 0 then t else e)
+            | c :: s => runInsts fuel' fnIdx locs s (if toU32 c != 0 then t else e)
             | _ => none
           | .block _ body =>
             match runInsts fuel' fnIdx locs stk body with
@@ -983,18 +1016,22 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
         match step with
         | some (l', s', none) => runInsts fuel' fnIdx l' s' rest
         | other => other
-    match m.funcs[8]? with
+    match m.funcs[entryIdx]? with
     | some tf =>
-      match runInsts 400 8 (List.replicate tf.locals.length 0).toArray [] tf.body with
+      match runInsts 400 entryIdx (entryArgs ++ List.replicate tf.locals.length 0).toArray [] tf.body with
       | some (_, rv :: _, _) => some rv
       | _ => none
     | none => none
   let bsOrig := encodeWasmModuleV2 wbOrigMod
   let bsMutRet := encodeWasmModuleV2 wbMutRetMod
   let bsMutCyk := encodeWasmModuleV2 wbMutCykMod
+  -- Verify valid cast == 2, mutated bodies == 0, AND `u32::MAX (0xFFFFFFFF)` signedness exploit == 0!
   if bsOrig == bsMutRet || bsOrig == bsMutCyk ||
-     evalWasm32 wbOrigMod != some 2 || evalWasm32 wbMutRetMod != some 0 || evalWasm32 wbMutCykMod != some 0 then
-    return .error "FAIL mutant-kill E3-C5 spell_workbench compiler: mutated `.wrela` body did not change compiled WASM bytecode/result!"
+     evalWasm32Call wbOrigMod 8 [] != some 2 ||
+     evalWasm32Call wbOrigMod 7 [0xFFFFFFFF, 0, 1, 3, 393216] != some 0 ||
+     evalWasm32Call wbMutRetMod 8 [] != some 0 ||
+     evalWasm32Call wbMutCykMod 8 [] != some 0 then
+    return .error "FAIL mutant-kill E3-C5 spell_workbench compiler: mutated `.wrela` body or u32::MAX exploit did not reject!"
   killed := killed + 1
   -- Positive + Mutant #22 (`witness_reject_autotune_unverified_rewrite`): unverified rewrite, >5% GPU reg, fake GPU!
   let posGpus : List Wrela.Spec.Epoch3.Netcode.GpuCostPair := [

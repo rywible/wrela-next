@@ -175,8 +175,13 @@ def certifySubstanceSource (fileName src : String) : Except String Nat := do
       hasSubstStructLit rest
     | { kind := .ident "Substance", .. } :: { kind := .sym "{", .. } :: _ => true
     | _ :: rest => hasSubstStructLit rest
+  let rec hasBareLambertIdentCall : List Token → Bool
+    | [] => false
+    | { kind := .ident "lambert", .. } :: { kind := .sym "(", .. } :: { kind := .ident _, .. } :: { kind := .sym ")", .. } :: _ =>
+      true
+    | _ :: rest => hasBareLambertIdentCall rest
   let hasSubstanceStruct := hasSubstStructLit toks
-  let isPureLambertCombinator := !hasSubstanceStruct && (src.splitOn "lambert(").length > 1
+  let isPureLambertCombinator := !hasSubstanceStruct && hasBareLambertIdentCall toks
   let rec scan (fuel : Nat) (ts : List Token)
       (as : List (Int × Int × Int)) (is rs ms : List Int) :
       List (Int × Int × Int) × List Int × List Int × List Int :=
@@ -212,6 +217,19 @@ def certifySubstanceSource (fileName src : String) : Except String Nat := do
           | _ => scan fuel r0 as is rs ms
         | _ => scan fuel r0 as is rs ms
       else scan fuel r0 as is rs ms
+    -- `lambert(vec3(r, g, b))` literal albedo call
+    | fuel + 1, { kind := .ident "lambert", .. } :: { kind := .sym "(", .. } ::
+      { kind := .ident "vec3", .. } :: { kind := .sym "(", .. } :: r0 =>
+      match tokToMicro r0 with
+      | some (vr, { kind := .sym ",", .. } :: r1) =>
+        match tokToMicro r1 with
+        | some (vg, { kind := .sym ",", .. } :: r2) =>
+          match tokToMicro r2 with
+          | some (vb, { kind := .sym ")", .. } :: { kind := .sym ")", .. } :: r3) =>
+            scan fuel r3 ((vr, vg, vb) :: as) is rs ms
+          | _ => scan fuel r0 as is rs ms
+        | _ => scan fuel r0 as is rs ms
+      | _ => scan fuel r0 as is rs ms
     -- `albedo: clamp(albedo, vec3(lo), vec3(hi))` -> capture upper & lower uniform albedo enclosure!
     | fuel + 1, { kind := .ident "albedo", .. } :: { kind := .sym ":", .. } ::
       { kind := .ident "clamp", .. } :: { kind := .sym "(", .. } :: { kind := .ident _, .. } ::
@@ -283,8 +301,9 @@ def certifySubstanceSource (fileName src : String) : Except String Nat := do
       | none => scan fuel rest as is rs ms
     | fuel + 1, _ :: rest => scan fuel rest as is rs ms
   let (albedos, iorVals, roughVals, metalVals) := scan 16384 toks [] [] [] []
-  if isPureLambertCombinator then
-    -- Parametric `matte(albedo) -> lambert(albedo)` combinator certified over physical Lambertian bounds `[0.04, 0.90]`!
+  if isPureLambertCombinator && albedos.isEmpty && iorVals.isEmpty && roughVals.isEmpty && metalVals.isEmpty then
+    -- Strictly parametric `matte(albedo) -> lambert(albedo)` combinator (zero literal defaults/overrides)
+    -- certified over physical Lambertian bounds `[0.04, 0.90]`!
     let mbox : MaterialBox := {
       albedoR := mkBox 40000 900000, albedoG := mkBox 40000 900000, albedoB := mkBox 40000 900000
       roughness := mkBox 1000000 1000000, metallic := mkBox 0 0, ior := mkBox 1500000 1500000

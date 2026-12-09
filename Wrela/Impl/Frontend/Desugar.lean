@@ -129,6 +129,7 @@ inductive SurfaceSimExpr where
 structure DesugaredUnit where
   constFloats : List (String × Float)
   constInts   : List (String × Int)
+  signedConsts : List String := []
   fieldExpr?  : Option SurfaceFieldExpr
   fieldFns    : List (String × SurfaceFieldExpr) := []
   simBindings : List (String × SurfaceSimExpr)
@@ -395,6 +396,7 @@ private def extractFnParamAndBody (toks : List Token) : Option String × List To
 def desugarWrelaSource (src : String) : DesugaredUnit :=
   let toks := lexWrela src
   let rec scan (fuel : Nat) (cF : List (String × Float)) (cI : List (String × Int))
+      (sConsts : List String)
       (field? : Option SurfaceFieldExpr) (fieldMap : List (String × SurfaceFieldExpr))
       (simBinds : List (String × SurfaceSimExpr)) (simRet? : Option SurfaceSimExpr)
       (paramName? : Option String) (ts : List Token) : DesugaredUnit :=
@@ -402,6 +404,7 @@ def desugarWrelaSource (src : String) : DesugaredUnit :=
     | 0, _ | _, [] => {
         constFloats := cF
         constInts := cI
+        signedConsts := sConsts
         fieldExpr? := field?
         fieldFns := fieldMap.reverse
         simBindings := simBinds
@@ -409,45 +412,47 @@ def desugarWrelaSource (src : String) : DesugaredUnit :=
         fnParamName := paramName?
       }
     -- `const NAME : ty = val` or `const NAME = val`
-    | fuel + 1, { kind := .kwConst, .. } :: { kind := .ident name, .. } :: { kind := .sym ":", .. } :: _ :: { kind := .sym "=", .. } :: rest =>
+    | fuel + 1, { kind := .kwConst, .. } :: { kind := .ident name, .. } :: { kind := .sym ":", .. } :: tyTok :: { kind := .sym "=", .. } :: rest =>
+      let isSignedTy := tyTok.kind == .ident "i32" || tyTok.kind == .ident "i64"
+      let sConsts' := if isSignedTy then name :: sConsts else sConsts
       match rest with
       | { kind := .intLit iv _, .. } :: tl =>
         let fv := if iv < 0 then -(Float.ofNat iv.natAbs) else Float.ofNat iv.toNat
-        scan fuel ((name, fv) :: cF) ((name, iv) :: cI) field? fieldMap simBinds simRet? paramName? tl
+        scan fuel ((name, fv) :: cF) ((name, iv) :: cI) sConsts' field? fieldMap simBinds simRet? paramName? tl
       | _ =>
         match evalFloatAtom cF cI rest with
-        | some (fv, tl) => scan fuel ((name, fv) :: cF) cI field? fieldMap simBinds simRet? paramName? tl
-        | none => scan fuel cF cI field? fieldMap simBinds simRet? paramName? rest
+        | some (fv, tl) => scan fuel ((name, fv) :: cF) cI sConsts' field? fieldMap simBinds simRet? paramName? tl
+        | none => scan fuel cF cI sConsts' field? fieldMap simBinds simRet? paramName? rest
     | fuel + 1, { kind := .kwConst, .. } :: { kind := .ident name, .. } :: { kind := .sym "=", .. } :: rest =>
       match rest with
       | { kind := .intLit iv _, .. } :: tl =>
         let fv := if iv < 0 then -(Float.ofNat iv.natAbs) else Float.ofNat iv.toNat
-        scan fuel ((name, fv) :: cF) ((name, iv) :: cI) field? fieldMap simBinds simRet? paramName? tl
+        scan fuel ((name, fv) :: cF) ((name, iv) :: cI) sConsts field? fieldMap simBinds simRet? paramName? tl
       | _ =>
         match evalFloatAtom cF cI rest with
-        | some (fv, tl) => scan fuel ((name, fv) :: cF) cI field? fieldMap simBinds simRet? paramName? tl
-        | none => scan fuel cF cI field? fieldMap simBinds simRet? paramName? rest
+        | some (fv, tl) => scan fuel ((name, fv) :: cF) cI sConsts field? fieldMap simBinds simRet? paramName? tl
+        | none => scan fuel cF cI sConsts field? fieldMap simBinds simRet? paramName? rest
     -- `field fn name(...) { ... }`
     | fuel + 1, { kind := .kwField, .. } :: { kind := .kwFn, .. } :: { kind := .ident fName, .. } :: rest =>
       let (_, body, after) := extractFnParamAndBody rest
       let parsed? := parseFieldBody cF cI body
       let fieldMap' := match parsed? with | some fe => (fName, fe) :: fieldMap | none => fieldMap
-      scan fuel cF cI (parsed? <|> field?) fieldMap' simBinds simRet? paramName? after
+      scan fuel cF cI sConsts (parsed? <|> field?) fieldMap' simBinds simRet? paramName? after
     -- Regular `fn name(...) { ... }` (skip `@test` functions)
     | fuel + 1, { kind := .attrTest, .. } :: rest =>
       let (_, _, after) := extractFnParamAndBody rest
-      scan fuel cF cI field? fieldMap simBinds simRet? paramName? after
+      scan fuel cF cI sConsts field? fieldMap simBinds simRet? paramName? after
     | fuel + 1, { kind := .kwFn, .. } :: { kind := .ident fnName, .. } :: rest =>
       let (pName?, body, after) := extractFnParamAndBody rest
       let (bs, r?) := parseSimBody cI body
       let takeThis := fnName == "tick_sim" || simRet?.isNone
       if takeThis && r?.isSome then
-        scan fuel cF cI field? fieldMap bs r? pName? after
+        scan fuel cF cI sConsts field? fieldMap bs r? pName? after
       else
-        scan fuel cF cI field? fieldMap simBinds simRet? paramName? after
+        scan fuel cF cI sConsts field? fieldMap simBinds simRet? paramName? after
     | fuel + 1, _ :: rest =>
-      scan fuel cF cI field? fieldMap simBinds simRet? paramName? rest
-  scan 8192 [] [] none [] [] none none toks
+      scan fuel cF cI sConsts field? fieldMap simBinds simRet? paramName? rest
+  scan 8192 [] [] [] none [] [] none none toks
 
 /-- Looks up the exact desugared `SurfaceFieldExpr` for a specific named `field fn <targetFn>`
     in `src` (never conflating multiple `field fn` declarations in the same module!). -/
@@ -700,67 +705,113 @@ private def fieldRegDepth : SurfaceFieldExpr → Nat
   | .offsetDist inner _ => fieldRegDepth inner
   | _ => 1
 
-/-- Flattens a binary `SurfaceFieldExpr` tree into a `<= 8`-register (`r0..r7`) `FluxV2` stream
-    using an explicit free-register pool and Sethi-Ullman evaluation order (ZERO register clobbering
-    on arbitrarily nested left/right binary trees!). `r1` holds `env0`, `r7` holds `0.0`. -/
-private def compileFieldTree (regDst : Nat) (freeRegs : List Nat) : SurfaceFieldExpr → List (BitVec 32)
-  | .minField a b =>
+/-- Fail-closed Sethi-Ullman register-allocating compiler from `SurfaceFieldExpr` to `<= 8`-register
+    `FluxV2` words! Rejects register-pressure exhaustion with `.error` (ZERO silent register clobbering!).
+    For `.smoothMinField a b k`:
+    - When `k <= 0.025`, emits locked-ISA `sminMax4` (`imm13 = 0 < 2`, `k = 0.02`).
+    - When `k > 0.025`, emits exact polynomial smooth-min `min(a, b) - max(k - |a - b|, 0)^2 * (0.25 / k)`
+      using standard `FluxV2` ops (100% valid under locked `FluxV2Isa.instEncodingValid` & exact `k`!). -/
+private def compileFieldTree (regDst : Nat) (freeRegs : List Nat) : SurfaceFieldExpr → Except String (List (BitVec 32))
+  | .minField a b => do
     let sc := freeRegs.filter (· != regDst)
-    let regB := sc.headD 3
+    let regB ← match sc with | r :: _ => pure r | [] => throw "compileFieldTree: register pressure exceeded (minField)"
     if fieldRegDepth b > fieldRegDepth a then
-      compileFieldTree regB freeRegs b ++ compileFieldTree regDst (freeRegs.filter (· != regB)) a ++ [mkFluxInst .min4 regDst regDst regB 0#13]
+      let cb ← compileFieldTree regB freeRegs b
+      let ca ← compileFieldTree regDst (freeRegs.filter (· != regB)) a
+      pure (cb ++ ca ++ [mkFluxInst .min4 regDst regDst regB 0#13])
     else
-      compileFieldTree regDst freeRegs a ++ compileFieldTree regB (freeRegs.filter (· != regDst)) b ++ [mkFluxInst .min4 regDst regDst regB 0#13]
-  | .maxField a b =>
+      let ca ← compileFieldTree regDst freeRegs a
+      let cb ← compileFieldTree regB (freeRegs.filter (· != regDst)) b
+      pure (ca ++ cb ++ [mkFluxInst .min4 regDst regDst regB 0#13])
+  | .maxField a b => do
     let sc := freeRegs.filter (· != regDst)
-    let regB := sc.headD 3
+    let regB ← match sc with | r :: _ => pure r | [] => throw "compileFieldTree: register pressure exceeded (maxField)"
     if fieldRegDepth b > fieldRegDepth a then
-      compileFieldTree regB freeRegs b ++ compileFieldTree regDst (freeRegs.filter (· != regB)) a ++ [mkFluxInst .max4 regDst regDst regB 0#13]
+      let cb ← compileFieldTree regB freeRegs b
+      let ca ← compileFieldTree regDst (freeRegs.filter (· != regB)) a
+      pure (cb ++ ca ++ [mkFluxInst .max4 regDst regDst regB 0#13])
     else
-      compileFieldTree regDst freeRegs a ++ compileFieldTree regB (freeRegs.filter (· != regDst)) b ++ [mkFluxInst .max4 regDst regDst regB 0#13]
-  | .addField a b =>
+      let ca ← compileFieldTree regDst freeRegs a
+      let cb ← compileFieldTree regB (freeRegs.filter (· != regDst)) b
+      pure (ca ++ cb ++ [mkFluxInst .max4 regDst regDst regB 0#13])
+  | .addField a b => do
     let sc := freeRegs.filter (· != regDst)
-    let regB := sc.headD 3
+    let regB ← match sc with | r :: _ => pure r | [] => throw "compileFieldTree: register pressure exceeded (addField)"
     if fieldRegDepth b > fieldRegDepth a then
-      compileFieldTree regB freeRegs b ++ compileFieldTree regDst (freeRegs.filter (· != regB)) a ++ [mkFluxInst .add4 regDst regDst regB 0#13]
+      let cb ← compileFieldTree regB freeRegs b
+      let ca ← compileFieldTree regDst (freeRegs.filter (· != regB)) a
+      pure (cb ++ ca ++ [mkFluxInst .add4 regDst regDst regB 0#13])
     else
-      compileFieldTree regDst freeRegs a ++ compileFieldTree regB (freeRegs.filter (· != regDst)) b ++ [mkFluxInst .add4 regDst regDst regB 0#13]
-  | .subField a b =>
+      let ca ← compileFieldTree regDst freeRegs a
+      let cb ← compileFieldTree regB (freeRegs.filter (· != regDst)) b
+      pure (ca ++ cb ++ [mkFluxInst .add4 regDst regDst regB 0#13])
+  | .subField a b => do
     let sc := freeRegs.filter (· != regDst)
-    let regB := sc.headD 3
+    let regB ← match sc with | r :: _ => pure r | [] => throw "compileFieldTree: register pressure exceeded (subField)"
     if fieldRegDepth b > fieldRegDepth a then
-      compileFieldTree regB freeRegs b ++ compileFieldTree regDst (freeRegs.filter (· != regB)) a ++ [mkFluxInst .sub4 regDst regDst regB 0#13]
+      let cb ← compileFieldTree regB freeRegs b
+      let ca ← compileFieldTree regDst (freeRegs.filter (· != regB)) a
+      pure (cb ++ ca ++ [mkFluxInst .sub4 regDst regDst regB 0#13])
     else
-      compileFieldTree regDst freeRegs a ++ compileFieldTree regB (freeRegs.filter (· != regDst)) b ++ [mkFluxInst .sub4 regDst regDst regB 0#13]
-  | .smoothMinField a b k =>
-    -- Exact `EmitFluxVm.lean:138-139` bit layout: bit 0 = `is_max` (`0` = smin), bits `[12:1]` = `f12(k)`!
+      let ca ← compileFieldTree regDst freeRegs a
+      let cb ← compileFieldTree regB (freeRegs.filter (· != regDst)) b
+      pure (ca ++ cb ++ [mkFluxInst .sub4 regDst regDst regB 0#13])
+  | .smoothMinField a b k => do
     let sc := freeRegs.filter (· != regDst)
-    let regB := sc.headD 3
-    let kShifted : BitVec 13 := (floatToCanonicalF12 k) <<< 1
+    let regB ← match sc with | r :: _ => pure r | [] => throw "compileFieldTree: register pressure exceeded (smoothMinField)"
+    let evalChildren : Except String (List (BitVec 32)) :=
+      if fieldRegDepth b > fieldRegDepth a then do
+        let cb ← compileFieldTree regB freeRegs b
+        let ca ← compileFieldTree regDst (freeRegs.filter (· != regB)) a
+        pure (cb ++ ca)
+      else do
+        let ca ← compileFieldTree regDst freeRegs a
+        let cb ← compileFieldTree regB (freeRegs.filter (· != regDst)) b
+        pure (ca ++ cb)
+    let childCode ← evalChildren
+    if k <= 0.025 then
+      -- Locked `FluxV2Isa.instEncodingValid`: `imm13 = 0 < 2` (`smin` with `k = 0.02`)!
+      pure (childCode ++ [mkFluxInst .sminMax4 regDst regDst regB 0#13])
+    else
+      match sc.drop 1 with
+      | tmpA :: tmpB :: _ =>
+        -- Exact polynomial smooth-min `min(a, b) - max(k - |a - b|, 0)^2 * (0.25 / k)`!
+        let kF12 := floatToCanonicalF12 k
+        let qF12 := floatToCanonicalF12 (0.25 / k)
+        pure (childCode ++ [
+          mkFluxInst .sub4 tmpA regDst regB 0#13,
+          mkFluxInst .absNeg4 tmpA tmpA 0 0#13,
+          mkConst4 tmpB kF12,
+          mkFluxInst .sub4 tmpA tmpB tmpA 0#13,
+          mkFluxInst .max4 tmpA tmpA 7 0#13,
+          mkFluxInst .mul4 tmpA tmpA tmpA 0#13,
+          mkConst4 tmpB qF12,
+          mkFluxInst .mul4 tmpA tmpA tmpB 0#13,
+          mkFluxInst .min4 regDst regDst regB 0#13,
+          mkFluxInst .sub4 regDst regDst tmpA 0#13
+        ])
+      | _ => throw "compileFieldTree: register pressure exceeded (smoothMinField scratch)"
+  | .csgCutField a b => do
+    let sc := freeRegs.filter (· != regDst)
+    let regB ← match sc with | r :: _ => pure r | [] => throw "compileFieldTree: register pressure exceeded (csgCutField)"
     if fieldRegDepth b > fieldRegDepth a then
-      compileFieldTree regB freeRegs b ++ compileFieldTree regDst (freeRegs.filter (· != regB)) a ++ [mkFluxInst .sminMax4 regDst regDst regB kShifted]
+      let cb ← compileFieldTree regB freeRegs b
+      let ca ← compileFieldTree regDst (freeRegs.filter (· != regB)) a
+      pure (cb ++ ca ++ [mkFluxInst .absNeg4 regB regB 0 1#13, mkFluxInst .max4 regDst regDst regB 0#13])
     else
-      compileFieldTree regDst freeRegs a ++ compileFieldTree regB (freeRegs.filter (· != regDst)) b ++ [mkFluxInst .sminMax4 regDst regDst regB kShifted]
-  | .csgCutField a b =>
+      let ca ← compileFieldTree regDst freeRegs a
+      let cb ← compileFieldTree regB (freeRegs.filter (· != regDst)) b
+      pure (ca ++ cb ++ [mkFluxInst .absNeg4 regB regB 0 1#13, mkFluxInst .max4 regDst regDst regB 0#13])
+  | .offsetDist inner delta => do
     let sc := freeRegs.filter (· != regDst)
-    let regB := sc.headD 3
-    if fieldRegDepth b > fieldRegDepth a then
-      compileFieldTree regB freeRegs b ++ compileFieldTree regDst (freeRegs.filter (· != regB)) a ++ [
-        mkFluxInst .absNeg4 regB regB 0 1#13, mkFluxInst .max4 regDst regDst regB 0#13]
-    else
-      compileFieldTree regDst freeRegs a ++ compileFieldTree regB (freeRegs.filter (· != regDst)) b ++ [
-        mkFluxInst .absNeg4 regB regB 0 1#13, mkFluxInst .max4 regDst regDst regB 0#13]
-  | .offsetDist inner delta =>
+    let tmpA ← match sc with | r :: _ => pure r | [] => throw "compileFieldTree: register pressure exceeded (offsetDist)"
+    let ci ← compileFieldTree regDst freeRegs inner
+    pure (ci ++ [mkConst4 tmpA (floatToCanonicalF12 delta), mkFluxInst .sub4 regDst regDst tmpA 0#13])
+  | prim => do
     let sc := freeRegs.filter (· != regDst)
-    let tmpA := sc.headD 5
-    compileFieldTree regDst freeRegs inner ++ [
-      mkConst4 tmpA (floatToCanonicalF12 delta),
-      mkFluxInst .sub4 regDst regDst tmpA 0#13 ]
-  | prim =>
-    let sc := freeRegs.filter (· != regDst)
-    let tmpA := sc.headD 5
-    let tmpB := (sc.drop 1).headD 6
-    emitPrimInto regDst tmpA tmpB prim
+    match sc with
+    | tmpA :: tmpB :: _ => pure (emitPrimInto regDst tmpA tmpB prim)
+    | _ => throw "compileFieldTree: register pressure exceeded (primitive leaf needs 2 scratch regs)"
 
 /-- Flattens nested `minField` chains into a list of children so `r0` accumulates cleanly
     with ZERO register clobbering across arbitrarily many primitives! -/
@@ -768,27 +819,40 @@ private def collectMinLeaves : SurfaceFieldExpr → List SurfaceFieldExpr
   | .minField a b => collectMinLeaves a ++ collectMinLeaves b
   | other => [other]
 
-/-- Compiles a `SurfaceFieldExpr` into a complete, valid, Lipschitz-safe `FluxV2` 3D SDF tape
-    (`env4 r1, 0` prologue, zero register clobbering across arbitrary unions, `storeOut r0` epilogue). -/
-def compileSurfaceFieldToFluxV2 (fe : SurfaceFieldExpr) (judgeBump : Float := 0.0) : List (BitVec 32) :=
+/-- Fail-closed `SurfaceFieldExpr` → `FluxV2` 3D SDF tape compiler (`env4 r1, 0` prologue,
+    explicit register-pressure error checking, `<= maxTraceVmProgOps` check, `storeOut r0` epilogue). -/
+def compileSurfaceFieldToFluxV2Checked (fe : SurfaceFieldExpr) (judgeBump : Float := 0.0) :
+    Except String (List (BitVec 32)) := do
   let leaves := collectMinLeaves fe
   let prologue : List (BitVec 32) := [mkEnv4 1 0]
-  let rec emitLeaves (first : Bool) : List SurfaceFieldExpr → List (BitVec 32)
-    | [] => []
-    | leaf :: rest =>
-      let code :=
+  let rec emitLeaves (first : Bool) : List SurfaceFieldExpr → Except String (List (BitVec 32))
+    | [] => pure []
+    | leaf :: rest => do
+      let code ←
         if first then
           compileFieldTree 0 [0, 5, 6, 2, 3, 4] leaf
-        else
-          compileFieldTree 2 [2, 5, 6, 3, 4] leaf ++ [mkFluxInst .min4 0 0 2 0#13]
-      code ++ emitLeaves false rest
-  let body := emitLeaves true leaves
+        else do
+          let lc ← compileFieldTree 2 [2, 5, 6, 3, 4] leaf
+          pure (lc ++ [mkFluxInst .min4 0 0 2 0#13])
+      let tl ← emitLeaves false rest
+      pure (code ++ tl)
+  let body ← emitLeaves true leaves
   let bumpWords : List (BitVec 32) :=
     if judgeBump == 0.0 then []
     else [mkConst4 5 (floatToCanonicalF12 judgeBump), mkFluxInst .sub4 0 0 5 0#13]
   let full := prologue ++ body ++ bumpWords ++ [mkStoreOut 0]
-  if full.length ≤ maxTraceVmProgOps && full.length ≥ 2 then full
-  else defaultSpatialFluxV2Words
+  if full.length > maxTraceVmProgOps then
+    throw s!"compileSurfaceFieldToFluxV2Checked: tape length {full.length} exceeds maxTraceVmProgOps ({maxTraceVmProgOps})"
+  if full.length < 2 then
+    throw "compileSurfaceFieldToFluxV2Checked: empty field tape"
+  pure full
+
+/-- Compatibility wrapper returning the compiled `FluxV2` tape (or empty invalid list on error so
+    callers fail closed at `FieldCert`). -/
+def compileSurfaceFieldToFluxV2 (fe : SurfaceFieldExpr) (judgeBump : Float := 0.0) : List (BitVec 32) :=
+  match compileSurfaceFieldToFluxV2Checked fe judgeBump with
+  | .ok ws => ws
+  | .error _ => []
 
 /-- Extracts a direct `SurfaceFieldExpr` fallback from a scalar-only `SurfaceSimExpr`
     (zero token hash — directly preserves the parsed AST operator `+`/`-`/`*` and literal operands!). -/
@@ -958,7 +1022,7 @@ def compileWrelaSourceToArtifact (sceneId viewId : UInt32) (judgeEnabled : Bool)
     throw s!"EGraphOpt emitted invalid field RvsdgRewriteCert for scene {sceneId.toNat}"
   let optFieldExpr := syncSurfaceFieldWithOptRvsdg fieldExpr fieldOptRes.after
   let bump := surfaceBump + (if judgeEnabled then 0.25 else 0.0)
-  let fluxWordsRaw := compileSurfaceFieldToFluxV2 optFieldExpr bump
+  let fluxWordsRaw ← compileSurfaceFieldToFluxV2Checked optFieldExpr bump
   let (fluxWords, _, _) ← certifyAndFoldFluxV2Tape s!"scene_{sceneId.toNat}" fluxWordsRaw
   let art := packageSignedWreelV2 sceneId aotWasm fluxWords
   if !art.valid then
@@ -971,21 +1035,25 @@ def compileWrelaSourceToArtifact (sceneId viewId : UInt32) (judgeEnabled : Bool)
 
 private structure ParsedScalarFn where
   name   : String
-  params : List String
+  params : List (String × Bool)  -- (paramName, isSigned: true for i32/i64, false for u32/bool)
   body   : List Token
 
+private def isSignedTypeTok (t : Token) : Bool :=
+  t.kind == .ident "i32" || t.kind == .ident "i64"
+
 /-- Extracts every non-`@test`, non-`field` `fn <name>(p0: ty0, ...) -> retTy { body }`
-    from a tokenized `.wrela` source file. -/
+    from a tokenized `.wrela` source file, preserving exact parameter signedness (`u32` vs `i32`/`i64`)! -/
 private def extractScalarFns (toks : List Token) : List ParsedScalarFn :=
-  let rec parseParams (fuel : Nat) (acc : List String) (ts : List Token) : List String × List Token :=
+  let rec parseParams (fuel : Nat) (acc : List (String × Bool)) (ts : List Token) :
+      List (String × Bool) × List Token :=
     match fuel, ts with
     | 0, r => (acc.reverse, r)
     | _, [] => (acc.reverse, [])
     | _ + 1, { kind := .sym ")", .. } :: rest => (acc.reverse, rest)
-    | fuel' + 1, { kind := .ident pNm, .. } :: { kind := .sym ":", .. } :: _ :: { kind := .sym ",", .. } :: rest =>
-      parseParams fuel' (pNm :: acc) rest
-    | _ + 1, { kind := .ident pNm, .. } :: { kind := .sym ":", .. } :: _ :: { kind := .sym ")", .. } :: rest =>
-      ((pNm :: acc).reverse, rest)
+    | fuel' + 1, { kind := .ident pNm, .. } :: { kind := .sym ":", .. } :: tyTok :: { kind := .sym ",", .. } :: rest =>
+      parseParams fuel' ((pNm, isSignedTypeTok tyTok) :: acc) rest
+    | _ + 1, { kind := .ident pNm, .. } :: { kind := .sym ":", .. } :: tyTok :: { kind := .sym ")", .. } :: rest =>
+      (((pNm, isSignedTypeTok tyTok) :: acc).reverse, rest)
     | fuel' + 1, _ :: rest => parseParams fuel' acc rest
   let rec findBody (fuel : Nat) (ts : List Token) : List Token × List Token :=
     match fuel, ts with
@@ -1010,20 +1078,21 @@ private def extractScalarFns (toks : List Token) : List ParsedScalarFn :=
   scan 16384 [] toks
 
 private structure WasmCompileCtx where
-  consts    : List (String × Int)
-  fnMap     : List (String × Nat × Nat)  -- (fnName, fnIdx, arity)
-  locals    : List (String × Nat)
-  nextLocal : Nat
+  consts       : List (String × Int)
+  signedConsts : List String
+  fnMap        : List (String × Nat × Nat)  -- (fnName, fnIdx, arity)
+  locals       : List (String × Nat × Bool) -- (varName, localIdx, isSigned)
+  nextLocal    : Nat
 
-private def lookupLocal? (ctx : WasmCompileCtx) (nm : String) : Option Nat :=
-  (ctx.locals.find? (fun p => p.1 == nm)).map Prod.snd
+private def lookupLocal? (ctx : WasmCompileCtx) (nm : String) : Option (Nat × Bool) :=
+  (ctx.locals.find? (fun p => p.1 == nm)).map (fun p => (p.2.1, p.2.2))
 
 private def lookupFn? (ctx : WasmCompileCtx) (nm : String) : Option (Nat × Nat) :=
   (ctx.fnMap.find? (fun p => p.1 == nm)).map (fun p => (p.2.1, p.2.2))
 
-private def allocLocal (ctx : WasmCompileCtx) (nm : String) : Nat × WasmCompileCtx :=
+private def allocLocal (ctx : WasmCompileCtx) (nm : String) (isSigned : Bool) : Nat × WasmCompileCtx :=
   let idx := ctx.nextLocal
-  (idx, { ctx with locals := (nm, idx) :: ctx.locals, nextLocal := idx + 1 })
+  (idx, { ctx with locals := (nm, idx, isSigned) :: ctx.locals, nextLocal := idx + 1 })
 
 private def takeBalancedParensWasm (ts : List Token) : List Token × List Token :=
   let rec go (fuel depth : Nat) (acc : List Token) : List Token → List Token × List Token
@@ -1057,169 +1126,174 @@ private def splitArgsTopLevel (ts : List Token) : List (List Token) :=
   go 2048 0 [] [] ts
 
 -- Recursive-descent `.wrela` scalar expression & statement compiler emitting Core WASM 2.0
--- instructions directly from parsed `.wrela` function bodies (`0` hardcoded templates!).
+-- instructions directly from parsed `.wrela` function bodies (`0` hardcoded templates!),
+-- tracking exact `u32` (unsigned `.i32LtU`/`.i32LeU`/`.i32GeU`) vs `i32`/`i64` (signed `.i32LtS`/`.i32GtS`)!
 mutual
 private def compileOrExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileOrExpr"
   | fuel' + 1 =>
-    let (lhs, rem) ← compileAndExpr fuel' ctx ts
+    let (lhs, sL, c1, rem) ← compileAndExpr fuel' ctx ts
     match rem with
     | { kind := .sym "||", .. } :: rest =>
-      let (rhs, rem2) ← compileOrExpr fuel' ctx rest
-      pure (lhs ++ [.ifElse (.val .i32) [.i32Const 1#32] (rhs ++ [.i32Eqz, .i32Eqz])], rem2)
-    | _ => pure (lhs, rem)
+      let (rhs, _, c2, rem2) ← compileOrExpr fuel' c1 rest
+      pure (lhs ++ [.ifElse (.val .i32) [.i32Const 1#32] (rhs ++ [.i32Eqz, .i32Eqz])], false, c2, rem2)
+    | _ => pure (lhs, sL, c1, rem)
 
 private def compileAndExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileAndExpr"
   | fuel' + 1 =>
-    let (lhs, rem) ← compileBitOrExpr fuel' ctx ts
+    let (lhs, sL, c1, rem) ← compileBitOrExpr fuel' ctx ts
     match rem with
     | { kind := .sym "&&", .. } :: rest =>
-      let (rhs, rem2) ← compileAndExpr fuel' ctx rest
-      pure (lhs ++ [.ifElse (.val .i32) (rhs ++ [.i32Eqz, .i32Eqz]) [.i32Const 0#32]], rem2)
-    | _ => pure (lhs, rem)
+      let (rhs, _, c2, rem2) ← compileAndExpr fuel' c1 rest
+      pure (lhs ++ [.ifElse (.val .i32) (rhs ++ [.i32Eqz, .i32Eqz]) [.i32Const 0#32]], false, c2, rem2)
+    | _ => pure (lhs, sL, c1, rem)
 
 private def compileBitOrExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileBitOrExpr"
   | fuel' + 1 =>
-    let (lhs, rem) ← compileBitAndExpr fuel' ctx ts
-    compileBitOrRest fuel' ctx lhs rem
+    let (lhs, sL, c1, rem) ← compileBitAndExpr fuel' ctx ts
+    compileBitOrRest fuel' c1 lhs sL rem
 
-private def compileBitOrRest (fuel : Nat) (ctx : WasmCompileCtx) (acc : List WasmInst) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+private def compileBitOrRest (fuel : Nat) (ctx : WasmCompileCtx) (acc : List WasmInst) (isS : Bool) (ts : List Token) :
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel, ts with
-  | 0, r => pure (acc, r)
+  | 0, r => pure (acc, isS, ctx, r)
   | fuel' + 1, { kind := .sym "|", .. } :: rest =>
-    let (rhs, r2) ← compileBitAndExpr fuel' ctx rest
-    compileBitOrRest fuel' ctx (acc ++ rhs ++ [.i32Or]) r2
-  | _, r => pure (acc, r)
+    let (rhs, sR, c1, r2) ← compileBitAndExpr fuel' ctx rest
+    compileBitOrRest fuel' c1 (acc ++ rhs ++ [.i32Or]) (isS || sR) r2
+  | _, r => pure (acc, isS, ctx, r)
 
 private def compileBitAndExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileBitAndExpr"
   | fuel' + 1 =>
-    let (lhs, rem) ← compileCmpExpr fuel' ctx ts
-    compileBitAndRest fuel' ctx lhs rem
+    let (lhs, sL, c1, rem) ← compileCmpExpr fuel' ctx ts
+    compileBitAndRest fuel' c1 lhs sL rem
 
-private def compileBitAndRest (fuel : Nat) (ctx : WasmCompileCtx) (acc : List WasmInst) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+private def compileBitAndRest (fuel : Nat) (ctx : WasmCompileCtx) (acc : List WasmInst) (isS : Bool) (ts : List Token) :
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel, ts with
-  | 0, r => pure (acc, r)
+  | 0, r => pure (acc, isS, ctx, r)
   | fuel' + 1, { kind := .sym "&", .. } :: rest =>
-    let (rhs, r2) ← compileCmpExpr fuel' ctx rest
-    compileBitAndRest fuel' ctx (acc ++ rhs ++ [.i32And]) r2
-  | _, r => pure (acc, r)
+    let (rhs, sR, c1, r2) ← compileCmpExpr fuel' ctx rest
+    compileBitAndRest fuel' c1 (acc ++ rhs ++ [.i32And]) (isS || sR) r2
+  | _, r => pure (acc, isS, ctx, r)
 
 private def compileCmpExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileCmpExpr"
   | fuel' + 1 =>
-    let (lhs, rem) ← compileShiftExpr fuel' ctx ts
+    let (lhs, sL, c1, rem) ← compileShiftExpr fuel' ctx ts
     match rem with
     | { kind := .sym "==", .. } :: rest =>
-      let (rhs, rem2) ← compileShiftExpr fuel' ctx rest
-      pure (lhs ++ rhs ++ [.i32Eq], rem2)
+      let (rhs, _, c2, rem2) ← compileShiftExpr fuel' c1 rest
+      pure (lhs ++ rhs ++ [.i32Eq], false, c2, rem2)
     | { kind := .sym "!=", .. } :: rest =>
-      let (rhs, rem2) ← compileShiftExpr fuel' ctx rest
-      pure (lhs ++ rhs ++ [.i32Ne], rem2)
+      let (rhs, _, c2, rem2) ← compileShiftExpr fuel' c1 rest
+      pure (lhs ++ rhs ++ [.i32Ne], false, c2, rem2)
     | { kind := .sym "<", .. } :: rest =>
-      let (rhs, rem2) ← compileShiftExpr fuel' ctx rest
-      pure (lhs ++ rhs ++ [.i32LtS], rem2)
+      let (rhs, sR, c2, rem2) ← compileShiftExpr fuel' c1 rest
+      let op := if sL || sR then [.i32LtS] else [.i32LtU]
+      pure (lhs ++ rhs ++ op, false, c2, rem2)
     | { kind := .sym ">", .. } :: rest =>
-      let (rhs, rem2) ← compileShiftExpr fuel' ctx rest
-      pure (lhs ++ rhs ++ [.i32GtS], rem2)
+      let (rhs, sR, c2, rem2) ← compileShiftExpr fuel' c1 rest
+      let op := if sL || sR then [.i32GtS] else [.i32LeU, .i32Eqz]
+      pure (lhs ++ rhs ++ op, false, c2, rem2)
     | { kind := .sym "<=", .. } :: rest =>
-      let (rhs, rem2) ← compileShiftExpr fuel' ctx rest
-      pure (lhs ++ rhs ++ [.i32GtS, .i32Eqz], rem2)
+      let (rhs, sR, c2, rem2) ← compileShiftExpr fuel' c1 rest
+      let op := if sL || sR then [.i32GtS, .i32Eqz] else [.i32LeU]
+      pure (lhs ++ rhs ++ op, false, c2, rem2)
     | { kind := .sym ">=", .. } :: rest =>
-      let (rhs, rem2) ← compileShiftExpr fuel' ctx rest
-      pure (lhs ++ rhs ++ [.i32LtS, .i32Eqz], rem2)
-    | _ => pure (lhs, rem)
+      let (rhs, sR, c2, rem2) ← compileShiftExpr fuel' c1 rest
+      let op := if sL || sR then [.i32LtS, .i32Eqz] else [.i32GeU]
+      pure (lhs ++ rhs ++ op, false, c2, rem2)
+    | _ => pure (lhs, sL, c1, rem)
 
 private def compileShiftExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileShiftExpr"
   | fuel' + 1 =>
-    let (lhs, rem) ← compileAddExpr fuel' ctx ts
+    let (lhs, sL, c1, rem) ← compileAddExpr fuel' ctx ts
     match rem with
     | { kind := .sym "<<", .. } :: rest =>
-      let (rhs, rem2) ← compileAddExpr fuel' ctx rest
-      pure (lhs ++ rhs ++ [.i32Shl], rem2)
+      let (rhs, _, c2, rem2) ← compileAddExpr fuel' c1 rest
+      pure (lhs ++ rhs ++ [.i32Shl], sL, c2, rem2)
     | { kind := .sym ">>", .. } :: rest =>
-      let (rhs, rem2) ← compileAddExpr fuel' ctx rest
-      pure (lhs ++ rhs ++ [.i32ShrU], rem2)
-    | _ => pure (lhs, rem)
+      let (rhs, _, c2, rem2) ← compileAddExpr fuel' c1 rest
+      pure (lhs ++ rhs ++ [.i32ShrU], sL, c2, rem2)
+    | _ => pure (lhs, sL, c1, rem)
 
 private def compileAddExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileAddExpr"
   | fuel' + 1 =>
-    let (lhs, rem) ← compileMulExpr fuel' ctx ts
-    compileAddRest fuel' ctx lhs rem
+    let (lhs, sL, c1, rem) ← compileMulExpr fuel' ctx ts
+    compileAddRest fuel' c1 lhs sL rem
 
-private def compileAddRest (fuel : Nat) (ctx : WasmCompileCtx) (acc : List WasmInst) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+private def compileAddRest (fuel : Nat) (ctx : WasmCompileCtx) (acc : List WasmInst) (isS : Bool) (ts : List Token) :
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel, ts with
-  | 0, r => pure (acc, r)
+  | 0, r => pure (acc, isS, ctx, r)
   | fuel' + 1, { kind := .sym "+", .. } :: rest =>
-    let (rhs, r2) ← compileMulExpr fuel' ctx rest
-    compileAddRest fuel' ctx (acc ++ rhs ++ [.i32Add]) r2
+    let (rhs, sR, c1, r2) ← compileMulExpr fuel' ctx rest
+    compileAddRest fuel' c1 (acc ++ rhs ++ [.i32Add]) (isS || sR) r2
   | fuel' + 1, { kind := .sym "-", .. } :: rest =>
-    let (rhs, r2) ← compileMulExpr fuel' ctx rest
-    compileAddRest fuel' ctx (acc ++ rhs ++ [.i32Sub]) r2
-  | _, r => pure (acc, r)
+    let (rhs, sR, c1, r2) ← compileMulExpr fuel' ctx rest
+    compileAddRest fuel' c1 (acc ++ rhs ++ [.i32Sub]) (isS || sR) r2
+  | _, r => pure (acc, isS, ctx, r)
 
 private def compileMulExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileMulExpr"
   | fuel' + 1 =>
-    let (lhs, rem) ← compileUnaryExpr fuel' ctx ts
-    compileMulRest fuel' ctx lhs rem
+    let (lhs, sL, c1, rem) ← compileUnaryExpr fuel' ctx ts
+    compileMulRest fuel' c1 lhs sL rem
 
-private def compileMulRest (fuel : Nat) (ctx : WasmCompileCtx) (acc : List WasmInst) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+private def compileMulRest (fuel : Nat) (ctx : WasmCompileCtx) (acc : List WasmInst) (isS : Bool) (ts : List Token) :
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel, ts with
-  | 0, r => pure (acc, r)
+  | 0, r => pure (acc, isS, ctx, r)
   | fuel' + 1, { kind := .sym "*", .. } :: rest =>
-    let (rhs, r2) ← compileUnaryExpr fuel' ctx rest
-    compileMulRest fuel' ctx (acc ++ rhs ++ [.i32Mul]) r2
-  | _, r => pure (acc, r)
+    let (rhs, sR, c1, r2) ← compileUnaryExpr fuel' ctx rest
+    compileMulRest fuel' c1 (acc ++ rhs ++ [.i32Mul]) (isS || sR) r2
+  | _, r => pure (acc, isS, ctx, r)
 
 private def compileUnaryExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileUnaryExpr"
   | fuel' + 1 =>
     match ts with
     | { kind := .sym "!", .. } :: rest =>
-      let (e, rem) ← compileUnaryExpr fuel' ctx rest
-      pure (e ++ [.i32Eqz], rem)
+      let (e, _, c1, rem) ← compileUnaryExpr fuel' ctx rest
+      pure (e ++ [.i32Eqz], false, c1, rem)
     | { kind := .sym "-", .. } :: rest =>
-      let (e, rem) ← compileUnaryExpr fuel' ctx rest
-      pure ([.i32Const 0#32] ++ e ++ [.i32Sub], rem)
+      let (e, _, c1, rem) ← compileUnaryExpr fuel' ctx rest
+      pure ([.i32Const 0#32] ++ e ++ [.i32Sub], true, c1, rem)
     | { kind := .kwIf, .. } :: rest =>
       compileIfExpr fuel' ctx rest
     | { kind := .sym "(", .. } :: rest =>
       let (inner, after) := takeBalancedParensWasm rest
-      let (e, rem) ← compileOrExpr fuel' ctx inner
+      let (e, sE, c1, rem) ← compileOrExpr fuel' ctx inner
       if !rem.isEmpty then throw "unexpected tokens inside parenthesized expression"
-      pure (e, after)
-    | { kind := .kwTrue, .. } :: rest => pure ([.i32Const 1#32], rest)
-    | { kind := .kwFalse, .. } :: rest => pure ([.i32Const 0#32], rest)
+      pure (e, sE, c1, after)
+    | { kind := .kwTrue, .. } :: rest => pure ([.i32Const 1#32], false, ctx, rest)
+    | { kind := .kwFalse, .. } :: rest => pure ([.i32Const 0#32], false, ctx, rest)
     | { kind := .intLit iv _, .. } :: rest =>
       let bv := if iv < 0 then BitVec.ofInt 32 iv else BitVec.ofNat 32 iv.toNat
-      pure ([.i32Const bv], rest)
+      pure ([.i32Const bv], iv < 0, ctx, rest)
     | { kind := .ident nm, .. } :: { kind := .sym "(", .. } :: rest =>
       let (argToks, after) := takeBalancedParensWasm rest
       match lookupFn? ctx nm with
@@ -1229,41 +1303,48 @@ private def compileUnaryExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Toke
         if argLists.length != arity then
           throw s!"arity mismatch calling `{nm}`: got {argLists.length}, expected {arity}"
         let mut argInsts : List WasmInst := []
+        let mut curCtx := ctx
         for aToks in argLists do
-          let (ai, remA) ← compileOrExpr fuel' ctx aToks
+          let (ai, _, cNext, remA) ← compileOrExpr fuel' curCtx aToks
           if !remA.isEmpty then throw s!"trailing tokens in argument to `{nm}`"
           argInsts := argInsts ++ ai
-        pure (argInsts ++ [.call fnIdx], after)
+          curCtx := cNext
+        pure (argInsts ++ [.call fnIdx], false, curCtx, after)
     | { kind := .ident nm, .. } :: rest =>
       match lookupLocal? ctx nm with
-      | some idx => pure ([.localGet idx], rest)
+      | some (idx, isS) => pure ([.localGet idx], isS, ctx, rest)
       | none =>
         match lookupInt ctx.consts nm with
         | some iv =>
           let bv := if iv < 0 then BitVec.ofInt 32 iv else BitVec.ofNat 32 iv.toNat
-          pure ([.i32Const bv], rest)
+          let isS := iv < 0 || ctx.signedConsts.contains nm
+          pure ([.i32Const bv], isS, ctx, rest)
         | none => throw s!"unbound identifier `{nm}` in scalar wrela-to-wasm compiler"
     | t :: _ => throw s!"unexpected token on line {t.line} in scalar wrela-to-wasm expression"
     | [] => throw "unexpected EOF in scalar wrela-to-wasm expression"
 
 private def compileIfExpr (fuel : Nat) (ctx : WasmCompileCtx) (ts : List Token) :
-    Except String (List WasmInst × List Token) := do
+    Except String (List WasmInst × Bool × WasmCompileCtx × List Token) := do
   match fuel with
   | 0 => throw "wrela-to-wasm fuel exhausted in compileIfExpr"
   | fuel' + 1 =>
-    let (cond, rem) ← compileOrExpr fuel' ctx ts
+    let (cond, _, c0, rem) ← compileOrExpr fuel' ctx ts
     match rem with
     | { kind := .sym "{", .. } :: afterOpen =>
       let (tBlk, afterT) := takeBraceBlock afterOpen
-      let (tInsts, _) ← compileBlockStmts fuel' ctx [] tBlk
+      let (tInsts, cT) ← compileBlockStmts fuel' c0 [] tBlk
+      -- Scope `tBlk` locals away from `eBlk`, while retaining `max nextLocal` for total WASM local count!
+      let cForElse : WasmCompileCtx := { c0 with nextLocal := cT.nextLocal }
       match afterT with
       | { kind := .kwElse, .. } :: { kind := .kwIf, .. } :: rElseIf =>
-        let (eInsts, afterE) ← compileIfExpr fuel' ctx rElseIf
-        pure (cond ++ [.ifElse (.val .i32) tInsts eInsts], afterE)
+        let (eInsts, sE, cE, afterE) ← compileIfExpr fuel' cForElse rElseIf
+        let cOut : WasmCompileCtx := { c0 with nextLocal := cE.nextLocal }
+        pure (cond ++ [.ifElse (.val .i32) tInsts eInsts], sE, cOut, afterE)
       | { kind := .kwElse, .. } :: { kind := .sym "{", .. } :: rElseBlk =>
         let (eBlk, afterE) := takeBraceBlock rElseBlk
-        let (eInsts, _) ← compileBlockStmts fuel' ctx [] eBlk
-        pure (cond ++ [.ifElse (.val .i32) tInsts eInsts], afterE)
+        let (eInsts, cE) ← compileBlockStmts fuel' cForElse [] eBlk
+        let cOut : WasmCompileCtx := { c0 with nextLocal := cE.nextLocal }
+        pure (cond ++ [.ifElse (.val .i32) tInsts eInsts], false, cOut, afterE)
       | _ => throw "if-expression requires an else branch"
     | _ => throw "expected `{` after if condition"
 
@@ -1272,53 +1353,59 @@ private def compileBlockStmts (fuel : Nat) (c : WasmCompileCtx) (acc : List Wasm
   match fuel, rem with
   | 0, _ => throw "wrela-to-wasm statement fuel exhausted"
   | _, [] => pure (acc, c)
-  | fuel' + 1, { kind := .kwLet, .. } :: { kind := .ident vNm, .. } :: { kind := .sym ":", .. } :: _ :: { kind := .sym "=", .. } :: rest
-  | fuel' + 1, { kind := .kwVar, .. } :: { kind := .ident vNm, .. } :: { kind := .sym ":", .. } :: _ :: { kind := .sym "=", .. } :: rest
+  | fuel' + 1, { kind := .kwLet, .. } :: { kind := .ident vNm, .. } :: { kind := .sym ":", .. } :: tyTok :: { kind := .sym "=", .. } :: rest
+  | fuel' + 1, { kind := .kwVar, .. } :: { kind := .ident vNm, .. } :: { kind := .sym ":", .. } :: tyTok :: { kind := .sym "=", .. } :: rest =>
+    let (eInsts, _, c1, afterE) ← compileOrExpr fuel' c rest
+    let (idx, c') := allocLocal c1 vNm (isSignedTypeTok tyTok)
+    compileBlockStmts fuel' c' (acc ++ eInsts ++ [.localSet idx]) afterE
   | fuel' + 1, { kind := .kwLet, .. } :: { kind := .ident vNm, .. } :: { kind := .sym "=", .. } :: rest
   | fuel' + 1, { kind := .kwVar, .. } :: { kind := .ident vNm, .. } :: { kind := .sym "=", .. } :: rest =>
-    let (eInsts, afterE) ← compileOrExpr fuel' c rest
-    let (idx, c') := allocLocal c vNm
+    let (eInsts, sE, c1, afterE) ← compileOrExpr fuel' c rest
+    let (idx, c') := allocLocal c1 vNm sE
     compileBlockStmts fuel' c' (acc ++ eInsts ++ [.localSet idx]) afterE
   | fuel' + 1, { kind := .ident vNm, .. } :: { kind := .sym "=", .. } :: rest =>
     match lookupLocal? c vNm with
     | none => throw s!"assignment to undeclared local `{vNm}`"
-    | some idx =>
-      let (eInsts, afterE) ← compileOrExpr fuel' c rest
-      compileBlockStmts fuel' c (acc ++ eInsts ++ [.localSet idx]) afterE
+    | some (idx, _) =>
+      let (eInsts, _, c1, afterE) ← compileOrExpr fuel' c rest
+      compileBlockStmts fuel' c1 (acc ++ eInsts ++ [.localSet idx]) afterE
   | fuel' + 1, { kind := .kwReturn, .. } :: rest =>
-    let (eInsts, afterE) ← compileOrExpr fuel' c rest
-    compileBlockStmts fuel' c (acc ++ eInsts ++ [.ret]) afterE
+    let (eInsts, _, c1, afterE) ← compileOrExpr fuel' c rest
+    compileBlockStmts fuel' c1 (acc ++ eInsts ++ [.ret]) afterE
   | fuel' + 1, { kind := .kwWhile, .. } :: rest =>
-    let (cond, afterC) ← compileOrExpr fuel' c rest
+    let (cond, _, c0, afterC) ← compileOrExpr fuel' c rest
     match afterC with
     | { kind := .sym "{", .. } :: rBlk =>
       let (wBlk, afterW) := takeBraceBlock rBlk
-      let (bodyInsts, c') ← compileBlockStmts fuel' c [] wBlk
+      let (bodyInsts, cBody) ← compileBlockStmts fuel' c0 [] wBlk
+      let cNext : WasmCompileCtx := { c0 with nextLocal := cBody.nextLocal }
       let loopInst : WasmInst := .block .empty [
         .loop .empty (cond ++ [.i32Eqz, .brIf 1] ++ bodyInsts ++ [.br 0])
       ]
-      compileBlockStmts fuel' c' (acc ++ [loopInst]) afterW
+      compileBlockStmts fuel' cNext (acc ++ [loopInst]) afterW
     | _ => throw "expected `{` after while condition"
   | fuel' + 1, { kind := .kwIf, .. } :: rest =>
-    let (cond, afterC) ← compileOrExpr fuel' c rest
+    let (cond, _, c0, afterC) ← compileOrExpr fuel' c rest
     match afterC with
     | { kind := .sym "{", .. } :: rT =>
       let (tBlk, afterT) := takeBraceBlock rT
-      let (tInsts, c1) ← compileBlockStmts fuel' c [] tBlk
+      let (tInsts, c1) ← compileBlockStmts fuel' c0 [] tBlk
+      let cForElse : WasmCompileCtx := { c0 with nextLocal := c1.nextLocal }
       match afterT with
       | { kind := .kwElse, .. } :: { kind := .sym "{", .. } :: rE =>
         let (eBlk, afterE) := takeBraceBlock rE
-        let (eInsts, c2) ← compileBlockStmts fuel' c1 [] eBlk
-        compileBlockStmts fuel' c2 (acc ++ cond ++ [.ifElse .empty tInsts eInsts]) afterE
+        let (eInsts, c2) ← compileBlockStmts fuel' cForElse [] eBlk
+        let cNext : WasmCompileCtx := { c0 with nextLocal := c2.nextLocal }
+        compileBlockStmts fuel' cNext (acc ++ cond ++ [.ifElse .empty tInsts eInsts]) afterE
       | _ =>
-        compileBlockStmts fuel' c1 (acc ++ cond ++ [.ifElse .empty tInsts []]) afterT
+        compileBlockStmts fuel' cForElse (acc ++ cond ++ [.ifElse .empty tInsts []]) afterT
     | _ => throw "expected `{` after if statement condition"
   | fuel' + 1, { kind := .sym ";", .. } :: rest =>
     compileBlockStmts fuel' c acc rest
   | fuel' + 1, tsRem =>
-    let (eInsts, afterE) ← compileOrExpr fuel' c tsRem
+    let (eInsts, _, c1, afterE) ← compileOrExpr fuel' c tsRem
     match afterE with
-    | [] => pure (acc ++ eInsts, c)
+    | [] => pure (acc ++ eInsts, c1)
     | t :: _ => throw s!"unexpected trailing tokens after return expression (line {t.line})"
 end
 
@@ -1326,9 +1413,10 @@ end
     (`utterance_is_valid`, `is_parry_landed`, `cyk_utterance_derivations`, `energy_conserved_q16`,
     `counter_graph_next`, `bfs_counter_hops`, `emit_wtz3_spell_word`, `certify_live_wtz3_cast`)
     directly from parsed `.wrela` AST tokens into a sandboxed multi-function Core WASM 2.0
-    `WasmModule` (`aotWasmSandboxValid = true`, strictly acyclic `callee < fnIdx`), plus `tick()`
-    exercising BOTH valid cast + 3 negative rejected casts (ambiguous, over-budget, invalid root)
-    and storing `(ops, w0, w1, negAmbig, negEnergy, negRoot)` at `SIM+64..SIM+84`! -/
+    `WasmModule` (`aotWasmSandboxValid = true`, strictly acyclic `callee < fnIdx`, exact unsigned
+    `u32` vs signed `i64` comparisons!), plus `tick()` exercising BOTH valid cast + 4 negative
+    rejected casts (ambiguous, over-budget, invalid root, and `u32::MAX = 0xFFFFFFFF` signedness
+    exploit!) and storing `(ops, w0, w1, negAmbig, negEnergy, negRoot, negU32Max)` at `SIM+64..SIM+88`! -/
 def compileSpellWorkbenchWasmMod (src : String) : Except String WasmModule := do
   let (toks, lexErrs) := lexWrelaChecked src
   if !lexErrs.isEmpty then
@@ -1353,9 +1441,11 @@ def compileSpellWorkbenchWasmMod (src : String) : Except String WasmModule := do
     let pfn ← match parsedFns.find? (fun f => f.name == fnNm) with
       | some f => pure f
       | none => throw s!"spell_workbench missing required scalar function `{fnNm}`"
-    let paramLocals := (List.range pfn.params.length).zip pfn.params |>.map (fun (i, nm) => (nm, i))
+    let paramLocals := (List.range pfn.params.length).zip pfn.params |>.map
+      (fun (i, (nm, isS)) => (nm, i, isS))
     let ctx0 : WasmCompileCtx := {
       consts := u.constInts
+      signedConsts := u.signedConsts
       fnMap := fnMap
       locals := paramLocals
       nextLocal := pfn.params.length
@@ -1371,8 +1461,8 @@ def compileSpellWorkbenchWasmMod (src : String) : Except String WasmModule := do
     fnMap := fnMap ++ [(fnNm, idx, pfn.params.length)]
     idx := idx + 1
   -- Func 8 (`tick() -> i32`): invokes the compiled `.wrela` `certify_live_wtz3_cast` &
-  -- `emit_wtz3_spell_word` on BOTH a valid 2-hop cast `(1, 3, 1, 3, 393216)` AND 3 negative
-  -- rejected casts (ambiguous root=255, over-budget parry budget=393216, invalid root=99)!
+  -- `emit_wtz3_spell_word` on BOTH a valid 2-hop cast `(1, 3, 1, 3, 393216)` AND 4 negative
+  -- rejected casts (ambiguous root=255, over-budget parry, invalid root=99, AND `u32::MAX = 0xFFFFFFFF`)!
   let emitWordIdx := 6
   let certifyIdx := 7
   let tickTypeIdx := idx
@@ -1393,19 +1483,23 @@ def compileSpellWorkbenchWasmMod (src : String) : Except String WasmModule := do
     -- Negative cast 3 (invalid/uncounterable root=99): MUST return 0
     .i32Const 99#32, .i32Const 0#32, .i32Const 1#32, .i32Const 3#32, .i32Const 786432#32,
     .call certifyIdx, .localSet 5,
-    -- Store results into sandboxed `SIM[64..84]` and return `ops`
+    -- Negative cast 4 (`u32::MAX = 0xFFFFFFFF`, kills signedness confusion!): MUST return 0
+    .i32Const 0xFFFFFFFF#32, .i32Const 0#32, .i32Const 1#32, .i32Const 3#32, .i32Const 393216#32,
+    .call certifyIdx, .localSet 6,
+    -- Store results into sandboxed `SIM[64..88]` and return `ops`
     .i32Const 64#32, .localGet 0, .i32Store 2 simOff,
     .i32Const 68#32, .localGet 1, .i32Store 2 simOff,
     .i32Const 72#32, .localGet 2, .i32Store 2 simOff,
     .i32Const 76#32, .localGet 3, .i32Store 2 simOff,
     .i32Const 80#32, .localGet 4, .i32Store 2 simOff,
     .i32Const 84#32, .localGet 5, .i32Store 2 simOff,
+    .i32Const 88#32, .localGet 6, .i32Store 2 simOff,
     .localGet 0
   ]
   types := types ++ [{ params := [], results := [.i32] }]
   funcs := funcs ++ [{
     typeIdx := tickTypeIdx
-    locals := List.replicate 6 .i32
+    locals := List.replicate 7 .i32
     body := tickBody
   }]
   pure {

@@ -841,16 +841,17 @@ private def checkLiveSpellWorkbenchWasm : IO UInt32 := do
     let negAmbig := (jsonExtractFloat rep "lastSimWord76" 99.0).toUInt64.toNat
     let negEnergy := (jsonExtractFloat rep "lastSimWord80" 99.0).toUInt64.toNat
     let negRoot := (jsonExtractFloat rep "lastSimWord84" 99.0).toUInt64.toNat
+    let negU32Max := (jsonExtractFloat rep "lastSimWord88" 99.0).toUInt64.toNat
     let wtz3Res := (jsonExtractFloat rep "lastWtz3Eval" (-1.0)).toUInt64.toNat
     let expW0 : Nat := 25 ||| 128 ||| (1 <<< 11) ||| (3 <<< 14)
     let expW1 : Nat := 32 ||| 128
-    if castRet != 2 || w0 != expW0 || w1 != expW1 || negAmbig != 0 || negEnergy != 0 || negRoot != 0 || wtz3Res != 20 then
-      IO.eprintln s!"FAIL spell-workbench live V8 AOT output mismatch: ret={castRet} (exp 2) w0={w0} (exp {expW0}) w1={w1} (exp {expW1}) neg=[{negAmbig},{negEnergy},{negRoot}] (exp [0,0,0]) wtz3={wtz3Res} (exp 20)"
+    if castRet != 2 || w0 != expW0 || w1 != expW1 || negAmbig != 0 || negEnergy != 0 || negRoot != 0 || negU32Max != 0 || wtz3Res != 20 then
+      IO.eprintln s!"FAIL spell-workbench live V8 AOT output mismatch: ret={castRet} (exp 2) w0={w0} (exp {expW0}) w1={w1} (exp {expW1}) neg=[{negAmbig},{negEnergy},{negRoot},{negU32Max}] (exp [0,0,0,0]) wtz3={wtz3Res} (exp 20)"
       return 1
     if castMs < 0.0 || castMs >= 0.5 then
       IO.eprintln s!"FAIL spell-workbench live V8 AOT cast time {castMs} ms (must be 0 <= t < 0.5 ms)"
       return 1
-    IO.println s!"PASS spell-workbench live V8 AOT: cast_time={castMs} ms (<0.5 ms), ops={castRet}, WTZ3=[0x{Nat.toDigits 16 w0 |> String.ofList}, 0x{Nat.toDigits 16 w1 |> String.ofList}] -> deck_wtz3_eval={wtz3Res}, neg_casts=[0,0,0] (0 client keys, 0 runtime compiles)"
+    IO.println s!"PASS spell-workbench live V8 AOT: cast_time={castMs} ms (<0.5 ms), ops={castRet}, WTZ3=[0x{Nat.toDigits 16 w0 |> String.ofList}, 0x{Nat.toDigits 16 w1 |> String.ofList}] -> deck_wtz3_eval={wtz3Res}, neg_casts=[0,0,0,0] (0 client keys, 0 runtime compiles)"
     pure 0
 
 def cmdOptimize (scenes : List Nat) (verifyDawn : Bool) : IO UInt32 := do

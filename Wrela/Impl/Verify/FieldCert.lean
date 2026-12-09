@@ -102,12 +102,16 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
           let sqY := combSq va.sqTermsY vb.sqTermsY
           let sqZ := combSq va.sqTermsZ vb.sqTermsZ
           if !sqX.isEmpty || !sqY.isEmpty || !sqZ.isEmpty then
-            let sc? := match va.sqConst?, vb.sqConst? with
-              | none, none => none
-              | some c, none => some c
-              | none, some c => some c
-              | some _, some _ => none
-            res := { base with sqTerms := sqX, sqTermsY := sqY, sqTermsZ := sqZ, sqConst? := sc? }
+            match va.sqConst?, vb.sqConst? with
+            | none, none =>
+              res := { base with sqTerms := sqX, sqTermsY := sqY, sqTermsZ := sqZ, sqConst? := none }
+            | some c, none =>
+              res := { base with sqTerms := sqX, sqTermsY := sqY, sqTermsZ := sqZ, sqConst? := some c }
+            | none, some c =>
+              res := { base with sqTerms := sqX, sqTermsY := sqY, sqTermsZ := sqZ, sqConst? := some c }
+            | some _, some _ =>
+              -- Never drop positive constants when both operands carry `sqConst?`: fall back to exact `base`!
+              res := base
           else if !va.sqTerms.isEmpty && vb.posConst?.isSome && va.sqConst?.isNone then
             res := { base with sqTerms := va.sqTerms, sqConst? := vb.posConst? }
           else if !vb.sqTerms.isEmpty && va.posConst?.isSome && vb.sqConst?.isNone then
@@ -180,8 +184,9 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
           let sqs := if di.ra == di.rb && di.bcastB == .xyzw && (immN &&& 1) == 0 then [va.x, va.y, va.z] else []
           res := symBroadcast d sqs
         | .sminMax4 =>
-          -- Exact match with `EmitFluxVm.lean:138-139`: bit 0 = `is_max`, bits `[12:1]` = `f12(k)`!
-          let kImm : BitVec 13 := BitVec.ofNat 13 (immN >>> 1)
+          -- Locked `FluxV2Isa.instEncodingValid` requires `imm13 < 2` (`0` = smin, `1` = smax);
+          -- `EmitFluxVm`/`WaveTrace`/`FluxV2Oracle` all clamp `k = max(decode_f12(imm13 >> 1), 0.02)` (`0x0264#13`).
+          let kImm : BitVec 13 := 0x0264#13
           res := if (immN &&& 1) != 0 then mapSym2 (fun a b => .smaxE a b kImm) va vb
                  else mapSym2 (fun a b => .sminE a b kImm) va vb
         | .swiz4 =>
