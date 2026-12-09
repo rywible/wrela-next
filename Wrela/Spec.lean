@@ -25,3 +25,4 @@ import Wrela.Spec.Epoch3.RvsdgCompiler
 import Wrela.Spec.Epoch3.GpuSim
 import Wrela.Spec.Epoch3.VisualCert
 import Wrela.Spec.Epoch3.SpecDsl
+import Wrela.Spec.Epoch3.Netcode
