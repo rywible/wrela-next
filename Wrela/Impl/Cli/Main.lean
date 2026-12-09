@@ -831,19 +831,26 @@ private def checkLiveSpellWorkbenchWasm : IO UInt32 := do
   match res with
   | .error e => IO.eprintln s!"FAIL spell-workbench live V8 AOT: {e}"; return 1
   | .ok (rep, _, _) =>
+    match validateChromiumReport rep none false none with
+    | .error err => IO.eprintln s!"FAIL spell-workbench Chromium report: {err}"; return 1
+    | .ok _ => pure ()
     let castMs := jsonExtractFloat rep "lastBundleAotTickMs" (-1.0)
     let castRet := (jsonExtractFloat rep "lastAotTick" 0.0).toUInt64.toNat
     let w0 := (jsonExtractFloat rep "lastSimWord68" 0.0).toUInt64.toNat
     let w1 := (jsonExtractFloat rep "lastSimWord72" 0.0).toUInt64.toNat
+    let negAmbig := (jsonExtractFloat rep "lastSimWord76" 99.0).toUInt64.toNat
+    let negEnergy := (jsonExtractFloat rep "lastSimWord80" 99.0).toUInt64.toNat
+    let negRoot := (jsonExtractFloat rep "lastSimWord84" 99.0).toUInt64.toNat
+    let wtz3Res := (jsonExtractFloat rep "lastWtz3Eval" (-1.0)).toUInt64.toNat
     let expW0 : Nat := 25 ||| 128 ||| (1 <<< 11) ||| (3 <<< 14)
     let expW1 : Nat := 32 ||| 128
-    if castRet != 2 || w0 != expW0 || w1 != expW1 then
-      IO.eprintln s!"FAIL spell-workbench live V8 AOT output mismatch: ret={castRet} (exp 2) w0={w0} (exp {expW0}) w1={w1} (exp {expW1})"
+    if castRet != 2 || w0 != expW0 || w1 != expW1 || negAmbig != 0 || negEnergy != 0 || negRoot != 0 || wtz3Res != 20 then
+      IO.eprintln s!"FAIL spell-workbench live V8 AOT output mismatch: ret={castRet} (exp 2) w0={w0} (exp {expW0}) w1={w1} (exp {expW1}) neg=[{negAmbig},{negEnergy},{negRoot}] (exp [0,0,0]) wtz3={wtz3Res} (exp 20)"
       return 1
     if castMs < 0.0 || castMs >= 0.5 then
       IO.eprintln s!"FAIL spell-workbench live V8 AOT cast time {castMs} ms (must be 0 <= t < 0.5 ms)"
       return 1
-    IO.println s!"PASS spell-workbench live V8 AOT: cast_time={castMs} ms (<0.5 ms), ops={castRet}, WTZ3=[0x{Nat.toDigits 16 w0 |> String.ofList}, 0x{Nat.toDigits 16 w1 |> String.ofList}] (0 client keys, 0 runtime compiles)"
+    IO.println s!"PASS spell-workbench live V8 AOT: cast_time={castMs} ms (<0.5 ms), ops={castRet}, WTZ3=[0x{Nat.toDigits 16 w0 |> String.ofList}, 0x{Nat.toDigits 16 w1 |> String.ofList}] -> deck_wtz3_eval={wtz3Res}, neg_casts=[0,0,0] (0 client keys, 0 runtime compiles)"
     pure 0
 
 def cmdOptimize (scenes : List Nat) (verifyDawn : Bool) : IO UInt32 := do
@@ -861,35 +868,49 @@ def cmdOptimize (scenes : List Nat) (verifyDawn : Bool) : IO UInt32 := do
       | some p => p
       | none => s!"game/scenes/scene_{sid}.wrela"
     let srcText ← IO.FS.readFile srcPath
-    let fieldExpr? := (desugarWrelaSource srcText).fieldExpr?
     let baseArt ← match compileWrelaSourceToArtifact (UInt32.ofNat sid) 0 false srcText 0.0 with
       | .error e => IO.eprintln s!"FAIL optimize scene {sid}: {e}"; return 1
       | .ok a => pure a
-    let out ← autoTuneSceneBundle sid profiles calib kStats baseArt.bundle fieldExpr?
+    let out ← autoTuneSceneBundle sid profiles calib kStats baseArt.bundle
     if out.improved then
       improvedCount := improvedCount + 1
       IO.FS.createDirAll ".wrela-cache/optimized"
       IO.FS.writeBinFile s!".wrela-cache/optimized/scene{sid}.wreel" (ByteArray.mk (serializeWreelV2 out.optBundle).toArray)
     let mut dawnNote := ""
     if verifyDawn && out.improved then
-      -- Measure live Dawn GPU timestamp BEFORE (baseline) vs AFTER (optimized) on the exact same machine!
+      -- Measure live Dawn GPU timestamp BEFORE (baseline) vs AFTER (optimized) + two-part visual parity!
       let wreelPath := s!"web/scene{sid}.wreel"
       let origBytes ← IO.FS.readBinFile wreelPath
       let baseLive ← runChromiumSession sid 0 false true 15000
       let optLive ←
         try
           IO.FS.writeBinFile wreelPath (ByteArray.mk (serializeWreelV2 out.optBundle).toArray)
-          runChromiumSession sid 0 false true 15000
+          runChromiumSession sid 0 true true 15000
         finally
           IO.FS.writeBinFile wreelPath origBytes
       match baseLive, optLive with
-      | .ok (bRep, _, _), .ok (oRep, _, _) =>
+      | .ok (bRep, _, _), .ok (oRep, oRgba?, _) =>
         let bMs := jsonExtractFloat bRep "gpuTimestampMs" (-1.0)
         let oMs := jsonExtractFloat oRep "gpuTimestampMs" (-1.0)
         if bMs > 0.0 && oMs > 0.0 && oMs < bMs then
           dawnImprovedCount := dawnImprovedCount + 1
-        dawnNote := s!" dawn_live={bMs}ms->{oMs}ms"
-      | _, _ => dawnNote := " dawn_live=ERR"
+        let oRgba ← match oRgba? with
+          | some bs => pure bs
+          | none =>
+            IO.eprintln s!"FAIL optimize --verify-dawn (scene={sid}): missing live Dawn framebuffer shot"
+            return 1
+        let cpuImg := renderCpuOracleFrame out.optBundle 0 0
+        let m := compareCpuOracleToDawnRgba cpuImg oRgba
+        if m.interiorPsnrCentiDb < 4400 || m.envelopePsnrCentiDb < 4200 || m.boundaryPxBps >= 150 then
+          IO.eprintln s!"FAIL optimize --verify-dawn visual parity (scene={sid}): interior={m.interiorPsnrDb} dB, envelope={m.envelopePsnrDb} dB, boundary={m.boundaryPxBps} bps"
+          return 1
+        dawnNote := s!" dawn_live={bMs}ms->{oMs}ms parity={m.interiorPsnrDb}dB/{m.envelopePsnrDb}dB"
+      | .error e, _ =>
+        IO.eprintln s!"FAIL optimize --verify-dawn (scene={sid} base): {e}"
+        return 1
+      | _, .error e =>
+        IO.eprintln s!"FAIL optimize --verify-dawn (scene={sid} opt): {e}"
+        return 1
     IO.println s!"optimize scene={sid} strat={out.strategyName} ops={out.baseOps}->{out.optOps} sim_cpu={out.simTimeMs}ms m4_air={out.m4BaseUs}us->{out.m4OptUs}us rdna2={out.rdnaBaseUs}us->{out.rdnaOptUs}us max_reg_bps={out.maxRegressBps}{dawnNote}"
   if improvedCount < 3 && scenes.isEmpty then
     IO.eprintln s!"FAIL optimize: only {improvedCount} scenes improved (expected >= 3)"

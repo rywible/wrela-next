@@ -643,6 +643,9 @@ private def parseSpecFieldBlock (src : String) (modToks : List Token) (consts : 
   let mut maxLip : Nat := 1_000_000
   let mut reqFin : Bool := false
   let mut navClearanceMm? : Option Nat := none
+  let mut nyquistChecks : List (Nat × Nat) := []
+  let mut restingChecks : List Nat := []
+  let mut disjointChecks : List Nat := []
   let mut predDesc : List String := []
   let mut ok := true
   for st in stmts do
@@ -661,38 +664,52 @@ private def parseSpecFieldBlock (src : String) (modToks : List Token) (consts : 
           predDesc := predDesc ++ [s!"navigable:{v.toNat}"]
         else ok := false
       | _ => ok := false
-    | { kind := .ident "resting_on", .. } :: { kind := .sym "(", .. } :: rest =>
-      match rest.reverse with
-      | { kind := .sym ")", .. } :: innerRev =>
-        if innerRev.isEmpty then ok := false else predDesc := predDesc ++ [s!"resting_on:{canonTokens innerRev.reverse}"]
-      | _ => ok := false
-    | { kind := .ident "disjoint", .. } :: { kind := .sym "(", .. } :: rest =>
-      match rest.reverse with
-      | { kind := .sym ")", .. } :: innerRev =>
-        if innerRev.isEmpty then ok := false else predDesc := predDesc ++ [s!"disjoint:{canonTokens innerRev.reverse}"]
-      | _ => ok := false
     | { kind := .ident "nyquist_width", .. } :: { kind := .sym "(", .. } :: rest =>
-      match rest.reverse with
-      | { kind := .sym ")", .. } :: innerRev =>
-        if innerRev.isEmpty then ok := false else predDesc := predDesc ++ [s!"nyquist:{canonTokens innerRev.reverse}"]
+      match parseSignedInt consts rest with
+      | some (wMm, { kind := .sym ",", .. } :: r1) =>
+        match parseSignedInt consts r1 with
+        | some (pxMm, [{ kind := .sym ")", .. }]) =>
+          if wMm > 0 && pxMm > 0 then
+            nyquistChecks := nyquistChecks ++ [(wMm.toNat, pxMm.toNat)]
+            predDesc := predDesc ++ [s!"nyquist:{wMm.toNat},{pxMm.toNat}"]
+          else ok := false
+        | _ => ok := false
+      | _ => ok := false
+    | { kind := .ident "resting_on", .. } :: { kind := .sym "(", .. } ::
+      { kind := .ident "eps_mm", .. } :: { kind := .sym ":", .. } :: rest =>
+      match parseSignedInt consts rest with
+      | some (epsMm, [{ kind := .sym ")", .. }]) =>
+        if epsMm > 0 then
+          restingChecks := restingChecks ++ [epsMm.toNat]
+          predDesc := predDesc ++ [s!"resting_on:{epsMm.toNat}"]
+        else ok := false
+      | _ => ok := false
+    | { kind := .ident "disjoint", .. } :: { kind := .sym "(", .. } ::
+      { kind := .ident "clearance_mm", .. } :: { kind := .sym ":", .. } :: rest =>
+      match parseSignedInt consts rest with
+      | some (clMm, [{ kind := .sym ")", .. }]) =>
+        if clMm > 0 then
+          disjointChecks := disjointChecks ++ [clMm.toNat]
+          predDesc := predDesc ++ [s!"disjoint:{clMm.toNat}"]
+        else ok := false
       | _ => ok := false
     | _ => ok := false
   if !ok || targetFn.isEmpty || maxLip == 0 || maxLip > 4_000_000 || !reqFin then
     return .error (.fieldFailed name s!"invalid field spec syntax/bounds (maxLip={maxLip}, finite_radiance={reqFin})")
-  -- Compile the actual module `field fn` via `Desugar` + run REAL Track C3 `FieldCert`!
-  let u := desugarWrelaSource src
-  let fe ← match u.fieldExpr? with
+  -- Compile the EXACT named `field fn <targetFn>` (never conflating multiple `field fn`s!) + run REAL `FieldCert`!
+  let fe ← match desugarFieldFnByName src targetFn with
     | some f => pure f
-    | none => return .error (.fieldFailed name s!"failed to desugar field fn '{targetFn}'")
+    | none => return .error (.fieldFailed name s!"failed to desugar target field fn '{targetFn}'")
   let fluxWords := compileSurfaceFieldToFluxV2 fe 0.0
   let (_, jet, _) ← match certifyAndFoldFluxV2Tape s!"spec_field_{name}" fluxWords with
     | .ok res => pure res
     | .error err => return .error (.fieldFailed name err)
   if !jet.finite || !jet.lipBounded || jet.lipSpace > maxLip then
     return .error (.fieldFailed name s!"FieldCert Lipschitz/finiteness failed: lip={jet.lipSpace} > maxLip={maxLip}")
-  -- If `navigable(clearance_mm: N)` was declared, run REAL `SpatialCert.certifySceneNavigableExpr`!
+  let lifted? := liftFluxV2TapeToDomainExpr fluxWords
+  -- Execute REAL `SpatialCert.certifySceneNavigableExpr` when `navigable(clearance_mm: N)` is declared!
   if let some clearMm := navClearanceMm? then
-    let lifted ← match liftFluxV2TapeToDomainExpr fluxWords with
+    let lifted ← match lifted? with
       | some ex => pure ex
       | none => return .error (.fieldFailed name "failed to lift FluxV2 tape for SpatialCert navigable check")
     let rMicro := clearMm * 500
@@ -703,6 +720,43 @@ private def parseSpecFieldBlock (src : String) (modToks : List Token) (consts : 
     match certifySceneNavigableExpr name lifted wps rMicro with
     | .ok _ => pure ()
     | .error spErr => return .error (.fieldFailed name spErr)
+  -- Execute REAL `SpatialCert.certifyNyquistRuntime` (`>= 2.0` projected pixels at `distMm` mm) on every `nyquist_width(w_mm, dist_mm)`!
+  for (wMm, distMm) in nyquistChecks do
+    if !certifyNyquistRuntime (wMm * 1000) (distMm * 1000) 2000000 then
+      return .error (.fieldFailed name s!"SpatialCert nyquist_width failed: feature={wMm}mm at dist={distMm}mm projects < 2.0 px")
+  -- Execute REAL `SpatialCert` resting / disjoint checks when declared on multi-primitive `field fn`!
+  for epsMm in restingChecks do
+    match fe with
+    | .minField a b =>
+      let fA ← match liftFluxV2TapeToDomainExpr (compileSurfaceFieldToFluxV2 a 0.0) with
+        | some e => pure e
+        | none => return .error (.fieldFailed name "failed to lift resting_on prop A")
+      let fB ← match liftFluxV2TapeToDomainExpr (compileSurfaceFieldToFluxV2 b 0.0) with
+        | some e => pure e
+        | none => return .error (.fieldFailed name "failed to lift resting_on floor B")
+      let ov : Box3Micro := { minX := -1000000, maxX := 1000000, minY := -1000000, maxY := 1000000, minZ := -1000000, maxZ := 1000000 }
+      let epsUm := epsMm * 1000
+      match synthesizeOctreeSeparation fA fB (-(Int.ofNat epsUm)) 4 ov with
+      | none => return .error (.fieldFailed name s!"SpatialCert resting_on failed (eps={epsMm}mm)")
+      | some oct =>
+        let wRest : ContactWitness := { contactPt := { x := 0, y := 0, z := 0 }, normalB := { x := 0, y := 1000000, z := 0 }, octree := oct }
+        if !certifyRestingOnRuntime fA fB ov epsUm wRest then
+          return .error (.fieldFailed name s!"SpatialCert resting_on contact check failed (eps={epsMm}mm)")
+    | _ => return .error (.fieldFailed name "resting_on requires a binary min(prop, floor) field fn")
+  for clMm in disjointChecks do
+    match fe with
+    | .minField a b =>
+      let fA ← match liftFluxV2TapeToDomainExpr (compileSurfaceFieldToFluxV2 a 0.0) with
+        | some e => pure e
+        | none => return .error (.fieldFailed name "failed to lift disjoint prim A")
+      let fB ← match liftFluxV2TapeToDomainExpr (compileSurfaceFieldToFluxV2 b 0.0) with
+        | some e => pure e
+        | none => return .error (.fieldFailed name "failed to lift disjoint prim B")
+      let ov : Box3Micro := { minX := -2000000, maxX := 2000000, minY := -2000000, maxY := 2000000, minZ := -2000000, maxZ := 2000000 }
+      match certifySceneDisjointExpr name fA fB ov (clMm * 1000) with
+      | .ok _ => pure ()
+      | .error spErr => return .error (.fieldFailed name spErr)
+    | _ => return .error (.fieldFailed name "disjoint requires a binary min(a, b) field fn")
   let decl : SpecFieldDecl := { name := name, targetFieldFn := targetFn, maxLipschitzMil := maxLip, requireFinite := reqFin }
   let astDesc := s!"field:{targetFn}|lip<={maxLip}|fin={reqFin}|preds=[{String.intercalate "," predDesc}]"
   pure (.ok (decl, computeVcSha256 (canonTokens fnBodyToks ++ "\n" ++ canonTokens body) astDesc))

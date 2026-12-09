@@ -623,11 +623,34 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   if !Wrela.Impl.Verify.FieldCert.certifyFieldRuntime scaled25 boxOrigin (Wrela.Impl.Verify.FieldCert.computeInvLipRuntime 2500000) then
     return .error "FAIL positive-control E3-C3: folded floor_f12(1/2.5) rejected by FieldCert!"
   killed := killed + 1; posOk := posOk + 1
-  -- #8: unguarded `0 / 0` normal and `sqrt(neg)` radiance rejected
-  if Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.div (.var 0) (.var 0)) boxOrigin none then
-    return .error "FAIL mutant-kill E3-C3 witness_reject_field_nan_radiance: 0/0 SURVIVED FieldCert!"
-  if Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.sqrtE (.var 0)) boxOrigin none then
-    return .error "FAIL mutant-kill E3-C3 witness_reject_field_nan_radiance: sqrt(neg) SURVIVED FieldCert!"
+  -- #8: unguarded `0 / 0` normal, `sqrt(neg)` radiance, `storeOut` non-termination, `skipIfScaleLt`,
+  --     `sminMax4` shifted NaN (`0x0F80 <<< 1`), and 4D `dot34` (`imm13 = 1`) NaN ALL rejected!
+  let badStoreOutTape : List (BitVec 32) := [
+    encodeFluxV2Word { op := .div4, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 },
+    Wrela.Impl.Frontend.LowerV2.mkStoreOut 0,
+    Wrela.Impl.Frontend.LowerV2.mkConst4 0 0#13,
+    Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
+  ]
+  let badSkipTape : List (BitVec 32) := [
+    encodeFluxV2Word { op := .skipIfScaleLt, rawBit := false, toAcc := false, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 },
+    Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
+  ]
+  let badSminNanTape : List (BitVec 32) := [
+    encodeFluxV2Word { op := .sminMax4, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 1#3, bcastB := .xyzw, imm13 := BitVec.ofNat 13 (0x0F80 <<< 1) },
+    Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
+  ]
+  let badDot4WTape : List (BitVec 32) := [
+    encodeFluxV2Word { op := .div4, rawBit := false, toAcc := false, dst := 2#3, ra := 2#3, rb := 2#3, bcastB := .xyzw, imm13 := 0#13 },
+    encodeFluxV2Word { op := .const4, rawBit := false, toAcc := false, dst := 3#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0x03C0#13 },
+    encodeFluxV2Word { op := .dot34, rawBit := false, toAcc := true, dst := 0#3, ra := 2#3, rb := 3#3, bcastB := .xyzw, imm13 := 1#13 },
+    Wrela.Impl.Frontend.LowerV2.mkStoreOut 0
+  ]
+  let fcOk (ws : List (BitVec 32)) : Bool :=
+    match Wrela.Impl.Verify.FieldCert.certifyAndFoldFluxV2Tape "mut" ws with | .ok _ => true | .error _ => false
+  if Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.div (.var 0) (.var 0)) boxOrigin none ||
+     Wrela.Impl.Verify.FieldCert.certifyFieldRuntime (.sqrtE (.var 0)) boxOrigin none ||
+     fcOk badStoreOutTape || fcOk badSkipTape || fcOk badSminNanTape || fcOk badDot4WTape then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_field_nan_radiance: NaN/storeOut/skipIfScaleLt/sminMax4/dot34-4D bypass SURVIVED FieldCert!"
   killed := killed + 1
   -- #9: uncertified additive BSDF / `rho+tau > 1` / bad `eta^2`-reciprocity rejected; production BSDF PASSES!
   if Wrela.Impl.Verify.OpticalCert.certifyBsdfRuntime (.uncertifiedAdditive (.lambert 700000) (.ggx 500000 200000)) then
@@ -638,15 +661,20 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     return .error "FAIL mutant-kill E3-C3 witness_reject_brdf_energy_gain: bad eta^2-reciprocity SURVIVED OpticalCert!"
   if !Wrela.Impl.Verify.OpticalCert.certifyBsdfRuntime Wrela.Impl.Verify.OpticalCert.productionLightingBsdf then
     return .error "FAIL positive-control E3-C3: productionLightingBsdf rejected by OpticalCert!"
-  -- Anti-vacuity: OpticalCert.certifySubstanceSource MUST reject out-of-range albedo > 1.0 and roughness < 0.045!
+  -- Anti-vacuity: OpticalCert.certifySubstanceSource MUST reject out-of-range albedo > 1.0,
+  -- simple `clamp(roughness, 0.01, 0.9)`, AND compound `brass.wrela` `clamp(<expr>, 0.01, 0.88)`!
   let badAlbedoOk := match Wrela.Impl.Verify.OpticalCert.certifySubstanceSource "bad_albedo.wrela"
     "pub fn bad(albedo: vec3 = vec3(1.5, 0.5, 0.5)) { Substance { roughness: 0.5, ior: 1.5 } }\n" with
     | .ok _ => true | .error _ => false
   let badRoughOk := match Wrela.Impl.Verify.OpticalCert.certifySubstanceSource "bad_rough.wrela"
     "pub fn bad(albedo: vec3 = vec3(0.5, 0.5, 0.5)) { Substance { roughness: clamp(roughness, 0.01, 0.9), ior: 1.5 } }\n" with
     | .ok _ => true | .error _ => false
-  if badAlbedoOk || badRoughOk then
-    return .error "FAIL mutant-kill E3-C3 OpticalCert: albedo>1.0 or roughness<0.045 SURVIVED certifySubstanceSource!"
+  let brassSrc ← IO.FS.readFile "lib/kit/substances/brass.wrela"
+  let badBrassOk := match Wrela.Impl.Verify.OpticalCert.certifySubstanceSource "bad_brass.wrela"
+    (brassSrc.replace "0.14," "0.01,") with
+    | .ok _ => true | .error _ => false
+  if badAlbedoOk || badRoughOk || badBrassOk then
+    return .error "FAIL mutant-kill E3-C3 OpticalCert: albedo>1.0 or compound clamp roughness<0.045 SURVIVED certifySubstanceSource!"
   killed := killed + 1; posOk := posOk + 1
   -- #10 & #11: spatial 5 mm interpenetration and 15.6 mm floating gap rejected; baseline restingOn PASSES!
   let uBox3 : Wrela.Spec.Epoch3.VisualCert.Box3Micro := {
@@ -740,8 +768,13 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     "spec field bad_f over nonexistent_sdf { lipschitz <= 1000000; finite_radiance; }\n"
   let badNavRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "bad_nav.wrela"
     "pub field fn scene_sdf(p: vec3) -> f32 {\n  let ground = flagstone_paving_plane(p, 2.0)\n  let lp = ashlar_plinth(p, -1.2, 0.75, 0.0, 0.4, 0.75, 0.4)\n  let rp = ashlar_plinth(p, 1.2, 0.75, 0.0, 0.4, 0.75, 0.4)\n  return min(min(lp, rp), ground)\n}\nspec field bad_nav over scene_sdf { lipschitz <= 1000000; finite_radiance; navigable(clearance_mm: 5000); }\n"
-  if uncovRes.failures.isEmpty || !uncovRes.machines.isEmpty || missingFnRes.failures.isEmpty || badNavRes.failures.isEmpty then
-    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_uncovered_transition: uncovered branch, missing target fn, or impossible clearance SURVIVED!"
+  let badNyqRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "bad_nyq.wrela"
+    "pub field fn scene_sdf(p: vec3) -> f32 {\n  return flagstone_paving_plane(p, 2.0)\n}\nspec field bad_nyq over scene_sdf { lipschitz <= 1000000; finite_radiance; nyquist_width(1, 5000); }\n"
+  let multiFieldBadRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "multi_field.wrela"
+    "pub field fn bad_sdf(p: vec3) -> f32 {\n  let a = ashlar_plinth(p, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)\n  return add_relief(a, a)\n}\npub field fn good_sdf(p: vec3) -> f32 {\n  return flagstone_paving_plane(p, 2.0)\n}\nspec field chk_bad over bad_sdf { lipschitz <= 1000000; finite_radiance; }\n"
+  if uncovRes.failures.isEmpty || !uncovRes.machines.isEmpty || missingFnRes.failures.isEmpty ||
+     badNavRes.failures.isEmpty || badNyqRes.failures.isEmpty || multiFieldBadRes.failures.isEmpty then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_uncovered_transition: uncovered branch, missing/wrong field fn, impossible clearance, or bad nyquist_width SURVIVED!"
   killed := killed + 1
   -- Mutant #16 (`witness_reject_spec_violated_forbid`): reachable forbid state rejected!
   let forbSrc :=
@@ -870,6 +903,98 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
      c5Impl.certifySpell { posSpell with castTimeUs := 500 } ||
      c5Impl.certifySpell { posSpell with wtz3Words := List.replicate 261 wtzWord } then
     return .error "FAIL mutant-kill E3-C5 witness_reject_spell_policy_violation: bad WTZ3 spell SURVIVED!"
+  -- Anti-vacuity: verify `compileSpellWorkbenchWasmMod` genuinely compiles `spell_workbench.wrela` bodies
+  -- (mutating `certify_live_wtz3_cast` or `cyk_utterance_derivations` MUST produce distinct WASM bytecode
+  --  AND evaluate to `0` instead of `2` under exact Core WASM 2.0 semantics)!
+  let wbSrc ← IO.FS.readFile "game/rules/spell_workbench.wrela"
+  let wbMutRet := wbSrc.replace "return 2" "return 0"
+  let wbMutCyk := wbSrc.replace "derivs = derivs + 1" "derivs = derivs + 2"
+  let wbOrigMod ← match Wrela.Impl.Frontend.Desugar.compileSpellWorkbenchWasmMod wbSrc with
+    | .ok m => pure m | .error e => return .error s!"FAIL positive-control E3-C5 spell_workbench compile: {e}"
+  let wbMutRetMod ← match Wrela.Impl.Frontend.Desugar.compileSpellWorkbenchWasmMod wbMutRet with
+    | .ok m => pure m | .error e => return .error s!"FAIL mutant E3-C5 wbMutRet compile: {e}"
+  let wbMutCykMod ← match Wrela.Impl.Frontend.Desugar.compileSpellWorkbenchWasmMod wbMutCyk with
+    | .ok m => pure m | .error e => return .error s!"FAIL mutant E3-C5 wbMutCyk compile: {e}"
+  let evalWasm32 (m : WasmModule) : Option Int :=
+    let rec runInsts (fuel : Nat) (fnIdx : Nat) (locs : Array Int) (stk : List Int)
+        (insts : List WasmInst) : Option (Array Int × List Int × Option Nat) :=
+      match fuel, insts with
+      | 0, _ => none
+      | _, [] => some (locs, stk, none)
+      | fuel' + 1, inst :: rest =>
+        let step : Option (Array Int × List Int × Option Nat) :=
+          match inst with
+          | .nop => some (locs, stk, none)
+          | .i32Const v => some (locs, Int.ofNat v.toNat :: stk, none)
+          | .localGet i => some (locs, locs.getD i 0 :: stk, none)
+          | .localSet i => match stk with | v :: s => some (locs.set! i v, s, none) | _ => none
+          | .localTee i => match stk with | v :: s => some (locs.set! i v, v :: s, none) | _ => none
+          | .i32Eqz => match stk with | a :: s => some (locs, (if a == 0 then 1 else 0) :: s, none) | _ => none
+          | .i32Eq => match stk with | b :: a :: s => some (locs, (if a == b then 1 else 0) :: s, none) | _ => none
+          | .i32Ne => match stk with | b :: a :: s => some (locs, (if a != b then 1 else 0) :: s, none) | _ => none
+          | .i32LtS | .i32LtU => match stk with | b :: a :: s => some (locs, (if a < b then 1 else 0) :: s, none) | _ => none
+          | .i32GtS => match stk with | b :: a :: s => some (locs, (if a > b then 1 else 0) :: s, none) | _ => none
+          | .i32LeU => match stk with | b :: a :: s => some (locs, (if a <= b then 1 else 0) :: s, none) | _ => none
+          | .i32GeU => match stk with | b :: a :: s => some (locs, (if a >= b then 1 else 0) :: s, none) | _ => none
+          | .i32Add => match stk with | b :: a :: s => some (locs, (a + b) :: s, none) | _ => none
+          | .i32Sub => match stk with | b :: a :: s => some (locs, (a - b) :: s, none) | _ => none
+          | .i32Mul => match stk with | b :: a :: s => some (locs, (a * b) :: s, none) | _ => none
+          | .i32And => match stk with | b :: a :: s => some (locs, Int.ofNat (a.toNat &&& b.toNat) :: s, none) | _ => none
+          | .i32Or => match stk with | b :: a :: s => some (locs, Int.ofNat (a.toNat ||| b.toNat) :: s, none) | _ => none
+          | .i32Shl => match stk with | b :: a :: s => some (locs, Int.ofNat (a.toNat <<< (b.toNat &&& 31)) :: s, none) | _ => none
+          | .i32ShrU => match stk with | b :: a :: s => some (locs, Int.ofNat (a.toNat >>> (b.toNat &&& 31)) :: s, none) | _ => none
+          | .i32Store _ _ => match stk with | _ :: _ :: s => some (locs, s, none) | _ => none
+          | .ret => some (locs, stk, some 9999)
+          | .br d => some (locs, stk, some d)
+          | .brIf d => match stk with | c :: s => some (locs, s, if c != 0 then some d else none) | _ => none
+          | .ifElse _ t e =>
+            match stk with
+            | c :: s => runInsts fuel' fnIdx locs s (if c != 0 then t else e)
+            | _ => none
+          | .block _ body =>
+            match runInsts fuel' fnIdx locs stk body with
+            | some (l', s', some 0) => some (l', s', none)
+            | some (l', s', some d) => some (l', s', some (if d == 9999 then 9999 else d - 1))
+            | other => other
+          | .loop _ body =>
+            let rec runL (lf : Nat) (l0 : Array Int) (s0 : List Int) : Option (Array Int × List Int × Option Nat) :=
+              match lf with
+              | 0 => none
+              | lf' + 1 =>
+                match runInsts fuel' fnIdx l0 s0 body with
+                | some (l1, s1, some 0) => runL lf' l1 s1
+                | some (l1, s1, some d) => some (l1, s1, some (if d == 9999 then 9999 else d - 1))
+                | other => other
+            runL 32 locs stk
+          | .call callee =>
+            match m.funcs[callee]?, m.types[callee]? with
+            | some cf, some ct =>
+              let nArgs := ct.params.length
+              if stk.length < nArgs then none
+              else
+                let args := (stk.take nArgs).reverse
+                let sRem := stk.drop nArgs
+                let cLocs := (args ++ List.replicate cf.locals.length 0).toArray
+                match runInsts fuel' callee cLocs [] cf.body with
+                | some (_, rv :: _, _) => some (locs, rv :: sRem, none)
+                | _ => none
+            | _, _ => none
+          | _ => none
+        match step with
+        | some (l', s', none) => runInsts fuel' fnIdx l' s' rest
+        | other => other
+    match m.funcs[8]? with
+    | some tf =>
+      match runInsts 400 8 (List.replicate tf.locals.length 0).toArray [] tf.body with
+      | some (_, rv :: _, _) => some rv
+      | _ => none
+    | none => none
+  let bsOrig := encodeWasmModuleV2 wbOrigMod
+  let bsMutRet := encodeWasmModuleV2 wbMutRetMod
+  let bsMutCyk := encodeWasmModuleV2 wbMutCykMod
+  if bsOrig == bsMutRet || bsOrig == bsMutCyk ||
+     evalWasm32 wbOrigMod != some 2 || evalWasm32 wbMutRetMod != some 0 || evalWasm32 wbMutCykMod != some 0 then
+    return .error "FAIL mutant-kill E3-C5 spell_workbench compiler: mutated `.wrela` body did not change compiled WASM bytecode/result!"
   killed := killed + 1
   -- Positive + Mutant #22 (`witness_reject_autotune_unverified_rewrite`): unverified rewrite, >5% GPU reg, fake GPU!
   let posGpus : List Wrela.Spec.Epoch3.Netcode.GpuCostPair := [
@@ -883,7 +1008,10 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     { gpuId := "nvidia_rtx4060",     baselineUs := 500,  candidateUs := 510  },
     { gpuId := "nvidia_t4",          baselineUs := 1150, candidateUs := 1140 }
   ]
-  let posAuto := Wrela.Impl.Opt.AutoTune.buildCertifiedAutoTuneRecord 12 5 0 posGpus
+  let posAuto ← match Wrela.Impl.Opt.AutoTune.buildCertifiedAutoTuneRecord 12 5 0 posGpus
+      Wrela.Impl.Ir.Rvsdg.defaultSpatialFluxV2Words Wrela.Impl.Ir.Rvsdg.defaultSpatialFluxV2Words with
+    | some rec => pure rec
+    | none => return .error "FAIL positive-control E3-C5 buildCertifiedAutoTuneRecord returned none!"
   if !c5Impl.certifyAutoTune posAuto then
     return .error "FAIL positive-control E3-C5 valid AutoTuneCandidate rejected!"
   posOk := posOk + 1

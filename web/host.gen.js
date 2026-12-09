@@ -95,6 +95,14 @@ async function parseAndVerifyWreelV2(bytes, deck, expectedSceneId) {
   const simWord64 = simDv.getUint32(MEM_SIM_BASE + 64, true);
   const simWord68 = simDv.getUint32(MEM_SIM_BASE + 68, true);
   const simWord72 = simDv.getUint32(MEM_SIM_BASE + 72, true);
+  const simWord76 = simDv.getUint32(MEM_SIM_BASE + 76, true);
+  const simWord80 = simDv.getUint32(MEM_SIM_BASE + 80, true);
+  const simWord84 = simDv.getUint32(MEM_SIM_BASE + 84, true);
+  let bundleWtz3Eval = 0;
+  if (simWord68 !== 0 && simWord72 !== 0) {
+    simDv.setUint32(MEM_SCRATCH_BASE, simWord68, true); simDv.setUint32(MEM_SCRATCH_BASE + 4, simWord72, true);
+    bundleWtz3Eval = deck.deck_wtz3_eval(0, 2, 10, 20) | 0;
+  }
   const fluxWords = new Uint32Array(fluxV2.length / 4);
   const fDv = new DataView(fluxV2.buffer, fluxV2.byteOffset, fluxV2.byteLength);
   for (let i = 0; i < fluxWords.length; i++) fluxWords[i] = fDv.getUint32(i * 4, true);
@@ -107,7 +115,7 @@ async function parseAndVerifyWreelV2(bytes, deck, expectedSceneId) {
       throw new Error('wreel v2 brick header OOB at brick ' + b);
     }
   }
-  return { capMask, sceneId, viewId, flags, brickCount, fluxWords, hdrWords, mdt, dataSec, tickRet, aotBenchAcc, bundleAotTickMs, simWord64, simWord68, simWord72, bytesLen: bytes.length };
+  return { capMask, sceneId, viewId, flags, brickCount, fluxWords, hdrWords, mdt, dataSec, tickRet, aotBenchAcc, bundleAotTickMs, simWord64, simWord68, simWord72, simWord76, simWord80, simWord84, bundleWtz3Eval, bytesLen: bytes.length };
 }
 
 async function runDeckWasmSelfTest(exports) {
@@ -234,7 +242,7 @@ export async function bootWrela() {
   }
 
   let gpuStatus = { available: false, wgslCompiled: 0, perSceneWgslCnt: 0, rendered: false, visbufPasses: 0, gpuErrors: 0, canvasHash: 0, readbackWord0: 0, gpuWallMs: 0, gpuTimestampMs: -1 };
-  let wreelVerified = false, aotTickOk = false, lastAotTick = 0, lastSimWord = 0, lastSimWord68 = 0, lastSimWord72 = 0, lastBundleAotTickMs = -1;
+  let wreelVerified = false, aotTickOk = false, lastAotTick = 0, lastSimWord = 0, lastSimWord68 = 0, lastSimWord72 = 0, lastSimWord76 = 0, lastSimWord80 = 0, lastSimWord84 = 0, lastWtz3Eval = 0, lastBundleAotTickMs = -1;
   const canvas = document.getElementById('wrela-canvas');
   const wgslNames = ['deck_visbuf','deck_trace_vm','deck_continuum_vm','deck_lighting_vm','deck_present'];
   if (!navigator.gpu) throw new Error('WebGPU unavailable in browser');
@@ -310,7 +318,7 @@ export async function bootWrela() {
         const cur = entries[bi];
         const wreelUrl = cur.canaryLabel.length > 0 ? './scene21_canary.wreel' : ('./scene' + cur.sceneId + '.wreel');
         const bundle = await parseAndVerifyWreelV2(await fetchBytes(wreelUrl), deck, cur.sceneId);
-        wreelVerified = true; aotTickOk = true; lastAotTick = bundle.tickRet; lastSimWord = bundle.simWord64; lastBundleAotTickMs = bundle.bundleAotTickMs; lastSimWord68 = bundle.simWord68; lastSimWord72 = bundle.simWord72;
+        wreelVerified = true; aotTickOk = true; lastAotTick = bundle.tickRet; lastSimWord = bundle.simWord64; lastBundleAotTickMs = bundle.bundleAotTickMs; lastSimWord68 = bundle.simWord68; lastSimWord72 = bundle.simWord72; lastSimWord76 = bundle.simWord76; lastSimWord80 = bundle.simWord80; lastSimWord84 = bundle.simWord84; lastWtz3Eval = bundle.bundleWtz3Eval;
         deck.deck_tick_render(cur.sceneId, cur.viewId, cur.frameIdx);
         applyEntryUi(cur);
         roStage.fill(0, 0, 2560);
@@ -448,7 +456,7 @@ export async function bootWrela() {
   const crossBoundaryOk = Boolean(deckTest.ok && wreelVerified && aotTickOk && gpuStatus.rendered && gpuStatus.gpuErrors === 0 && gpuStatus.readbackWord0 !== 0);
   const report = {
     ok: true, epoch: 2, sceneId, viewId, batchCount: entries.length, deckBytes: deckBytes.byteLength,
-    wreelVerified, aotTickOk, lastAotTick, lastSimWord, lastSimWord68, lastSimWord72, lastBundleAotTickMs,
+    wreelVerified, aotTickOk, lastAotTick, lastSimWord, lastSimWord68, lastSimWord72, lastSimWord76, lastSimWord80, lastSimWord84, lastWtz3Eval, lastBundleAotTickMs,
     calMs: Number(calMs.toFixed(3)), uiPatchMs: Number(uiPatchMs.toFixed(3)),
     workletReady, crossBoundaryOk, deckTest, modalTest, gpuStatus, ioReady: io.ready, uiNodes: ui.nodeCount, ariaNodes
   };

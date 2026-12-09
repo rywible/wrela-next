@@ -71,7 +71,9 @@ private def mapSym2 (f : FluxDomainExpr → FluxDomainExpr → FluxDomainExpr) (
     `p = 0` certifies with `L = 1.0` and zero `1 / sqrt(0)` blowup! -/
 def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExpr :=
   Id.run do
-    let mut regs : Array SymVec4 := Array.replicate 8 symZero
+    -- Exact match with `EmitFluxVm.lean:328-335`: `r0 = env0`, `r1 = env0`, `r2..r7 = 0.0`!
+    let mut regs : Array SymVec4 := #[symEnv0, symEnv0, symZero, symZero, symZero, symZero, symZero, symZero]
+    let symEnv1 : SymVec4 := { x := .var 0, y := .var 1, z := .var 2, w := .constF12 0x03C0#13 }
     let mut outExpr : Option FluxDomainExpr := none
     for w in words do
       match decodeFluxV2Word w with
@@ -86,7 +88,9 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
         let mut writeDst : Bool := true
         match di.op with
         | .env4 =>
-          res := if immN == 0 || immN == 1 then symEnv0 else symZero
+          if immN == 0 then res := symEnv0
+          else if immN == 1 then res := symEnv1
+          else return none
         | .const4 =>
           let pc := if isFiniteF12 imm && decodeF12Micro imm > 0 then some imm else none
           res := symBroadcast (.constF12 imm) [] pc
@@ -141,11 +145,13 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
             | [u, v] => some (.norm3E u .zero v)
             | [u, v, w] => some (.norm3E u v w)
             | _ => none
+          -- Preserve exact per-lane `.sqrtE` on lanes `y, z, w` (never clobber lanes `y/z/w` with lane `x`!)
           match normBase?, va.sqConst? with
           | some nb, none =>
-            res := symBroadcast nb
+            res := { x := nb, y := .sqrtE va.y, z := .sqrtE va.z, w := .sqrtE va.w }
           | some nb, some cImm =>
-            res := symBroadcast (.norm3E nb (.sqrtE (.constF12 cImm)) .zero)
+            res := { x := .norm3E nb (.sqrtE (.constF12 cImm)) .zero,
+                     y := .sqrtE va.y, z := .sqrtE va.z, w := .sqrtE va.w }
           | none, _ =>
             res := mapSym1 FluxDomainExpr.sqrtE va
         | .rsqrt4 =>
@@ -169,12 +175,15 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
         | .fract4 =>
           res := mapSym1 FluxDomainExpr.fractE va
         | .dot34 =>
-          let d := FluxDomainExpr.add (FluxDomainExpr.add (.mul va.x vb.x) (.mul va.y vb.y)) (.mul va.z vb.z)
+          let d3 := FluxDomainExpr.add (FluxDomainExpr.add (.mul va.x vb.x) (.mul va.y vb.y)) (.mul va.z vb.z)
+          let d := if (immN &&& 1) != 0 then .add d3 (.mul va.w vb.w) else d3
           let sqs := if di.ra == di.rb && di.bcastB == .xyzw && (immN &&& 1) == 0 then [va.x, va.y, va.z] else []
           res := symBroadcast d sqs
         | .sminMax4 =>
-          res := if (immN &&& 1) != 0 then mapSym2 (fun a b => .smaxE a b imm) va vb
-                 else mapSym2 (fun a b => .sminE a b imm) va vb
+          -- Exact match with `EmitFluxVm.lean:138-139`: bit 0 = `is_max`, bits `[12:1]` = `f12(k)`!
+          let kImm : BitVec 13 := BitVec.ofNat 13 (immN >>> 1)
+          res := if (immN &&& 1) != 0 then mapSym2 (fun a b => .smaxE a b kImm) va vb
+                 else mapSym2 (fun a b => .sminE a b kImm) va vb
         | .swiz4 =>
           res := {
             x := symLane va (immN &&& 3)
@@ -189,14 +198,16 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
         | .sum4H =>
           res := symBroadcast (.add (.add va.x va.y) (.add va.z va.w))
         | .storeOut =>
+          -- Exact match with `EmitFluxVm.lean:242-243`: stop immediately on FIRST `storeOut`!
           outExpr := some va.x
+          break
+        | .nop =>
           writeDst := false
-        | .nop | .hintWitness | .certifyWitness | .skipIfScaleLt =>
-          writeDst := false
+        | .hintWitness | .certifyWitness | .skipIfScaleLt
         | .i32Add4 | .i32Sub4 | .i32Mul4 | .bitLogic4 | .bitShiftPop4
         | .slabLoad4 | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl
         | .wgLd4 | .wgSt4 | .coneStep4D | .swarWaveQ312 | .qmcSample | .macroMdt =>
-          -- Fail closed on unsupported state-mutating / unmodeled opcodes!
+          -- Fail closed on discontinuous/control-flow/state-mutating/unmodeled opcodes!
           return none
         if writeDst && di.writeReg < regs.size then
           regs := regs.set! di.writeReg res
@@ -212,8 +223,8 @@ def defaultWorldBox4 : DomainBox4 := {
 
 private def insertLipScaleBeforeStoreOut (scaleImm : BitVec 13) : List (BitVec 32) → List (BitVec 32)
   | [] => []
-  | [last] =>
-    match decodeFluxV2Word last with
+  | w :: rest =>
+    match decodeFluxV2Word w with
     | some di =>
       if di.op == .storeOut then
         let outReg := di.ra.toNat
@@ -227,10 +238,9 @@ private def insertLipScaleBeforeStoreOut (scaleImm : BitVec 13) : List (BitVec 3
           dst := BitVec.ofNat 3 outReg, ra := BitVec.ofNat 3 outReg, rb := BitVec.ofNat 3 tmpReg,
           bcastB := .xyzw, imm13 := 0#13
         }
-        [constWord, mulWord, last]
-      else [last]
-    | none => [last]
-  | w :: rest => w :: insertLipScaleBeforeStoreOut scaleImm rest
+        constWord :: mulWord :: w :: rest
+      else w :: insertLipScaleBeforeStoreOut scaleImm rest
+    | none => w :: insertLipScaleBeforeStoreOut scaleImm rest
 
 /-- Build-time `FieldCert` pass on a compiled `FluxV2` tape:
     1. Lifts tape to `FluxDomainExpr` (with fused `norm3E`) and evaluates `ClarkeAffineJet4` on `box`.

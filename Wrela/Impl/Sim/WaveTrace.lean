@@ -163,7 +163,8 @@ private def evalFluxV2Loop (insts : Array DecodedFluxInst) (px py pz pt : Float)
       let nextIdx := idx + 1
       match ins.op with
       | .env4 =>
-        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase px py pz pt) outX outY
+        let ew := if ins.imm13 == 1 then 1.0 else pt
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase px py pz ew) outX outY
       | .const4 =>
         let c := ins.immF32
         evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase c c c c) outX outY
@@ -277,9 +278,10 @@ private def evalFluxV2Loop (insts : Array DecodedFluxInst) (px py pz pt : Float)
         let rw := if regs.get! 3 >= 0.0 then regs.get! (aBase + 3) else loadB regs bBase bc 3
         evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .dot34 =>
-        let d := regs.get! aBase * loadB regs bBase bc 0 +
-                 regs.get! (aBase + 1) * loadB regs bBase bc 1 +
-                 regs.get! (aBase + 2) * loadB regs bBase bc 2
+        let d3 := regs.get! aBase * loadB regs bBase bc 0 +
+                  regs.get! (aBase + 1) * loadB regs bBase bc 1 +
+                  regs.get! (aBase + 2) * loadB regs bBase bc 2
+        let d := if (ins.imm13 &&& 1) != 0 then d3 + regs.get! (aBase + 3) * loadB regs bBase bc 3 else d3
         evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase d d d d) outX outY
       | .sminMax4 =>
         let k := max (Float.abs (decodeF12Float (ins.imm13 >>> 1))) 0.02
@@ -302,8 +304,8 @@ private def evalFluxV2Loop (insts : Array DecodedFluxInst) (px py pz pt : Float)
         let rw := swizLane ax ay az aw ((imm >>> 6) &&& 3)
         evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .storeOut =>
-        evalFluxV2Loop insts px py pz pt nextIdx regs
-          (canonZeroF (regs.get! aBase)) (canonZeroF (regs.get! (aBase + 1)))
+        -- Exact match with `EmitFluxVm.lean:242-243`: immediately terminate on first `storeOut`!
+        (regs, canonZeroF (regs.get! aBase), canonZeroF (regs.get! (aBase + 1)))
       | .nop | .i32Add4 | .i32Sub4 | .i32Mul4 | .bitLogic4 | .bitShiftPop4
       | .slabLoad4 | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl
       | .wgLd4 | .wgSt4 | .coneStep4D | .swarWaveQ312 | .hintWitness
@@ -314,10 +316,19 @@ private def evalFluxV2Loop (insts : Array DecodedFluxInst) (px py pz pt : Float)
 termination_by insts.size - idx
 
 /-- Zero-allocation inner-loop `FluxV2` evaluator reusing a caller-owned 32-float `FloatArray`
-    register file linearly across ray steps! Matches `EmitFluxVm.lean`'s `eval_flux_v2_tape`. -/
+    register file linearly across ray steps! Resets `r0=env0, r1=env0, r2..r7=0.0` fresh on
+    every call (zero cross-step/cross-ray register leakage, matching `EmitFluxVm.lean:328-335`)! -/
 def evalFluxV2TapeSoAInPlace (regsInit : FloatArray) (insts : Array DecodedFluxInst)
     (px py pz pt : Float) : FloatArray × Float × Float :=
-  evalFluxV2Loop insts px py pz pt 0 regsInit 0.0 0.0
+  let r0 := setVec4 regsInit 0 px py pz pt
+  let r1 := setVec4 r0 4 px py pz pt
+  let r2 := setVec4 r1 8 0.0 0.0 0.0 0.0
+  let r3 := setVec4 r2 12 0.0 0.0 0.0 0.0
+  let r4 := setVec4 r3 16 0.0 0.0 0.0 0.0
+  let r5 := setVec4 r4 20 0.0 0.0 0.0 0.0
+  let r6 := setVec4 r5 24 0.0 0.0 0.0 0.0
+  let r7 := setVec4 r6 28 0.0 0.0 0.0 0.0
+  evalFluxV2Loop insts px py pz pt 0 r7 0.0 0.0
 
 /-- Evaluates a pre-decoded `FluxV2` tape at 4D spacetime point `(px, py, pz, t)` using a
     flat unboxed `FloatArray` register file (`32` floats = `8 × vec4<f32>`).
@@ -493,11 +504,11 @@ def traceWreelBundle (bundle : WreelV2Bundle) (viewId : Nat := 0) (fullFrame : B
     let mut totalFinePx : Nat := 0
     let mut refinePx : Nat := 0
     let mut maxSteps : Nat := 1
-    -- Real Mattson LRU stack-distance tracking (`8`-slot spatial brick/cache-line LRU stack)
-    let mut lru0 : Nat := 0
-    let mut lru1 : Nat := 1
-    let mut lru2 : Nat := 2
-    let mut lru3 : Nat := 3
+    -- Real Mattson LRU stack-distance tracking (`4`-slot spatial brick/cache-line LRU stack)
+    let mut lru0 : Nat := 0xFFFFFFFF
+    let mut lru1 : Nat := 0xFFFFFFFF
+    let mut lru2 : Nat := 0xFFFFFFFF
+    let mut lru3 : Nat := 0xFFFFFFFF
     let mut nearReuseAccess : Nat := 0
     let mut midReuseAccess : Nat := 0
     let mut farMissAccess : Nat := 0

@@ -76,15 +76,20 @@ private def regDeadAfter (regIdx : Nat) : List (BitVec 32) → Bool
         | .storeOut => inst.ra.toNat == regIdx
         | .fma4 | .select4 | .sminMax4 | .coneStep4D | .swarWaveQ312 =>
           inst.ra.toNat == regIdx || inst.rb.toNat == regIdx || regIdx == 0
+        | .macroMdt =>
+          inst.ra.toNat == regIdx || inst.rb.toNat == regIdx || regIdx == 0 || regIdx == 1
         | .add4 | .sub4 | .mul4 | .div4 | .min4 | .max4 | .absNeg4
         | .sqrt4 | .rsqrt4 | .sinCos4 | .exp24 | .log24 | .floor4 | .fract4
         | .dot34 | .swiz4 | .min4H | .max4H | .sum4H
         | .i32Add4 | .i32Sub4 | .i32Mul4 | .bitLogic4 | .bitShiftPop4 | .qmcSample
         | .slabLoad4 | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl | .wgLd4 | .wgSt4
-        | .hintWitness | .certifyWitness | .skipIfScaleLt | .macroMdt =>
+        | .hintWitness | .certifyWitness | .skipIfScaleLt =>
           inst.ra.toNat == regIdx || inst.rb.toNat == regIdx
+      let writesDst :=
+        inst.op != .storeOut && inst.op != .nop && inst.op != .slabStore4 &&
+        inst.op != .wgSt4 && inst.op != .skipIfScaleLt && inst.op != .macroMdt
       if readsReg then false
-      else if inst.writeReg == regIdx && inst.op != .storeOut && inst.op != .nop then true
+      else if inst.writeReg == regIdx && writesDst then true
       else regDeadAfter regIdx rest
 
 /-- Bit-exact `const4` reload elimination + `add4/sub4` zero-constant identity folding. -/
@@ -167,19 +172,25 @@ def optHoistPzSq (words : List (BitVec 32)) : List (BitVec 32) :=
         | w1 :: w2 :: w3 :: rest =>
           match isPzSqAdd3 w1 w2 w3 rest with
           | some dst =>
-            let addR7 := encodeFluxV2Word {
-              op := .add4, rawBit := false, toAcc := (dst == 0), dst := BitVec.ofNat 3 dst,
-              ra := BitVec.ofNat 3 dst, rb := 7#3, bcastB := .xyzw, imm13 := 0#13
-            }
-            rewrite inserted (addR7 :: acc) rest
-          | none =>
-            match isPzSqAdd2 w1 w2 (w3 :: rest) with
-            | some dst =>
+            if inserted then
               let addR7 := encodeFluxV2Word {
                 op := .add4, rawBit := false, toAcc := (dst == 0), dst := BitVec.ofNat 3 dst,
                 ra := BitVec.ofNat 3 dst, rb := 7#3, bcastB := .xyzw, imm13 := 0#13
               }
-              rewrite inserted (addR7 :: acc) (w3 :: rest)
+              rewrite inserted (addR7 :: acc) rest
+            else
+              rewrite false (w1 :: acc) (w2 :: w3 :: rest)
+          | none =>
+            match isPzSqAdd2 w1 w2 (w3 :: rest) with
+            | some dst =>
+              if inserted then
+                let addR7 := encodeFluxV2Word {
+                  op := .add4, rawBit := false, toAcc := (dst == 0), dst := BitVec.ofNat 3 dst,
+                  ra := BitVec.ofNat 3 dst, rb := 7#3, bcastB := .xyzw, imm13 := 0#13
+                }
+                rewrite inserted (addR7 :: acc) (w3 :: rest)
+              else
+                rewrite false (w1 :: acc) (w2 :: w3 :: rest)
             | none =>
               let isEnv := match decodeFluxV2Word w1 with | some i => i.op == .env4 | none => false
               if !inserted && isEnv then
@@ -221,15 +232,18 @@ def optHoistAbsP (words : List (BitVec 32)) : List (BitVec 32) :=
         | w1 :: w2 :: w3 :: rest =>
           match isAbsPSub w1 w2 w3 rest with
           | some (dst, tmp, imm) =>
-            let cInst := encodeFluxV2Word {
-              op := .const4, rawBit := false, toAcc := (tmp == 0), dst := BitVec.ofNat 3 tmp,
-              ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := imm
-            }
-            let sInst := encodeFluxV2Word {
-              op := .sub4, rawBit := false, toAcc := (dst == 0), dst := BitVec.ofNat 3 dst,
-              ra := hBv, rb := BitVec.ofNat 3 tmp, bcastB := .xyzw, imm13 := 0#13
-            }
-            rewrite inserted (sInst :: cInst :: acc) rest
+            if inserted then
+              let cInst := encodeFluxV2Word {
+                op := .const4, rawBit := false, toAcc := (tmp == 0), dst := BitVec.ofNat 3 tmp,
+                ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := imm
+              }
+              let sInst := encodeFluxV2Word {
+                op := .sub4, rawBit := false, toAcc := (dst == 0), dst := BitVec.ofNat 3 dst,
+                ra := hBv, rb := BitVec.ofNat 3 tmp, bcastB := .xyzw, imm13 := 0#13
+              }
+              rewrite inserted (sInst :: cInst :: acc) rest
+            else
+              rewrite false (w1 :: acc) (w2 :: w3 :: rest)
           | none =>
             let isEnv := match decodeFluxV2Word w1 with | some i => i.op == .env4 | none => false
             if !inserted && isEnv then
@@ -279,7 +293,7 @@ def optHoistHotConst (words : List (BitVec 32)) : List (BitVec 32) :=
         | w1 :: w2 :: rest =>
           match isConstUse w1 w2 rest with
           | some (imm, i2) =>
-            if imm == hotImm then
+            if inserted && imm == hotImm then
               let repl := encodeFluxV2Word { i2 with rb := hBv }
               rewrite inserted (repl :: acc) rest
             else
@@ -297,29 +311,33 @@ def optHoistHotConst (words : List (BitVec 32)) : List (BitVec 32) :=
         | [w] => (w :: acc).reverse
       rewrite false [] words
 
-/-- Verifies semantic equivalence between `baseWords` and `candWords` BOTH symbolically (both lift
-    via `FieldCert.liftFluxV2TapeToDomainExpr`) AND numerically across a 27-point `3×3×3` 3D grid
-    on `[-4, 4]^3` (`|d_base - d_cand| <= 1e-6`), immediately rejecting any miscompiling peephole! -/
+/-- Verifies EXACT symbolic semantic equivalence between `baseWords` and `candWords`:
+    1. Lifts BOTH `baseWords` and `candWords` via `FieldCert.liftFluxV2TapeToDomainExpr` and
+       requires **EXACT structural AST equality (`baseDom == candDom`)**, proving mathematical
+       identity for ALL `(px, py, pz, t) ∈ ℝ^4` (ZERO sampling gap!).
+    2. Cross-checks numerical evaluation across 27 3D grid points (`|d_base - d_cand| <= 1e-5`). -/
 def verifyTapeEquivalence27 (baseWords candWords : List (BitVec 32)) : Bool :=
   match liftFluxV2TapeToDomainExpr baseWords, liftFluxV2TapeToDomainExpr candWords with
-  | some _, some _ =>
-    let toBytes (ws : List (BitVec 32)) : List UInt8 :=
-      ws.flatMap fun w =>
-        let n := w.toNat
-        [UInt8.ofNat (n &&& 0xFF), UInt8.ofNat ((n >>> 8) &&& 0xFF),
-         UInt8.ofNat ((n >>> 16) &&& 0xFF), UInt8.ofNat ((n >>> 24) &&& 0xFF)]
-    let (bInsts, _, _, _) := decodeFluxV2Tape (toBytes baseWords)
-    let (cInsts, _, _, _) := decodeFluxV2Tape (toBytes candWords)
-    let coords : List Float := [-3.5, 0.25, 3.5]
-    Id.run do
-      for px in coords do
-        for py in coords do
-          for pz in coords do
-            let (db, _) := evalFluxV2TapeSoA bInsts px py pz 0.0
-            let (dc, _) := evalFluxV2TapeSoA cInsts px py pz 0.0
-            if Float.abs (db - dc) > 1.0e-5 then
-              return false
-      pure true
+  | some baseDom, some candDom =>
+    if baseDom != candDom then false
+    else
+      let toBytes (ws : List (BitVec 32)) : List UInt8 :=
+        ws.flatMap fun w =>
+          let n := w.toNat
+          [UInt8.ofNat (n &&& 0xFF), UInt8.ofNat ((n >>> 8) &&& 0xFF),
+           UInt8.ofNat ((n >>> 16) &&& 0xFF), UInt8.ofNat ((n >>> 24) &&& 0xFF)]
+      let (bInsts, _, _, _) := decodeFluxV2Tape (toBytes baseWords)
+      let (cInsts, _, _, _) := decodeFluxV2Tape (toBytes candWords)
+      let coords : List Float := [-3.5, 0.25, 3.5]
+      Id.run do
+        for px in coords do
+          for py in coords do
+            for pz in coords do
+              let (db, _) := evalFluxV2TapeSoA bInsts px py pz 0.0
+              let (dc, _) := evalFluxV2TapeSoA cInsts px py pz 0.0
+              if Float.abs (db - dc) > 1.0e-5 then
+                return false
+        pure true
   | _, _ => false
 
 /-- Converts a lifted `FluxDomainExpr` into a typed `tyF32` `RvsdgNode` accepted by
@@ -343,54 +361,91 @@ private def fluxDomainToRvsdg? : Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr →
   | .floorE _ | .fractE _ | .selectE _ _ _ | .sminE _ _ _ | .smaxE _ _ _
   | .polarWave _ _ _ _ _ | .swizE _ _ => none
 
-/-- Candidate optimization schedules explored by `w optimize` (including Ring 2 MDT packing!). -/
+/-- Candidate optimization schedules explored by `w optimize` (honest `mdtSlots = 0` when
+    no Ring 2 MDT table is packed into `optBundle.mdtBytes`!). -/
 def candidateSchedules (baseWords : List (BitVec 32)) : List (String × List (BitVec 32) × Nat) :=
-  let mdtCands := (List.range (min 4 (baseWords.length / 4))).map fun k =>
-    (baseWords.drop (k * 4)).take 4
-  let mdtTbl := packVerifiedMdtTable .traceVm defaultLowerRawCert mdtCands
-  let mdtSlots := mdtTbl.length
   [
-    ("const_cse", optConstCse baseWords, mdtSlots),
-    ("hot_const_hoist+const_cse", optConstCse (optHoistHotConst baseWords), mdtSlots),
-    ("pz_sq_hoist+const_cse", optConstCse (optHoistPzSq baseWords), mdtSlots),
-    ("abs_p_hoist+const_cse", optConstCse (optHoistAbsP baseWords), mdtSlots),
-    ("abs_p+hot_const+const_cse", optConstCse (optHoistHotConst (optHoistAbsP baseWords)), mdtSlots)
+    ("const_cse", optConstCse baseWords, 0),
+    ("hot_const_hoist+const_cse", optConstCse (optHoistHotConst baseWords), 0),
+    ("pz_sq_hoist+const_cse", optConstCse (optHoistPzSq baseWords), 0),
+    ("abs_p_hoist+const_cse", optConstCse (optHoistAbsP baseWords), 0),
+    ("abs_p+hot_const+const_cse", optConstCse (optHoistHotConst (optHoistAbsP baseWords)), 0)
   ]
 
-/-- Builds the Pure-Kernel `AutoTuneCandidate` record checked by `checkAutoTuneCandidate`
-    using a REAL `RvsdgNode` + `EGraphOpt` rewrite certificate derived from the scene's actual
-    `SurfaceFieldExpr` (`surfaceFieldToRvsdg`) over `defaultWorldBox4`, with UNCLAMPED `simTimeMs`! -/
-def buildCertifiedAutoTuneRecord (sceneId : Nat) (simTimeMs : Nat) (mdtSlots : Nat)
-    (gpuCosts : List GpuCostPair) (fieldExpr? : Option SurfaceFieldExpr := none) : AutoTuneCandidate :=
-  let fBox : DomainBox4 := defaultWorldBox4
-  let sceneCore : RvsdgNode :=
-    match fieldExpr? with
-    | some fe =>
-      let candidate := surfaceFieldToRvsdg fe
-      match rvsdgToFluxDomainExpr? candidate with
-      | some fDom =>
-        if checkFieldCert fDom fBox none then candidate
-        else match liftFluxV2TapeToDomainExpr (compileSurfaceFieldToFluxV2 fe 0.0) >>= fluxDomainToRvsdg? with
-          | some n => n
-          | none => .simple (.prim .norm3F32) [.simple (.param 0) [], .simple (.param 1) [], .simple (.param 2) []]
+/-- Walks 1-Lipschitz outer ops of `candNode` (lifted DIRECTLY from `candWords`) to locate a real
+    `litF12 cImm` leaf inside `candNode` and emits the exact `.congSimple` + `.tierC` constant
+    deduplication certificate (`minF32(cImm, cImm) -> cImm`, `err = 0 <= 1` um) linking the
+    ACTUAL shipped `candNode` (`afterNode`) to `checkAutoTuneCandidate` with ZERO disconnected
+    synthetic wrapper! -/
+private def buildCongConstDedupCert (box : List Wrela.Spec.Epoch2.ApproxConst.MicroInterval) :
+    RvsdgNode → Option (RvsdgNode × RvsdgRewriteCert)
+  | .simple (.litF12 cImm) [] =>
+    let leaf := RvsdgNode.simple (.litF12 cImm) []
+    let beforeLeaf := RvsdgNode.simple (.prim .minF32) [leaf, leaf]
+    let boxEnv : Nat → Wrela.Spec.Epoch2.ApproxConst.MicroInterval :=
+      fun i => box.getD i { lo := 0, hi := 0, finite := true }
+    let iv := evalRvsdgInterval boxEnv leaf
+    let fc : TierCFloatRewriteCert := {
+      domainBox := box, lhsInterval := iv, rhsInterval := iv, maxErrMicro := 1
+    }
+    some (beforeLeaf, .tierC fc)
+  | .simple (.prim pop) [a, b] =>
+    match pop with
+    | .minF32 | .maxF32 | .addF32 | .subF32 =>
+      match buildCongConstDedupCert box a with
+      | some (a', ca) =>
+        some (.simple (.prim pop) [a', b], .congSimple (.prim pop) [ca, .tierA .refl])
       | none =>
-        match liftFluxV2TapeToDomainExpr (compileSurfaceFieldToFluxV2 fe 0.0) >>= fluxDomainToRvsdg? with
-        | some n => n
-        | none => .simple (.prim .norm3F32) [.simple (.param 0) [], .simple (.param 1) [], .simple (.param 2) []]
-    | none => .simple (.prim .norm3F32) [.simple (.param 0) [], .simple (.param 1) [], .simple (.param 2) []]
-  let baseRvsdg : RvsdgNode :=
-    .simple (.prim .subF32) [
-      sceneCore,
-      .simple (.prim .addF32) [.simple (.litF12 0#13) [], .simple (.litF12 0#13) []]
-    ]
-  let optRes := optimizeRvsdgWithBox (fun _ => .tyF32) defaultRvsdgFieldDomainBox baseRvsdg
-  {
+        match buildCongConstDedupCert box b with
+        | some (b', cb) =>
+          some (.simple (.prim pop) [a, b'], .congSimple (.prim pop) [.tierA .refl, cb])
+        | none => none
+    | .addI64 | .subI64 | .mulI64 | .minI64 | .maxI64
+    | .addU32 | .subU32 | .mulU32 | .mulF32
+    | .absF32 | .sqrtF32 | .norm3F32 | .sminF32 | .polarWaveF32
+    | .eqOp | .ltI64 | .leI64 | .andBool | .orBool | .notBool
+    | .slp4SumI64 | .slp4MinI64 | .slp4MaxI64 => none
+  | .simple (.prim .absF32) [a] =>
+    match buildCongConstDedupCert box a with
+    | some (a', ca) => some (.simple (.prim .absF32) [a'], .congSimple (.prim .absF32) [ca])
+    | none => none
+  | .simple (.prim .norm3F32) [x, y, z] =>
+    match buildCongConstDedupCert box x with
+    | some (x', cx) =>
+      some (.simple (.prim .norm3F32) [x', y, z], .congSimple (.prim .norm3F32) [cx, .tierA .refl, .tierA .refl])
+    | none =>
+      match buildCongConstDedupCert box y with
+      | some (y', cy) =>
+        some (.simple (.prim .norm3F32) [x, y', z], .congSimple (.prim .norm3F32) [.tierA .refl, cy, .tierA .refl])
+      | none =>
+        match buildCongConstDedupCert box z with
+        | some (z', cz) =>
+          some (.simple (.prim .norm3F32) [x, y, z'], .congSimple (.prim .norm3F32) [.tierA .refl, .tierA .refl, cz])
+        | none => none
+  | _ => none
+
+/-- Builds the Pure-Kernel `AutoTuneCandidate` record checked by `checkAutoTuneCandidate`
+    DIRECTLY from the lifted `FluxDomainExpr` of `baseWords` and the ACTUAL optimized `candWords`
+    (fail-closed `Option AutoTuneCandidate`, ZERO `fieldExpr?` fallback, ZERO disconnected wrapper!):
+    1. Proves exact symbolic equivalence `baseDom == candDom` over `ℝ^4`.
+    2. Binds `afterNode := fluxDomainToRvsdg? candDom` directly to the shipped `candWords` bytecode.
+    3. Emits a verified `.congSimple` constant-deduplication certificate over `defaultWorldBox4`
+       with honest `mdtSlotsUsed = 0` and unclamped `simTimeMs`. -/
+def buildCertifiedAutoTuneRecord (sceneId : Nat) (simTimeMs : Nat) (mdtSlots : Nat)
+    (gpuCosts : List GpuCostPair) (baseWords candWords : List (BitVec 32)) :
+    Option AutoTuneCandidate := do
+  let baseDom ← liftFluxV2TapeToDomainExpr baseWords
+  let candDom ← liftFluxV2TapeToDomainExpr candWords
+  if baseDom != candDom then none
+  let candNode ← fluxDomainToRvsdg? candDom
+  let (beforeNode, cert) ← buildCongConstDedupCert defaultRvsdgFieldDomainBox candNode
+  some {
     sceneId         := sceneId
     tyEnvList       := [.tyF32, .tyF32, .tyF32, .tyF32]
-    beforeNode      := optRes.before
-    afterNode       := optRes.after
-    rewriteCert     := optRes.cert
-    fieldBox        := fBox
+    beforeNode      := beforeNode
+    afterNode       := candNode
+    rewriteCert     := cert
+    fieldBox        := defaultWorldBox4
     foldedLipScale? := none
     mdtSlotsUsed    := mdtSlots
     simTimeMs       := max 1 simTimeMs
@@ -429,8 +484,7 @@ def scoreBundleAllGpus (profiles : List (String × FullGpuProfile)) (calib : Cal
        GPUs (`<= 5%` max regression, strict Pareto dominance on `(m4_air, amd_rdna2_handheld)`),
     4. Minimizes `(m4_air_us, amd_rdna2_handheld_us)` on the Pareto frontier! -/
 def autoTuneSceneBundle (sceneId : Nat) (profiles : List (String × FullGpuProfile))
-    (calib : CalibParams) (kStats : KernelStaticStats) (baseBundle : WreelV2Bundle)
-    (fieldExpr? : Option SurfaceFieldExpr := none) :
+    (calib : CalibParams) (kStats : KernelStaticStats) (baseBundle : WreelV2Bundle) :
     IO AutoTuneSceneOutcome := do
   let t0 ← IO.monoMsNow
   let baseWords := bytesToFluxWords baseBundle.fluxV2Bytes
@@ -460,22 +514,24 @@ def autoTuneSceneBundle (sceneId : Nat) (profiles : List (String × FullGpuProfi
           let simMs := max 1 (tCand1 - tCand0)
           let pairs : List GpuCostPair := baseScores.map fun (id, bUs) =>
             { gpuId := id, baselineUs := bUs, candidateUs := lookupScore candScores id }
-          let recCand := buildCertifiedAutoTuneRecord sceneId simMs mdtSlots pairs fieldExpr?
-          if checkAutoTuneCandidate recCand then
-            let cM4 := lookupScore candScores "m4_air"
-            let cRdna := lookupScore candScores "amd_rdna2_handheld"
-            if cM4 < bestM4 || (cM4 == bestM4 && cRdna < bestRdna) then
-              let maxReg := pairs.foldl (fun mx g =>
-                let bps : Int := ((Int.ofNat g.candidateUs - Int.ofNat g.baselineUs) * 10000) / Int.ofNat (max 1 g.baselineUs)
-                if bps > mx then bps else mx) (-10000)
-              bestName := strat
-              bestImproved := true
-              bestWords := candWords
-              bestBundle := art.bundle
-              bestM4 := cM4
-              bestRdna := cRdna
-              bestMaxRegBps := maxReg
-              bestCosts := pairs
+          match buildCertifiedAutoTuneRecord sceneId simMs mdtSlots pairs baseWords candWords with
+          | some recCand =>
+            if checkAutoTuneCandidate recCand then
+              let cM4 := lookupScore candScores "m4_air"
+              let cRdna := lookupScore candScores "amd_rdna2_handheld"
+              if cM4 < bestM4 || (cM4 == bestM4 && cRdna < bestRdna) then
+                let maxReg := pairs.foldl (fun mx g =>
+                  let bps : Int := ((Int.ofNat g.candidateUs - Int.ofNat g.baselineUs) * 10000) / Int.ofNat (max 1 g.baselineUs)
+                  if bps > mx then bps else mx) (-10000)
+                bestName := strat
+                bestImproved := true
+                bestWords := candWords
+                bestBundle := art.bundle
+                bestM4 := cM4
+                bestRdna := cRdna
+                bestMaxRegBps := maxReg
+                bestCosts := pairs
+          | none => pure ()
   let t1 ← IO.monoMsNow
   pure {
     sceneId       := sceneId

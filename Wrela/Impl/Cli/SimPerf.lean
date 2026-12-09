@@ -555,7 +555,7 @@ def cmdPerf (scene view : Nat) (diffMode : Bool := false) (serial : Bool := fals
     let delta := m4AirMs - oldM4
     IO.println s!"  perf diff vs baseline: m4_air delta={fmt2 delta} ms (was {fmt2 oldM4} ms)"
   else
-    IO.FS.writeFile basePath s!"\{\"scene\":{scene},\"view\":{view},\"m4_air_ms\":{fmt2 m4AirMs},\"rdna2_ms\":{fmt2 rdna2Ms},\"gpu_wall_ms\":{fmt2 gpuWallMs},\"gpu_ts_ms\":{fmt2 gpuTsMs}}\n"
+    IO.FS.writeFile basePath s!"\{\"scene\":{scene},\"view\":{view},\"m4_air_ms\":{m4AirMs},\"rdna2_ms\":{rdna2Ms},\"gpu_wall_ms\":{gpuWallMs},\"gpu_ts_ms\":{gpuTsMs},\"sim_drift_pct\":{pctErr}}\n"
   let budgetNote := if scene == 21 then " (<=1.10 ms / <=5.00 ms)" else ""
   IO.println s!"PASS perf (scene={scene} view={view}): m4_air={fmt2 m4AirMs} ms, amd_rdna2_handheld={fmt2 rdna2Ms} ms{budgetNote}, sim_drift={driftStr}, 9/9 GPUs predicted"
   pure 0

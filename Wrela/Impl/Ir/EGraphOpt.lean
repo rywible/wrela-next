@@ -65,7 +65,6 @@ def simplifyRootOnce (tyEnv : Nat → FullCoreTy) (domainBox : List MicroInterva
     | .simple opC [] =>
       if opC == .litBool true then tryTierARule tyEnv .gammaConstTrue n t
       else if opC == .litBool false then tryTierARule tyEnv .gammaConstFalse n e
-      else if t == e then tryTierARule tyEnv .gammaSameBranch n t
       else none
     | _ => none
   | .simple op args =>

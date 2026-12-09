@@ -132,23 +132,57 @@ private def tokToMicro : List Token → Option (Int × List Token)
     some (v * 1000000, rest)
   | _ => none
 
-/-- Parses real optical parameters (`albedo`/`bright`/`tint` `vec3(r,g,b)` literals, `ior`,
-    `roughness` literals and `clamp(roughness, lo, hi)` bounds, `metallic`) directly from a
-    tokenized `.wrela` substance source file via `Lexer.lexWrelaChecked` and certifies EVERY
-    discovered material enclosure RAW (ZERO silent clamping or out-of-range filtering!) via
+/-- Skips the arbitrary compound first argument inside `clamp(<expr>, lo, hi)` tracking balanced
+    parentheses/brackets until the top-level comma, then parses scalar `(lo, hi)` bounds! -/
+private def extractClampScalarBounds (ts : List Token) : Option (Int × Int × List Token) :=
+  let rec skipArg (fuel depth : Nat) : List Token → Option (List Token)
+    | [] => none
+    | t :: rest =>
+      match fuel with
+      | 0 => none
+      | fuel' + 1 =>
+        if t.kind == .sym "(" || t.kind == .sym "[" then skipArg fuel' (depth + 1) rest
+        else if t.kind == .sym ")" || t.kind == .sym "]" then
+          if depth == 0 then none else skipArg fuel' (depth - 1) rest
+        else if depth == 0 && t.kind == .sym "," then some rest
+        else skipArg fuel' depth rest
+  match skipArg 2048 0 ts with
+  | none => none
+  | some afterFirstComma =>
+    match tokToMicro afterFirstComma with
+    | some (vLo, { kind := .sym ",", .. } :: r1) =>
+      match tokToMicro r1 with
+      | some (vHi, { kind := .sym ",", .. } :: { kind := .sym ")", .. } :: r2) => some (vLo, vHi, r2)
+      | some (vHi, { kind := .sym ")", .. } :: r2) => some (vLo, vHi, r2)
+      | _ => none
+    | _ => none
+
+/-- Parses real optical parameters (`albedo`/`bright`/`tint`/`early`/`late` `vec3(r,g,b)` literals,
+    `ior`, `roughness` literals and general compound `clamp(<expr>, lo, hi)` / `let rough = clamp(...)`
+    bounds, `metallic` literals & `clamp(...)` bounds) directly from a tokenized `.wrela` substance
+    source file via `Lexer.lexWrelaChecked` and certifies EVERY discovered material enclosure RAW
+    (ZERO silent clamping, filtering, or synthetic defaults on `Substance { ... }` files!) via
     `certifyMaterialBoxRuntime` + `certifyBsdfRuntime`! -/
 def certifySubstanceSource (fileName src : String) : Except String Nat := do
   let (toks, lexErrs) := lexWrelaChecked src
   if !lexErrs.isEmpty then
     throw s!"FAIL OpticalCert ({fileName}): lex errors: {lexErrs}"
   let isAlbedoTag (nm : String) : Bool :=
-    nm == "albedo" || nm == "bright" || nm == "tint"
+    nm == "albedo" || nm == "bright" || nm == "tint" || nm == "early" || nm == "late"
+  let rec hasSubstStructLit : List Token → Bool
+    | [] => false
+    | { kind := .sym "->", .. } :: { kind := .ident "Substance", .. } :: { kind := .sym "{", .. } :: rest =>
+      hasSubstStructLit rest
+    | { kind := .ident "Substance", .. } :: { kind := .sym "{", .. } :: _ => true
+    | _ :: rest => hasSubstStructLit rest
+  let hasSubstanceStruct := hasSubstStructLit toks
+  let isPureLambertCombinator := !hasSubstanceStruct && (src.splitOn "lambert(").length > 1
   let rec scan (fuel : Nat) (ts : List Token)
       (as : List (Int × Int × Int)) (is rs ms : List Int) :
       List (Int × Int × Int) × List Int × List Int × List Int :=
     match fuel, ts with
     | 0, _ | _, [] => (as.reverse, is.reverse, rs.reverse, ms.reverse)
-    -- `albedo: vec3 = vec3(r, g, b)` / `bright: vec3 = vec3(r, g, b)` / `tint: vec3 = vec3(r, g, b)`
+    -- `albedo/bright/tint/early/late: vec3 = vec3(r, g, b)`
     | fuel + 1, { kind := .ident tag, .. } :: { kind := .sym ":", .. } :: { kind := .ident "vec3", .. } ::
       { kind := .sym "=", .. } :: { kind := .ident "vec3", .. } :: { kind := .sym "(", .. } :: r0 =>
       if isAlbedoTag tag then
@@ -163,7 +197,7 @@ def certifySubstanceSource (fileName src : String) : Except String Nat := do
           | _ => scan fuel r0 as is rs ms
         | _ => scan fuel r0 as is rs ms
       else scan fuel r0 as is rs ms
-    -- `albedo: vec3(r, g, b)` or `lambert(vec3(r, g, b))`
+    -- `albedo/bright/tint/early/late: vec3(r, g, b)`
     | fuel + 1, { kind := .ident tag, .. } :: { kind := .sym ":", .. } ::
       { kind := .ident "vec3", .. } :: { kind := .sym "(", .. } :: r0 =>
       if isAlbedoTag tag then
@@ -178,6 +212,18 @@ def certifySubstanceSource (fileName src : String) : Except String Nat := do
           | _ => scan fuel r0 as is rs ms
         | _ => scan fuel r0 as is rs ms
       else scan fuel r0 as is rs ms
+    -- `albedo: clamp(albedo, vec3(lo), vec3(hi))` -> capture upper & lower uniform albedo enclosure!
+    | fuel + 1, { kind := .ident "albedo", .. } :: { kind := .sym ":", .. } ::
+      { kind := .ident "clamp", .. } :: { kind := .sym "(", .. } :: { kind := .ident _, .. } ::
+      { kind := .sym ",", .. } :: { kind := .ident "vec3", .. } :: { kind := .sym "(", .. } :: r0 =>
+      match tokToMicro r0 with
+      | some (vLo, { kind := .sym ")", .. } :: { kind := .sym ",", .. } ::
+                   { kind := .ident "vec3", .. } :: { kind := .sym "(", .. } :: r1) =>
+        match tokToMicro r1 with
+        | some (vHi, { kind := .sym ")", .. } :: { kind := .sym ")", .. } :: r2) =>
+          scan fuel r2 ((vHi, vHi, vHi) :: (vLo, vLo, vLo) :: as) is rs ms
+        | _ => scan fuel r0 as is rs ms
+      | _ => scan fuel r0 as is rs ms
     | fuel + 1, { kind := .ident "ior", .. } :: { kind := .sym ":", .. } :: { kind := .ident "f32", .. } ::
       { kind := .sym "=", .. } :: rest =>
       match tokToMicro rest with
@@ -187,17 +233,27 @@ def certifySubstanceSource (fileName src : String) : Except String Nat := do
       match tokToMicro rest with
       | some (v, tl) => scan fuel tl as (v :: is) rs ms
       | none => scan fuel rest as is rs ms
-    -- `roughness: clamp(roughness, lo, hi)`
+    -- `let rough = clamp(<compound expr>, lo, hi)` or `let roughness = clamp(<compound expr>, lo, hi)`
+    | fuel + 1, { kind := .kwLet, .. } :: { kind := .ident varNm, .. } :: { kind := .sym "=", .. } ::
+      { kind := .ident "clamp", .. } :: { kind := .sym "(", .. } :: r0 =>
+      if varNm == "rough" || varNm == "roughness" then
+        match extractClampScalarBounds r0 with
+        | some (vLo, vHi, r2) => scan fuel r2 as is (vHi :: vLo :: rs) ms
+        | none => scan fuel r0 as is rs ms
+      else scan fuel r0 as is rs ms
+    -- `roughness: clamp(<compound expr>, lo, hi)`
     | fuel + 1, { kind := .ident "roughness", .. } :: { kind := .sym ":", .. } ::
-      { kind := .ident "clamp", .. } :: { kind := .sym "(", .. } :: { kind := .ident _, .. } ::
+      { kind := .ident "clamp", .. } :: { kind := .sym "(", .. } :: r0 =>
+      match extractClampScalarBounds r0 with
+      | some (vLo, vHi, r2) => scan fuel r2 as is (vHi :: vLo :: rs) ms
+      | none => scan fuel r0 as is rs ms
+    -- `roughness: mix(rough, lit, ...)`
+    | fuel + 1, { kind := .ident "roughness", .. } :: { kind := .sym ":", .. } ::
+      { kind := .ident "mix", .. } :: { kind := .sym "(", .. } :: { kind := .ident _, .. } ::
       { kind := .sym ",", .. } :: r0 =>
       match tokToMicro r0 with
-      | some (vLo, { kind := .sym ",", .. } :: r1) =>
-        match tokToMicro r1 with
-        | some (vHi, { kind := .sym ")", .. } :: r2) =>
-          scan fuel r2 as is (vHi :: vLo :: rs) ms
-        | _ => scan fuel r0 as is (vLo :: rs) ms
-      | _ => scan fuel r0 as is rs ms
+      | some (v, tl) => scan fuel tl as is (v :: rs) ms
+      | none => scan fuel r0 as is rs ms
     -- `roughness: f32 = val`
     | fuel + 1, { kind := .ident "roughness", .. } :: { kind := .sym ":", .. } :: { kind := .ident "f32", .. } ::
       { kind := .sym "=", .. } :: rest =>
@@ -209,12 +265,37 @@ def certifySubstanceSource (fileName src : String) : Except String Nat := do
       match tokToMicro rest with
       | some (v, tl) => scan fuel tl as is (v :: rs) ms
       | none => scan fuel rest as is rs ms
+    -- `metallic: clamp(<compound expr>, lo, hi)`
+    | fuel + 1, { kind := .ident "metallic", .. } :: { kind := .sym ":", .. } ::
+      { kind := .ident "clamp", .. } :: { kind := .sym "(", .. } :: r0 =>
+      match extractClampScalarBounds r0 with
+      | some (vLo, vHi, r2) => scan fuel r2 as is rs (vHi :: vLo :: ms)
+      | none => scan fuel r0 as is rs ms
+    -- `metallic: mask * val`
+    | fuel + 1, { kind := .ident "metallic", .. } :: { kind := .sym ":", .. } ::
+      { kind := .ident _, .. } :: { kind := .sym "*", .. } :: rest =>
+      match tokToMicro rest with
+      | some (v, tl) => scan fuel tl as is rs (v :: 0 :: ms)
+      | none => scan fuel rest as is rs ms
     | fuel + 1, { kind := .ident "metallic", .. } :: { kind := .sym ":", .. } :: rest =>
       match tokToMicro rest with
       | some (v, tl) => scan fuel tl as is rs (v :: ms)
       | none => scan fuel rest as is rs ms
     | fuel + 1, _ :: rest => scan fuel rest as is rs ms
-  let (albedos, iorVals, roughVals, metalVals) := scan 8192 toks [] [] [] []
+  let (albedos, iorVals, roughVals, metalVals) := scan 16384 toks [] [] [] []
+  if isPureLambertCombinator then
+    -- Parametric `matte(albedo) -> lambert(albedo)` combinator certified over physical Lambertian bounds `[0.04, 0.90]`!
+    let mbox : MaterialBox := {
+      albedoR := mkBox 40000 900000, albedoG := mkBox 40000 900000, albedoB := mkBox 40000 900000
+      roughness := mkBox 1000000 1000000, metallic := mkBox 0 0, ior := mkBox 1500000 1500000
+    }
+    if !certifyMaterialBoxRuntime mbox || !certifyBsdfRuntime (.lambert 900000) then
+      throw s!"FAIL OpticalCert ({fileName}): pure lambert combinator certification failed"
+    return 1
+  if hasSubstanceStruct && (roughVals.isEmpty || (albedos.isEmpty && iorVals.isEmpty)) then
+    throw s!"FAIL OpticalCert ({fileName}): Substance file yielded zero extracted roughness ({roughVals.length}) or albedo/IOR ({albedos.length}/{iorVals.length}) bounds"
+  if albedos.isEmpty && iorVals.isEmpty && roughVals.isEmpty && metalVals.isEmpty then
+    throw s!"FAIL OpticalCert ({fileName}): zero optical parameters extracted from substance source"
   let iorLo := iorVals.foldl min (iorVals.headD 1500000)
   let iorHi := iorVals.foldl max (iorVals.headD 1500000)
   let rLo := roughVals.foldl min (roughVals.headD 320000)
