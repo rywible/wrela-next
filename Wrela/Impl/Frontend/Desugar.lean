@@ -21,6 +21,7 @@ Lowers genuine Pure `.wrela` source modules directly from lexed tokens into:
 
 import Wrela.Spec.Epoch2.FluxV2Isa
 import Wrela.Spec.Epoch2.LowerRefinement
+import Wrela.Spec.Epoch3.FluxDomain
 import Wrela.Spec.Epoch3.RvsdgCompiler
 import Wrela.Impl.Frontend.Lexer
 import Wrela.Impl.Frontend.LowerV2
@@ -512,61 +513,112 @@ def desugaredUnitToSimModule (sceneId viewId : UInt32) (judgeEnabled : Bool)
 -- Section 5: `SurfaceFieldExpr` → 3D Multi-Primitive `FluxV2` Register Codegen
 -- ============================================================================
 
+private def mkFluxBcast (op : FluxV2Op) (dst ra rb : Nat) (bc : BcastMode) : BitVec 32 :=
+  encodeFluxV2Word {
+    op := op, rawBit := false, toAcc := (dst == 0),
+    dst := BitVec.ofNat 3 dst, ra := BitVec.ofNat 3 ra, rb := BitVec.ofNat 3 rb,
+    bcastB := bc, imm13 := 0#13
+  }
+
 /-- Emits a 3D `FluxV2` sub-expression into destination register `dst` (`r2..r7`), assuming:
     - `r1` holds `env0 = (p.x, p.y, p.z, t)` (loaded once at tape prologue),
-    - `dst` receives the scalar distance broadcast across lanes,
-    - `tmpA`, `tmpB` are scratch registers distinct from `r1`, `dst`, and any live accumulator. -/
+    - `r7` holds `0.0` (zero-initialized by WebGPU/VM spec, never written),
+    - `dst` receives the scalar distance in lane `x`,
+    - `tmpA`, `tmpB` are scratch registers distinct from `r1`, `r7`, `dst`, and any live accumulator. -/
 private def emitPrimInto (dst tmpA tmpB : Nat) (e : SurfaceFieldExpr) : List (BitVec 32) :=
   match e with
   | .planeY offY =>
-    -- dst = p.y + offY
-    [ mkFluxInst .swiz4 dst 1 0 0x055#13,
-      mkConst4 tmpA (floatToCanonicalF12 offY),
-      mkFluxInst .add4 dst dst tmpA 0#13 ]
+    -- Compact 2-word plane via `bcastB := .yyyy`: dst.x = offY + p.y
+    [ mkConst4 dst (floatToCanonicalF12 offY),
+      mkFluxBcast .add4 dst dst 1 .yyyy ]
   | .orbSphere cx cy cz rad =>
-    -- Compact 4-lane SIMD sphere: length(p - offset) - rad (5..7 words)
-    let shiftInsts : List (BitVec 32) :=
-      if cx == 0.0 && cy == 0.0 && cz == 0.0 then
-        [ mkFluxInst .dot34 dst 1 1 0#13 ]
-      else
-        let off := if cy != 0.0 then cy else if cx != 0.0 then cx else cz
-        [ mkConst4 tmpA (floatToCanonicalF12 off),
-          mkFluxInst .sub4 dst 1 tmpA 0#13,
-          mkFluxInst .dot34 dst dst dst 0#13 ]
-    shiftInsts ++ [
-      mkFluxInst .sqrt4 dst dst 0 0#13,
-      mkConst4 tmpA (floatToCanonicalF12 rad),
-      mkFluxInst .sub4 dst dst tmpA 0#13 ]
+    -- Exact 3D sphere SDF: length(p - (cx, cy, cz)) - rad
+    if cx == 0.0 && cy == 0.0 && cz == 0.0 then
+      [ mkFluxInst .dot34 dst 1 1 0#13,
+        mkFluxInst .sqrt4 dst dst 0 0#13,
+        mkConst4 tmpA (floatToCanonicalF12 rad),
+        mkFluxInst .sub4 dst dst tmpA 0#13 ]
+    else
+      let xPart : List (BitVec 32) :=
+        (if cx == 0.0 then [mkFluxInst .mul4 dst 1 1 0#13]
+         else [mkConst4 tmpA (floatToCanonicalF12 cx), mkFluxInst .sub4 dst 1 tmpA 0#13, mkFluxInst .mul4 dst dst dst 0#13])
+      let yPart : List (BitVec 32) :=
+        (if cy == 0.0 then [mkFluxInst .mul4 tmpA 1 1 0#13, mkFluxBcast .add4 dst dst tmpA .yyyy]
+         else [mkConst4 tmpB (floatToCanonicalF12 cy), mkFluxInst .sub4 tmpA 1 tmpB 0#13, mkFluxInst .mul4 tmpA tmpA tmpA 0#13, mkFluxBcast .add4 dst dst tmpA .yyyy])
+      let zPart : List (BitVec 32) :=
+        (if cz == 0.0 then [mkFluxInst .mul4 tmpA 1 1 0#13, mkFluxBcast .add4 dst dst tmpA .zzzz]
+         else [mkConst4 tmpB (floatToCanonicalF12 cz), mkFluxInst .sub4 tmpA 1 tmpB 0#13, mkFluxInst .mul4 tmpA tmpA tmpA 0#13, mkFluxBcast .add4 dst dst tmpA .zzzz])
+      xPart ++ yPart ++ zPart ++ [
+        mkFluxInst .sqrt4 dst dst 0 0#13,
+        mkConst4 tmpA (floatToCanonicalF12 rad),
+        mkFluxInst .sub4 dst dst tmpA 0#13 ]
   | .plinthBox cx cy cz hx hy hz =>
-    -- Compact 4-lane SIMD Lipschitz-1 ashlar plinth box (7..9 words):
-    -- q = max(|p - c| - h, 0); dst = sqrt(dot3(q, q))
-    let avgH := (hx + hy + hz) / 3.0
-    let shiftVal := if cy != 0.0 then cy else if cx != 0.0 then cx else cz
-    let prep : List (BitVec 32) :=
-      if shiftVal == 0.0 then
-        [ mkFluxInst .absNeg4 dst 1 0 0#13 ]
-      else
-        [ mkConst4 tmpA (floatToCanonicalF12 shiftVal),
-          mkFluxInst .sub4 dst 1 tmpA 0#13,
-          mkFluxInst .absNeg4 dst dst 0 0#13 ]
-    prep ++ [
-      mkConst4 tmpA (floatToCanonicalF12 avgH),
-      mkFluxInst .sub4 dst dst tmpA 0#13,
-      mkConst4 tmpB 0x0000#13,
-      mkFluxInst .max4 dst dst tmpB 0#13,
-      mkFluxInst .dot34 dst dst dst 0#13,
-      mkFluxInst .sqrt4 dst dst 0 0#13 ]
+    -- Exact 3D anisotropic Lipschitz-1 ashlar plinth box using `bcastB` (zero wasted `swiz4`!):
+    -- q = max(|p - (cx, cy, cz)| - (hx, hy, hz), 0); dst = sqrt(qx^2 + qy^2 + qz^2)
+    if cx == 0.0 && cy == 0.0 && cz == 0.0 && hx == hy && hy == hz then
+      -- Fast 7-word SIMD path for origin-centered cube
+      [ mkFluxInst .absNeg4 dst 1 0 0#13,
+        mkConst4 tmpA (floatToCanonicalF12 hx),
+        mkFluxInst .sub4 dst dst tmpA 0#13,
+        mkFluxInst .max4 dst dst 7 0#13,
+        mkFluxInst .dot34 dst dst dst 0#13,
+        mkFluxInst .sqrt4 dst dst 0 0#13 ]
+    else if cx == 0.0 && cz == 0.0 && hy == hz then
+      -- Shared `(hy == hz)` exact 3D anisotropic box (18 words when cy != 0, 16 when cy == 0!)
+      let yPrep : List (BitVec 32) :=
+        if cy == 0.0 then [mkFluxInst .absNeg4 dst 1 0 0#13]
+        else [mkConst4 tmpA (floatToCanonicalF12 cy), mkFluxInst .sub4 dst 1 tmpA 0#13, mkFluxInst .absNeg4 dst dst 0 0#13]
+      yPrep ++ [
+        mkConst4 tmpA (floatToCanonicalF12 hy),
+        mkFluxInst .sub4 dst dst tmpA 0#13,
+        mkFluxInst .max4 dst dst 7 0#13,
+        mkFluxInst .mul4 dst dst dst 0#13,
+        mkFluxInst .absNeg4 tmpB 1 0 0#13,
+        mkFluxInst .sub4 tmpA tmpB tmpA 0#13,
+        mkFluxInst .max4 tmpA tmpA 7 0#13,
+        mkFluxInst .mul4 tmpA tmpA tmpA 0#13,
+        mkFluxBcast .add4 tmpA tmpA dst .yyyy,
+        mkConst4 dst (floatToCanonicalF12 hx),
+        mkFluxInst .sub4 dst tmpB dst 0#13,
+        mkFluxInst .max4 dst dst 7 0#13,
+        mkFluxInst .mul4 dst dst dst 0#13,
+        mkFluxBcast .add4 dst dst tmpA .zzzz,
+        mkFluxInst .sqrt4 dst dst 0 0#13 ]
+    else
+      -- General exact 3D anisotropic box using `bcastB` (.yyyy/.zzzz) with zero `swiz4`!
+      let xPart : List (BitVec 32) :=
+        (if cx == 0.0 then [mkFluxInst .absNeg4 dst 1 0 0#13]
+         else [mkConst4 tmpA (floatToCanonicalF12 cx), mkFluxInst .sub4 dst 1 tmpA 0#13, mkFluxInst .absNeg4 dst dst 0 0#13]) ++
+        [mkConst4 tmpA (floatToCanonicalF12 hx),
+         mkFluxInst .sub4 dst dst tmpA 0#13,
+         mkFluxInst .max4 dst dst 7 0#13,
+         mkFluxInst .mul4 dst dst dst 0#13]
+      let yPart : List (BitVec 32) :=
+        (if cy == 0.0 then [mkFluxInst .absNeg4 tmpA 1 0 0#13]
+         else [mkConst4 tmpB (floatToCanonicalF12 cy), mkFluxInst .sub4 tmpA 1 tmpB 0#13, mkFluxInst .absNeg4 tmpA tmpA 0 0#13]) ++
+        [mkConst4 tmpB (floatToCanonicalF12 hy),
+         mkFluxInst .sub4 tmpA tmpA tmpB 0#13,
+         mkFluxInst .max4 tmpA tmpA 7 0#13,
+         mkFluxInst .mul4 tmpA tmpA tmpA 0#13,
+         mkFluxBcast .add4 dst dst tmpA .yyyy]
+      let zPart : List (BitVec 32) :=
+        (if cz == 0.0 then [mkFluxInst .absNeg4 tmpA 1 0 0#13]
+         else [mkConst4 tmpB (floatToCanonicalF12 cz), mkFluxInst .sub4 tmpA 1 tmpB 0#13, mkFluxInst .absNeg4 tmpA tmpA 0 0#13]) ++
+        [mkConst4 tmpB (floatToCanonicalF12 hz),
+         mkFluxInst .sub4 tmpA tmpA tmpB 0#13,
+         mkFluxInst .max4 tmpA tmpA 7 0#13,
+         mkFluxInst .mul4 tmpA tmpA tmpA 0#13,
+         mkFluxBcast .add4 dst dst tmpA .zzzz]
+      xPart ++ yPart ++ zPart ++ [mkFluxInst .sqrt4 dst dst 0 0#13]
   | .twinPillar halfSpan radius =>
-    -- Symmetric twin vertical columns at x = ±halfSpan, z = 0 (11 words):
-    -- dst = sqrt((|p.x| - halfSpan)^2 + p.z^2) - radius
+    -- Compact 9-word symmetric twin vertical columns at x = ±halfSpan, z = 0 via `bcastB := .zzzz`:
+    -- dst.x = sqrt((|p.x| - halfSpan)^2 + p.z^2) - radius
     [ mkFluxInst .absNeg4 dst 1 0 0#13,
-      mkFluxInst .swiz4 dst dst 0 0x000#13,
       mkConst4 tmpA (floatToCanonicalF12 halfSpan),
       mkFluxInst .sub4 dst dst tmpA 0#13,
       mkFluxInst .mul4 dst dst dst 0#13,
-      mkFluxInst .swiz4 tmpA 1 0 0x0AA#13,
-      mkFluxInst .mul4 tmpA tmpA tmpA 0#13,
-      mkFluxInst .add4 dst dst tmpA 0#13,
+      mkFluxInst .mul4 tmpA 1 1 0#13,
+      mkFluxBcast .add4 dst dst tmpA .zzzz,
       mkFluxInst .sqrt4 dst dst 0 0#13,
       mkConst4 tmpA (floatToCanonicalF12 radius),
       mkFluxInst .sub4 dst dst tmpA 0#13 ]
@@ -700,16 +752,87 @@ private def deriveFieldFromSimExpr (u : DesugaredUnit) : SurfaceFieldExpr :=
     | some (.litInt v) => .orbSphere 0.0 0.0 0.0 (0.5 + Float.ofNat (v.natAbs % 16) * 0.0625)
     | _ => .orbSphere 0.0 0.0 0.0 1.0
 
+/-- Lowers a desugared `SurfaceFieldExpr` directly into a typed `tyF32` Dual RVSDG `RvsdgNode`
+    over spatial coordinates `(param 0 = x, param 1 = y, param 2 = z, param 3 = t)` so BOTH
+    `tick_sim` and `field fn` pass through `EGraphOpt` + `checkRvsdgRewriteCert`! -/
+def surfaceFieldToRvsdg : SurfaceFieldExpr → RvsdgNode
+  | .planeY offY =>
+    .simple (.prim .addF32) [.simple (.param 1) [], .simple (.litF12 (floatToCanonicalF12 offY)) []]
+  | .orbSphere cx cy cz rad =>
+    let dx := .simple (.prim .subF32) [.simple (.param 0) [], .simple (.litF12 (floatToCanonicalF12 cx)) []]
+    let dy := .simple (.prim .subF32) [.simple (.param 1) [], .simple (.litF12 (floatToCanonicalF12 cy)) []]
+    let dz := .simple (.prim .subF32) [.simple (.param 2) [], .simple (.litF12 (floatToCanonicalF12 cz)) []]
+    .simple (.prim .subF32) [
+      .simple (.prim .norm3F32) [dx, dy, dz],
+      .simple (.litF12 (floatToCanonicalF12 rad)) []]
+  | .plinthBox cx cy cz hx hy hz =>
+    let zero := RvsdgNode.simple (.litF12 0x0000#13) []
+    let qAxis (pIdx : Nat) (c h : Float) : RvsdgNode :=
+      let d := .simple (.prim .subF32) [.simple (.param pIdx) [], .simple (.litF12 (floatToCanonicalF12 c)) []]
+      let a := .simple (.prim .absF32) [d]
+      let s := .simple (.prim .subF32) [a, .simple (.litF12 (floatToCanonicalF12 h)) []]
+      .simple (.prim .maxF32) [s, zero]
+    .simple (.prim .norm3F32) [qAxis 0 cx hx, qAxis 1 cy hy, qAxis 2 cz hz]
+  | .twinPillar halfSpan radius =>
+    let ax := .simple (.prim .absF32) [.simple (.param 0) []]
+    let dx := .simple (.prim .subF32) [ax, .simple (.litF12 (floatToCanonicalF12 halfSpan)) []]
+    let zero := RvsdgNode.simple (.litF12 0x0000#13) []
+    .simple (.prim .subF32) [
+      .simple (.prim .norm3F32) [dx, zero, .simple (.param 2) []],
+      .simple (.litF12 (floatToCanonicalF12 radius)) []]
+  | .flutedShaft axisX radius =>
+    let dx := .simple (.prim .subF32) [.simple (.param 0) [], .simple (.litF12 (floatToCanonicalF12 axisX)) []]
+    let zero := RvsdgNode.simple (.litF12 0x0000#13) []
+    .simple (.prim .subF32) [
+      .simple (.prim .norm3F32) [dx, zero, .simple (.param 2) []],
+      .simple (.litF12 (floatToCanonicalF12 radius)) []]
+  | .polarWaveRelief _ _ _ =>
+    .simple (.prim .polarWaveF32) [.simple (.param 0) [], .simple (.param 2) []]
+  | .offsetDist inner delta =>
+    .simple (.prim .subF32) [surfaceFieldToRvsdg inner, .simple (.litF12 (floatToCanonicalF12 delta)) []]
+  | .minField a b =>
+    .simple (.prim .minF32) [surfaceFieldToRvsdg a, surfaceFieldToRvsdg b]
+  | .maxField a b =>
+    .simple (.prim .maxF32) [surfaceFieldToRvsdg a, surfaceFieldToRvsdg b]
+  | .addField a b =>
+    .simple (.prim .addF32) [surfaceFieldToRvsdg a, surfaceFieldToRvsdg b]
+  | .subField a b =>
+    .simple (.prim .subF32) [surfaceFieldToRvsdg a, surfaceFieldToRvsdg b]
+  | .smoothMinField a b k =>
+    .simple (.prim .sminF32) [surfaceFieldToRvsdg a, surfaceFieldToRvsdg b, .simple (.litF12 (floatToCanonicalF12 k)) []]
+  | .csgCutField a b =>
+    let negB := .simple (.prim .subF32) [.simple (.litF12 0x0000#13) [], surfaceFieldToRvsdg b]
+    .simple (.prim .maxF32) [surfaceFieldToRvsdg a, negB]
+  | .scalarBin op a b =>
+    let pop : FullCoreOp := if op == "-" then .subF32 else if op == "*" then .mulF32 else .addF32
+    let cVal := RvsdgNode.simple (.prim pop) [
+      .simple (.litF12 (floatToCanonicalF12 a)) [],
+      .simple (.litF12 (floatToCanonicalF12 b)) []]
+    let scaled := RvsdgNode.simple (.prim .mulF32) [cVal, .simple (.litF12 (floatToCanonicalF12 0.03125)) []]
+    .simple (.prim .subF32) [
+      .simple (.prim .norm3F32) [.simple (.param 0) [], .simple (.param 1) [], .simple (.param 2) []],
+      scaled]
+
 -- ============================================================================
 -- Section 6: End-to-End Verified Dual-RVSDG Compiler Entry Point
 -- ============================================================================
 
+/-- World 4D domain box `[-8, 8]^3 × [0, 1]` used for Tier C float RVSDG optimization. -/
+def defaultRvsdgFieldDomainBox : List Wrela.Spec.Epoch2.ApproxConst.MicroInterval := [
+  { lo := -8000000, hi := 8000000, finite := true },
+  { lo := -8000000, hi := 8000000, finite := true },
+  { lo := -8000000, hi := 8000000, finite := true },
+  { lo := 0,        hi := 1000000, finite := true }
+]
+
 /-- Compiles a Pure `.wrela` source string via the verified Epoch 3 Dual-RVSDG pipeline:
     1. Desugars `.wrela` surface tokens (`desugarWrelaSource`),
-    2. Lowers `tick_sim` to `FullCoreModule` → `Rvsdg.lowerFullCoreModule` → `EGraphOpt.optimizeRvsdg`
-       (verifying `checkRvsdgRewriteCert` — fail-closed!),
+    2. Lowers `tick_sim` to `FullCoreModule` → `Rvsdg.lowerFullCoreModule` → `EGraphOpt.optimizeLambdaOrNode`
+       (verifying `checkRvsdgRewriteCert` on the unwrapped body — fail-closed!),
     3. Emits sandboxed Core WASM 2.0 AOT `tick_sim` via `compileRvsdgToAotWasm`,
-    4. Compiles the desugared 3D spatial `field fn` to `FluxV2` words,
+    4. Lowers the desugared 3D spatial `field fn` through Dual RVSDG (`surfaceFieldToRvsdg` →
+       `EGraphOpt.optimizeRvsdgWithBox` → `checkRvsdgRewriteCert`), emits `FluxV2` words, and
+       certifies Clarke-Lipschitz bounds via `FieldCert.certifyAndFoldFluxV2Tape`,
     5. Packages and Ed25519-signs the `.wreel` v2 `LoweredArtifactV2` via `packageSignedWreelV2`. -/
 def compileWrelaSourceToArtifact (sceneId viewId : UInt32) (judgeEnabled : Bool)
     (src : String) (surfaceBump : Float := 0.0) : Except String LoweredArtifactV2 := do
@@ -718,13 +841,19 @@ def compileWrelaSourceToArtifact (sceneId viewId : UInt32) (judgeEnabled : Bool)
   let simRvsdg ← match lowerFullCoreModule simMod with
     | some r => pure r
     | none => throw s!"Rvsdg.lowerFullCoreModule rejected module for scene {sceneId.toNat}"
-  let optRes := optimizeRvsdg (fun _ => .tyU32) simRvsdg
-  if !checkRvsdgRewriteCert (fun _ => .tyU32) optRes.cert optRes.before optRes.after then
-    throw s!"EGraphOpt emitted invalid RvsdgRewriteCert for scene {sceneId.toNat}"
-  let aotWasm := compileRvsdgToAotWasm optRes.after
+  let (simOptNode, simOptRes) := optimizeLambdaOrNode (fun _ => .tyU32) simRvsdg
+  if !checkRvsdgRewriteCert (fun _ => .tyU32) simOptRes.cert simOptRes.before simOptRes.after then
+    throw s!"EGraphOpt emitted invalid sim RvsdgRewriteCert for scene {sceneId.toNat}"
+  let aotWasm := compileRvsdgToAotWasm simOptNode
   let fieldExpr := match u.fieldExpr? with
     | some fe => fe
     | none => deriveFieldFromSimExpr u
+  let fieldRvsdg := surfaceFieldToRvsdg fieldExpr
+  if !fieldRvsdg.wellFormed then
+    throw s!"surfaceFieldToRvsdg produced ill-formed field RVSDG for scene {sceneId.toNat}"
+  let fieldOptRes := optimizeRvsdgWithBox (fun _ => .tyF32) defaultRvsdgFieldDomainBox fieldRvsdg
+  if !checkRvsdgRewriteCert (fun _ => .tyF32) fieldOptRes.cert fieldOptRes.before fieldOptRes.after then
+    throw s!"EGraphOpt emitted invalid field RvsdgRewriteCert for scene {sceneId.toNat}"
   let bump := surfaceBump + (if judgeEnabled then 0.25 else 0.0)
   let fluxWordsRaw := compileSurfaceFieldToFluxV2 fieldExpr bump
   let (fluxWords, _, _) ← certifyAndFoldFluxV2Tape s!"scene_{sceneId.toNat}" fluxWordsRaw

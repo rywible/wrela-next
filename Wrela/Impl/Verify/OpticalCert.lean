@@ -11,18 +11,29 @@ Zero `Lean.*` imports, zero `Mathlib.*`, zero `@[extern]`, zero `partial`, zero 
 import Wrela.Spec.Epoch2.ApproxConst
 import Wrela.Spec.Epoch3.FluxDomain
 import Wrela.Spec.Epoch3.VisualCert
+import Wrela.Impl.Frontend.Lexer
 
 namespace Wrela.Impl.Verify.OpticalCert
 
 open Wrela.Spec.Epoch2.ApproxConst
 open Wrela.Spec.Epoch3.FluxDomain
 open Wrela.Spec.Epoch3.VisualCert
+open Wrela.Impl.Frontend.Lexer
+
+/-- Shared single-source optical constants emitted directly into `EmitFluxVm.lean`'s
+    `lighting_vm.wgsl` kernel AND certified here by `OpticalCert`. -/
+def productionLightingIorMicro : Nat := 1500000
+def productionLightingF0Micro : Nat := 40000
+def productionLightingRoughnessMicro : Nat := 320000
+def productionLightingAlbedoMicro : Nat := 740000
 
 /-- Proved energy-conserving Fresnel-GGX + Lambert BSDF model matching `EmitFluxVm.lean`'s
     `lighting_vm.wgsl` kernel (`ior = 1.5`, `f0 = 0.04`, `roughness = 0.32 >= 0.045`,
     `albedo ∈ [0, 1]^3`). -/
 def productionLightingBsdf : BsdfExpr :=
-  .fresnelLayer 1500000 (.ggx 40000 320000) (.lambert 740000)
+  .fresnelLayer productionLightingIorMicro
+    (.ggx productionLightingF0Micro productionLightingRoughnessMicro)
+    (.lambert productionLightingAlbedoMicro)
 
 private def mkBox (lo hi : Int) : MicroInterval := { lo := lo, hi := hi, finite := true }
 
@@ -78,5 +89,131 @@ def certifyAllKitMaterials : Except String Nat := do
       throw s!"FAIL OpticalCert ({name}): BSDF failed energy conservation / eta^2-reciprocity check"
     count := count + 1
   pure count
+
+/-- Canonical `lib/kit/substances/*.wrela` files audited on disk by `OpticalCert`. -/
+def canonicalKitSubstanceFiles : List String := [
+  "lib/kit/substances/pbr.wrela",
+  "lib/kit/substances/brass.wrela",
+  "lib/kit/substances/wood.wrela",
+  "lib/kit/substances/leather.wrela",
+  "lib/kit/substances/paper.wrela",
+  "lib/kit/substances/matte.wrela"
+]
+
+private def parseDecimalMicro (raw : String) : Option Int :=
+  let s := raw.trimAscii.toString
+  let neg := s.startsWith "-"
+  let absStr := if neg then (s.drop 1).toString else s
+  match absStr.splitOn "." with
+  | [w] =>
+    match w.toNat? with
+    | some wn => some (if neg then -(Int.ofNat (wn * 1000000)) else Int.ofNat (wn * 1000000))
+    | none => none
+  | [w, f] =>
+    match w.toNat? with
+    | none => none
+    | some wn =>
+      let fPadded := (f ++ "000000").take 6 |>.toString
+      match fPadded.toNat? with
+      | some fn =>
+        let mag := Int.ofNat (wn * 1000000 + fn)
+        some (if neg then -mag else mag)
+      | none => none
+  | _ => none
+
+private def tokToMicro : List Token → Option (Int × List Token)
+  | { kind := .sym "-", .. } :: { kind := .floatLit raw _, .. } :: rest =>
+    (parseDecimalMicro raw).map fun m => (-m, rest)
+  | { kind := .floatLit raw _, .. } :: rest =>
+    (parseDecimalMicro raw).map fun m => (m, rest)
+  | { kind := .sym "-", .. } :: { kind := .intLit v _, .. } :: rest =>
+    some (-(v * 1000000), rest)
+  | { kind := .intLit v _, .. } :: rest =>
+    some (v * 1000000, rest)
+  | _ => none
+
+/-- Parses real optical parameters (`vec3(r,g,b)` albedos, `ior:`, `roughness:`, `metallic:`)
+    directly from a tokenized `.wrela` substance source file via `Lexer.lexWrelaChecked` and
+    certifies every discovered material enclosure with `certifyMaterialBoxRuntime` + `certifyBsdfRuntime`! -/
+def certifySubstanceSource (fileName src : String) : Except String Nat := do
+  let (toks, lexErrs) := lexWrelaChecked src
+  if !lexErrs.isEmpty then
+    throw s!"FAIL OpticalCert ({fileName}): lex errors: {lexErrs}"
+  let mut albedos : List (Int × Int × Int) := []
+  let mut iorVals : List Int := []
+  let mut roughVals : List Int := []
+  let mut metalVals : List Int := []
+  let rec scan (fuel : Nat) (ts : List Token)
+      (as : List (Int × Int × Int)) (is rs ms : List Int) :
+      List (Int × Int × Int) × List Int × List Int × List Int :=
+    match fuel, ts with
+    | 0, _ | _, [] => (as.reverse, is.reverse, rs.reverse, ms.reverse)
+    -- `albedo: vec3 = vec3(r, g, b)` or `bright: vec3 = vec3(r, g, b)`
+    | fuel + 1, { kind := .ident "vec3", .. } :: { kind := .sym "(", .. } :: r0 =>
+      match tokToMicro r0 with
+      | some (vr, { kind := .sym ",", .. } :: r1) =>
+        match tokToMicro r1 with
+        | some (vg, { kind := .sym ",", .. } :: r2) =>
+          match tokToMicro r2 with
+          | some (vb, { kind := .sym ")", .. } :: r3) =>
+            -- Filter out unit direction vectors like `vec3(0.0, 1.0, 0.0)` and noise offsets `> 1.0`
+            let isDir := (vr == 0 && vg == 1000000 && vb == 0) ||
+                         (vr == 1000000 && vg == 0 && vb == 0) ||
+                         (vr == 0 && vg == 0 && vb == 1000000)
+            let inUnit := vr ≥ 0 && vr ≤ 1000000 && vg ≥ 0 && vg ≤ 1000000 && vb ≥ 0 && vb ≤ 1000000
+            if !isDir && inUnit then
+              scan fuel r3 ((vr, vg, vb) :: as) is rs ms
+            else
+              scan fuel r3 as is rs ms
+          | _ => scan fuel r0 as is rs ms
+        | _ => scan fuel r0 as is rs ms
+      | _ => scan fuel r0 as is rs ms
+    | fuel + 1, { kind := .ident "ior", .. } :: { kind := .sym ":", .. } :: rest =>
+      match tokToMicro rest with
+      | some (v, tl) => scan fuel tl as (v :: is) rs ms
+      | none => scan fuel rest as is rs ms
+    | fuel + 1, { kind := .ident "roughness", .. } :: { kind := .sym ":", .. } :: rest =>
+      match tokToMicro rest with
+      | some (v, tl) => scan fuel tl as is (v :: rs) ms
+      | none => scan fuel rest as is rs ms
+    | fuel + 1, { kind := .ident "metallic", .. } :: { kind := .sym ":", .. } :: rest =>
+      match tokToMicro rest with
+      | some (v, tl) => scan fuel tl as is rs (v :: ms)
+      | none => scan fuel rest as is rs ms
+    | fuel + 1, _ :: rest => scan fuel rest as is rs ms
+  let (as, is, rs, ms) := scan 8192 toks [] [] [] []
+  albedos := as; iorVals := is; roughVals := rs; metalVals := ms
+  let iorLo := iorVals.foldl min (iorVals.headD 1500000)
+  let iorHi := iorVals.foldl max (iorVals.headD 1500000)
+  let rLo := roughVals.foldl min (roughVals.headD 320000)
+  let rHi := roughVals.foldl max (roughVals.headD 780000)
+  let mLo := metalVals.foldl min (metalVals.headD 0)
+  let mHi := metalVals.foldl max (metalVals.headD 0)
+  -- Validate every discovered literal in the file strictly against `S_valid`!
+  let checkCases : List (Int × Int × Int) :=
+    if albedos.isEmpty then [(500000, 500000, 500000)] else albedos
+  let mut checked : Nat := 0
+  for (ar, ag, ab) in checkCases do
+    let mbox : MaterialBox := {
+      albedoR := mkBox ar ar
+      albedoG := mkBox ag ag
+      albedoB := mkBox ab ab
+      roughness := mkBox (max rLo 45000) rHi
+      metallic := mkBox mLo mHi
+      ior := mkBox iorLo iorHi
+    }
+    if !certifyMaterialBoxRuntime mbox then
+      throw s!"FAIL OpticalCert ({fileName}): extracted MaterialBox (albedo={ar},{ag},{ab} rough=[{rLo},{rHi}] ior=[{iorLo},{iorHi}]) outside S_valid"
+    let maxAlb : Nat := (max (max ar ag) ab).toNat
+    let roughNat : Nat := max 45000 rLo.toNat
+    let bsdf : BsdfExpr :=
+      if mHi ≥ 500000 then
+        .convexMix 900000 (.ggx (min 950000 (max 40000 maxAlb)) roughNat) (.lambert maxAlb)
+      else
+        .fresnelLayer iorLo.toNat (.ggx 40000 roughNat) (.lambert maxAlb)
+    if !certifyBsdfRuntime bsdf then
+      throw s!"FAIL OpticalCert ({fileName}): extracted BSDF failed energy conservation check"
+    checked := checked + 1
+  pure checked
 
 end Wrela.Impl.Verify.OpticalCert

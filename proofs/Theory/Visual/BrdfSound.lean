@@ -108,4 +108,39 @@ theorem checkBsdfCert_energy_sound (e : BsdfExpr) (h : checkBsdfCert e = true) :
   · positivity
   · linarith
 
+/-- Analytical directional-hemispherical reflectance of a normalized Lambertian surface
+    `f_lambert = albedo / π`: since `∫_{Ω_+} cos θ dω = π`, `ρ_hd_lambert(albedo) = albedo`. -/
+noncomputable def lambertRhoHd (albedo : ℝ) : ℝ :=
+  (albedo / Real.pi) * Real.pi
+
+/-- **Lambertian Hemispherical Reflectance Bound:** `0 ≤ ρ_hd_lambert(albedo) ≤ 1` over `ℝ`
+    for every physically valid `albedo ∈ [0, 1]`. -/
+theorem lambert_rho_hd_le_one (albedo : ℝ) (hLo : 0 ≤ albedo) (hHi : albedo ≤ 1) :
+    0 ≤ lambertRhoHd albedo ∧ lambertRhoHd albedo ≤ 1 := by
+  unfold lambertRhoHd
+  have hPiNe : Real.pi ≠ 0 := ne_of_gt Real.pi_pos
+  rw [div_mul_cancel₀ albedo hPiNe]
+  exact ⟨hLo, hHi⟩
+
+/-- Directional-hemispherical reflectance of the production Fresnel-GGX + Lambert layered BSDF
+    (`lighting_vm.wgsl`): `ρ_hd = F(f0, u) * E_ggx + (1 - F(f0, u)) * ρ_hd_lambert(albedo)`. -/
+noncomputable def fresnelGgxLambertRhoHd (f0 u eGgx albedo : ℝ) : ℝ :=
+  fresnelSchlick f0 u * eGgx + (1 - fresnelSchlick f0 u) * lambertRhoHd albedo
+
+/-- **Production Fresnel-GGX + Lambert Directional-Hemispherical Energy Conservation:**
+    For any `f0, u, albedo ∈ [0, 1]` and single-scattering Smith-GGX hemispherical albedo
+    `E_ggx ∈ [0, 1]`, the full layered reflectance satisfies `0 ≤ ρ_hd ≤ 1` over `ℝ`! -/
+theorem fresnel_ggx_lambert_rho_hd_le_one (f0 u eGgx albedo : ℝ)
+    (hf0Lo : 0 ≤ f0) (hf0Hi : f0 ≤ 1)
+    (huLo : 0 ≤ u) (huHi : u ≤ 1)
+    (hGgxLo : 0 ≤ eGgx) (hGgxHi : eGgx ≤ 1)
+    (hAlbLo : 0 ≤ albedo) (hAlbHi : albedo ≤ 1) :
+    0 ≤ fresnelGgxLambertRhoHd f0 u eGgx albedo ∧
+    fresnelGgxLambertRhoHd f0 u eGgx albedo ≤ 1 := by
+  unfold fresnelGgxLambertRhoHd
+  have hF := fresnel_schlick_bounds f0 u hf0Lo hf0Hi huLo huHi
+  have hL := lambert_rho_hd_le_one albedo hAlbLo hAlbHi
+  exact fresnel_layer_energy_conserving (fresnelSchlick f0 u) eGgx (lambertRhoHd albedo)
+    hF.1 hF.2 hGgxLo hGgxHi hL.1 hL.2
+
 end Theory.Visual.BrdfSound

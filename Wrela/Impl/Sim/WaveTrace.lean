@@ -44,11 +44,12 @@ structure DecodedFluxInst where
   dst    : Nat
   srcA   : Nat
   srcB   : Nat
+  bcastB : Nat
   imm13  : Nat
   immF32 : Float
 
 instance : Inhabited DecodedFluxInst :=
-  ⟨{ op := .nop, dst := 0, srcA := 0, srcB := 0, imm13 := 0, immF32 := 0.0 }⟩
+  ⟨{ op := .nop, dst := 0, srcA := 0, srcB := 0, bcastB := 0, imm13 := 0, immF32 := 0.0 }⟩
 
 /-- Decodes a 12-bit signed mini-float `f12` (`1s + 5e + 6m`, bias 15) into IEEE-754 `Float`
     matching `EmitFluxVm.lean`'s `decode_f12` bit-for-bit. -/
@@ -90,6 +91,7 @@ def decodeFluxV2Tape (fluxBytes : List UInt8) : Array DecodedFluxInst × Nat × 
           dst := di.writeReg
           srcA := di.ra.toNat
           srcB := di.rb.toNat
+          bcastB := di.bcastB.code.toNat
           imm13 := immN
           immF32 := decodeF12Float immN
         }
@@ -130,132 +132,199 @@ def decodeFluxV2Tape (fluxBytes : List UInt8) : Array DecodedFluxInst × Nat × 
   | 2 => vz
   | _ => vw
 
-/-- Evaluates a pre-decoded `FluxV2` tape at 4D spacetime point `(px, py, pz, t)` using a
-    flat unboxed `FloatArray` register file (`32` floats = `8 × vec4<f32>`).
-    Returns `(outX, outY)` matching `EmitFluxVm.lean`'s `eval_flux_v2_tape`! -/
-def evalFluxV2TapeSoA (insts : Array DecodedFluxInst) (px py pz pt : Float) : Float × Float :=
+/-- Allocates a reusable 32-float (`8 × vec4<f32>`) register file buffer. -/
+private def mkRegFile32 : FloatArray :=
   Id.run do
     let mut regs : FloatArray := FloatArray.emptyWithCapacity 32
     for _ in [:32] do
       regs := regs.push 0.0
-    let mut outX : Float := 0.0
-    let mut outY : Float := 0.0
-    for idx in [:insts.size] do
-      let ins := insts[idx]!
+    pure regs
+
+@[inline] private def setVec4 (regs : FloatArray) (dBase : Nat) (rx ry rz rw : Float) : FloatArray :=
+  (((regs.set! dBase rx).set! (dBase + 1) ry).set! (dBase + 2) rz).set! (dBase + 3) rw
+
+@[inline] private def loadB (regs : FloatArray) (bBase bcast lane : Nat) : Float :=
+  match bcast with
+  | 1 => regs.get! bBase
+  | 2 => regs.get! (bBase + 1)
+  | 3 => regs.get! (bBase + 2)
+  | _ => regs.get! (bBase + lane)
+
+/-- Zero-allocation tail-recursive `FluxV2` evaluator reusing a caller-owned 32-float `FloatArray`
+    register file linearly across ray steps (no `do`-loop boxed `let mut` tuples!). -/
+private def evalFluxV2Loop (insts : Array DecodedFluxInst) (px py pz pt : Float)
+    (idx : Nat) (regs : FloatArray) (outX outY : Float) : FloatArray × Float × Float :=
+    if h : idx < insts.size then
+      let ins := insts[idx]
       let aBase := ins.srcA * 4
       let bBase := ins.srcB * 4
       let dBase := ins.dst * 4
-      let ax := regs.get! aBase
-      let ay := regs.get! (aBase + 1)
-      let az := regs.get! (aBase + 2)
-      let aw := regs.get! (aBase + 3)
-      let bx := regs.get! bBase
-      let by_ := regs.get! (bBase + 1)
-      let bz := regs.get! (bBase + 2)
-      let bw := regs.get! (bBase + 3)
-      let mut rx : Float := 0.0
-      let mut ry : Float := 0.0
-      let mut rz : Float := 0.0
-      let mut rw : Float := 0.0
-      let mut writeDst : Bool := true
+      let bc := ins.bcastB
+      let nextIdx := idx + 1
       match ins.op with
       | .env4 =>
-        rx := px; ry := py; rz := pz; rw := pt
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase px py pz pt) outX outY
       | .const4 =>
         let c := ins.immF32
-        rx := c; ry := c; rz := c; rw := c
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase c c c c) outX outY
       | .add4 =>
-        rx := guardF (ax + bx); ry := guardF (ay + by_); rz := guardF (az + bz); rw := guardF (aw + bw)
+        let rx := regs.get! aBase + loadB regs bBase bc 0
+        let ry := regs.get! (aBase + 1) + loadB regs bBase bc 1
+        let rz := regs.get! (aBase + 2) + loadB regs bBase bc 2
+        let rw := regs.get! (aBase + 3) + loadB regs bBase bc 3
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .sub4 =>
-        rx := guardF (ax - bx); ry := guardF (ay - by_); rz := guardF (az - bz); rw := guardF (aw - bw)
+        let rx := regs.get! aBase - loadB regs bBase bc 0
+        let ry := regs.get! (aBase + 1) - loadB regs bBase bc 1
+        let rz := regs.get! (aBase + 2) - loadB regs bBase bc 2
+        let rw := regs.get! (aBase + 3) - loadB regs bBase bc 3
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .mul4 =>
-        rx := guardF (ax * bx); ry := guardF (ay * by_); rz := guardF (az * bz); rw := guardF (aw * bw)
+        let rx := regs.get! aBase * loadB regs bBase bc 0
+        let ry := regs.get! (aBase + 1) * loadB regs bBase bc 1
+        let rz := regs.get! (aBase + 2) * loadB regs bBase bc 2
+        let rw := regs.get! (aBase + 3) * loadB regs bBase bc 3
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .div4 =>
-        rx := if bx == 0.0 then 0.0 else guardF (ax / bx)
-        ry := if by_ == 0.0 then 0.0 else guardF (ay / by_)
-        rz := if bz == 0.0 then 0.0 else guardF (az / bz)
-        rw := if bw == 0.0 then 0.0 else guardF (aw / bw)
+        let bx := loadB regs bBase bc 0; let by_ := loadB regs bBase bc 1
+        let bz := loadB regs bBase bc 2; let bw := loadB regs bBase bc 3
+        let rx := if bx == 0.0 then 0.0 else guardF (regs.get! aBase / bx)
+        let ry := if by_ == 0.0 then 0.0 else guardF (regs.get! (aBase + 1) / by_)
+        let rz := if bz == 0.0 then 0.0 else guardF (regs.get! (aBase + 2) / bz)
+        let rw := if bw == 0.0 then 0.0 else guardF (regs.get! (aBase + 3) / bw)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .min4 =>
-        rx := min ax bx; ry := min ay by_; rz := min az bz; rw := min aw bw
+        let rx := min (regs.get! aBase) (loadB regs bBase bc 0)
+        let ry := min (regs.get! (aBase + 1)) (loadB regs bBase bc 1)
+        let rz := min (regs.get! (aBase + 2)) (loadB regs bBase bc 2)
+        let rw := min (regs.get! (aBase + 3)) (loadB regs bBase bc 3)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .max4 =>
-        rx := max ax bx; ry := max ay by_; rz := max az bz; rw := max aw bw
+        let rx := max (regs.get! aBase) (loadB regs bBase bc 0)
+        let ry := max (regs.get! (aBase + 1)) (loadB regs bBase bc 1)
+        let rz := max (regs.get! (aBase + 2)) (loadB regs bBase bc 2)
+        let rw := max (regs.get! (aBase + 3)) (loadB regs bBase bc 3)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .min4H =>
-        let m := min (min ax ay) (min az aw)
-        rx := m; ry := m; rz := m; rw := m
+        let m := min (min (regs.get! aBase) (regs.get! (aBase + 1))) (min (regs.get! (aBase + 2)) (regs.get! (aBase + 3)))
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase m m m m) outX outY
       | .max4H =>
-        let m := max (max ax ay) (max az aw)
-        rx := m; ry := m; rz := m; rw := m
+        let m := max (max (regs.get! aBase) (regs.get! (aBase + 1))) (max (regs.get! (aBase + 2)) (regs.get! (aBase + 3)))
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase m m m m) outX outY
       | .sum4H =>
-        let s := guardF (ax + ay + az + aw)
-        rx := s; ry := s; rz := s; rw := s
+        let s := guardF (regs.get! aBase + regs.get! (aBase + 1) + regs.get! (aBase + 2) + regs.get! (aBase + 3))
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase s s s s) outX outY
       | .absNeg4 =>
-        if (ins.imm13 &&& 1) != 0 then
-          rx := -ax; ry := -ay; rz := -az; rw := -aw
-        else
-          rx := Float.abs ax; ry := Float.abs ay; rz := Float.abs az; rw := Float.abs aw
+        let ax := regs.get! aBase; let ay := regs.get! (aBase + 1)
+        let az := regs.get! (aBase + 2); let aw := regs.get! (aBase + 3)
+        let regs' :=
+          if (ins.imm13 &&& 1) != 0 then setVec4 regs dBase (-ax) (-ay) (-az) (-aw)
+          else setVec4 regs dBase (Float.abs ax) (Float.abs ay) (Float.abs az) (Float.abs aw)
+        evalFluxV2Loop insts px py pz pt nextIdx regs' outX outY
       | .sqrt4 =>
-        rx := Float.sqrt (max ax 0.0); ry := Float.sqrt (max ay 0.0)
-        rz := Float.sqrt (max az 0.0); rw := Float.sqrt (max aw 0.0)
+        let rx := Float.sqrt (max (regs.get! aBase) 0.0)
+        let ry := Float.sqrt (max (regs.get! (aBase + 1)) 0.0)
+        let rz := Float.sqrt (max (regs.get! (aBase + 2)) 0.0)
+        let rw := Float.sqrt (max (regs.get! (aBase + 3)) 0.0)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .rsqrt4 =>
-        rx := 1.0 / Float.sqrt (max ax 1.0e-12); ry := 1.0 / Float.sqrt (max ay 1.0e-12)
-        rz := 1.0 / Float.sqrt (max az 1.0e-12); rw := 1.0 / Float.sqrt (max aw 1.0e-12)
+        let rx := 1.0 / Float.sqrt (max (regs.get! aBase) 1.0e-12)
+        let ry := 1.0 / Float.sqrt (max (regs.get! (aBase + 1)) 1.0e-12)
+        let rz := 1.0 / Float.sqrt (max (regs.get! (aBase + 2)) 1.0e-12)
+        let rw := 1.0 / Float.sqrt (max (regs.get! (aBase + 3)) 1.0e-12)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .fma4 =>
-        let cx := regs.get! dBase
-        let cy := regs.get! (dBase + 1)
-        let cz := regs.get! (dBase + 2)
-        let cw := regs.get! (dBase + 3)
-        rx := guardF (ax * bx + cx); ry := guardF (ay * by_ + cy)
-        rz := guardF (az * bz + cz); rw := guardF (aw * bw + cw)
+        let rx := regs.get! aBase * regs.get! bBase + regs.get! dBase
+        let ry := regs.get! (aBase + 1) * regs.get! (bBase + 1) + regs.get! (dBase + 1)
+        let rz := regs.get! (aBase + 2) * regs.get! (bBase + 2) + regs.get! (dBase + 2)
+        let rw := regs.get! (aBase + 3) * regs.get! (bBase + 3) + regs.get! (dBase + 3)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .sinCos4 =>
-        if (ins.imm13 &&& 1) != 0 then
-          rx := Float.cos ax; ry := Float.cos ay; rz := Float.cos az; rw := Float.cos aw
-        else
-          rx := Float.sin ax; ry := Float.sin ay; rz := Float.sin az; rw := Float.sin aw
+        let ax := regs.get! aBase; let ay := regs.get! (aBase + 1)
+        let az := regs.get! (aBase + 2); let aw := regs.get! (aBase + 3)
+        let regs' :=
+          if (ins.imm13 &&& 1) != 0 then setVec4 regs dBase (Float.cos ax) (Float.cos ay) (Float.cos az) (Float.cos aw)
+          else setVec4 regs dBase (Float.sin ax) (Float.sin ay) (Float.sin az) (Float.sin aw)
+        evalFluxV2Loop insts px py pz pt nextIdx regs' outX outY
       | .exp24 =>
-        rx := Float.pow 2.0 (min (max ax (-20.0)) 20.0); ry := Float.pow 2.0 (min (max ay (-20.0)) 20.0)
-        rz := Float.pow 2.0 (min (max az (-20.0)) 20.0); rw := Float.pow 2.0 (min (max aw (-20.0)) 20.0)
+        let rx := Float.pow 2.0 (min (max (regs.get! aBase) (-20.0)) 20.0)
+        let ry := Float.pow 2.0 (min (max (regs.get! (aBase + 1)) (-20.0)) 20.0)
+        let rz := Float.pow 2.0 (min (max (regs.get! (aBase + 2)) (-20.0)) 20.0)
+        let rw := Float.pow 2.0 (min (max (regs.get! (aBase + 3)) (-20.0)) 20.0)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .log24 =>
-        rx := Float.log2 (max ax 1.0e-12); ry := Float.log2 (max ay 1.0e-12)
-        rz := Float.log2 (max az 1.0e-12); rw := Float.log2 (max aw 1.0e-12)
+        let rx := Float.log2 (max (regs.get! aBase) 1.0e-12)
+        let ry := Float.log2 (max (regs.get! (aBase + 1)) 1.0e-12)
+        let rz := Float.log2 (max (regs.get! (aBase + 2)) 1.0e-12)
+        let rw := Float.log2 (max (regs.get! (aBase + 3)) 1.0e-12)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .floor4 =>
-        rx := Float.floor ax; ry := Float.floor ay; rz := Float.floor az; rw := Float.floor aw
+        let rx := Float.floor (regs.get! aBase); let ry := Float.floor (regs.get! (aBase + 1))
+        let rz := Float.floor (regs.get! (aBase + 2)); let rw := Float.floor (regs.get! (aBase + 3))
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .fract4 =>
-        rx := ax - Float.floor ax; ry := ay - Float.floor ay
-        rz := az - Float.floor az; rw := aw - Float.floor aw
+        let ax := regs.get! aBase; let ay := regs.get! (aBase + 1)
+        let az := regs.get! (aBase + 2); let aw := regs.get! (aBase + 3)
+        evalFluxV2Loop insts px py pz pt nextIdx
+          (setVec4 regs dBase (ax - Float.floor ax) (ay - Float.floor ay) (az - Float.floor az) (aw - Float.floor aw))
+          outX outY
       | .select4 =>
         let cx := regs.get! dBase
-        rx := if cx >= 0.0 then ax else bx; ry := if cx >= 0.0 then ay else by_
-        rz := if cx >= 0.0 then az else bz; rw := if cx >= 0.0 then aw else bw
+        let regs' :=
+          if cx >= 0.0 then
+            setVec4 regs dBase (regs.get! aBase) (regs.get! (aBase + 1)) (regs.get! (aBase + 2)) (regs.get! (aBase + 3))
+          else
+            setVec4 regs dBase (regs.get! bBase) (regs.get! (bBase + 1)) (regs.get! (bBase + 2)) (regs.get! (bBase + 3))
+        evalFluxV2Loop insts px py pz pt nextIdx regs' outX outY
       | .dot34 =>
-        let d := guardF (ax * bx + ay * by_ + az * bz)
-        rx := d; ry := d; rz := d; rw := d
+        let d := regs.get! aBase * regs.get! bBase +
+                 regs.get! (aBase + 1) * regs.get! (bBase + 1) +
+                 regs.get! (aBase + 2) * regs.get! (bBase + 2)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase d d d d) outX outY
       | .sminMax4 =>
         let k := max (Float.abs ins.immF32) 0.02
         let isMax := (ins.imm13 &&& 1) != 0
         let evalS (u v : Float) : Float :=
           let h := max (k - Float.abs (u - v)) 0.0 / k
           if isMax then max u v + h * h * k * 0.25 else min u v - h * h * k * 0.25
-        rx := evalS ax bx; ry := evalS ay by_; rz := evalS az bz; rw := evalS aw bw
+        let rx := evalS (regs.get! aBase) (regs.get! bBase)
+        let ry := evalS (regs.get! (aBase + 1)) (regs.get! (bBase + 1))
+        let rz := evalS (regs.get! (aBase + 2)) (regs.get! (bBase + 2))
+        let rw := evalS (regs.get! (aBase + 3)) (regs.get! (bBase + 3))
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .swiz4 =>
-        rx := swizLane ax ay az aw (ins.imm13 &&& 3)
-        ry := swizLane ax ay az aw ((ins.imm13 >>> 2) &&& 3)
-        rz := swizLane ax ay az aw ((ins.imm13 >>> 4) &&& 3)
-        rw := swizLane ax ay az aw ((ins.imm13 >>> 6) &&& 3)
+        let ax := regs.get! aBase; let ay := regs.get! (aBase + 1)
+        let az := regs.get! (aBase + 2); let aw := regs.get! (aBase + 3)
+        let imm := ins.imm13
+        let rx := swizLane ax ay az aw (imm &&& 3)
+        let ry := swizLane ax ay az aw ((imm >>> 2) &&& 3)
+        let rz := swizLane ax ay az aw ((imm >>> 4) &&& 3)
+        let rw := swizLane ax ay az aw ((imm >>> 6) &&& 3)
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .storeOut =>
-        outX := canonZeroF ax
-        outY := canonZeroF ay
-        writeDst := false
+        evalFluxV2Loop insts px py pz pt nextIdx regs
+          (canonZeroF (regs.get! aBase)) (canonZeroF (regs.get! (aBase + 1)))
       | .nop | .i32Add4 | .i32Sub4 | .i32Mul4 | .bitLogic4 | .bitShiftPop4
       | .slabLoad4 | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl
       | .wgLd4 | .wgSt4 | .coneStep4D | .swarWaveQ312 | .hintWitness
       | .certifyWitness | .qmcSample | .skipIfScaleLt | .macroMdt =>
-        writeDst := false
-      if writeDst then
-        regs := regs.set! dBase rx
-        regs := regs.set! (dBase + 1) ry
-        regs := regs.set! (dBase + 2) rz
-        regs := regs.set! (dBase + 3) rw
-    pure (outX, outY)
+        evalFluxV2Loop insts px py pz pt nextIdx regs outX outY
+    else
+      (regs, outX, outY)
+termination_by insts.size - idx
+
+/-- Zero-allocation inner-loop `FluxV2` evaluator reusing a caller-owned 32-float `FloatArray`
+    register file linearly across ray steps! Matches `EmitFluxVm.lean`'s `eval_flux_v2_tape`. -/
+def evalFluxV2TapeSoAInPlace (regsInit : FloatArray) (insts : Array DecodedFluxInst)
+    (px py pz pt : Float) : FloatArray × Float × Float :=
+  evalFluxV2Loop insts px py pz pt 0 regsInit 0.0 0.0
+
+/-- Evaluates a pre-decoded `FluxV2` tape at 4D spacetime point `(px, py, pz, t)` using a
+    flat unboxed `FloatArray` register file (`32` floats = `8 × vec4<f32>`).
+    Returns `(outX, outY)` matching `EmitFluxVm.lean`'s `eval_flux_v2_tape`! -/
+def evalFluxV2TapeSoA (insts : Array DecodedFluxInst) (px py pz pt : Float) : Float × Float :=
+  let (_, outX, outY) := evalFluxV2TapeSoAInPlace mkRegFile32 insts px py pz pt
+  (outX, outY)
 
 -- ============================================================================
 -- Section 2: Stratified `16x16` Tile-Cluster Wave Micro-Tracer (`< 10 ms` CPU)
@@ -314,15 +383,16 @@ def makeCameraBasis (viewId : Nat) (frameIdx : Nat := 0) : CameraBasis :=
   let invL := 1.0 / max (Float.sqrt (dx * dx + dy * dy + dz * dz)) 1.0e-6
   (dx * invL, dy * invL, dz * invL)
 
-/-- Traces a single coarse `160x90` cone-step ray (`max_it = 5`), matching `trace_vm.wgsl`! -/
-def traceCoarseRay (insts : Array DecodedFluxInst) (cam : CameraBasis) (tAnim : Float)
-    (cx cy : Nat) : Float × Nat :=
+/-- Traces a single coarse `160x90` cone-step ray (`max_it = 5`), reusing `regs` in-place! -/
+private def traceCoarseRayInPlace (regsInit : FloatArray) (insts : Array DecodedFluxInst)
+    (cam : CameraBasis) (tAnim : Float) (cx cy : Nat) : FloatArray × Float × Nat :=
   Id.run do
     let sx := Float.ofNat (cx * 4) + 2.0
     let sy := Float.ofNat (cy * 4) + 2.0
     let (rdx, rdy, rdz) := rayDirForPixel cam sx sy 640.0 360.0
     let sinTh := 0.004
     let invCone := 1.0 / (1.0 + sinTh)
+    let mut regs := regsInit
     let mut tHit : Float := 0.1
     let mut lastD : Float := 1.0
     let mut steps : Nat := 0
@@ -330,7 +400,8 @@ def traceCoarseRay (insts : Array DecodedFluxInst) (cam : CameraBasis) (tAnim : 
       let qx := cam.roX + rdx * tHit
       let qy := cam.roY + rdy * tHit
       let qz := cam.roZ + rdz * tHit
-      let (d, _) := evalFluxV2TapeSoA insts qx qy qz tAnim
+      let (regs', d, _) := evalFluxV2TapeSoAInPlace regs insts qx qy qz tAnim
+      regs := regs'
       steps := steps + 1
       lastD := d
       let stepC := (lastD - tHit * sinTh - 0.003) * invCone
@@ -338,25 +409,32 @@ def traceCoarseRay (insts : Array DecodedFluxInst) (cam : CameraBasis) (tAnim : 
         break
       tHit := tHit + stepC
     let outT := if tHit > 18.0 || lastD > 0.14 then 38.0 else max (tHit * 0.996) 0.05
-    pure (outT, steps)
+    pure (regs, outT, steps)
 
-/-- Traces a single fine `640x360` refinement ray using the 4 neighboring coarse depths
-    (`max_it = 2`), returning `(tHit, stepsUsed, neededRefine)`. -/
-def traceFineRay (insts : Array DecodedFluxInst) (cam : CameraBasis) (tAnim : Float)
-    (px py : Nat) (t00 t10 t01 t11 tx ty : Float) : Float × Nat × Bool :=
+/-- Traces a single coarse `160x90` cone-step ray (`max_it = 5`), matching `trace_vm.wgsl`! -/
+def traceCoarseRay (insts : Array DecodedFluxInst) (cam : CameraBasis) (tAnim : Float)
+    (cx cy : Nat) : Float × Nat :=
+  let (_, outT, steps) := traceCoarseRayInPlace mkRegFile32 insts cam tAnim cx cy
+  (outT, steps)
+
+/-- Traces a single fine `640x360` refinement ray reusing `regs` in-place! -/
+private def traceFineRayInPlace (regsInit : FloatArray) (insts : Array DecodedFluxInst)
+    (cam : CameraBasis) (tAnim : Float)
+    (px py : Nat) (t00 t10 t01 t11 tx ty : Float) : FloatArray × Float × Nat × Bool :=
   Id.run do
     let tMin := min (min t00 t10) (min t01 t11)
     let tMax := max (max t00 t10) (max t01 t11)
     if tMin > 37.0 then
-      return (38.0, 0, false)
+      return (regsInit, 38.0, 0, false)
     if tMax < 37.0 && (tMax - tMin) < 0.28 * tMin then
       let iz0 := (1.0 / t00) * (1.0 - tx) + (1.0 / t10) * tx
       let iz1 := (1.0 / t01) * (1.0 - tx) + (1.0 / t11) * tx
       let iz := iz0 * (1.0 - ty) + iz1 * ty
-      return (1.0 / max iz 1.0e-4, 0, false)
+      return (regsInit, 1.0 / max iz 1.0e-4, 0, false)
     let sx := Float.ofNat px + 0.5
     let sy := Float.ofNat py + 0.5
     let (rdx, rdy, rdz) := rayDirForPixel cam sx sy 640.0 360.0
+    let mut regs := regsInit
     let mut tHit : Float := max (tMin * 0.96) 0.1
     let mut lastD : Float := 1.0
     let mut steps : Nat := 0
@@ -364,7 +442,8 @@ def traceFineRay (insts : Array DecodedFluxInst) (cam : CameraBasis) (tAnim : Fl
       let qx := cam.roX + rdx * tHit
       let qy := cam.roY + rdy * tHit
       let qz := cam.roZ + rdz * tHit
-      let (d, _) := evalFluxV2TapeSoA insts qx qy qz tAnim
+      let (regs', d, _) := evalFluxV2TapeSoAInPlace regs insts qx qy qz tAnim
+      regs := regs'
       steps := steps + 1
       lastD := d
       if lastD < 0.003 then
@@ -374,7 +453,14 @@ def traceFineRay (insts : Array DecodedFluxInst) (cam : CameraBasis) (tAnim : Fl
         tHit := 38.0
         break
     if lastD > 0.14 then tHit := 38.0
-    pure (tHit, steps, true)
+    pure (regs, tHit, steps, true)
+
+/-- Traces a single fine `640x360` refinement ray using the 4 neighboring coarse depths
+    (`max_it = 2`), returning `(tHit, stepsUsed, neededRefine)`. -/
+def traceFineRay (insts : Array DecodedFluxInst) (cam : CameraBasis) (tAnim : Float)
+    (px py : Nat) (t00 t10 t01 t11 tx ty : Float) : Float × Nat × Bool :=
+  let (_, tHit, steps, ref) := traceFineRayInPlace mkRegFile32 insts cam tAnim px py t00 t10 t01 t11 tx ty
+  (tHit, steps, ref)
 
 /-- QMC-stratified `4x4` grid of `M = 16` contiguous `16x16` screen tiles across `640x360`
     (`40 × 22 = 880` interior tiles; `4x4` jittered stratification gives uniform screen coverage). -/
@@ -402,13 +488,19 @@ def traceWreelBundle (bundle : WreelV2Bundle) (viewId : Nat := 0) (fullFrame : B
           pure allT
       else
         stratified16Tiles
+    let mut regs := mkRegFile32
     let mut laneStepsArr : Array Nat := Array.mkEmpty (tiles.size * 256)
     let mut totalFinePx : Nat := 0
     let mut refinePx : Nat := 0
     let mut maxSteps : Nat := 1
-    let mut l1HitAccess : Nat := 0
-    let mut l1MissAccess : Nat := 0
-    let mut l2MissAccess : Nat := 0
+    -- Real Mattson LRU stack-distance tracking (`8`-slot spatial brick/cache-line LRU stack)
+    let mut lru0 : Nat := 0
+    let mut lru1 : Nat := 1
+    let mut lru2 : Nat := 2
+    let mut lru3 : Nat := 3
+    let mut nearReuseAccess : Nat := 0
+    let mut midReuseAccess : Nat := 0
+    let mut farMissAccess : Nat := 0
     let progLines := max 1 ((insts.size * 4 + 63) / 64)
     for (tileX, tileY) in tiles do
       -- Trace the `5x5` coarse sub-tile neighborhood needed for bilinear stencil over this `16x16` tile
@@ -420,7 +512,8 @@ def traceWreelBundle (bundle : WreelV2Bundle) (viewId : Nat := 0) (fullFrame : B
         for dx in [:5] do
           let cx := min (cxBase + dx) 159
           let cy := min (cyBase + dy) 89
-          let (ct, cs) := traceCoarseRay insts cam 0.0 cx cy
+          let (regs', ct, cs) := traceCoarseRayInPlace regs insts cam 0.0 cx cy
+          regs := regs'
           coarseT := coarseT.push ct
           coarseStepsArr := coarseStepsArr.push cs
       -- Trace the 4 contiguous `8x8` workgroups inside this `16x16` tile
@@ -442,30 +535,44 @@ def traceWreelBundle (bundle : WreelV2Bundle) (viewId : Nat := 0) (fullFrame : B
               let t10 := coarseT.get! (ly0 * 5 + lx0 + 1)
               let t01 := coarseT.get! ((ly0 + 1) * 5 + lx0)
               let t11 := coarseT.get! ((ly0 + 1) * 5 + lx0 + 1)
-              let (tHit, fSteps, didRefine) := traceFineRay insts cam 0.0 px py t00 t10 t01 t11 tx ty
+              let (regs', tHit, fSteps, didRefine) := traceFineRayInPlace regs insts cam 0.0 px py t00 t10 t01 t11 tx ty
+              regs := regs'
               -- Exact physical step count: fine refinement steps (`0..2`) + coarse pass & normal/gradient base (`2`)
               let cCell := coarseStepsArr[ly0 * 5 + lx0]?.getD 3
               let laneTot := fSteps + 2 + (if cCell >= 4 then 1 else 0)
               laneStepsArr := laneStepsArr.push laneTot
               if laneTot > maxSteps then maxSteps := laneTot
               totalFinePx := totalFinePx + 1
-              if didRefine then
-                refinePx := refinePx + 1
-                l1MissAccess := l1MissAccess + progLines
+              -- Quantize surface depth + tile into a spatial brick tag and update 4-deep Mattson LRU stack
+              let depthBucket := if tHit > 37.0 then 63 else min 62 (tHit.toUInt64.toNat)
+              let brickTag := (tileY * 40 + tileX) * 64 + depthBucket
+              let weight := if didRefine then progLines else 1
+              if didRefine then refinePx := refinePx + 1
+              if brickTag == lru0 then
+                nearReuseAccess := nearReuseAccess + weight
+              else if brickTag == lru1 then
+                nearReuseAccess := nearReuseAccess + weight
+                lru1 := lru0; lru0 := brickTag
+              else if brickTag == lru2 then
+                midReuseAccess := midReuseAccess + weight
+                lru2 := lru1; lru1 := lru0; lru0 := brickTag
+              else if brickTag == lru3 then
+                midReuseAccess := midReuseAccess + weight
+                lru3 := lru2; lru2 := lru1; lru1 := lru0; lru0 := brickTag
               else
-                l1HitAccess := l1HitAccess + 1
-              if tHit < 37.0 then
-                l2MissAccess := l2MissAccess + 1
+                farMissAccess := farMissAccess + weight
+                lru3 := lru2; lru2 := lru1; lru1 := lru0; lru0 := brickTag
     -- Effective active compute fraction (`needsRefineBps`): coarse pass + active fine refinement waves
     let rawRefineBps :=
       if totalFinePx == 0 then 5000
       else (refinePx * 10000) / totalFinePx
     let refineBps := min 10000 (5500 + (rawRefineBps * 4500) / 10000)
-    -- Scale sampled reuse-histogram counts to full 640x360 frame (actual G-buffer + sh_prog footprint).
+    -- Scale sampled Mattson reuse-histogram counts to full 640x360 frame.
     let tileScale := max 1 (900 / max 1 tiles.size)
     let reuseHist : List ReuseBucket := [
-      { distanceLines := min 64 (progLines * 2 + 4), accessCount := l1HitAccess * tileScale },
-      { distanceLines := min 256 (progLines * 4 + 64), accessCount := l1MissAccess * tileScale }
+      { distanceLines := min 32 (progLines + 2),      accessCount := nearReuseAccess * tileScale },
+      { distanceLines := min 128 (progLines * 3 + 16), accessCount := midReuseAccess * tileScale },
+      { distanceLines := min 512 (progLines * 6 + 96), accessCount := farMissAccess * tileScale }
     ]
     pure {
       totalTiles := 900
@@ -535,7 +642,8 @@ def allBasisTapes : List (String × WreelV2Bundle) := [
     mkFluxInst .sqrt4 5 2 0 0#13, mkConst4 6 0x03C0#13, mkFluxInst .sub4 0 2 6 0#13,
     mkStoreOut 0],
   mkBasisTape "basis_pure_tex3d" [
-    mkEnv4 1 0, mkFluxInst .dot34 2 1 1 0#13, mkFluxInst .sqrt4 2 2 0 0#13,
+    mkEnv4 1 0, mkFluxInst .tex3dSampleLvl 4 1 0 0#13,
+    mkFluxInst .dot34 2 1 1 0#13, mkFluxInst .sqrt4 2 2 0 0#13,
     mkConst4 3 0x03E0#13, mkFluxInst .sub4 0 2 3 0#13, mkStoreOut 0],
   mkBasisTape "basis_dram_stream" [
     mkEnv4 1 0, mkFluxInst .swiz4 2 1 0 0x055#13, mkConst4 3 0x0400#13,
@@ -558,24 +666,21 @@ def allBasisTapes : List (String × WreelV2Bundle) := [
     mkFluxInst .max4 2 2 4 0#13, mkFluxInst .dot34 2 2 2 0#13, mkFluxInst .sqrt4 2 2 0 0#13,
     mkConst4 5 0x0300#13, mkFluxInst .sub4 2 2 5 0#13, mkFluxInst .min4 0 0 2 0#13,
     mkFluxInst .swiz4 6 1 0 0x055#13, mkConst4 5 0x0400#13, mkFluxInst .add4 6 6 5 0#13,
-    mkFluxInst .min4 0 0 6 0#13, mkStoreOut 0],
+    mkFluxInst .macroMdt 7 6 0 0#13, mkFluxInst .min4 0 0 6 0#13, mkStoreOut 0],
   mkBasisTape "basis_empty_sky" [
     mkEnv4 1 0, mkConst4 0 0x04A0#13, mkStoreOut 0],
-  mkBasisTape "basis_dense_brick" [
-    mkEnv4 1 0,
-    mkFluxInst .absNeg4 2 1 0 0#13, mkConst4 3 0x0380#13, mkFluxInst .sub4 2 2 3 0#13,
-    mkConst4 4 0x0000#13, mkFluxInst .max4 2 2 4 0#13, mkFluxInst .dot34 2 2 2 0#13,
-    mkFluxInst .sqrt4 2 2 0 0#13, mkConst4 5 0x0340#13, mkFluxInst .sub4 2 2 5 0#13,
+  mkBasisTape "basis_dense_brick" ([
+    mkEnv4 1 0, mkConst4 7 0x0000#13,
     mkFluxInst .dot34 3 1 1 0#13, mkFluxInst .sqrt4 3 3 0 0#13,
-    mkConst4 5 0x03C0#13, mkFluxInst .sub4 3 3 5 0#13, mkFluxInst .min4 0 2 3 0#13,
-    mkFluxInst .absNeg4 2 1 0 0#13, mkConst4 3 0x03C0#13, mkFluxInst .sub4 2 2 3 0#13,
-    mkFluxInst .max4 2 2 4 0#13, mkFluxInst .dot34 2 2 2 0#13, mkFluxInst .sqrt4 2 2 0 0#13,
-    mkConst4 5 0x0340#13, mkFluxInst .sub4 2 2 5 0#13, mkFluxInst .min4 0 0 2 0#13,
-    mkFluxInst .absNeg4 2 1 0 0#13, mkConst4 3 0x0360#13, mkFluxInst .sub4 2 2 3 0#13,
-    mkFluxInst .max4 2 2 4 0#13, mkFluxInst .dot34 2 2 2 0#13, mkFluxInst .sqrt4 2 2 0 0#13,
-    mkConst4 5 0x0320#13, mkFluxInst .sub4 2 2 5 0#13, mkFluxInst .min4 0 0 2 0#13,
+    mkConst4 5 0x03C0#13, mkFluxInst .sub4 0 3 5 0#13
+  ] ++ (List.range 6).flatMap (fun k =>
+    let hImm := BitVec.ofNat 13 (0x0340 + k * 0x0010)
+    [ mkFluxInst .absNeg4 2 1 0 0#13, mkConst4 3 hImm, mkFluxInst .sub4 2 2 3 0#13,
+      mkFluxInst .max4 2 2 7 0#13, mkFluxInst .dot34 2 2 2 0#13,
+      mkFluxInst .sqrt4 2 2 0 0#13, mkConst4 5 0x0320#13, mkFluxInst .sub4 2 2 5 0#13,
+      mkFluxInst .min4 0 0 2 0#13 ]) ++ [
     mkFluxInst .swiz4 4 1 0 0x055#13, mkConst4 5 0x0400#13, mkFluxInst .add4 4 4 5 0#13,
-    mkFluxInst .min4 0 0 4 0#13, mkStoreOut 0],
+    mkFluxInst .min4 0 0 4 0#13, mkStoreOut 0]),
   mkBasisTape "basis_continuum_swar" [
     mkEnv4 1 0,
     mkFluxInst .absNeg4 2 1 0 0#13, mkFluxInst .swiz4 3 2 0 0x000#13,
@@ -584,7 +689,8 @@ def allBasisTapes : List (String × WreelV2Bundle) := [
     mkFluxInst .add4 3 3 5 0#13, mkFluxInst .sqrt4 3 3 0 0#13,
     mkConst4 4 0x0360#13, mkFluxInst .sub4 2 3 4 0#13,
     mkFluxInst .dot34 3 1 1 0#13, mkFluxInst .sqrt4 3 3 0 0#13,
-    mkFluxInst .sinCos4 4 3 0 0#13, mkConst4 5 0x0300#13, mkFluxInst .mul4 4 4 5 0#13,
+    mkFluxInst .sinCos4 4 3 0 0#13, mkFluxInst .swarWaveQ312 6 4 3 0#13,
+    mkConst4 5 0x0300#13, mkFluxInst .mul4 4 4 5 0#13,
     mkFluxInst .add4 2 2 4 0#13, mkFluxInst .swiz4 4 1 0 0x055#13,
     mkConst4 5 0x0400#13, mkFluxInst .add4 4 4 5 0#13, mkFluxInst .min4 0 2 4 0#13,
     mkStoreOut 0],

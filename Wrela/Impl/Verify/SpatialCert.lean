@@ -176,4 +176,31 @@ def certifyBaselineSpatialScene : Except String Nat := do
     throw "FAIL SpatialCert: navigable corridor verification failed"
   pure (1 + segs.length)
 
+/-- Certifies navigable corridor clearance over a REAL lifted `FluxDomainExpr` from a `.wrela`
+    game scene along `waypoints` with capsule radius `radiusMicro`. -/
+def certifySceneNavigableExpr (sceneName : String) (worldExpr : FluxDomainExpr)
+    (waypoints : List Vec3Micro) (radiusMicro : Nat) : Except String Nat := do
+  match waypoints, waypoints.getLast? with
+  | start :: _, some goal =>
+    let segs ← match synthesizeCorridorChain worldExpr radiusMicro waypoints with
+      | some s => pure s
+      | none =>
+        throw s!"FAIL SpatialCert ({sceneName}): failed to synthesize navigable corridor witness (r={radiusMicro} um)"
+    if !certifyNavigableRuntime worldExpr start goal radiusMicro segs then
+      throw s!"FAIL SpatialCert ({sceneName}): checkNavigable rejected synthesized corridor witness"
+    pure segs.length
+  | _, _ => throw s!"FAIL SpatialCert ({sceneName}): empty waypoint list"
+
+/-- Certifies octree disjointness clearance between two REAL lifted `FluxDomainExpr` primitives
+    extracted from a `.wrela` game scene over `box`. -/
+def certifySceneDisjointExpr (sceneName : String) (fA fB : FluxDomainExpr)
+    (box : Box3Micro) (clearanceMicro : Nat) : Except String Nat := do
+  let oct ← match synthesizeOctreeSeparation fA fB (Int.ofNat clearanceMicro) 5 box with
+    | some o => pure o
+    | none =>
+      throw s!"FAIL SpatialCert ({sceneName}): failed to synthesize disjoint octree witness (clearance={clearanceMicro} um)"
+  if !certifyDisjointRuntime fA fB box clearanceMicro oct then
+    throw s!"FAIL SpatialCert ({sceneName}): checkDisjoint rejected synthesized octree witness"
+  pure 1
+
 end Wrela.Impl.Verify.SpatialCert

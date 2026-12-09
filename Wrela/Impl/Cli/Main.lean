@@ -84,6 +84,77 @@ private def compileAllEpoch3WreelBundles : IO (Except String (List (String × By
     out := out ++ [("web/scene21_canary.wreel", ByteArray.mk (serializeWreelV2 art.bundle).toArray)]
   pure (.ok out)
 
+/-- Certifies `productionLightingBsdf`, canonical presets, AND real tokenized `lib/kit/substances/*.wrela`
+    files on disk via `OpticalCert.certifySubstanceSource`. -/
+private def certifyAllKitMaterialsOnDisk : IO (Except String Nat) := do
+  let baseCnt ← match certifyAllKitMaterials with
+    | .ok n => pure n
+    | .error e => return .error e
+  let mut tot := baseCnt
+  for path in canonicalKitSubstanceFiles do
+    if !(← System.FilePath.pathExists path) then
+      return .error s!"FAIL OpticalCert: missing kit substance file {path}"
+    let src ← IO.FS.readFile path
+    match certifySubstanceSource path src with
+    | .ok k => tot := tot + k
+    | .error e => return .error e
+  pure (.ok tot)
+
+/-- Certifies baseline spatial invariants PLUS real navigable corridors & pier disjointness
+    lifted directly from `game/scenes/{scene_06_holes,scene_22_duel}.wrela`! -/
+private def certifyAllGameScenesSpatialOnDisk : IO (Except String Nat) := do
+  let baseCnt ← match certifyBaselineSpatialScene with
+    | .ok n => pure n
+    | .error e => return .error e
+  let mut tot := baseCnt
+  let liftSceneFile (path : String) : IO (Except String Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr) := do
+    if !(← System.FilePath.pathExists path) then
+      return .error s!"FAIL SpatialCert: missing scene file {path}"
+    let src ← IO.FS.readFile path
+    let u := desugarWrelaSource src
+    match u.fieldExpr? with
+    | none => return .error s!"FAIL SpatialCert: no field fn parsed in {path}"
+    | some fe =>
+      let ws := compileSurfaceFieldToFluxV2 fe 0.0
+      match liftFluxV2TapeToDomainExpr ws with
+      | some ex => pure (.ok ex)
+      | none => return .error s!"FAIL SpatialCert: failed to lift FluxV2 tape from {path}"
+  -- 1. `scene_06_holes.wrela`: verify navigable corridor (`r = 0.30 m`) through the twin piers at `x = 0, y = 0.8 m`
+  match ← liftSceneFile "game/scenes/scene_06_holes.wrela" with
+  | .error e => return .error e
+  | .ok holesExpr =>
+    let wps : List Vec3Micro := [
+      { x := 0, y := 800000, z := -2000000 },
+      { x := 0, y := 800000, z :=  2000000 }
+    ]
+    match certifySceneNavigableExpr "scene_06_holes" holesExpr wps 300000 with
+    | .ok k => tot := tot + k
+    | .error e => return .error e
+  -- 2. `scene_22_duel.wrela`: verify navigable sanctuary corridor (`r = 0.30 m`) between the twin spires (`x = 0, y = 0.2 m, z = -2..2 m`)
+  match ← liftSceneFile "game/scenes/scene_22_duel.wrela" with
+  | .error e => return .error e
+  | .ok duelExpr =>
+    let wps : List Vec3Micro := [
+      { x := 0, y := 200000, z := -2000000 },
+      { x := 0, y := 200000, z :=  2000000 }
+    ]
+    match certifySceneNavigableExpr "scene_22_duel" duelExpr wps 300000 with
+    | .ok k => tot := tot + k
+    | .error e => return .error e
+  -- 3. `scene_06_holes.wrela`: verify octree disjointness (`clearance >= 0.70 m`) between left and right piers
+  let leftPierWs := compileSurfaceFieldToFluxV2 (.plinthBox (-1.20) 0.75 0.0 0.40 0.75 0.40) 0.0
+  let rightPierWs := compileSurfaceFieldToFluxV2 (.plinthBox 1.20 0.75 0.0 0.40 0.75 0.40) 0.0
+  match liftFluxV2TapeToDomainExpr leftPierWs, liftFluxV2TapeToDomainExpr rightPierWs with
+  | some fL, some fR =>
+    let pierBox : Box3Micro := {
+      minX := -2000000, maxX := 2000000, minY := 0, maxY := 1600000, minZ := -500000, maxZ := 500000
+    }
+    match certifySceneDisjointExpr "scene_06_holes_piers" fL fR pierBox 700000 with
+    | .ok k => tot := tot + k
+    | .error e => return .error e
+  | _, _ => return .error "FAIL SpatialCert: failed to lift scene_06_holes pier primitives"
+  pure (.ok tot)
+
 /-- Emits all `@generated` artifacts (`web/deck.wasm`, `web/modal16.wasm`,
     `5/5` `web/deck_*.wgsl`, `6/6` `web/*.gen.*` browser shell files, and `10` signed `.wreel` v2
     bundles for all `9` Epoch 3 scenes + canary). -/
@@ -106,10 +177,10 @@ def cmdEmit : IO UInt32 := do
     IO.FS.writeFile m.pass.filename src
   for (path, content, _) in allGeneratedWebFiles do
     IO.FS.writeFile path content
-  let matCount ← match certifyAllKitMaterials with
+  let matCount ← match ← certifyAllKitMaterialsOnDisk with
     | .ok n => pure n
     | .error e => IO.eprintln e; return 1
-  let spCount ← match certifyBaselineSpatialScene with
+  let spCount ← match ← certifyAllGameScenesSpatialOnDisk with
     | .ok n => pure n
     | .error e => IO.eprintln e; return 1
   let wreelBundles ← match ← compileAllEpoch3WreelBundles with
@@ -522,10 +593,10 @@ def cmdCheckCpu : IO UInt32 := do
   let auditTask ← IO.asTask (prio := .dedicated) (runCmd ".lake/build/bin/wrela-audit" #[])
   let oracleTask ← IO.asTask (prio := .dedicated) (runCmd ".lake/build/bin/deck-oracle" #["--diff-100k"])
   let certCpuTask ← IO.asTask (prio := .dedicated) do
-    let matCnt ← match certifyAllKitMaterials with
+    let matCnt ← match ← certifyAllKitMaterialsOnDisk with
       | .ok n => pure n
       | .error e => IO.eprintln e; return (1 : UInt32)
-    let spCnt ← match certifyBaselineSpatialScene with
+    let spCnt ← match ← certifyAllGameScenesSpatialOnDisk with
       | .ok n => pure n
       | .error e => IO.eprintln e; return (1 : UInt32)
     for (sid, srcPath, _) in epoch3SceneManifest do

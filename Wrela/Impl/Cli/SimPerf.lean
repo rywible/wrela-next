@@ -465,8 +465,8 @@ def cmdSim (scene view : Nat) (fullFrame : Bool := false) (calibrate : Bool := f
   for (g, expMs, wcetMs) in rows do
     let fps := if expMs > 0.001 then 1000.0 / expMs else 9999.0
     IO.println s!"  {g.name}: expected={fmt2 expMs} ms ({fmt2 fps} FPS) wcet={fmt2 wcetMs} ms [{g.displayName}]"
-  if !fullFrame && cpuMs > 25.0 then
-    IO.eprintln s!"FAIL sim CPU budget: {fmt2 cpuMs} ms exceeds 25.0 ms ceiling"
+  if !fullFrame && cpuMs > 10.0 then
+    IO.eprintln s!"FAIL sim CPU budget: {fmt2 cpuMs} ms exceeds 10.0 ms ceiling"
     return 1
   IO.println s!"PASS sim (scene={scene} view={view}): 9/9 GPUs predicted in {fmt2 cpuMs} ms CPU (0 Chromium launches)"
   pure 0

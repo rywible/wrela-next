@@ -34,6 +34,8 @@ structure SymVec4 where
   z : FluxDomainExpr
   w : FluxDomainExpr
   sqTerms  : List FluxDomainExpr := []
+  sqTermsY : List FluxDomainExpr := []
+  sqTermsZ : List FluxDomainExpr := []
   sqConst? : Option (BitVec 13) := none
   posConst? : Option (BitVec 13) := none
 
@@ -42,7 +44,14 @@ private def symEnv0 : SymVec4 := { x := .var 0, y := .var 1, z := .var 2, w := .
 
 private def symBroadcast (e : FluxDomainExpr) (sqTerms : List FluxDomainExpr := [])
     (posConst? : Option (BitVec 13) := none) : SymVec4 :=
-  { x := e, y := e, z := e, w := e, sqTerms := sqTerms, posConst? := posConst? }
+  { x := e, y := e, z := e, w := e, sqTerms := sqTerms, sqTermsY := sqTerms, sqTermsZ := sqTerms, posConst? := posConst? }
+
+private def applySymBcast (v : SymVec4) (m : BcastMode) : SymVec4 :=
+  match m with
+  | .xyzw => v
+  | .xxxx => { x := v.x, y := v.x, z := v.x, w := v.x, sqTerms := v.sqTerms, sqTermsY := v.sqTerms, sqTermsZ := v.sqTerms, sqConst? := v.sqConst?, posConst? := v.posConst? }
+  | .yyyy => { x := v.y, y := v.y, z := v.y, w := v.y, sqTerms := v.sqTermsY, sqTermsY := v.sqTermsY, sqTermsZ := v.sqTermsY, sqConst? := v.sqConst?, posConst? := v.posConst? }
+  | .zzzz => { x := v.z, y := v.z, z := v.z, w := v.z, sqTerms := v.sqTermsZ, sqTermsY := v.sqTermsZ, sqTermsZ := v.sqTermsZ, sqConst? := v.sqConst?, posConst? := v.posConst? }
 
 private def symLane (v : SymVec4) (sel : Nat) : FluxDomainExpr :=
   match sel &&& 3 with
@@ -69,7 +78,7 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
       | none => return none
       | some di =>
         let va := regs[di.ra.toNat]?.getD symZero
-        let vb := regs[di.rb.toNat]?.getD symZero
+        let vb := applySymBcast (regs[di.rb.toNat]?.getD symZero) di.bcastB
         let vc := regs[di.writeReg]?.getD symZero
         let imm := di.imm13
         let immN := imm.toNat
@@ -83,11 +92,21 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
           res := symBroadcast (.constF12 imm) [] pc
         | .add4 =>
           let base := mapSym2 FluxDomainExpr.add va vb
-          if !va.sqTerms.isEmpty && !vb.sqTerms.isEmpty then
-            res := { base with sqTerms := va.sqTerms ++ vb.sqTerms }
-          else if !va.sqTerms.isEmpty && vb.posConst?.isSome then
+          let combSq (a b : List FluxDomainExpr) : List FluxDomainExpr :=
+            if !a.isEmpty && !b.isEmpty then a ++ b else []
+          let sqX := combSq va.sqTerms vb.sqTerms
+          let sqY := combSq va.sqTermsY vb.sqTermsY
+          let sqZ := combSq va.sqTermsZ vb.sqTermsZ
+          if !sqX.isEmpty || !sqY.isEmpty || !sqZ.isEmpty then
+            let sc? := match va.sqConst?, vb.sqConst? with
+              | none, none => none
+              | some c, none => some c
+              | none, some c => some c
+              | some _, some _ => none
+            res := { base with sqTerms := sqX, sqTermsY := sqY, sqTermsZ := sqZ, sqConst? := sc? }
+          else if !va.sqTerms.isEmpty && vb.posConst?.isSome && va.sqConst?.isNone then
             res := { base with sqTerms := va.sqTerms, sqConst? := vb.posConst? }
-          else if !vb.sqTerms.isEmpty && va.posConst?.isSome then
+          else if !vb.sqTerms.isEmpty && va.posConst?.isSome && vb.sqConst?.isNone then
             res := { base with sqTerms := vb.sqTerms, sqConst? := va.posConst? }
           else
             res := base
@@ -95,8 +114,10 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
           res := mapSym2 FluxDomainExpr.sub va vb
         | .mul4 =>
           let base := mapSym2 FluxDomainExpr.mul va vb
-          let sqs := if di.ra == di.rb then [va.x] else []
-          res := { base with sqTerms := sqs }
+          if di.ra == di.rb && di.bcastB == .xyzw then
+            res := { base with sqTerms := [va.x], sqTermsY := [va.y], sqTermsZ := [va.z] }
+          else
+            res := base
         | .div4 =>
           res := mapSym2 FluxDomainExpr.div va vb
         | .min4 =>
@@ -169,11 +190,13 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
         | .storeOut =>
           outExpr := some va.x
           writeDst := false
-        | .nop | .i32Add4 | .i32Sub4 | .i32Mul4 | .bitLogic4 | .bitShiftPop4
-        | .slabLoad4 | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl
-        | .wgLd4 | .wgSt4 | .coneStep4D | .swarWaveQ312 | .hintWitness
-        | .certifyWitness | .qmcSample | .skipIfScaleLt | .macroMdt =>
+        | .nop | .hintWitness | .certifyWitness | .skipIfScaleLt =>
           writeDst := false
+        | .i32Add4 | .i32Sub4 | .i32Mul4 | .bitLogic4 | .bitShiftPop4
+        | .slabLoad4 | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl
+        | .wgLd4 | .wgSt4 | .coneStep4D | .swarWaveQ312 | .qmcSample | .macroMdt =>
+          -- Fail closed on unsupported state-mutating / unmodeled opcodes!
+          return none
         if writeDst && di.writeReg < regs.size then
           regs := regs.set! di.writeReg res
     pure outExpr

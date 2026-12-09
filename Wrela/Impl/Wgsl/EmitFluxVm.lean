@@ -30,6 +30,7 @@ import Wrela.Spec.Epoch2.WgslSemantics
 import Wrela.Spec.Epoch2.GpuRing
 import Wrela.Spec.Epoch2.Certifier
 import Wrela.Impl.Deck.EmitAotWasm
+import Wrela.Impl.Verify.OpticalCert
 
 namespace Wrela.Impl.Wgsl.EmitFluxVm
 
@@ -42,6 +43,13 @@ open Wrela.Spec.Epoch2.WgslSemantics
 open Wrela.Spec.Epoch2.GpuRing
 open Wrela.Spec.Epoch2.Certifier
 open Wrela.Impl.Deck.EmitAotWasm
+open Wrela.Impl.Verify.OpticalCert
+
+private def fmtMicroToF32 (u : Nat) : String :=
+  let whole := u / 1000000
+  let frac := (u % 1000000) / 10000
+  let pad := if frac < 10 then s!"0{frac}" else s!"{frac}"
+  s!"{whole}.{pad}"
 
 -- ---- Single-Source-of-Truth Epoch 2 Pass Suite & Algebraic ASTs ----
 
@@ -665,10 +673,10 @@ def emitFluxVmWgsl (pass : WgslPassTag) : String :=
     "  let hvec = h_raw * inverseSqrt(max(dot(h_raw, h_raw), 1e-12));\n" ++
     "  let ndh = max(dot(nrm, hvec), 0.0);\n" ++
     "  let vdh = max(dot(view_dir, hvec), 0.0);\n" ++
-    "  let roughness: f32 = 0.32;\n" ++
+    s!"  let roughness: f32 = {fmtMicroToF32 productionLightingRoughnessMicro};\n" ++
     "  let alpha = roughness * roughness;\n" ++
     "  let a2 = alpha * alpha;\n" ++
-    "  let f0: f32 = 0.04;\n" ++
+    s!"  let f0: f32 = {fmtMicroToF32 productionLightingF0Micro};\n" ++
     "  let omv = 1.0 - vdh;\n" ++
     "  let omv2 = omv * omv;\n" ++
     "  let fresnel = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n" ++

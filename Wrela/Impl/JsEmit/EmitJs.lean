@@ -696,19 +696,6 @@ def emitHostJs : String :=
   ]
   hostJsHeaderLine ++ body.src
 
-/-- Emits the 3 canonical compiled signed Epoch 2 `.wreel` v2 bundles (`SCENE 21`, `SCENE 22`,
-    and `SCENE 21` geometry+rule mutation canary) directly via `LowerV2.lowerModuleV2`. -/
-def allGeneratedWreelBundles : List (String × ByteArray) :=
-  let emitOne (path modName : String) (tickVal geomF32 : BitVec 32) : String × ByteArray :=
-    match lowerModuleV2 (anyWorldScene modName geomF32 tickVal) with
-    | some art => (path, ByteArray.mk (serializeWreelV2 art.bundle).toArray)
-    | none => (path, ByteArray.empty)
-  [
-    emitOne "web/scene21.wreel" "game.world.scene21" 21#32 0x3F800000#32,
-    emitOne "web/scene22.wreel" "game.world.scene22" 22#32 0x3F800000#32,
-    emitOne "web/scene21_canary.wreel" "game.world.scene21" 42#32 0x40000000#32
-  ]
-
 /-- Stages the `10/10` `UiOp` DOM/ARIA projection switch from `uiProjectorOpTable` (unknown ops return `null`). -/
 private def stageUiOpSwitch : JsCode Unit :=
   let armFor (entry : UiOp × UInt8 × String) : String × JsCode Unit :=
