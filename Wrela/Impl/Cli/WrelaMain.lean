@@ -359,7 +359,17 @@ def cmdProve (args : List String) : IO UInt32 := do
       IO.eprintln s!"FAIL wrela prove: {vcMsg}"
       return 1
     | .ok (provedVcs, totalVcs) =>
-      IO.println s!"PASS wrela prove: {units.length} files, {provedVcs}/{totalVcs} VCs proved + 6/6 domain solvers + §16 invariants OK"
+      -- Evaluate ALL native `.wrela` `spec` blocks in EVERY loaded target file!
+      let mut targetSpecCount : Nat := 0
+      for u in units do
+        let src ← IO.FS.readFile u.mod.layerPath
+        let sRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs u.mod.layerPath src
+        targetSpecCount := targetSpecCount + Wrela.Impl.Frontend.SpecAudit.totalSpecsInResult sRes
+        if !sRes.failures.isEmpty then
+          for f in sRes.failures do
+            IO.eprintln s!"FAIL wrela prove ({u.mod.layerPath}): {f.render}"
+          return 1
+      IO.println s!"PASS wrela prove: {units.length} files, {provedVcs}/{totalVcs} VCs + {targetSpecCount} native specs proved + 6/6 domain solvers + §16 invariants OK"
       return 0
 
 def cmdCoreParse (args : List String) : IO UInt32 := do

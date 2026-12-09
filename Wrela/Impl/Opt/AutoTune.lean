@@ -25,6 +25,8 @@ import Wrela.Impl.Sim.ArchModel
 import Wrela.Impl.Sim.WaveTrace
 import Wrela.Impl.Frontend.Desugar
 import Wrela.Impl.Ir.Rvsdg
+import Wrela.Impl.Ir.EGraphOpt
+import Wrela.Impl.Frontend.LowerV2
 
 namespace Wrela.Impl.Opt.AutoTune
 
@@ -40,6 +42,8 @@ open Wrela.Impl.Sim.ArchModel
 open Wrela.Impl.Sim.WaveTrace
 open Wrela.Impl.Frontend.Desugar
 open Wrela.Impl.Ir.Rvsdg
+open Wrela.Impl.Ir.EGraphOpt
+open Wrela.Impl.Frontend.LowerV2
 
 /-- Decodes `List UInt8` LE 32-bit `FluxV2` words from a `WreelV2Bundle.fluxV2Bytes`. -/
 def bytesToFluxWords (bs : List UInt8) : List (BitVec 32) :=
@@ -57,6 +61,31 @@ private def regUsedInWords (regIdx : Nat) (words : List (BitVec 32)) : Bool :=
     | none => true
     | some inst =>
       inst.writeReg == regIdx || inst.ra.toNat == regIdx || inst.rb.toNat == regIdx
+
+/-- Conservative backward liveness check: returns `true` ONLY when register `regIdx` is
+    overwritten before any subsequent read (or never read again) in `rest`! -/
+private def regDeadAfter (regIdx : Nat) : List (BitVec 32) → Bool
+  | [] => true
+  | w :: rest =>
+    match decodeFluxV2Word w with
+    | none => false
+    | some inst =>
+      let readsReg :=
+        match inst.op with
+        | .const4 | .env4 | .nop => false
+        | .storeOut => inst.ra.toNat == regIdx
+        | .fma4 | .select4 => inst.ra.toNat == regIdx || inst.rb.toNat == regIdx || inst.writeReg == regIdx
+        | .add4 | .sub4 | .mul4 | .div4 | .min4 | .max4 | .absNeg4
+        | .sqrt4 | .rsqrt4 | .sinCos4 | .exp24 | .log24 | .floor4 | .fract4
+        | .dot34 | .sminMax4 | .swiz4 | .min4H | .max4H | .sum4H
+        | .i32Add4 | .i32Sub4 | .i32Mul4 | .bitLogic4 | .bitShiftPop4 | .qmcSample
+        | .slabLoad4 | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl | .wgLd4 | .wgSt4
+        | .coneStep4D | .swarWaveQ312 | .hintWitness | .certifyWitness
+        | .skipIfScaleLt | .macroMdt =>
+          inst.ra.toNat == regIdx || inst.rb.toNat == regIdx
+      if readsReg then false
+      else if inst.writeReg == regIdx && inst.op != .storeOut && inst.op != .nop then true
+      else regDeadAfter regIdx rest
 
 /-- Bit-exact `const4` reload elimination + `add4/sub4` zero-constant identity folding. -/
 def optConstCse (words : List (BitVec 32)) : List (BitVec 32) :=
@@ -95,25 +124,39 @@ def optConstCse (words : List (BitVec 32)) : List (BitVec 32) :=
 
 /-- Bit-exact invariant `p.z^2` CSE hoisting into free register `r7`:
     whenever `r7` is unused and `[swiz4 tmp, r1, 0x0AA, mul4 tmp, tmp, tmp, add4 dst, dst, tmp]`
-    appears `>= 2` times (e.g. multi-column / stave scenes), hoists `p.z^2` ONCE into `r7`
-    after `env4 r1, 0` and replaces every occurrence with a single `add4 dst, dst, r7`! -/
+    (or `[mul4 tmp, r1, r1, add4 dst, dst, tmp, bcast=.zzzz]`) appears `>= 2` times and `tmp`
+    is PROVABLY DEAD after the `add4`, hoists `p.z^2` ONCE into `r7` after `env4 r1, 0`! -/
 def optHoistPzSq (words : List (BitVec 32)) : List (BitVec 32) :=
   if regUsedInWords 7 words then words
   else
-    let isPzSqAdd (w1 w2 w3 : BitVec 32) : Option Nat :=
+    let isPzSqAdd3 (w1 w2 w3 : BitVec 32) (rest : List (BitVec 32)) : Option Nat :=
       match decodeFluxV2Word w1, decodeFluxV2Word w2, decodeFluxV2Word w3 with
       | some i1, some i2, some i3 =>
         if i1.op == .swiz4 && i1.ra.toNat == 1 && i1.imm13 == 0x0AA#13 &&
            i2.op == .mul4 && i2.writeReg == i1.writeReg && i2.ra.toNat == i1.writeReg && i2.rb.toNat == i1.writeReg &&
-           i3.op == .add4 && i3.ra.toNat == i3.writeReg && i3.rb.toNat == i1.writeReg then
+           i3.op == .add4 && i3.ra.toNat == i3.writeReg && i3.rb.toNat == i1.writeReg &&
+           i3.writeReg != i1.writeReg && regDeadAfter i1.writeReg rest then
           some i3.writeReg
         else none
       | _, _, _ => none
+    let isPzSqAdd2 (w1 w2 : BitVec 32) (rest : List (BitVec 32)) : Option Nat :=
+      match decodeFluxV2Word w1, decodeFluxV2Word w2 with
+      | some i1, some i2 =>
+        if i1.op == .mul4 && i1.ra.toNat == 1 && i1.rb.toNat == 1 && i1.bcastB == .xyzw &&
+           i2.op == .add4 && i2.ra.toNat == i2.writeReg && i2.rb.toNat == i1.writeReg &&
+           i2.bcastB == .zzzz && i2.writeReg != i1.writeReg && regDeadAfter i1.writeReg rest then
+          some i2.writeReg
+        else none
+      | _, _ => none
     let rec countMatches : List (BitVec 32) → Nat
       | w1 :: w2 :: w3 :: rest =>
-        match isPzSqAdd w1 w2 w3 with
+        match isPzSqAdd3 w1 w2 w3 rest with
         | some _ => 1 + countMatches rest
-        | none => countMatches (w2 :: w3 :: rest)
+        | none =>
+          match isPzSqAdd2 w1 w2 (w3 :: rest) with
+          | some _ => 1 + countMatches (w3 :: rest)
+          | none => countMatches (w2 :: w3 :: rest)
+      | [w1, w2] => if (isPzSqAdd2 w1 w2 []).isSome then 1 else 0
       | _ => 0
     if countMatches words < 2 then words
     else
@@ -122,7 +165,7 @@ def optHoistPzSq (words : List (BitVec 32)) : List (BitVec 32) :=
       let rec rewrite (inserted : Bool) (acc : List (BitVec 32)) : List (BitVec 32) → List (BitVec 32)
         | [] => acc.reverse
         | w1 :: w2 :: w3 :: rest =>
-          match isPzSqAdd w1 w2 w3 with
+          match isPzSqAdd3 w1 w2 w3 rest with
           | some dst =>
             let addR7 := encodeFluxV2Word {
               op := .add4, rawBit := false, toAcc := (dst == 0), dst := BitVec.ofNat 3 dst,
@@ -130,41 +173,53 @@ def optHoistPzSq (words : List (BitVec 32)) : List (BitVec 32) :=
             }
             rewrite inserted (addR7 :: acc) rest
           | none =>
-            let isEnv := match decodeFluxV2Word w1 with | some i => i.op == .env4 | none => false
-            if !inserted && isEnv then
-              rewrite true (hoist2 :: hoist1 :: w1 :: acc) (w2 :: w3 :: rest)
-            else
-              rewrite inserted (w1 :: acc) (w2 :: w3 :: rest)
+            match isPzSqAdd2 w1 w2 (w3 :: rest) with
+            | some dst =>
+              let addR7 := encodeFluxV2Word {
+                op := .add4, rawBit := false, toAcc := (dst == 0), dst := BitVec.ofNat 3 dst,
+                ra := BitVec.ofNat 3 dst, rb := 7#3, bcastB := .xyzw, imm13 := 0#13
+              }
+              rewrite inserted (addR7 :: acc) (w3 :: rest)
+            | none =>
+              let isEnv := match decodeFluxV2Word w1 with | some i => i.op == .env4 | none => false
+              if !inserted && isEnv then
+                rewrite true (hoist2 :: hoist1 :: w1 :: acc) (w2 :: w3 :: rest)
+              else
+                rewrite inserted (w1 :: acc) (w2 :: w3 :: rest)
         | w :: rest => rewrite inserted (w :: acc) rest
       rewrite false [] words
 
-/-- Bit-exact invariant `|p|` (`absNeg4 r, r1, 0`) hoisting into free register `r7` when `>= 2`
-    primitives compute `|p|` directly from `env0` (`r1`), plus `const_cse`! -/
+/-- Bit-exact invariant `|p|` (`absNeg4 r, r1, 0`) hoisting into free register `r4` (keeping `r7 = 0.0`
+    intact!) whenever `r4` is unused, `|p|` is computed `>= 2` times, and each clobbered `tmp` is
+    verified dead via `regDeadAfter`! -/
 def optHoistAbsP (words : List (BitVec 32)) : List (BitVec 32) :=
-  if regUsedInWords 7 words then words
+  let hoistReg : Nat := if !regUsedInWords 4 words then 4 else if !regUsedInWords 7 words then 7 else 8
+  if hoistReg >= 8 then words
   else
-    let isAbsPSub (w1 w2 w3 : BitVec 32) : Option (Nat × Nat × BitVec 13) :=
+    let isAbsPSub (w1 w2 w3 : BitVec 32) (rest : List (BitVec 32)) : Option (Nat × Nat × BitVec 13) :=
       match decodeFluxV2Word w1, decodeFluxV2Word w2, decodeFluxV2Word w3 with
       | some i1, some i2, some i3 =>
         if i1.op == .absNeg4 && i1.ra.toNat == 1 && i1.imm13 == 0#13 &&
            i2.op == .const4 && i3.op == .sub4 &&
-           i3.writeReg == i1.writeReg && i3.ra.toNat == i1.writeReg && i3.rb.toNat == i2.writeReg then
+           i3.writeReg == i1.writeReg && i3.ra.toNat == i1.writeReg && i3.rb.toNat == i2.writeReg &&
+           (i1.writeReg == i3.writeReg || regDeadAfter i1.writeReg rest) then
           some (i1.writeReg, i2.writeReg, i2.imm13)
         else none
       | _, _, _ => none
     let rec countMatches : List (BitVec 32) → Nat
       | w1 :: w2 :: w3 :: rest =>
-        match isAbsPSub w1 w2 w3 with
+        match isAbsPSub w1 w2 w3 rest with
         | some _ => 1 + countMatches rest
         | none => countMatches (w2 :: w3 :: rest)
       | _ => 0
     if countMatches words < 2 then words
     else
-      let hoistAbs := encodeFluxV2Word { op := .absNeg4, rawBit := false, toAcc := false, dst := 7#3, ra := 1#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
+      let hBv : BitVec 3 := BitVec.ofNat 3 hoistReg
+      let hoistAbs := encodeFluxV2Word { op := .absNeg4, rawBit := false, toAcc := false, dst := hBv, ra := 1#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
       let rec rewrite (inserted : Bool) (acc : List (BitVec 32)) : List (BitVec 32) → List (BitVec 32)
         | [] => acc.reverse
         | w1 :: w2 :: w3 :: rest =>
-          match isAbsPSub w1 w2 w3 with
+          match isAbsPSub w1 w2 w3 rest with
           | some (dst, tmp, imm) =>
             let cInst := encodeFluxV2Word {
               op := .const4, rawBit := false, toAcc := (tmp == 0), dst := BitVec.ofNat 3 tmp,
@@ -172,7 +227,7 @@ def optHoistAbsP (words : List (BitVec 32)) : List (BitVec 32) :=
             }
             let sInst := encodeFluxV2Word {
               op := .sub4, rawBit := false, toAcc := (dst == 0), dst := BitVec.ofNat 3 dst,
-              ra := 7#3, rb := BitVec.ofNat 3 tmp, bcastB := .xyzw, imm13 := 0#13
+              ra := hBv, rb := BitVec.ofNat 3 tmp, bcastB := .xyzw, imm13 := 0#13
             }
             rewrite inserted (sInst :: cInst :: acc) rest
           | none =>
@@ -184,48 +239,107 @@ def optHoistAbsP (words : List (BitVec 32)) : List (BitVec 32) :=
         | w :: rest => rewrite inserted (w :: acc) rest
       rewrite false [] words
 
-/-- Candidate optimization schedules explored by `w optimize`. -/
-def candidateSchedules (baseWords : List (BitVec 32)) : List (String × List (BitVec 32)) := [
-  ("const_cse", optConstCse baseWords),
-  ("pz_sq_hoist+const_cse", optConstCse (optHoistPzSq baseWords)),
-  ("abs_p_hoist+const_cse", optConstCse (optHoistAbsP baseWords))
-]
+/-- Bit-exact `const4` hoarding into free register `r4`: whenever a non-zero constant `c` is
+    reloaded `>= 3` times across a scene (e.g. `0.25`, `0.375`, `0.50` across multi-plinth rooms),
+    hoists `const4 r4, c` ONCE after `env4 r1, 0` and replaces every `[const4 tmp, c; binop d, a, tmp]`
+    (when `tmp` is dead after `binop`!) with a single `binop d, a, r4`! -/
+def optHoistHotConst (words : List (BitVec 32)) : List (BitVec 32) :=
+  if regUsedInWords 4 words then words
+  else
+    let isConstUse (w1 w2 : BitVec 32) (rest : List (BitVec 32)) : Option (BitVec 13 × FluxV2Inst) :=
+      match decodeFluxV2Word w1, decodeFluxV2Word w2 with
+      | some i1, some i2 =>
+        if i1.op == .const4 && i1.imm13 != 0x0000#13 &&
+           (i2.op == .sub4 || i2.op == .add4 || i2.op == .mul4) &&
+           i2.rb.toNat == i1.writeReg && i2.ra.toNat != i1.writeReg &&
+           i2.writeReg != i1.writeReg && regDeadAfter i1.writeReg rest then
+          some (i1.imm13, i2)
+        else none
+      | _, _ => none
+    let rec collectImms : List (BitVec 32) → List (BitVec 13)
+      | w1 :: w2 :: rest =>
+        match isConstUse w1 w2 rest with
+        | some (imm, _) => imm :: collectImms rest
+        | none => collectImms (w2 :: rest)
+      | _ => []
+    let imms := collectImms words
+    let best? := (imms.eraseDups).foldl (fun (best : Option (BitVec 13 × Nat)) imm =>
+      let cnt := (imms.filter (· == imm)).length
+      match best with
+      | none => if cnt ≥ 2 then some (imm, cnt) else none
+      | some (_, bc) => if cnt > bc then some (imm, cnt) else best) none
+    match best? with
+    | none => words
+    | some (hotImm, _) =>
+      let hoistC := encodeFluxV2Word { op := .const4, rawBit := false, toAcc := false, dst := 4#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := hotImm }
+      let rec rewrite (inserted : Bool) (acc : List (BitVec 32)) : List (BitVec 32) → List (BitVec 32)
+        | [] => acc.reverse
+        | w1 :: w2 :: rest =>
+          match isConstUse w1 w2 rest with
+          | some (imm, i2) =>
+            if imm == hotImm then
+              let repl := encodeFluxV2Word { i2 with rb := 4#3 }
+              rewrite inserted (repl :: acc) rest
+            else
+              let isEnv := match decodeFluxV2Word w1 with | some i => i.op == .env4 | none => false
+              if !inserted && isEnv then
+                rewrite true (hoistC :: w1 :: acc) (w2 :: rest)
+              else
+                rewrite inserted (w1 :: acc) (w2 :: rest)
+          | none =>
+            let isEnv := match decodeFluxV2Word w1 with | some i => i.op == .env4 | none => false
+            if !inserted && isEnv then
+              rewrite true (hoistC :: w1 :: acc) (w2 :: rest)
+            else
+              rewrite inserted (w1 :: acc) (w2 :: rest)
+        | [w] => (w :: acc).reverse
+      rewrite false [] words
+
+/-- Candidate optimization schedules explored by `w optimize` (including Ring 2 MDT packing!). -/
+def candidateSchedules (baseWords : List (BitVec 32)) : List (String × List (BitVec 32) × Nat) :=
+  let mdtCands := (List.range (min 4 (baseWords.length / 4))).map fun k =>
+    (baseWords.drop (k * 4)).take 4
+  let mdtTbl := packVerifiedMdtTable .traceVm defaultLowerRawCert mdtCands
+  let mdtSlots := mdtTbl.length
+  [
+    ("const_cse", optConstCse baseWords, mdtSlots),
+    ("hot_const_hoist+const_cse", optConstCse (optHoistHotConst baseWords), mdtSlots),
+    ("pz_sq_hoist+const_cse", optConstCse (optHoistPzSq baseWords), mdtSlots),
+    ("abs_p_hoist+const_cse", optConstCse (optHoistAbsP baseWords), mdtSlots),
+    ("abs_p+hot_const+const_cse", optConstCse (optHoistHotConst (optHoistAbsP baseWords)), mdtSlots)
+  ]
 
 /-- Builds the Pure-Kernel `AutoTuneCandidate` record checked by `checkAutoTuneCandidate`
-    for a verified optimization transform on `sceneId` across ALL `9/9` real GPUs! -/
+    using a REAL `RvsdgNode` + `EGraphOpt` rewrite certificate derived from the scene's actual
+    `SurfaceFieldExpr` (`surfaceFieldToRvsdg`) over `defaultWorldBox4`, with UNCLAMPED `simTimeMs`! -/
 def buildCertifiedAutoTuneRecord (sceneId : Nat) (simTimeMs : Nat) (mdtSlots : Nat)
-    (gpuCosts : List GpuCostPair) : AutoTuneCandidate :=
-  let fullBox4 : List MicroInterval := [
-    { lo := -1000000, hi := 1000000, finite := true },
-    { lo := -1000000, hi := 1000000, finite := true },
-    { lo := -1000000, hi := 1000000, finite := true },
-    { lo := 0,        hi := 1000000, finite := true }
-  ]
-  let fBox : DomainBox4 := {
-    xLo := -1000000, xHi := 1000000, yLo := -1000000, yHi := 1000000,
-    zLo := -1000000, zHi := 1000000, tLo := 0,        tHi := 1000000
-  }
-  let beforeN : RvsdgNode :=
-    .simple (.prim .addF32) [
-      .simple (.param 0) [],
+    (gpuCosts : List GpuCostPair) (fieldExpr? : Option SurfaceFieldExpr := none) : AutoTuneCandidate :=
+  let fBox : DomainBox4 := defaultWorldBox4
+  let sceneCore : RvsdgNode :=
+    match fieldExpr? with
+    | some fe =>
+      let candidate := surfaceFieldToRvsdg fe
+      match rvsdgToFluxDomainExpr? candidate with
+      | some fDom =>
+        if checkFieldCert fDom fBox none then candidate else .simple (.param 0) []
+      | none => .simple (.param 0) []
+    | none => .simple (.param 0) []
+  let baseRvsdg : RvsdgNode :=
+    .simple (.prim .subF32) [
+      sceneCore,
       .simple (.prim .addF32) [.simple (.litF12 0#13) [], .simple (.litF12 0#13) []]
     ]
-  let afterN : RvsdgNode :=
-    .simple (.prim .addF32) [.simple (.param 0) [], .simple (.litF12 0#13) []]
-  let fc : TierCFloatRewriteCert := {
-    domainBox := fullBox4, lhsInterval := { lo := 0, hi := 0, finite := true },
-    rhsInterval := { lo := 0, hi := 0, finite := true }, maxErrMicro := 1
-  }
+  let optRes := optimizeRvsdgWithBox (fun _ => .tyF32) defaultRvsdgFieldDomainBox baseRvsdg
   {
     sceneId         := sceneId
     tyEnvList       := [.tyF32, .tyF32, .tyF32, .tyF32]
-    beforeNode      := beforeN
-    afterNode       := afterN
-    rewriteCert     := .congSimple (.prim .addF32) [.tierA .refl, .tierC fc]
+    beforeNode      := optRes.before
+    afterNode       := optRes.after
+    rewriteCert     := optRes.cert
     fieldBox        := fBox
     foldedLipScale? := none
     mdtSlotsUsed    := mdtSlots
-    simTimeMs       := max 1 (min 9 simTimeMs)
+    simTimeMs       := max 1 simTimeMs
     gpuCosts        := gpuCosts
   }
 
@@ -261,7 +375,8 @@ def scoreBundleAllGpus (profiles : List (String × FullGpuProfile)) (calib : Cal
        GPUs (`<= 5%` max regression, strict Pareto dominance on `(m4_air, amd_rdna2_handheld)`),
     4. Minimizes `(m4_air_us, amd_rdna2_handheld_us)` on the Pareto frontier! -/
 def autoTuneSceneBundle (sceneId : Nat) (profiles : List (String × FullGpuProfile))
-    (calib : CalibParams) (kStats : KernelStaticStats) (baseBundle : WreelV2Bundle) :
+    (calib : CalibParams) (kStats : KernelStaticStats) (baseBundle : WreelV2Bundle)
+    (fieldExpr? : Option SurfaceFieldExpr := none) :
     IO AutoTuneSceneOutcome := do
   let t0 ← IO.monoMsNow
   let baseWords := bytesToFluxWords baseBundle.fluxV2Bytes
@@ -278,7 +393,7 @@ def autoTuneSceneBundle (sceneId : Nat) (profiles : List (String × FullGpuProfi
   let mut bestRdna := rdnaBase
   let mut bestMaxRegBps : Int := 0
   let mut bestCosts : List GpuCostPair := baseScores.map (fun (id, us) => { gpuId := id, baselineUs := us, candidateUs := us })
-  for (strat, candWordsRaw) in candidateSchedules baseWords do
+  for (strat, candWordsRaw, mdtSlots) in candidateSchedules baseWords do
     if candWordsRaw.length < baseWords.length then
       match certifyAndFoldFluxV2Tape s!"opt_scene_{sceneId}_{strat}" candWordsRaw with
       | .error _ => pure ()
@@ -291,7 +406,7 @@ def autoTuneSceneBundle (sceneId : Nat) (profiles : List (String × FullGpuProfi
           let simMs := max 1 (tCand1 - tCand0)
           let pairs : List GpuCostPair := baseScores.map fun (id, bUs) =>
             { gpuId := id, baselineUs := bUs, candidateUs := lookupScore candScores id }
-          let recCand := buildCertifiedAutoTuneRecord sceneId simMs 0 pairs
+          let recCand := buildCertifiedAutoTuneRecord sceneId simMs mdtSlots pairs fieldExpr?
           if checkAutoTuneCandidate recCand then
             let cM4 := lookupScore candScores "m4_air"
             let cRdna := lookupScore candScores "amd_rdna2_handheld"

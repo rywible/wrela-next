@@ -207,15 +207,50 @@ def synthesizeNoSoftlockCert (m : SpecMachine) (inv : List LinConstraint)
   if checkNoSoftlock m inv ns then some ns else none
 
 /-- Synthesizes up to `maxTraces` extremal/boundary execution traces permitted by `m`
-    (for `w prove --show-boundaries` intent review!). -/
+    (for `w prove --show-boundaries` intent review!) via bounded BFS exploration from
+    `m.initConstraints` prioritizing extremal state-variable values and guard boundaries,
+    supplemented by authored `m.witnessTraces`. -/
 def synthesizeBoundaryTraces (m : SpecMachine) (maxTraces : Nat := 4) :
     List (List (Nat × Int) × List Nat × List (Nat × Int)) :=
   Id.run do
     let mut out : List (List (Nat × Int) × List Nat × List (Nat × Int)) := []
+    let mut seen : List (List (Nat × Int)) := []
+    -- 1. Seed BFS from concrete initial states satisfying `m.initConstraints` (including extremal vars)
+    let mut seedInits : List (List (Nat × Int)) := []
+    if let some s0 := findSatWitness m.stateVars m.initConstraints then
+      seedInits := seedInits ++ [s0]
+    for v in m.stateVars do
+      -- Probe upper/lower extremal initial values by adding a boundary bias constraint
+      let hiProbe := m.initConstraints ++ [{ expr := { terms := [(v, -1)], constTerm := 0 }, rhs := -1 }]
+      if let some sHi := findSatWitness m.stateVars hiProbe then
+        if !seedInits.contains sHi then seedInits := seedInits ++ [sHi]
+    -- 2. Bounded BFS up to depth 4 discovering extremal reachable trajectories
+    let mut frontier : List (List (Nat × Int) × List Nat × List (Nat × Int)) :=
+      seedInits.map (fun s => (s, [], s))
+    for _ in [:4] do
+      let mut nextFrontier : List (List (Nat × Int) × List Nat × List (Nat × Int)) := []
+      for (initSt, steps, curSt) in frontier do
+        for tr in m.transitions do
+          if tr.guard.all (fun c => evalLinConstraint (lookupVarEnv curSt) c) then
+            let nxtSt := m.stateVars.map fun v =>
+              match tr.updates.find? (fun p => p.1 == v) with
+              | some (_, ex) => (v, evalLinExpr (lookupVarEnv curSt) ex)
+              | none => (v, lookupVarEnv curSt v)
+            let steps' := steps ++ [tr.branchId]
+            if !seen.contains nxtSt then
+              seen := seen ++ [nxtSt]
+              nextFrontier := nextFrontier ++ [(initSt, steps', nxtSt)]
+              if out.length < maxTraces then
+                out := out ++ [(initSt, steps', nxtSt)]
+      frontier := nextFrontier
+      if frontier.isEmpty || out.length >= maxTraces then break
+    -- 3. Supplement with witness traces if fewer than `maxTraces` found
     for w in m.witnessTraces do
       if out.length < maxTraces then
         match execWitnessSteps m w.initState w.steps with
-        | some finSt => out := out ++ [(w.initState, w.steps, finSt)]
+        | some finSt =>
+          if !out.any (fun t => t.2.1 == w.steps && t.1 == w.initState) then
+            out := out ++ [(w.initState, w.steps, finSt)]
         | none => pure ()
     pure out
 

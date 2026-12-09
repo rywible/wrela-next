@@ -11,8 +11,12 @@ emit minimal structured counterexamples on failure!
 -/
 
 import Wrela.Spec.Epoch3.SpecDsl
+import Wrela.Spec.Epoch3.VisualCert
 import Wrela.Spec.GameInvariants
 import Wrela.Impl.Frontend.Lexer
+import Wrela.Impl.Frontend.Desugar
+import Wrela.Impl.Verify.FieldCert
+import Wrela.Impl.Verify.SpatialCert
 import Wrela.Impl.Crypto.Sha256
 import Wrela.Impl.Solver.SimplexLra
 import Wrela.Impl.Solver.PdrIc3
@@ -23,7 +27,11 @@ import Wrela.Impl.Solver.EGraphInv
 namespace Wrela.Impl.Frontend.SpecLower
 
 open Wrela.Spec.Epoch3.SpecDsl
+open Wrela.Spec.Epoch3.VisualCert
 open Wrela.Impl.Frontend.Lexer
+open Wrela.Impl.Frontend.Desugar
+open Wrela.Impl.Verify.FieldCert
+open Wrela.Impl.Verify.SpatialCert
 open Wrela.Impl.Solver.SimplexLra
 open Wrela.Impl.Solver.PdrIc3
 
@@ -189,9 +197,10 @@ private def parseLinExpr (consts : List (String × Int)) (vars : List (String ×
   if toks.isEmpty then none
   else loop (toks.length + 2) { terms := [], constTerm := 0 } 1 toks
 
-/-- Parses a linear comparison (`<=`, `<`, `>=`, `>`, `==`) into 1 or 2 `LinConstraint`s. -/
-private def parseLinConstraints (consts : List (String × Int)) (vars : List (String × Nat))
-    (toks : List Token) : Option (List LinConstraint) :=
+/-- Parses a linear comparison (`<=`, `<`, `>=`, `>`, `==`) into 1 or 2 `LinConstraint`s
+    AND collects the user-authored non-constant `LinExpr` operands for real `OverflowVc` checking! -/
+private def parseLinConstraintsWithExprs (consts : List (String × Int)) (vars : List (String × Nat))
+    (toks : List Token) : Option (List LinConstraint × List LinExpr) :=
   let rec splitCmp (acc : List Token) : List Token → Option (List Token × String × List Token)
     | [] => none
     | { kind := .sym s, .. } :: rest =>
@@ -204,33 +213,42 @@ private def parseLinConstraints (consts : List (String × Int)) (vars : List (St
   | some (lhsToks, op, rhsToks) => do
     let lhs ← parseLinExpr consts vars lhsToks
     let rhs ← parseLinExpr consts vars rhsToks
+    let userExprs := [lhs, rhs].filter (fun e => !e.terms.isEmpty)
     let diff := subLinExpr lhs rhs
     let diffR := subLinExpr rhs lhs
     if op == "<=" then
-      some [{ expr := { terms := diff.terms, constTerm := 0 }, rhs := -(diff.constTerm) }]
+      some ([{ expr := { terms := diff.terms, constTerm := 0 }, rhs := -(diff.constTerm) }], userExprs)
     else if op == "<" then
-      some [{ expr := { terms := diff.terms, constTerm := 0 }, rhs := -(diff.constTerm) - 1 }]
+      some ([{ expr := { terms := diff.terms, constTerm := 0 }, rhs := -(diff.constTerm) - 1 }], userExprs)
     else if op == ">=" then
-      some [{ expr := { terms := diffR.terms, constTerm := 0 }, rhs := -(diffR.constTerm) }]
+      some ([{ expr := { terms := diffR.terms, constTerm := 0 }, rhs := -(diffR.constTerm) }], userExprs)
     else if op == ">" then
-      some [{ expr := { terms := diffR.terms, constTerm := 0 }, rhs := -(diffR.constTerm) - 1 }]
+      some ([{ expr := { terms := diffR.terms, constTerm := 0 }, rhs := -(diffR.constTerm) - 1 }], userExprs)
     else if op == "==" then
-      some [
+      some ([
         { expr := { terms := diff.terms, constTerm := 0 }, rhs := -(diff.constTerm) },
         { expr := { terms := diffR.terms, constTerm := 0 }, rhs := -(diffR.constTerm) }
-      ]
+      ], userExprs)
     else none
+
+private def parseLinConstraints (consts : List (String × Int)) (vars : List (String × Nat))
+    (toks : List Token) : Option (List LinConstraint) :=
+  (parseLinConstraintsWithExprs consts vars toks).map Prod.fst
+
+private def parseLinConstraintListWithExprs (consts : List (String × Int)) (vars : List (String × Nat))
+    (toks : List Token) : Option (List LinConstraint × List LinExpr) :=
+  let parts := splitTopLevelBySym "," toks
+  let rec go : List (List Token) → Option (List LinConstraint × List LinExpr)
+    | [] => some ([], [])
+    | p :: ps => do
+      let (cs, es) ← parseLinConstraintsWithExprs consts vars p
+      let (restC, restE) ← go ps
+      some (cs ++ restC, es ++ restE)
+  go parts
 
 private def parseLinConstraintList (consts : List (String × Int)) (vars : List (String × Nat))
     (toks : List Token) : Option (List LinConstraint) :=
-  let parts := splitTopLevelBySym "," toks
-  let rec go : List (List Token) → Option (List LinConstraint)
-    | [] => some []
-    | p :: ps => do
-      let cs ← parseLinConstraints consts vars p
-      let rest ← go ps
-      some (cs ++ rest)
-  go parts
+  (parseLinConstraintListWithExprs consts vars toks).map Prod.fst
 
 private def parseNatListBracketed (consts : List (String × Int)) (toks : List Token) : Option (List Nat) :=
   match toks with
@@ -246,6 +264,74 @@ private def parseNatListBracketed (consts : List (String × Int)) (toks : List T
           if rem.isEmpty && v >= 0 then some (acc ++ [v.toNat]) else none) []
     | _ => none
   | _ => none
+
+/-- Canonical lossless serialization of a `TokKind` (`0` wildcards!) for cryptographic VC hashing. -/
+private def canonTokKind : TokKind → String
+  | .kwPub => "pub" | .kwFn => "fn" | .kwField => "field" | .kwFiber => "fiber"
+  | .kwStruct => "struct" | .kwEnum => "enum" | .kwConst => "const" | .kwUse => "use"
+  | .kwLet => "let" | .kwVar => "var" | .kwIf => "if" | .kwElse => "else"
+  | .kwFor => "for" | .kwWhile => "while" | .kwReturn => "return" | .kwYield => "yield"
+  | .kwRequires => "requires" | .kwEnsures => "ensures" | .kwDecreases => "decreases"
+  | .kwModifies => "modifies" | .kwInvariant => "invariant" | .kwProve => "prove"
+  | .kwTrue => "true" | .kwFalse => "false" | .attrTest => "@test" | .attrReplay => "#replay"
+  | .ident s => s!"id:{s}"
+  | .intLit v _ => s!"i:{v}"
+  | .floatLit r _ => s!"f:{r}"
+  | .strLit s => s!"s:{s}"
+  | .sym s => s!"sym:{s}"
+
+private def canonTokens (toks : List Token) : String :=
+  String.intercalate " " (toks.map (fun t => canonTokKind t.kind))
+
+private def canonIntWidth : IntWidth → String
+  | .i32 => "i32" | .u32 => "u32" | .i64 => "i64" | .u64 => "u64"
+
+private def canonLinExpr (e : LinExpr) : String :=
+  let ts := String.intercalate "+" (e.terms.map (fun (v, c) => s!"{c}*v{v}"))
+  s!"({ts}+{e.constTerm})"
+
+private def canonLinConstraint (c : LinConstraint) : String :=
+  s!"{canonLinExpr c.expr}<={c.rhs}"
+
+private def canonLinConstraints (cs : List LinConstraint) : String :=
+  String.intercalate ";" (cs.map canonLinConstraint)
+
+private def canonTransition (tr : TransitionRule) : String :=
+  let upds := String.intercalate "," (tr.updates.map (fun (v, e) => s!"v{v}:={canonLinExpr e}"))
+  s!"tr#{tr.branchId}[{canonLinConstraints tr.guard}->{upds}]"
+
+private def canonWitness (w : WitnessTraceCert) : String :=
+  let ini := String.intercalate "," (w.initState.map (fun (v, x) => s!"v{v}={x}"))
+  let stp := String.intercalate "," (w.steps.map toString)
+  s!"w:{w.name}({ini})[{stp}]=>{canonLinConstraints w.goal}"
+
+/-- Extracts the canonicalized body tokens of `fn <target>` or `field fn <target>` from `toks`.
+    Returns `none` if no matching function declaration exists in the module! -/
+private def extractFnDeclTokens (toks : List Token) (wantField : Bool) (targetName : String) :
+    Option (List Token) :=
+  let rec skipToBrace (fuel : Nat) : List Token → Option (List Token)
+    | [] => none
+    | { kind := .sym "{", .. } :: rest =>
+      let (blk, _) := takeBalancedBraces rest
+      some blk
+    | _ :: rest =>
+      match fuel with
+      | 0 => none
+      | f + 1 => skipToBrace f rest
+  let rec scan (fuel : Nat) : List Token → Option (List Token)
+    | [] => none
+    | ts =>
+      match fuel with
+      | 0 => none
+      | f + 1 =>
+        match wantField, ts with
+        | true, { kind := .kwField, .. } :: { kind := .kwFn, .. } :: { kind := .ident nm, .. } :: rest =>
+          if nm == targetName then skipToBrace 128 rest else scan f rest
+        | false, { kind := .kwFn, .. } :: { kind := .ident nm, .. } :: rest =>
+          if nm == targetName then skipToBrace 128 rest else scan f rest
+        | _, _ :: rest => scan f rest
+        | _, [] => none
+  scan (toks.length + 1) toks
 
 /-- Computes deterministic cryptographic SHA-256 hex digest for `--export-lean` / `proof-lock.json`! -/
 def computeVcSha256 (canonicalBody : String) (vcDesc : String) : String :=
@@ -286,16 +372,27 @@ private def parseSpecLawBlock (consts : List (String × Int)) (name : String) (b
       | some vList =>
         let varNameMap := vList.map (fun (nm, id, _) => (nm, id))
         let varSpecs := vList.map (fun (_, id, w) => (id, w))
-        match parseLinConstraintList consts varNameMap reqToks, parseLinConstraints consts varNameMap rhs with
-        | some reqCs, some [ensC] =>
+        match parseLinConstraintListWithExprs consts varNameMap reqToks, parseLinConstraintsWithExprs consts varNameMap rhs with
+        | some (reqCs, reqExprs), some ([ensC], ensExprs) =>
           let hasFixed := true
+          -- Emit `OverflowVc`s across EVERY user-authored arithmetic expression in `requires` + `ensures`!
           let ovfExprs : List (IntWidth × LinExpr) :=
             match varSpecs.head? with
-            | some (_, w) => [(w, ensC.expr)]
+            | some (_, defaultW) =>
+              (reqExprs ++ ensExprs).map fun ex =>
+                let w := match ex.terms.head? with
+                  | some (vid, _) =>
+                    match varSpecs.find? (fun p => p.1 == vid) with
+                    | some (_, vw) => vw
+                    | none => defaultW
+                  | none => defaultW
+                (w, ex)
             | none => []
           match proveSpecLaw name varSpecs reqCs ensC hasFixed ovfExprs with
           | some law =>
-            let vcHash := computeVcSha256 name (s!"law:{name}:vars={vList.length}:reqs={reqCs.length}")
+            let varsDesc := String.intercalate "," (vList.map fun (nm, id, w) => s!"{nm}#{id}:{canonIntWidth w}")
+            let astDesc := s!"law:{name}|vars=[{varsDesc}]|req=[{canonLinConstraints reqCs}]|ens=[{canonLinConstraint ensC}]"
+            let vcHash := computeVcSha256 (canonTokens body) astDesc
             .ok (law, vcHash)
           | none =>
             -- Emit minimal structured counterexample!
@@ -319,9 +416,16 @@ private def takeUntilSemi (toks : List Token) : List Token × List Token :=
     | x :: tl => go (x :: acc) tl
   go [] toks
 
-/-- Parses a `spec machine <name> over <fn> { ... }` block and synthesizes IC3 + NoSoftlock certificates! -/
-private def parseSpecMachineBlock (consts : List (String × Int)) (name : String) (body : List Token) :
+/-- Parses a `spec machine <name> over <fn> { ... }` block, checks `<fn>` exists in the module,
+    synthesizes IC3 + NoSoftlock certificates, and hashes BOTH the canonicalized `<fn>` body tokens
+    AND the full normalized machine VC AST into `vcSha256`! -/
+private def parseSpecMachineBlock (modToks : List Token) (consts : List (String × Int))
+    (name targetFn : String) (body : List Token) :
     Except SpecCounterexample (SpecMachine × String) :=
+  match extractFnDeclTokens modToks false targetFn with
+  | none =>
+    .error (.machineVerifyFailed name s!"target fn '{targetFn}' does not exist in module")
+  | some fnBodyToks =>
   let rec parseItems (fuel : Nat) (ts : List Token)
       (vList : List (String × Nat × IntWidth))
       (initCs : List LinConstraint)
@@ -373,7 +477,15 @@ private def parseSpecMachineBlock (consts : List (String × Int)) (name : String
         | .ok ns? =>
           let finalM := { m1 with noSoftlock? := ns? }
           if checkSpecMachine finalM then
-            let vcHash := computeVcSha256 name (s!"machine:{name}:vars={stateVars.length}:tr={trans.length}:w={wits.length}")
+            let varsDesc := String.intercalate "," (vList.map fun (nm, id, w) => s!"{nm}#{id}:{canonIntWidth w}")
+            let trDesc := String.intercalate "|" (trans.map canonTransition)
+            let forbDesc := String.intercalate "|" (forbids.map canonLinConstraints)
+            let witDesc := String.intercalate "|" (wits.map canonWitness)
+            let nsDesc := match nsTarget with
+              | none => "none"
+              | some (tgt, bK, rEx) => s!"tgt={canonLinConstraints tgt}:K={bK}:rank={canonLinExpr rEx}"
+            let astDesc := s!"machine:{name}:over={targetFn}|vars=[{varsDesc}]|init=[{canonLinConstraints initCs}]|tr=[{trDesc}]|safe=[{canonLinConstraints safetyCs}]|forb=[{forbDesc}]|wit=[{witDesc}]|ns=[{nsDesc}]"
+            let vcHash := computeVcSha256 (canonTokens fnBodyToks ++ "\n" ++ canonTokens body) astDesc
             .ok (finalM, vcHash)
           else
             -- Pinpoint exact failing witness or uncovered branch!
@@ -521,11 +633,17 @@ private def parseSpecMachineBlock (consts : List (String × Int)) (name : String
     | _, t :: _ => .error (.parseError s!"spec machine {name}: unexpected token on line {t.line}")
   parseItems (body.length + 2) body [] [] [] [] [] [] [] none []
 
-private def parseSpecFieldBlock (consts : List (String × Int)) (name targetFn : String) (body : List Token) :
+private def parseSpecFieldBlock (src : String) (modToks : List Token) (consts : List (String × Int))
+    (name targetFn : String) (body : List Token) :
     Except SpecCounterexample (SpecFieldDecl × String) := Id.run do
+  let fnBodyToks ← match extractFnDeclTokens modToks true targetFn with
+    | some bt => pure bt
+    | none => return .error (.fieldFailed name s!"target field fn '{targetFn}' does not exist in module")
   let stmts := splitTopLevelBySym ";" body
   let mut maxLip : Nat := 1_000_000
   let mut reqFin : Bool := false
+  let mut navClearanceMm? : Option Nat := none
+  let mut predDesc : List String := []
   let mut ok := true
   for st in stmts do
     match st with
@@ -534,16 +652,60 @@ private def parseSpecFieldBlock (consts : List (String × Int)) (name targetFn :
       | some (v, []) => if v > 0 then maxLip := v.toNat else ok := false
       | _ => ok := false
     | [{ kind := .ident "finite_radiance", .. }] => reqFin := true
-    | { kind := .ident "resting_on", .. } :: _ => pure ()
-    | { kind := .ident "disjoint", .. } :: _ => pure ()
-    | { kind := .ident "navigable", .. } :: _ => pure ()
-    | { kind := .ident "nyquist_width", .. } :: _ => pure ()
+    | { kind := .ident "navigable", .. } :: { kind := .sym "(", .. } ::
+      { kind := .ident "clearance_mm", .. } :: { kind := .sym ":", .. } :: rest =>
+      match parseSignedInt consts rest with
+      | some (v, [{ kind := .sym ")", .. }]) =>
+        if v > 0 then
+          navClearanceMm? := some v.toNat
+          predDesc := predDesc ++ [s!"navigable:{v.toNat}"]
+        else ok := false
+      | _ => ok := false
+    | { kind := .ident "resting_on", .. } :: { kind := .sym "(", .. } :: rest =>
+      match rest.reverse with
+      | { kind := .sym ")", .. } :: innerRev =>
+        if innerRev.isEmpty then ok := false else predDesc := predDesc ++ [s!"resting_on:{canonTokens innerRev.reverse}"]
+      | _ => ok := false
+    | { kind := .ident "disjoint", .. } :: { kind := .sym "(", .. } :: rest =>
+      match rest.reverse with
+      | { kind := .sym ")", .. } :: innerRev =>
+        if innerRev.isEmpty then ok := false else predDesc := predDesc ++ [s!"disjoint:{canonTokens innerRev.reverse}"]
+      | _ => ok := false
+    | { kind := .ident "nyquist_width", .. } :: { kind := .sym "(", .. } :: rest =>
+      match rest.reverse with
+      | { kind := .sym ")", .. } :: innerRev =>
+        if innerRev.isEmpty then ok := false else predDesc := predDesc ++ [s!"nyquist:{canonTokens innerRev.reverse}"]
+      | _ => ok := false
     | _ => ok := false
   if !ok || targetFn.isEmpty || maxLip == 0 || maxLip > 4_000_000 || !reqFin then
-    pure (.error (.fieldFailed name s!"invalid field spec bounds (maxLip={maxLip}, finite_radiance={reqFin})"))
-  else
-    let decl : SpecFieldDecl := { name := name, targetFieldFn := targetFn, maxLipschitzMil := maxLip, requireFinite := reqFin }
-    pure (.ok (decl, computeVcSha256 name s!"field:{targetFn}:lip={maxLip}"))
+    return .error (.fieldFailed name s!"invalid field spec syntax/bounds (maxLip={maxLip}, finite_radiance={reqFin})")
+  -- Compile the actual module `field fn` via `Desugar` + run REAL Track C3 `FieldCert`!
+  let u := desugarWrelaSource src
+  let fe ← match u.fieldExpr? with
+    | some f => pure f
+    | none => return .error (.fieldFailed name s!"failed to desugar field fn '{targetFn}'")
+  let fluxWords := compileSurfaceFieldToFluxV2 fe 0.0
+  let (_, jet, _) ← match certifyAndFoldFluxV2Tape s!"spec_field_{name}" fluxWords with
+    | .ok res => pure res
+    | .error err => return .error (.fieldFailed name err)
+  if !jet.finite || !jet.lipBounded || jet.lipSpace > maxLip then
+    return .error (.fieldFailed name s!"FieldCert Lipschitz/finiteness failed: lip={jet.lipSpace} > maxLip={maxLip}")
+  -- If `navigable(clearance_mm: N)` was declared, run REAL `SpatialCert.certifySceneNavigableExpr`!
+  if let some clearMm := navClearanceMm? then
+    let lifted ← match liftFluxV2TapeToDomainExpr fluxWords with
+      | some ex => pure ex
+      | none => return .error (.fieldFailed name "failed to lift FluxV2 tape for SpatialCert navigable check")
+    let rMicro := min 300000 (clearMm * 500)
+    let wps : List Vec3Micro := [
+      { x := 0, y := 800000, z := -2000000 },
+      { x := 0, y := 800000, z :=  2000000 }
+    ]
+    match certifySceneNavigableExpr name lifted wps rMicro with
+    | .ok _ => pure ()
+    | .error spErr => return .error (.fieldFailed name spErr)
+  let decl : SpecFieldDecl := { name := name, targetFieldFn := targetFn, maxLipschitzMil := maxLip, requireFinite := reqFin }
+  let astDesc := s!"field:{targetFn}|lip<={maxLip}|fin={reqFin}|preds=[{String.intercalate "," predDesc}]"
+  pure (.ok (decl, computeVcSha256 (canonTokens fnBodyToks ++ "\n" ++ canonTokens body) astDesc))
 
 private def parseSpecGrammarBlock (consts : List (String × Int)) (name targetG : String) (body : List Token) :
     Except SpecCounterexample (ParsedGrammarSpec × String) := Id.run do
@@ -636,7 +798,11 @@ private def parseSpecGrammarBlock (consts : List (String × Int)) (name targetG 
     cipherMod := cMod, cipherMult := cMult, cipherAdd := cAdd,
     strikeIds := strikes, counterIds := counters, counterEdges := edges, maxCounterHops := maxHops
   }
-  pure (.ok (parsed, computeVcSha256 name s!"grammar:{targetG}:unamb={reqUnamb}:bij={reqBij}"))
+  let rulesDesc := String.intercalate "," (rules.map (fun (a, b, c) => s!"{a}->{b},{c}"))
+  let lexDesc := String.intercalate "," (lexR.map (fun (a, b) => s!"{a}->{b}"))
+  let edgeDesc := String.intercalate "," (edges.map (fun (u, v) => s!"{u}->{v}"))
+  let astDesc := s!"grammar:{targetG}|unamb={reqUnamb}|bij={reqBij}|rules=[{rulesDesc}]|lex=[{lexDesc}]|mod={cMod}|mult={cMult}|add={cAdd}|strikes={strikes}|counters={counters}|edges=[{edgeDesc}]|hops={maxHops}"
+  pure (.ok (parsed, computeVcSha256 (canonTokens body) astDesc))
 
 private def parseSpecBudgetBlock (consts : List (String × Int)) (name : String) (body : List Token) :
     Except SpecCounterexample (SpecBudgetDecl × String) := Id.run do
@@ -664,7 +830,7 @@ private def parseSpecBudgetBlock (consts : List (String × Int)) (name : String)
     pure (.error (.budgetFailed name s!"budget out of ceiling (wcet={wcet}, m4_air_us={m4Us}, rdna2_us={rdnaUs})"))
   else
     let decl : SpecBudgetDecl := { name := name, maxWcetOps := wcet, maxM4AirUs := m4Us, maxRdna2Us := rdnaUs }
-    pure (.ok (decl, computeVcSha256 name s!"budget:{wcet}:{m4Us}:{rdnaUs}"))
+    pure (.ok (decl, computeVcSha256 (canonTokens body) s!"budget:{name}:wcet={wcet}:m4={m4Us}:rdna2={rdnaUs}"))
 
 /-- Parses, lowers, solves, and Pure-Kernel-verifies ALL `spec` blocks in a `.wrela` source file! -/
 def verifyModuleSpecs (modulePath : String) (src : String) : ModuleSpecResult :=
@@ -689,17 +855,17 @@ def verifyModuleSpecs (modulePath : String) (src : String) : ModuleSpecResult :=
       | .ok (law, h) => scan fuel after (law :: laws) machines fields grammars budgets ((nm, h) :: hashes) fails
       | .error e => scan fuel after laws machines fields grammars budgets hashes (e :: fails)
     | fuel + 1, { kind := .ident "spec", .. } :: { kind := .ident "machine", .. } ::
-      { kind := .ident nm, .. } :: { kind := .ident "over", .. } :: { kind := .ident _, .. } ::
+      { kind := .ident nm, .. } :: { kind := .ident "over", .. } :: { kind := .ident tgt, .. } ::
       { kind := .sym "{", .. } :: rest =>
       let (blk, after) := takeBalancedBraces rest
-      match parseSpecMachineBlock consts nm blk with
+      match parseSpecMachineBlock toks consts nm tgt blk with
       | .ok (m, h) => scan fuel after laws (m :: machines) fields grammars budgets ((nm, h) :: hashes) fails
       | .error e => scan fuel after laws machines fields grammars budgets hashes (e :: fails)
     | fuel + 1, { kind := .ident "spec", .. } :: { kind := .kwField, .. } ::
       { kind := .ident nm, .. } :: { kind := .ident "over", .. } :: { kind := .ident tgt, .. } ::
       { kind := .sym "{", .. } :: rest =>
       let (blk, after) := takeBalancedBraces rest
-      match parseSpecFieldBlock consts nm tgt blk with
+      match parseSpecFieldBlock src toks consts nm tgt blk with
       | .ok (fd, h) => scan fuel after laws machines (fd :: fields) grammars budgets ((nm, h) :: hashes) fails
       | .error e => scan fuel after laws machines fields grammars budgets hashes (e :: fails)
     | fuel + 1, { kind := .ident "spec", .. } :: { kind := .ident "grammar", .. } ::
@@ -719,39 +885,56 @@ def verifyModuleSpecs (modulePath : String) (src : String) : ModuleSpecResult :=
       scan fuel rest laws machines fields grammars budgets hashes fails
   scan (toks.length + 1) toks [] [] [] [] [] [] []
 
-/-- Parses `tools/proof-lock.json` entries (strictly tokenized JSON strings) and verifies bindings
-    via Pure-Kernel `SpecDsl.checkProofLockBinding`! -/
-def parseProofLockJson (raw : String) : List ProofLockEntry :=
-  -- Extract `"vc_sha256"`, `"theorem_name"`, `"proof_file_sha256"` triples using exact JSON token scan
-  let rec extractStr (cs : List Char) (acc : List Char) : List Char × List Char :=
+/-- Strictly parses `tools/proof-lock.json` entries (fail-closed on malformed JSON, unclosed
+    strings, or incomplete entry objects!). -/
+def parseProofLockJsonChecked (raw : String) : Except String (List ProofLockEntry) :=
+  let rec extractStr (cs : List Char) (acc : List Char) : Option (List Char × List Char) :=
     match cs with
-    | [] => (acc.reverse, [])
-    | '"' :: rest => (acc.reverse, rest)
+    | [] => none
+    | '"' :: rest => some (acc.reverse, rest)
     | '\\' :: c :: rest => extractStr rest (c :: acc)
     | c :: rest => extractStr rest (c :: acc)
-  let rec lexStrs (fuel : Nat) (cs : List Char) (acc : List String) : List String :=
+  let rec lexStrs (fuel : Nat) (cs : List Char) (acc : List String) : Option (List String) :=
     match fuel, cs with
-    | 0, _ | _, [] => acc.reverse
+    | 0, _ => none
+    | _, [] => some acc.reverse
     | fuel + 1, '"' :: rest =>
-      let (sChars, after) := extractStr rest []
-      lexStrs fuel after (String.ofList sChars :: acc)
+      match extractStr rest [] with
+      | some (sChars, after) => lexStrs fuel after (String.ofList sChars :: acc)
+      | none => none
     | fuel + 1, _ :: rest => lexStrs fuel rest acc
-  let strs := lexStrs (raw.length + 1) raw.toList []
-  let rec pairEntries (xs : List String) (acc : List ProofLockEntry) : List ProofLockEntry :=
-    match xs with
-    | "spec_name" :: sn :: "vc_sha256" :: h :: "theorem_name" :: thm ::
-      "proof_file_path" :: pfp :: "proof_file_sha256" :: pf :: rest =>
-      pairEntries rest ({
-        specName := sn, vcSha256 := h, theoremName := thm,
-        proofFilePath := pfp, proofFileSha256 := pf
-      } :: acc)
-    | _ :: rest => pairEntries rest acc
-    | [] => acc.reverse
-  pairEntries strs []
+  match lexStrs (raw.length + 2) raw.toList [] with
+  | none => .error "malformed JSON string literal in tools/proof-lock.json"
+  | some strs =>
+    let rec pairEntries (xs : List String) (acc : List ProofLockEntry) : Except String (List ProofLockEntry) :=
+      match xs with
+      | [] => .ok acc.reverse
+      | "schema" :: _ :: rest => pairEntries rest acc
+      | "entries" :: rest => pairEntries rest acc
+      | "spec_name" :: sn :: "vc_sha256" :: h :: "theorem_name" :: thm ::
+        "proof_file_path" :: pfp :: "proof_file_sha256" :: pf :: rest =>
+        if sn.isEmpty || thm.isEmpty || pfp.isEmpty then
+          .error s!"incomplete proof-lock entry for spec '{sn}'"
+        else
+          pairEntries rest ({
+            specName := sn, vcSha256 := h, theoremName := thm,
+            proofFilePath := pfp, proofFileSha256 := pf
+          } :: acc)
+      | bad :: _ => .error s!"unexpected/malformed key '{bad}' in tools/proof-lock.json"
+    pairEntries strs []
 
-/-- Verifies a set of `(specName, vcSha256)` pairs against ratified `tools/proof-lock.json` entries! -/
+/-- Convenience wrapper returning `[]` on parse error (use `parseProofLockJsonChecked` in auditors!). -/
+def parseProofLockJson (raw : String) : List ProofLockEntry :=
+  match parseProofLockJsonChecked raw with
+  | .ok es => es
+  | .error _ => []
+
+/-- Verifies a set of `(specName, vcSha256)` pairs against ratified `tools/proof-lock.json` entries,
+    REJECTING both stale digests AND orphaned entries whose `specName` is absent from `expectedVcs`! -/
 def verifyProofLockEntries (entries : List ProofLockEntry) (expectedVcs : List (String × String)) : Bool :=
-  entries.all (fun e => checkProofLockBinding e.specName e.vcSha256 e.proofFileSha256 entries) &&
+  entries.all (fun e =>
+    checkProofLockBinding e.specName e.vcSha256 e.proofFileSha256 entries &&
+    expectedVcs.any (fun (sn, _) => sn == e.specName)) &&
   expectedVcs.all (fun (sn, h) =>
     match entries.find? (fun e => e.specName == sn) with
     | none => true

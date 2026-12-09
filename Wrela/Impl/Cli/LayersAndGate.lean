@@ -72,6 +72,18 @@ private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String �
   let out ← IO.Process.output { cmd := cmd, args := args }
   pure (out.exitCode, out.stdout, out.stderr)
 
+/-- Shared Track C2 anti-cheat predicate (used by both `cmdLayers` AND Mutant #6!). -/
+def hasSimSceneIdCheat (src : String) : Bool :=
+  (src.splitOn "sceneId").length > 1 ||
+  (src.splitOn "scene == 21").length > 1 ||
+  (src.splitOn "scene == 22").length > 1
+
+/-- Shared Track C3 web-bundle isolation predicate (used by both `cmdLayers` AND Mutant #13!). -/
+def hasForbiddenCpuRefImport (src : String) : Bool :=
+  (src.splitOn "\n").any fun line =>
+    let t := line.trimAscii.toString
+    t.startsWith "import " && Wrela.Spec.Epoch3.VisualCert.isCpuRefImport (t.drop 7).toString
+
 private def rawSdfPrimitiveNames : List String := [
   "box_distance", "sphere_distance", "cylinder_distance",
   "capsule_distance", "torus_distance", "cone_distance"
@@ -202,18 +214,14 @@ def cmdLayers : IO UInt32 := do
         proofModules := proofModules ++ [stem]
       -- Track C2 anti-cheat rule: ZERO scene-ID conditionals in `Wrela/Impl/Sim/`!
       if path.startsWith "Wrela/Impl/Sim/" && path.endsWith ".lean" then
-        if (src.splitOn "sceneId").length > 1 || (src.splitOn "scene == 21").length > 1 || (src.splitOn "scene == 22").length > 1 then
+        if hasSimSceneIdCheat src then
           IO.eprintln s!"FAIL layers (Track C2): {path} contains forbidden scene-ID conditional inside Wrela/Impl/Sim/"
           return 1
       -- Track C3 web-bundle isolation rule: ZERO `CpuRefImage` / `Wrela.Impl.Sim` imports in `Deck/` or `JsEmit/`!
       if (path.startsWith "Wrela/Impl/Deck/" || path.startsWith "Wrela/Impl/JsEmit/") && path.endsWith ".lean" then
-        for line in src.splitOn "\n" do
-          let t := line.trimAscii.toString
-          if t.startsWith "import " then
-            let impMod := (t.drop 7).toString
-            if Wrela.Spec.Epoch3.VisualCert.isCpuRefImport impMod then
-              IO.eprintln s!"FAIL layers (Track C3): {path} imports forbidden CPU oracle module `{impMod}` into web runtime"
-              return 1
+        if hasForbiddenCpuRefImport src then
+          IO.eprintln s!"FAIL layers (Track C3): {path} imports forbidden CPU oracle module into web runtime"
+          return 1
       -- Rule 10: zero raw SDF primitives in game/world/ (including whitespace before `(`)
       if path.startsWith "game/world/" && path.endsWith ".wrela" then
         for prim in rawSdfPrimitiveNames do
@@ -524,8 +532,9 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     match ← Wrela.Impl.Frontend.Desugar.compileWrelaFileToArtifact sid 0 false srcPath 0.0 with
     | .error e => return .error s!"FAIL positive-control E3-C1 scene {sid.toNat}: {e}"
     | .ok _ => posOk := posOk + 1
-  -- Epoch 3 Track C2 Mutants (Plan Sec 6.2 #3-#6):
-  -- #3: unused arch field (`l1Ways` ignored -> fails >= 5% elasticity check on refProfile)
+  -- Epoch 3 Track C2 Mutants (Plan Sec 6.2 #3-#6) — REAL non-vacuous negative kills!
+  -- #3: unused arch field (`l1Ways` & `clockMhz` & `cuCount` elasticity >= 5% on production `ArchModel`,
+  -- AND a broken field-ignoring predictor FAILS the exact same elasticity check!)
   let rtBase := Wrela.Spec.Epoch3.GpuSim.refTrace
   let l1WTrace : Wrela.Spec.Epoch3.GpuSim.TileTraceSummary := {
     rtBase with
@@ -536,42 +545,66 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   }
   let l1WKernel : Wrela.Spec.Epoch3.GpuSim.KernelStaticStats :=
     { liveScalarRegs := 16, workgroupSramBytes := 0, workgroupThreads := 64, passCount := 1, barrierCount := 0 }
-  let baseL1W := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib
-    l1WKernel l1WTrace
-  let pertL1W := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs
-    (Wrela.Spec.Epoch3.GpuSim.perturbProfileField Wrela.Spec.Epoch3.GpuSim.refProfile .l1Ways) Wrela.Spec.Epoch3.GpuSim.refCalib
-    l1WKernel l1WTrace
-  let diffL1W := if baseL1W ≤ pertL1W then pertL1W - baseL1W else baseL1W - pertL1W
-  if baseL1W == 0 || diffL1W * 20 < baseL1W then
-    return .error "FAIL positive-control E3-C2: ArchModel l1Ways elasticity < 5%"
+  let checkElastic (pred : Wrela.Spec.Epoch3.GpuSim.FullGpuProfile → Wrela.Spec.Epoch3.GpuSim.CalibParams →
+      Wrela.Spec.Epoch3.GpuSim.KernelStaticStats → Wrela.Spec.Epoch3.GpuSim.TileTraceSummary → Nat)
+      (fld : Wrela.Spec.Epoch3.GpuSim.GpuProfileField)
+      (ks : Wrela.Spec.Epoch3.GpuSim.KernelStaticStats) (tr : Wrela.Spec.Epoch3.GpuSim.TileTraceSummary) : Bool :=
+    let p0 := Wrela.Spec.Epoch3.GpuSim.refProfile
+    let p1 := Wrela.Spec.Epoch3.GpuSim.perturbProfileField p0 fld
+    let b := pred p0 Wrela.Spec.Epoch3.GpuSim.refCalib ks tr
+    let a := pred p1 Wrela.Spec.Epoch3.GpuSim.refCalib ks tr
+    let d := if b ≤ a then a - b else b - a
+    b > 0 && d * 20 ≥ b
+  if !checkElastic Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs .l1Ways l1WKernel l1WTrace ||
+     !checkElastic Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs .clockMhz Wrela.Spec.Epoch3.GpuSim.refKernel rtBase ||
+     !checkElastic Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs .computeUnits Wrela.Spec.Epoch3.GpuSim.refKernel rtBase then
+    return .error "FAIL positive-control E3-C2: ArchModel elasticity < 5% on l1Ways/clockMhz/computeUnits"
   posOk := posOk + 1
-  -- Mutant #3 kill: constant l1Ways-ignoring model fails elasticity
-  let badIgnoreBase : Nat := 500000
-  let badIgnorePert : Nat := 500000
-  if (if badIgnoreBase ≤ badIgnorePert then badIgnorePert - badIgnoreBase else badIgnoreBase - badIgnorePert) * 20 ≥ badIgnoreBase then
-    return .error "FAIL mutant-kill E3-C2 witness_reject_sim_unused_arch_field: unused-field model SURVIVED!"
+  -- Negative Mutant #3: broken predictor that ignores `l1Ways` (replaces `p.l1Ways` with constant `4`) MUST FAIL!
+  let brokenIgnoreL1Ways (p : Wrela.Spec.Epoch3.GpuSim.FullGpuProfile) c ks tr :=
+    Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs { p with l1Ways := 4 } c ks tr
+  if checkElastic brokenIgnoreL1Ways .l1Ways l1WKernel l1WTrace then
+    return .error "FAIL mutant-kill E3-C2 witness_reject_sim_unused_arch_field: l1Ways-ignoring model SURVIVED!"
   killed := killed + 1
-  -- Mutant #4 kill: non-monotonic model (`aluOps` increase reduces time) fails monotonicity check
-  let monoBase := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib
-    Wrela.Spec.Epoch3.GpuSim.refKernel Wrela.Spec.Epoch3.GpuSim.refTrace
-  let monoHi := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib
-    Wrela.Spec.Epoch3.GpuSim.refKernel { rtBase with aluF32OpsPerStep := 64 }
-  if monoHi < monoBase then
+  -- Positive + Negative Mutant #4: monotonicity check passes on `ArchModel` AND REJECTS a broken non-monotonic model!
+  let checkMono (pred : Wrela.Spec.Epoch3.GpuSim.FullGpuProfile → Wrela.Spec.Epoch3.GpuSim.CalibParams →
+      Wrela.Spec.Epoch3.GpuSim.KernelStaticStats → Wrela.Spec.Epoch3.GpuSim.TileTraceSummary → Nat) : Bool :=
+    let lo := pred Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib Wrela.Spec.Epoch3.GpuSim.refKernel rtBase
+    let hi := pred Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib Wrela.Spec.Epoch3.GpuSim.refKernel { rtBase with aluF32OpsPerStep := 64 }
+    hi ≥ lo
+  if !checkMono Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs then
     return .error "FAIL positive-control E3-C2: ArchModel violated aluF32 monotonicity"
+  let brokenNonMono (p : Wrela.Spec.Epoch3.GpuSim.FullGpuProfile) c ks tr :=
+    let base := Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs p c ks tr
+    if tr.aluF32OpsPerStep ≥ 64 then base / 2 else base
+  if checkMono brokenNonMono then
+    return .error "FAIL mutant-kill E3-C2 witness_reject_sim_non_monotonic: non-monotonic predictor SURVIVED!"
   posOk := posOk + 1
   killed := killed + 1
-  -- Mutant #5 kill: WCET < Expected check
-  let wcetRef := Wrela.Impl.Sim.ArchModel.predictFrameWcetNs Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib
-    Wrela.Spec.Epoch3.GpuSim.refKernel Wrela.Spec.Epoch3.GpuSim.refTrace
-  if wcetRef < monoBase then
+  -- Positive + Negative Mutant #5: WCET >= Expected check passes on `ArchModel` AND REJECTS a broken `wcet < expected` predictor!
+  let checkWcetDominates (expPred wcetPred : Wrela.Spec.Epoch3.GpuSim.FullGpuProfile → Wrela.Spec.Epoch3.GpuSim.CalibParams →
+      Wrela.Spec.Epoch3.GpuSim.KernelStaticStats → Wrela.Spec.Epoch3.GpuSim.TileTraceSummary → Nat) : Bool :=
+    let e := expPred Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib Wrela.Spec.Epoch3.GpuSim.refKernel rtBase
+    let w := wcetPred Wrela.Spec.Epoch3.GpuSim.refProfile Wrela.Spec.Epoch3.GpuSim.refCalib Wrela.Spec.Epoch3.GpuSim.refKernel rtBase
+    e > 0 && w ≥ e
+  let brokenUnderWcet (p : Wrela.Spec.Epoch3.GpuSim.FullGpuProfile) c ks tr :=
+    Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs p c ks tr / 2
+  if !checkWcetDominates Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs Wrela.Impl.Sim.ArchModel.predictFrameWcetNs then
     return .error "FAIL positive-control E3-C2: ArchModel WCET < Expected"
+  if checkWcetDominates Wrela.Impl.Sim.ArchModel.predictFrameExpectedNs brokenUnderWcet then
+    return .error "FAIL mutant-kill E3-C2 witness_reject_sim_wcet_under_expected: wcet < expected SURVIVED!"
   posOk := posOk + 1
   killed := killed + 1
-  -- Mutant #6 kill: `Wrela/Impl/Sim/` sceneId conditional check (verified by `w layers`)
+  -- Positive + Negative Mutant #6: `Wrela/Impl/Sim/` sceneId anti-cheat check passes on clean files
+  -- AND REJECTS an injected `if sceneId == 21` cheat snippet via the exact `cmdLayers` predicate!
   let simArchSrc ← IO.FS.readFile "Wrela/Impl/Sim/ArchModel.lean"
   let simTraceSrc ← IO.FS.readFile "Wrela/Impl/Sim/WaveTrace.lean"
-  if (simArchSrc.splitOn "sceneId").length > 1 || (simTraceSrc.splitOn "sceneId").length > 1 then
-    return .error "FAIL mutant-kill E3-C2 witness_reject_sim_scene_id_cheat: sceneId leaked into Wrela/Impl/Sim/"
+  if hasSimSceneIdCheat simArchSrc || hasSimSceneIdCheat simTraceSrc then
+    return .error "FAIL positive-control E3-C2: sceneId leaked into Wrela/Impl/Sim/"
+  if !hasSimSceneIdCheat "def cheat (sceneId : Nat) := if sceneId == 21 then 500 else 1000\n" ||
+     !hasSimSceneIdCheat "def cheat2 (scene : Nat) := if scene == 22 then 500 else 1000\n" then
+    return .error "FAIL mutant-kill E3-C2 witness_reject_sim_scene_id_cheat: injected sceneId cheat SURVIVED!"
+  posOk := posOk + 1
   killed := killed + 1
   -- Epoch 3 Track C3 Mutants (Plan Sec 6.2 #7-#13):
   let boxOrigin : Wrela.Spec.Epoch3.VisualCert.DomainBox4 := {
@@ -646,8 +679,10 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     return .error "FAIL mutant-kill E3-C3 witness_reject_cpu_ref_web_leak: CpuRefImage leak SURVIVED!"
   let jsEmitSrc ← IO.FS.readFile "Wrela/Impl/JsEmit/EmitJs.lean"
   let deckSrc ← IO.FS.readFile "Wrela/Impl/Deck/EmitAotWasm.lean"
-  if (jsEmitSrc.splitOn "CpuRefImage").length > 1 || (deckSrc.splitOn "CpuRefImage").length > 1 then
-    return .error "FAIL mutant-kill E3-C3 witness_reject_cpu_ref_web_leak: CpuRefImage imported in Deck/JsEmit!"
+  if hasForbiddenCpuRefImport jsEmitSrc || hasForbiddenCpuRefImport deckSrc then
+    return .error "FAIL positive-control E3-C3: CpuRefImage imported in Deck/JsEmit!"
+  if !hasForbiddenCpuRefImport "import Wrela.Impl.Sim.CpuRefImage\ndef x := 0\n" then
+    return .error "FAIL mutant-kill E3-C3 witness_reject_cpu_ref_web_leak: injected CpuRefImage import SURVIVED!"
   killed := killed + 1
   -- ==========================================================================
   -- Epoch 3 Track C4 (`SpecDsl` / `LratCgCert` / `SpecLower` / `SpecAudit`):
@@ -657,6 +692,7 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   -- Positive control: valid native `.wrela` `spec law` & `spec machine` pass end-to-end `SpecLower` + `SpecAudit`!
   let posSpecSrc :=
     "pub const LIM: i64 = 10\n" ++
+    "pub fn step(s: i64) -> i64 { return s }\n" ++
     "spec law pos_law { forall x: i64 requires 0 <= x, x <= LIM => x <= 10 }\n" ++
     "spec machine pos_mach over step {\n" ++
     "  vars s: i64;\n" ++
@@ -679,8 +715,9 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   if vacRes.failures.isEmpty || !vacRes.laws.isEmpty then
     return .error "FAIL mutant-kill E3-C4 witness_reject_spec_vacuous_precond: vacuous spec law SURVIVED!"
   killed := killed + 1
-  -- Mutant #15 (`witness_reject_spec_uncovered_transition`): uncovered transition branch rejected!
+  -- Mutant #15 (`witness_reject_spec_uncovered_transition`): uncovered transition branch & missing target fn rejected!
   let uncovSrc :=
+    "pub fn step(s: i64) -> i64 { return s }\n" ++
     "spec machine uncov over step {\n" ++
     "  vars s: i64;\n" ++
     "  init s == 0;\n" ++
@@ -690,11 +727,14 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     "  witness only0 within 1 { init s = 0; steps [0]; goal s == 1; }\n" ++
     "}\n"
   let uncovRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "uncov.wrela" uncovSrc
-  if uncovRes.failures.isEmpty || !uncovRes.machines.isEmpty then
-    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_uncovered_transition: uncovered branch SURVIVED!"
+  let missingFnRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "missing.wrela"
+    "spec field bad_f over nonexistent_sdf { lipschitz <= 1000000; finite_radiance; }\n"
+  if uncovRes.failures.isEmpty || !uncovRes.machines.isEmpty || missingFnRes.failures.isEmpty then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_uncovered_transition: uncovered branch or missing target fn SURVIVED!"
   killed := killed + 1
   -- Mutant #16 (`witness_reject_spec_violated_forbid`): reachable forbid state rejected!
   let forbSrc :=
+    "pub fn step(s: i64) -> i64 { return s }\n" ++
     "spec machine bad_forb over step {\n" ++
     "  vars s: i64;\n" ++
     "  init s == 0;\n" ++
@@ -707,18 +747,20 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   if forbRes.failures.isEmpty || !forbRes.machines.isEmpty then
     return .error "FAIL mutant-kill E3-C4 witness_reject_spec_violated_forbid: reachable forbid state SURVIVED!"
   killed := killed + 1
-  -- Mutant #17 (`witness_reject_spec_bad_lia_cut`): forged Chvatal-Gomory rounding cut rejected!
+  -- Mutant #17 (`witness_reject_spec_bad_lia_cut`): forged CG divisor AND negative Farkas multiplier rejected!
   let badCgHyps : List Wrela.Spec.Epoch3.SpecDsl.LinConstraint := [
     { expr := { terms := [(1, 2)], constTerm := 0 }, rhs := 1 },
     { expr := { terms := [(1, -1)], constTerm := 0 }, rhs := -1 }
   ]
   let badCgCert : Wrela.Spec.Epoch3.SpecDsl.LiaCutCert :=
     .cgCut [1, 0] 3 (.farkasLeaf [1, 0, 1]) -- 3 does NOT divide 2!
-  if c4Impl.verifyLiaCut badCgHyps badCgCert then
-    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_bad_lia_cut: forged CG divisor SURVIVED!"
+  let negFarkasCert : Wrela.Spec.Epoch3.SpecDsl.LiaCutCert := .farkasLeaf [-1, 1]
+  if c4Impl.verifyLiaCut badCgHyps badCgCert || c4Impl.verifyLiaCut badCgHyps negFarkasCert then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_bad_lia_cut: forged CG divisor or negative Farkas SURVIVED!"
   killed := killed + 1
   -- Mutant #18 (`witness_reject_spec_bad_ic3_or_rank`): non-decreasing rank in `no_softlock` rejected!
   let badRankSrc :=
+    "pub fn step(s: i64) -> i64 { return s }\n" ++
     "spec machine bad_rank over step {\n" ++
     "  vars s: i64;\n" ++
     "  init s == 0;\n" ++
@@ -733,19 +775,22 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   if badRankRes.failures.isEmpty || !badRankRes.machines.isEmpty then
     return .error "FAIL mutant-kill E3-C4 witness_reject_spec_bad_ic3_or_rank: non-decreasing rank SURVIVED!"
   killed := killed + 1
-  -- Mutant #19 (`witness_reject_spec_stale_bound_proof`): stale `vc_sha256` rejected by `checkProofLockBinding`!
-  let shaA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  -- Mutant #19 (`witness_reject_spec_stale_bound_proof`): REAL `.wrela` function body / constraint mutation
+  -- changes `vcSha256`, failing `auditModuleSources` against a locked entry + rejecting orphaned/malformed lock entries!
+  let origVcs := (posAudit.results.headD { modulePath := "", constTable := [], laws := [], machines := [], fieldSpecs := [], grammarSpecs := [], budgetSpecs := [], vcHashes := [], failures := [] }).vcHashes
+  let origMachHash := (origVcs.find? (fun p => p.1 == "pos_mach")).map Prod.snd |>.getD ""
   let shaB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-  let shaStale := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-  let lockEntry : Wrela.Spec.Epoch3.SpecDsl.ProofLockEntry := {
-    specName := "pos_law", vcSha256 := shaStale, theoremName := "Wrela.Proof.Epoch3.SpecDsl.verified_spec_dsl_runtime",
+  let lockMachEntry : Wrela.Spec.Epoch3.SpecDsl.ProofLockEntry := {
+    specName := "pos_mach", vcSha256 := origMachHash, theoremName := "Wrela.Proof.Epoch3.SpecDsl.verified_spec_dsl_runtime",
     proofFilePath := "Wrela/Proof/Epoch3/SpecDsl.lean", proofFileSha256 := shaB
   }
-  if c4Impl.verifyProofLock "pos_law" shaA shaB [lockEntry] then
-    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_stale_bound_proof: stale vcSha256 SURVIVED!"
-  let staleAudit := Wrela.Impl.Frontend.SpecAudit.auditModuleSources [("pos.wrela", posSpecSrc)] [lockEntry]
-  if staleAudit.proofLockOk then
-    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_stale_bound_proof: stale proof-lock SURVIVED auditModuleSources!"
+  let mutBodySrc := posSpecSrc.replace "return s" "return s + 0"
+  let staleBodyAudit := Wrela.Impl.Frontend.SpecAudit.auditModuleSources [("pos.wrela", mutBodySrc)] [lockMachEntry]
+  let orphanEntry : Wrela.Spec.Epoch3.SpecDsl.ProofLockEntry := { lockMachEntry with specName := "orphan_nonexistent_spec" }
+  let orphanAudit := Wrela.Impl.Frontend.SpecAudit.auditModuleSources [("pos.wrela", posSpecSrc)] [orphanEntry]
+  let badJsonOk := match Wrela.Impl.Frontend.SpecLower.parseProofLockJsonChecked "{\"entries\":[{\"bad_key\":\"x\"}]}" with | .ok _ => true | .error _ => false
+  if origMachHash.isEmpty || staleBodyAudit.proofLockOk || orphanAudit.proofLockOk || badJsonOk then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_stale_bound_proof: mutated body/orphan/malformed proof-lock SURVIVED!"
   killed := killed + 1
   -- ==========================================================================
   -- Epoch 3 Track C5 (`Netcode` / `WTZ3` Spell Policy / `AutoTune`):
@@ -783,21 +828,32 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     return .error "FAIL mutant-kill E3-C5 witness_reject_netcode_rollback_desync: rollback exploit SURVIVED!"
   killed := killed + 1
   -- Positive + Mutant #21 (`witness_reject_spell_policy_violation`): real CYK/BFS/energy/WTZ3/0-keys/0-compiles!
+  -- Also verify the EXACT bit layout emitted by `game/rules/spell_workbench.wrela`'s `emit_wtz3_spell_word`:
+  -- `w0 = 25 | 128 | (root<<11) | (second<<14)`, `w1 = 32 | 128` decodes to `[.i32Add4, .storeOut]`!
+  let wbWord0 : BitVec 32 := BitVec.ofNat 32 (25 ||| 128 ||| (0 <<< 11) ||| (1 <<< 14))
+  let wbWord1 : BitVec 32 := BitVec.ofNat 32 (32 ||| 128)
   let wtzWord := encodeFluxV2Word { op := .i32Add4, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 1#3, bcastB := .xyzw, imm13 := 0#13 }
   let wtzOut  := encodeFluxV2Word { op := .storeOut, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
+  if wbWord0 != wtzWord || wbWord1 != wtzOut then
+    return .error "FAIL positive-control E3-C5 spell_workbench WTZ3 bit layout mismatch with FluxV2Isa!"
   let posSpell : Wrela.Spec.Epoch3.Netcode.Wtz3SpellSubmission := {
     ccgLex := Wrela.Spec.GameInvariants.canonicalCcgLex
     ccgRules := Wrela.Spec.GameInvariants.canonicalCcgRules
     utteranceTokens := [1, 3]
     inputEnergyQ16 := 12 * 65536, outputEnergyQ16 := 12 * 65536
     counterGraph := Wrela.Spec.GameInvariants.canonicalCounterGraph, strikeId := 10
-    wtz3Cert := defaultLowerRawCert, wtz3Words := [wtzWord, wtzOut]
+    wtz3Cert := defaultLowerRawCert, wtz3Words := [wbWord0, wbWord1]
     clientSigningKeysCount := 0, runtimeCompilesCount := 0, castTimeUs := 120
   }
   if !c5Impl.certifySpell posSpell then
     return .error "FAIL positive-control E3-C5 valid WTZ3 spell submission rejected!"
   posOk := posOk + 1
-  if c5Impl.certifySpell { posSpell with outputEnergyQ16 := 13 * 65536 } ||
+  -- Ambiguous CYK utterance (token 1 has both .energy and .matter -> 2 distinct parse trees!)
+  -- & uncounterable strike + energy gain + key/compile/latency/length violations!
+  let ambigLex := posSpell.ccgLex ++ [{ tokenId := 1, cat := .matter }]
+  if c5Impl.certifySpell { posSpell with ccgLex := ambigLex } ||
+     c5Impl.certifySpell { posSpell with strikeId := 999 } ||
+     c5Impl.certifySpell { posSpell with outputEnergyQ16 := 13 * 65536 } ||
      c5Impl.certifySpell { posSpell with clientSigningKeysCount := 1 } ||
      c5Impl.certifySpell { posSpell with runtimeCompilesCount := 1 } ||
      c5Impl.certifySpell { posSpell with castTimeUs := 500 } ||
@@ -868,6 +924,8 @@ def cmdMutantCheck : IO UInt32 := do
       "pub fn inf(x: i64) -> i64 decreases 1 { inf(x) }\n",
     .wrelaKill "prove_literal_only" "prove"
       "prove triv { 3 < 12 }\n",
+    .wrelaKill "prove_false_spec_law" "prove"
+      "spec law bad_target_law { forall x: i64 requires 0 <= x, x <= 10 => x <= 5 }\n",
     .wrelaKill "test_unparseable" "test"
       "@test\nfn bad_syn() { let x = ; }\n",
     .wrelaKill "test_false_local" "test"

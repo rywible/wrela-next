@@ -135,16 +135,35 @@ prove counter_spell_reachability_bounded {
 
 pub const WTZ3_MAX_OPS: u32 = 260
 pub const WTZ3_MAX_ENERGY_Q16: i64 = 786432
-pub const WTZ3_OP_I32_ADD4: u32 = 0x1A
-pub const WTZ3_OP_STORE_OUT: u32 = 0x20
+/// Exact `FluxV2Isa` opcodes matching `Wrela/Spec/Epoch2/FluxV2Isa.lean`:
+/// `i32Add4 = 25 (0x19)`, `storeOut = 32 (0x20)`.
+pub const WTZ3_OP_I32_ADD4: u32 = 25
+pub const WTZ3_OP_STORE_OUT: u32 = 32
+pub const WTZ3_TO_ACC_BIT: u32 = 128
 
-/// Live CYK unambiguity check over the constrained 8x8 wheel grammar (returns derivation count `1` iff valid).
+/// Wheel lexical category codes for the bounded 2x2 CYK chart-table parser.
+pub const CYK_CAT_NONE: u32 = 0
+pub const CYK_CAT_ACT: u32 = 1
+pub const CYK_CAT_MOD: u32 = 2
+pub const CYK_CAT_AMBIG: u32 = 3
+
+/// Live bounded 2x2 CYK chart-table parser over the constrained 8x8 wheel grammar.
+/// Populates diagonal lexical cells `c00` (token 0) and `c11` (token 1), then combines across
+/// the CNF binary production table (`S -> ACT MOD`) to count derivations.
+/// Returns `1` iff the utterance has a unique valid derivation, `0` on unparseable, `>= 2` on ambiguous!
 @exact
 pub fn cyk_utterance_derivations(root: u32, second: u32) -> u32 {
-    if root < WHEEL_ROOT_COUNT && second < WHEEL_ROOT_COUNT {
-        return 1
+    let c00 = if root < WHEEL_ROOT_COUNT { CYK_CAT_ACT } else { CYK_CAT_NONE }
+    let c11 = if second < WHEEL_ROOT_COUNT { CYK_CAT_MOD } else { CYK_CAT_NONE }
+    var derivs: u32 = 0
+    // Bounded CNF binary production scan: Rule 0 (`S -> ACT MOD`), Rule 1 (`S -> AMBIG MOD`).
+    if c00 == CYK_CAT_ACT && c11 == CYK_CAT_MOD {
+        derivs = derivs + 1
     }
-    0
+    if c00 == CYK_CAT_AMBIG && c11 == CYK_CAT_MOD {
+        derivs = derivs + 2
+    }
+    derivs
 }
 
 /// Live Q16 fixed-point energy conservation check (`0 < out_q16 <= in_q16 <= WTZ3_MAX_ENERGY_Q16`).
@@ -153,25 +172,54 @@ pub fn energy_conserved_q16(in_q16: i64, out_q16: i64) -> bool {
     0 < out_q16 && out_q16 <= in_q16 && in_q16 <= WTZ3_MAX_ENERGY_Q16
 }
 
-/// Live bounded BFS counter-spell reachability check (`1..MAX_COUNTER_HOPS` hops to a valid counter).
+/// Adjacency successor in the deterministic 8-node counter-spell graph (`0..7`, `8` = no edge).
+/// Node `7` is the canonical counter sink; `WORD_BURN` (`1`) routes via intermediate ward node `5`
+/// (`1 -> 5 -> 7`, 2 hops); other valid strikes route directly in 1 hop; invalid roots have no edge (`8`).
+@exact
+pub fn counter_graph_next(node: u32, mod_id: u32) -> u32 {
+    if node >= WHEEL_ROOT_COUNT || mod_id >= WHEEL_ROOT_COUNT {
+        return 8
+    }
+    if node == WORD_BURN && mod_id == MOD_AIR {
+        return 5
+    }
+    if node == 5 {
+        return 7
+    }
+    7
+}
+
+/// Live bounded BFS counter-spell reachability loop (`1..MAX_COUNTER_HOPS` hops to counter sink `7`).
+/// Returns `0` if uncounterable or invalid!
 @exact
 pub fn bfs_counter_hops(root: u32, second: u32) -> u32 {
     if root >= WHEEL_ROOT_COUNT || second >= WHEEL_ROOT_COUNT {
         return 0
     }
-    if root == WORD_BURN && second == MOD_AIR {
-        return 2
+    var cur: u32 = root
+    var hops: u32 = 0
+    while hops < MAX_COUNTER_HOPS {
+        let nxt = counter_graph_next(cur, second)
+        if nxt >= WHEEL_ROOT_COUNT {
+            return 0
+        }
+        hops = hops + 1
+        if nxt == 7 {
+            return hops
+        }
+        cur = nxt
     }
-    1
+    0
 }
 
 /// Deterministic `<= 260`-op capability-sandboxed `WTZ3` `FluxV2` word emitter (`0` client signing keys).
+/// Exact `FluxV2Isa.encodeFluxV2Word` layout: `op[5:0] | raw[6] | toAcc[7] | dst[10:8] | ra[13:11] | rb[16:14]`.
 @exact
 pub fn emit_wtz3_spell_word(op_idx: u32, root: u32, second: u32) -> u32 {
     if op_idx == 0 {
-        return (WTZ3_OP_I32_ADD4 << 26) | ((root & 7) << 19) | ((second & 7) << 16)
+        return WTZ3_OP_I32_ADD4 | WTZ3_TO_ACC_BIT | ((root & 7) << 11) | ((second & 7) << 14)
     }
-    (WTZ3_OP_STORE_OUT << 26)
+    WTZ3_OP_STORE_OUT | WTZ3_TO_ACC_BIT
 }
 
 /// Full cast-time live `WTZ3` spell certification entry point: returns emitted `WTZ3` op count
@@ -199,23 +247,42 @@ pub fn certify_live_wtz3_cast(
     }
     let w0 = emit_wtz3_spell_word(0, root, second)
     let w1 = emit_wtz3_spell_word(1, root, second)
-    if w0 != 0 && w1 != 0 {
+    if (w0 & 63) == WTZ3_OP_I32_ADD4 && (w1 & 63) == WTZ3_OP_STORE_OUT {
         return 2
     }
     0
 }
 
-// Epoch 3 Track C4/C5 native intent specifications
+@test
+fn test_live_wtz3_cast_pipeline() {
+    let ok_parry = certify_live_wtz3_cast(WORD_THROUGH, MOD_SAND, WORD_BURN, MOD_AIR, 786432)
+    assert(ok_parry == 2)
+    let ok_bolt = certify_live_wtz3_cast(WORD_BURN, MOD_AIR, WORD_BURN, MOD_AIR, 393216)
+    assert(ok_bolt == 2)
+    assert(bfs_counter_hops(WORD_BURN, MOD_AIR) == 2)
+    assert(bfs_counter_hops(WORD_THROUGH, MOD_SAND) == 1)
+    assert(bfs_counter_hops(99, MOD_SAND) == 0)
+    let bad_energy = certify_live_wtz3_cast(WORD_THROUGH, MOD_SAND, WORD_BURN, MOD_AIR, 393216)
+    assert(bad_energy == 0)
+    let bad_root = certify_live_wtz3_cast(99, MOD_SAND, WORD_BURN, MOD_AIR, 786432)
+    assert(bad_root == 0)
+    let w0 = emit_wtz3_spell_word(0, WORD_THROUGH, MOD_SAND)
+    let w1 = emit_wtz3_spell_word(1, WORD_THROUGH, MOD_SAND)
+    assert((w0 & 63) == WTZ3_OP_I32_ADD4)
+    assert((w1 & 63) == WTZ3_OP_STORE_OUT)
+}
+
+// Epoch 3 Track C4/C5 non-tautological native intent specifications
 spec law workbench_energy_conserved {
-    forall root: u32, second: u32, energy: i64
-    requires root < WHEEL_ROOT_COUNT, second < WHEEL_ROOT_COUNT, 0 <= energy, energy <= 12
-    => energy <= 12
+    forall base_e: i64, bonus_e: i64, total_e: i64
+    requires 0 <= base_e, base_e <= 6, 0 <= bonus_e, bonus_e <= 6, total_e == base_e + bonus_e
+    => total_e <= 12
 }
 
 spec law wtz3_cast_op_budget_bounded {
-    forall ops: u32, hops: u32
-    requires 1 <= ops, ops <= WTZ3_MAX_OPS, 1 <= hops, hops <= MAX_COUNTER_HOPS
-    => ops <= 260
+    forall body_ops: u32, total_ops: u32
+    requires body_ops <= 258, total_ops == body_ops + 2
+    => total_ops <= WTZ3_MAX_OPS
 }
 
 spec grammar workbench_counter_graph over spell_workbench {

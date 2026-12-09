@@ -91,7 +91,13 @@ def auditModuleSources (mods : List (String × String)) (proofLockEntries : List
   let allVcs := results.flatMap (fun r => r.vcHashes)
   let lockOk := verifyProofLockEntries proofLockEntries allVcs
   if !lockOk then
-    errs := errs ++ ["tools/proof-lock.json failed Pure-Kernel checkProofLockBinding"]
+    let mismatchDetails := proofLockEntries.filterMap fun e =>
+      match allVcs.find? (fun (sn, _) => sn == e.specName) with
+      | none => some s!"orphaned entry {e.specName}"
+      | some (_, actualH) =>
+        if actualH != e.vcSha256 then some s!"{e.specName}: locked={e.vcSha256} actual={actualH}" else none
+    let detailStr := if mismatchDetails.isEmpty then "" else s!" ({String.intercalate "; " mismatchDetails})"
+    errs := errs ++ [s!"tools/proof-lock.json failed Pure-Kernel checkProofLockBinding{detailStr}"]
   pure {
     modulesScanned := modCnt
     evaluatedSpecs := evalSpecs
@@ -120,16 +126,18 @@ def runRepoSpecAudit : IO SpecAuditReport := do
       missingErrs := missingErrs ++ [s!"missing required spec module: {p}"]
   let hasToolchainDir ← System.FilePath.pathExists "Wrela"
   let lockFp : System.FilePath := ⟨"tools/proof-lock.json"⟩
-  let lockEntries ←
+  let (lockEntries, lockParseErrs) ←
     if ← lockFp.pathExists then
       let raw ← IO.FS.readFile lockFp
-      pure (parseProofLockJson raw)
+      match parseProofLockJsonChecked raw with
+      | .ok es => pure (es, [])
+      | .error pe => pure ([], [s!"tools/proof-lock.json parse error: {pe}"])
     else
-      pure []
+      pure ([], if hasToolchainDir then ["missing tools/proof-lock.json"] else [])
   let rep := auditModuleSources mods lockEntries
-  -- Cryptographically verify actual on-disk SHA-256 of every ratified proof file in `tools/proof-lock.json`
-  -- whenever running inside the toolchain repository (never skipped when `Wrela/` is present!).
-  let mut fileLockErrs : List String := []
+  -- Cryptographically verify actual on-disk SHA-256 AND theorem presence for every ratified proof
+  -- file in `tools/proof-lock.json` whenever running inside the toolchain repository!
+  let mut fileLockErrs : List String := lockParseErrs
   if hasToolchainDir && lockEntries.isEmpty then
     fileLockErrs := fileLockErrs ++ ["tools/proof-lock.json has 0 ratified entries"]
   for entry in lockEntries do
@@ -141,6 +149,12 @@ def runRepoSpecAudit : IO SpecAuditReport := do
       let actualSha := Wrela.Impl.Crypto.Sha256.toHex (Wrela.Impl.Crypto.Sha256.sha256 bytes)
       if !checkProofLockBinding entry.specName entry.vcSha256 actualSha lockEntries then
         fileLockErrs := fileLockErrs ++ [s!"proof-lock SHA-256 mismatch for {entry.specName} ({entry.proofFilePath})"]
+      let pSrc ← IO.FS.readFile pfp
+      let shortThm := (entry.theoremName.splitOn ".").getLastD entry.theoremName
+      let hasThm := (pSrc.splitOn s!"theorem {shortThm}").length > 1 ||
+                    (pSrc.splitOn s!"def {shortThm}").length > 1
+      if shortThm.isEmpty || !hasThm then
+        fileLockErrs := fileLockErrs ++ [s!"proof-lock theorem '{entry.theoremName}' not found in {entry.proofFilePath}"]
   pure { rep with
     proofLockOk := rep.proofLockOk && fileLockErrs.isEmpty
     errors := missingErrs ++ fileLockErrs ++ rep.errors }
