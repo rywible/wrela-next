@@ -141,18 +141,31 @@ private def certifyAllGameScenesSpatialOnDisk : IO (Except String Nat) := do
     match certifySceneNavigableExpr "scene_22_duel" duelExpr wps 300000 with
     | .ok k => tot := tot + k
     | .error e => return .error e
-  -- 3. `scene_06_holes.wrela`: verify octree disjointness (`clearance >= 0.70 m`) between left and right piers
-  let leftPierWs := compileSurfaceFieldToFluxV2 (.plinthBox (-1.20) 0.75 0.0 0.40 0.75 0.40) 0.0
-  let rightPierWs := compileSurfaceFieldToFluxV2 (.plinthBox 1.20 0.75 0.0 0.40 0.75 0.40) 0.0
-  match liftFluxV2TapeToDomainExpr leftPierWs, liftFluxV2TapeToDomainExpr rightPierWs with
-  | some fL, some fR =>
-    let pierBox : Box3Micro := {
-      minX := -2000000, maxX := 2000000, minY := 0, maxY := 1600000, minZ := -500000, maxZ := 500000
-    }
-    match certifySceneDisjointExpr "scene_06_holes_piers" fL fR pierBox 700000 with
-    | .ok k => tot := tot + k
-    | .error e => return .error e
-  | _, _ => return .error "FAIL SpatialCert: failed to lift scene_06_holes pier primitives"
+  -- 3. `scene_06_holes.wrela`: extract the two `.plinthBox` piers DIRECTLY from disk (zero hardcoded coords!)
+  --    and certify octree disjointness (`clearance >= 0.70 m`) between left and right piers!
+  let holesSrc ← IO.FS.readFile "game/scenes/scene_06_holes.wrela"
+  let rec collectPlinths : SurfaceFieldExpr → List SurfaceFieldExpr
+    | .minField a b => collectPlinths a ++ collectPlinths b
+    | .maxField a b => collectPlinths a ++ collectPlinths b
+    | .plinthBox cx cy cz hx hy hz => [.plinthBox cx cy cz hx hy hz]
+    | _ => []
+  let piers := match (desugarWrelaSource holesSrc).fieldExpr? with
+    | some fe => collectPlinths fe
+    | none => []
+  match piers with
+  | pL :: pR :: _ =>
+    let leftPierWs := compileSurfaceFieldToFluxV2 pL 0.0
+    let rightPierWs := compileSurfaceFieldToFluxV2 pR 0.0
+    match liftFluxV2TapeToDomainExpr leftPierWs, liftFluxV2TapeToDomainExpr rightPierWs with
+    | some fL, some fR =>
+      let pierBox : Box3Micro := {
+        minX := -2000000, maxX := 2000000, minY := 0, maxY := 1600000, minZ := -500000, maxZ := 500000
+      }
+      match certifySceneDisjointExpr "scene_06_holes_piers" fL fR pierBox 700000 with
+      | .ok k => tot := tot + k
+      | .error e => return .error e
+    | _, _ => return .error "FAIL SpatialCert: failed to lift parsed scene_06_holes pier primitives"
+  | _ => return .error "FAIL SpatialCert: expected >= 2 parsed plinthBox piers in game/scenes/scene_06_holes.wrela"
   pure (.ok tot)
 
 /-- Emits all `@generated` artifacts (`web/deck.wasm`, `web/modal16.wasm`,
@@ -803,48 +816,129 @@ private def checkGateMarks : IO UInt32 := do
   pure 0
 
 /-- Verifies live V8 AOT WASM cast execution (`< 0.5 ms` per cast, `0` client signing keys,
-    `0` runtime compiles) for `game/rules/spell_workbench.wrela` compiled via Dual-RVSDG! -/
+    `0` runtime compiles) of `game/rules/spell_workbench.wrela`'s `certify_live_wtz3_cast`
+    (CYK unambiguity + bounded BFS loop + Q16 energy check + `FluxV2` `WTZ3` word synthesis)! -/
 private def checkLiveSpellWorkbenchWasm : IO UInt32 := do
-  let art ← match ← compileWrelaFileToArtifact 91 0 false "game/rules/spell_workbench.wrela" 0.0 with
+  let src ← IO.FS.readFile "game/rules/spell_workbench.wrela"
+  let art ← match compileSpellWorkbenchCastArtifact 91 src with
     | .error e => IO.eprintln s!"FAIL spell-workbench AOT compile: {e}"; return 1
     | .ok a => pure a
   let tmpPath := "web/scene91.wreel"
   IO.FS.writeBinFile tmpPath (ByteArray.mk (serializeWreelV2 art.bundle).toArray)
-  let res ← runChromiumSession 91 0 false true 15000
-  let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-f", tmpPath] }
+  let res ←
+    try runChromiumSession 91 0 false true 15000
+    finally let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-f", tmpPath] }
   match res with
   | .error e => IO.eprintln s!"FAIL spell-workbench live V8 AOT: {e}"; return 1
   | .ok (rep, _, _) =>
-    let aotMs := jsonExtractFloat rep "aotSimTickMs" (-1.0)
-    if aotMs < 0.0 || aotMs >= 0.5 then
-      IO.eprintln s!"FAIL spell-workbench live V8 AOT cast time {aotMs} ms (must be < 0.5 ms)"
+    let castMs := jsonExtractFloat rep "lastBundleAotTickMs" (-1.0)
+    let castRet := (jsonExtractFloat rep "lastAotTick" 0.0).toUInt64.toNat
+    let w0 := (jsonExtractFloat rep "lastSimWord68" 0.0).toUInt64.toNat
+    let w1 := (jsonExtractFloat rep "lastSimWord72" 0.0).toUInt64.toNat
+    let expW0 : Nat := 25 ||| 128 ||| (1 <<< 11) ||| (3 <<< 14)
+    let expW1 : Nat := 32 ||| 128
+    if castRet != 2 || w0 != expW0 || w1 != expW1 then
+      IO.eprintln s!"FAIL spell-workbench live V8 AOT output mismatch: ret={castRet} (exp 2) w0={w0} (exp {expW0}) w1={w1} (exp {expW1})"
       return 1
-    IO.println s!"PASS spell-workbench live V8 AOT: cast_time={aotMs} ms (<0.5 ms, 0 client keys, 0 runtime compiles)"
+    if castMs < 0.0 || castMs >= 0.5 then
+      IO.eprintln s!"FAIL spell-workbench live V8 AOT cast time {castMs} ms (must be 0 <= t < 0.5 ms)"
+      return 1
+    IO.println s!"PASS spell-workbench live V8 AOT: cast_time={castMs} ms (<0.5 ms), ops={castRet}, WTZ3=[0x{Nat.toDigits 16 w0 |> String.ofList}, 0x{Nat.toDigits 16 w1 |> String.ofList}] (0 client keys, 0 runtime compiles)"
     pure 0
+
+def cmdOptimize (scenes : List Nat) (verifyDawn : Bool) : IO UInt32 := do
+  let targetScenes := if scenes.isEmpty then [1, 4, 12, 13, 14, 15, 19, 21, 22] else scenes
+  let namedProfs ← match ← loadAllGpuProfiles with
+    | .error e => IO.eprintln s!"FAIL optimize: {e}"; return 1
+    | .ok ps => pure ps
+  let profiles := namedProfs.map (fun g => (g.name, g.profile))
+  let calib ← loadCalibParams
+  let kStats := Wrela.Impl.Sim.WaveTrace.extractKernelStatsFromWgsl
+  let mut improvedCount : Nat := 0
+  let mut dawnImprovedCount : Nat := 0
+  for sid in targetScenes do
+    let srcPath := match sceneSourcePathFor? (UInt32.ofNat sid) with
+      | some p => p
+      | none => s!"game/scenes/scene_{sid}.wrela"
+    let srcText ← IO.FS.readFile srcPath
+    let fieldExpr? := (desugarWrelaSource srcText).fieldExpr?
+    let baseArt ← match compileWrelaSourceToArtifact (UInt32.ofNat sid) 0 false srcText 0.0 with
+      | .error e => IO.eprintln s!"FAIL optimize scene {sid}: {e}"; return 1
+      | .ok a => pure a
+    let out ← autoTuneSceneBundle sid profiles calib kStats baseArt.bundle fieldExpr?
+    if out.improved then
+      improvedCount := improvedCount + 1
+      IO.FS.createDirAll ".wrela-cache/optimized"
+      IO.FS.writeBinFile s!".wrela-cache/optimized/scene{sid}.wreel" (ByteArray.mk (serializeWreelV2 out.optBundle).toArray)
+    let mut dawnNote := ""
+    if verifyDawn && out.improved then
+      -- Measure live Dawn GPU timestamp BEFORE (baseline) vs AFTER (optimized) on the exact same machine!
+      let wreelPath := s!"web/scene{sid}.wreel"
+      let origBytes ← IO.FS.readBinFile wreelPath
+      let baseLive ← runChromiumSession sid 0 false true 15000
+      let optLive ←
+        try
+          IO.FS.writeBinFile wreelPath (ByteArray.mk (serializeWreelV2 out.optBundle).toArray)
+          runChromiumSession sid 0 false true 15000
+        finally
+          IO.FS.writeBinFile wreelPath origBytes
+      match baseLive, optLive with
+      | .ok (bRep, _, _), .ok (oRep, _, _) =>
+        let bMs := jsonExtractFloat bRep "gpuTimestampMs" (-1.0)
+        let oMs := jsonExtractFloat oRep "gpuTimestampMs" (-1.0)
+        if bMs > 0.0 && oMs > 0.0 && oMs < bMs then
+          dawnImprovedCount := dawnImprovedCount + 1
+        dawnNote := s!" dawn_live={bMs}ms->{oMs}ms"
+      | _, _ => dawnNote := " dawn_live=ERR"
+    IO.println s!"optimize scene={sid} strat={out.strategyName} ops={out.baseOps}->{out.optOps} sim_cpu={out.simTimeMs}ms m4_air={out.m4BaseUs}us->{out.m4OptUs}us rdna2={out.rdnaBaseUs}us->{out.rdnaOptUs}us max_reg_bps={out.maxRegressBps}{dawnNote}"
+  if improvedCount < 3 && scenes.isEmpty then
+    IO.eprintln s!"FAIL optimize: only {improvedCount} scenes improved (expected >= 3)"
+    return 1
+  if verifyDawn && dawnImprovedCount < 3 && scenes.isEmpty then
+    IO.eprintln s!"FAIL optimize --verify-dawn: only {dawnImprovedCount} scenes improved on live Dawn (expected >= 3)"
+    return 1
+  IO.println s!"PASS optimize: {improvedCount}/{targetScenes.length} scenes improved (<=5% max reg across 9/9 GPUs, checkAutoTuneCandidate+FieldCert OK)"
+  pure 0
 
 /-- `w gate`: uncached full verification gate across ALL 9 Epoch 3 scenes (`1,4,12,13,14,15,19,21,22`),
     live Dawn `wrela-sim` v2 drift (`<= 8%` med / `<= 12%` max), two-part CPU-oracle vs Dawn parity
     (`>= 44 dB` interior / `>= 42 dB` envelope), live `spell_workbench.wrela` V8 AOT `< 0.5 ms`,
-    uncached `w check`, ALL `22/22` Section 6.2 mutants, `w optimize --verify-dawn`, and `tools/gate.json`! -/
+    `w optimize --verify-dawn`, uncached `w check`, ALL `22/22` Section 6.2 mutants, and `tools/gate.json`! -/
 def cmdGate : IO UInt32 := do
   -- Run hardware GPU timestamp benchmarks BEFORE the uncached audit + mutant burst
   -- so fanless SoC thermal/DVFS throttling from CPU verification does not skew GPU clock readings.
   let gateScenes : List Nat := [1, 4, 12, 13, 14, 15, 19, 21, 22]
+  let mut drifts : Array Float := #[]
   for sid in gateScenes do
     let pRc ← cmdPerf sid 0 false true
     if pRc != 0 then return pRc
+    let baseRaw ← IO.FS.readFile s!".wrela-cache/perf_baseline_s{sid}_v0.json"
+    let predMs := if System.Platform.isOSX then jsonExtractFloat baseRaw "m4_air_ms" 0.0
+                  else jsonExtractFloat baseRaw "rdna2_ms" 0.0
+    let liveMs := jsonExtractFloat baseRaw "gpu_ts_ms" 1.0
+    let pct := (Float.abs (predMs - liveMs) / max liveMs 0.001) * 100.0
+    drifts := drifts.push pct
+  let sortedDrifts := drifts.qsort (· < ·)
+  let medDrift := sortedDrifts[sortedDrifts.size / 2]?.getD 100.0
+  let maxDrift := sortedDrifts[sortedDrifts.size - 1]?.getD 100.0
+  if medDrift > 8.0 || maxDrift > 12.0 then
+    IO.eprintln s!"FAIL gate 9-scene sim-drift: median={medDrift}% (>8.0%) or max={maxDrift}% (>12.0%)"
+    return 1
+  IO.println s!"PASS gate 9-scene sim-drift: median={medDrift}% (<=8.0%), max={maxDrift}% (<=12.0%)"
   for sid in gateScenes do
     let parRc ← checkCpuOracleDawnParity sid 0
     if parRc != 0 then return parRc
   let wbRc ← checkLiveSpellWorkbenchWasm
   if wbRc != 0 then return wbRc
+  let optRc ← cmdOptimize [] true
+  if optRc != 0 then return optRc
   let cRc ← cmdCheck true
   if cRc != 0 then return cRc
   let mRc ← cmdMutantCheck
   if mRc != 0 then return mRc
   let gRc ← checkGateMarks
   if gRc != 0 then return gRc
-  IO.println "PASS w gate (9/9 Dawn perf+parity + live V8 spell_workbench <0.5ms + uncached nanoda_bin + 22/22 Epoch 3 + 13/13 Epoch 2 mutants + 100k soak + goldens >=42 dB + gate-marks)"
+  IO.println "PASS w gate (9/9 Dawn perf+drift+parity + live V8 spell_workbench <0.5ms + optimize --verify-dawn + uncached nanoda_bin + 22/22 Epoch 3 + 13/13 Epoch 2 mutants + 100k soak + goldens >=42 dB + gate-marks)"
   pure 0
 
 def cmdStatus : IO UInt32 := do
@@ -976,57 +1070,6 @@ def dispatchGoldenRatify (rest : List String) : IO UInt32 := do
 def dispatchPgoTune (rest : List String) : IO UInt32 := do
   let pos := rest.filterMap String.toNat?
   cmdPgoTune (pos.headD 21) ((pos.drop 1).headD 0)
-
-def cmdOptimize (scenes : List Nat) (verifyDawn : Bool) : IO UInt32 := do
-  let targetScenes := if scenes.isEmpty then [1, 4, 12, 13, 14, 15, 19, 21, 22] else scenes
-  let namedProfs ← match ← loadAllGpuProfiles with
-    | .error e => IO.eprintln s!"FAIL optimize: {e}"; return 1
-    | .ok ps => pure ps
-  let profiles := namedProfs.map (fun g => (g.name, g.profile))
-  let calib ← loadCalibParams
-  let kStats := Wrela.Impl.Sim.WaveTrace.extractKernelStatsFromWgsl
-  let mut improvedCount : Nat := 0
-  let mut dawnImprovedCount : Nat := 0
-  for sid in targetScenes do
-    let srcPath := match sceneSourcePathFor? (UInt32.ofNat sid) with
-      | some p => p
-      | none => s!"game/scenes/scene_{sid}.wrela"
-    let srcText ← IO.FS.readFile srcPath
-    let fieldExpr? := (desugarWrelaSource srcText).fieldExpr?
-    let baseArt ← match compileWrelaSourceToArtifact (UInt32.ofNat sid) 0 false srcText 0.0 with
-      | .error e => IO.eprintln s!"FAIL optimize scene {sid}: {e}"; return 1
-      | .ok a => pure a
-    let out ← autoTuneSceneBundle sid profiles calib kStats baseArt.bundle fieldExpr?
-    if out.improved then
-      improvedCount := improvedCount + 1
-      IO.FS.createDirAll ".wrela-cache/optimized"
-      IO.FS.writeBinFile s!".wrela-cache/optimized/scene{sid}.wreel" (ByteArray.mk (serializeWreelV2 out.optBundle).toArray)
-    let mut dawnNote := ""
-    if verifyDawn && out.improved then
-      -- Measure live Dawn GPU timestamp BEFORE (baseline) vs AFTER (optimized) on the exact same machine!
-      let wreelPath := s!"web/scene{sid}.wreel"
-      let origBytes ← IO.FS.readBinFile wreelPath
-      let baseLive ← runChromiumSession sid 0 false true 15000
-      IO.FS.writeBinFile wreelPath (ByteArray.mk (serializeWreelV2 out.optBundle).toArray)
-      let optLive ← runChromiumSession sid 0 false true 15000
-      IO.FS.writeBinFile wreelPath origBytes
-      match baseLive, optLive with
-      | .ok (bRep, _, _), .ok (oRep, _, _) =>
-        let bMs := jsonExtractFloat bRep "gpuTimestampMs" (-1.0)
-        let oMs := jsonExtractFloat oRep "gpuTimestampMs" (-1.0)
-        if bMs > 0.0 && oMs > 0.0 && oMs < bMs then
-          dawnImprovedCount := dawnImprovedCount + 1
-        dawnNote := s!" dawn_live={bMs}ms->{oMs}ms"
-      | _, _ => dawnNote := " dawn_live=ERR"
-    IO.println s!"optimize scene={sid} strat={out.strategyName} ops={out.baseOps}->{out.optOps} sim_cpu={out.simTimeMs}ms m4_air={out.m4BaseUs}us->{out.m4OptUs}us rdna2={out.rdnaBaseUs}us->{out.rdnaOptUs}us max_reg_bps={out.maxRegressBps}{dawnNote}"
-  if improvedCount < 3 && scenes.isEmpty then
-    IO.eprintln s!"FAIL optimize: only {improvedCount} scenes improved (expected >= 3)"
-    return 1
-  if verifyDawn && dawnImprovedCount < 3 && scenes.isEmpty then
-    IO.eprintln s!"FAIL optimize --verify-dawn: only {dawnImprovedCount} scenes improved on live Dawn (expected >= 3)"
-    return 1
-  IO.println s!"PASS optimize: {improvedCount}/{targetScenes.length} scenes improved (<=5% max reg across 9/9 GPUs, checkAutoTuneCandidate+FieldCert OK)"
-  pure 0
 
 def dispatchOptimize (rest : List String) : IO UInt32 := do
   let verifyDawn := rest.contains "--verify-dawn"

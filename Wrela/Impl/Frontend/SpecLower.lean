@@ -695,7 +695,7 @@ private def parseSpecFieldBlock (src : String) (modToks : List Token) (consts : 
     let lifted ← match liftFluxV2TapeToDomainExpr fluxWords with
       | some ex => pure ex
       | none => return .error (.fieldFailed name "failed to lift FluxV2 tape for SpatialCert navigable check")
-    let rMicro := min 300000 (clearMm * 500)
+    let rMicro := clearMm * 500
     let wps : List Vec3Micro := [
       { x := 0, y := 800000, z := -2000000 },
       { x := 0, y := 800000, z :=  2000000 }
@@ -902,7 +902,11 @@ def parseProofLockJsonChecked (raw : String) : Except String (List ProofLockEntr
       match extractStr rest [] with
       | some (sChars, after) => lexStrs fuel after (String.ofList sChars :: acc)
       | none => none
-    | fuel + 1, _ :: rest => lexStrs fuel rest acc
+    | fuel + 1, c :: rest =>
+      if c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' ||
+         c == ' ' || c == '\n' || c == '\r' || c == '\t' then
+        lexStrs fuel rest acc
+      else none
   match lexStrs (raw.length + 2) raw.toList [] with
   | none => .error "malformed JSON string literal in tools/proof-lock.json"
   | some strs =>

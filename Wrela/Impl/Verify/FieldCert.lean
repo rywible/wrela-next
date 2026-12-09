@@ -79,7 +79,7 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
       | some di =>
         let va := regs[di.ra.toNat]?.getD symZero
         let vb := applySymBcast (regs[di.rb.toNat]?.getD symZero) di.bcastB
-        let vc := regs[di.writeReg]?.getD symZero
+        let r0Acc := regs[0]?.getD symZero
         let imm := di.imm13
         let immN := imm.toNat
         let mut res : SymVec4 := symZero
@@ -151,11 +151,12 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
         | .rsqrt4 =>
           res := mapSym1 FluxDomainExpr.rsqrtE va
         | .fma4 =>
+          -- Exact match with `EmitFluxVm.lean:157` & `FluxV2Op.readsAcc`: `fma(va, vb, r0)`!
           res := {
-            x := .fmaE va.x vb.x vc.x
-            y := .fmaE va.y vb.y vc.y
-            z := .fmaE va.z vb.z vc.z
-            w := .fmaE va.w vb.w vc.w
+            x := .fmaE va.x vb.x r0Acc.x
+            y := .fmaE va.y vb.y r0Acc.y
+            z := .fmaE va.z vb.z r0Acc.z
+            w := .fmaE va.w vb.w r0Acc.w
           }
         | .sinCos4 =>
           res := if (immN &&& 1) != 0 then mapSym1 FluxDomainExpr.cosE va else mapSym1 FluxDomainExpr.sinE va
@@ -169,7 +170,7 @@ def liftFluxV2TapeToDomainExpr (words : List (BitVec 32)) : Option FluxDomainExp
           res := mapSym1 FluxDomainExpr.fractE va
         | .dot34 =>
           let d := FluxDomainExpr.add (FluxDomainExpr.add (.mul va.x vb.x) (.mul va.y vb.y)) (.mul va.z vb.z)
-          let sqs := if di.ra == di.rb && (immN &&& 1) == 0 then [va.x, va.y, va.z] else []
+          let sqs := if di.ra == di.rb && di.bcastB == .xyzw && (immN &&& 1) == 0 then [va.x, va.y, va.z] else []
           res := symBroadcast d sqs
         | .sminMax4 =>
           res := if (immN &&& 1) != 0 then mapSym2 (fun a b => .smaxE a b imm) va vb

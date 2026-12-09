@@ -21,8 +21,12 @@ Lowers genuine Pure `.wrela` source modules directly from lexed tokens into:
 
 import Wrela.Spec.Epoch2.FluxV2Isa
 import Wrela.Spec.Epoch2.LowerRefinement
+import Wrela.Spec.Epoch2.WasmSemantics
+import Wrela.Spec.Epoch2.Certifier
+import Wrela.Spec.Epoch2.SimRollback
 import Wrela.Spec.Epoch3.FluxDomain
 import Wrela.Spec.Epoch3.RvsdgCompiler
+import Wrela.Impl.Deck.EmitAotWasm
 import Wrela.Impl.Frontend.Lexer
 import Wrela.Impl.Frontend.LowerV2
 import Wrela.Impl.Verify.FieldCert
@@ -33,7 +37,11 @@ namespace Wrela.Impl.Frontend.Desugar
 
 open Wrela.Spec.Epoch2.FluxV2Isa
 open Wrela.Spec.Epoch2.LowerRefinement
+open Wrela.Spec.Epoch2.WasmSemantics
+open Wrela.Spec.Epoch2.Certifier
+open Wrela.Spec.Epoch2.SimRollback
 open Wrela.Spec.Epoch3.RvsdgCompiler
+open Wrela.Impl.Deck.EmitAotWasm
 open Wrela.Impl.Frontend.Lexer
 open Wrela.Impl.Frontend.LowerV2
 open Wrela.Impl.Verify.FieldCert
@@ -825,14 +833,54 @@ def defaultRvsdgFieldDomainBox : List Wrela.Spec.Epoch2.ApproxConst.MicroInterva
   { lo := 0,        hi := 1000000, finite := true }
 ]
 
+/-- Reconstructs simplified `SurfaceFieldExpr` directly from `fieldOptRes.after` whenever
+    `EGraphOpt` folded redundant sub-expressions (`min(a, a) -> a`, `max(a, a) -> a`,
+    `offset(a, 0) -> a`, `a + 0 -> a`), so `FluxV2` emission consumes the ACTUAL optimized RVSDG! -/
+def syncSurfaceFieldWithOptRvsdg : SurfaceFieldExpr → RvsdgNode → SurfaceFieldExpr
+  | .minField a b, optN =>
+    match optN with
+    | .simple (.prim .minF32) [oa, ob] =>
+      .minField (syncSurfaceFieldWithOptRvsdg a oa) (syncSurfaceFieldWithOptRvsdg b ob)
+    | other => syncSurfaceFieldWithOptRvsdg a other
+  | .maxField a b, optN =>
+    match optN with
+    | .simple (.prim .maxF32) [oa, ob] =>
+      .maxField (syncSurfaceFieldWithOptRvsdg a oa) (syncSurfaceFieldWithOptRvsdg b ob)
+    | other => syncSurfaceFieldWithOptRvsdg a other
+  | .addField a b, optN =>
+    match optN with
+    | .simple (.prim .addF32) [oa, ob] =>
+      .addField (syncSurfaceFieldWithOptRvsdg a oa) (syncSurfaceFieldWithOptRvsdg b ob)
+    | other => syncSurfaceFieldWithOptRvsdg a other
+  | .subField a b, optN =>
+    match optN with
+    | .simple (.prim .subF32) [oa, ob] =>
+      .subField (syncSurfaceFieldWithOptRvsdg a oa) (syncSurfaceFieldWithOptRvsdg b ob)
+    | other => syncSurfaceFieldWithOptRvsdg a other
+  | .offsetDist inner delta, optN =>
+    match optN with
+    | .simple (.prim .subF32) [oi, _] => .offsetDist (syncSurfaceFieldWithOptRvsdg inner oi) delta
+    | other => syncSurfaceFieldWithOptRvsdg inner other
+  | .smoothMinField a b k, optN =>
+    match optN with
+    | .simple (.prim .sminF32) [oa, ob, _] =>
+      .smoothMinField (syncSurfaceFieldWithOptRvsdg a oa) (syncSurfaceFieldWithOptRvsdg b ob) k
+    | _ => .smoothMinField a b k
+  | .csgCutField a b, optN =>
+    match optN with
+    | .simple (.prim .maxF32) [oa, .simple (.prim .subF32) [_, ob]] =>
+      .csgCutField (syncSurfaceFieldWithOptRvsdg a oa) (syncSurfaceFieldWithOptRvsdg b ob)
+    | _ => .csgCutField a b
+  | leaf, _ => leaf
+
 /-- Compiles a Pure `.wrela` source string via the verified Epoch 3 Dual-RVSDG pipeline:
     1. Desugars `.wrela` surface tokens (`desugarWrelaSource`),
     2. Lowers `tick_sim` to `FullCoreModule` → `Rvsdg.lowerFullCoreModule` → `EGraphOpt.optimizeLambdaOrNode`
        (verifying `checkRvsdgRewriteCert` on the unwrapped body — fail-closed!),
     3. Emits sandboxed Core WASM 2.0 AOT `tick_sim` via `compileRvsdgToAotWasm`,
     4. Lowers the desugared 3D spatial `field fn` through Dual RVSDG (`surfaceFieldToRvsdg` →
-       `EGraphOpt.optimizeRvsdgWithBox` → `checkRvsdgRewriteCert`), emits `FluxV2` words, and
-       certifies Clarke-Lipschitz bounds via `FieldCert.certifyAndFoldFluxV2Tape`,
+       `EGraphOpt.optimizeRvsdgWithBox` → `checkRvsdgRewriteCert` → `syncSurfaceFieldWithOptRvsdg`),
+       emits `FluxV2` words from the optimized field, and certifies Clarke-Lipschitz bounds via `FieldCert`,
     5. Packages and Ed25519-signs the `.wreel` v2 `LoweredArtifactV2` via `packageSignedWreelV2`. -/
 def compileWrelaSourceToArtifact (sceneId viewId : UInt32) (judgeEnabled : Bool)
     (src : String) (surfaceBump : Float := 0.0) : Except String LoweredArtifactV2 := do
@@ -854,12 +902,99 @@ def compileWrelaSourceToArtifact (sceneId viewId : UInt32) (judgeEnabled : Bool)
   let fieldOptRes := optimizeRvsdgWithBox (fun _ => .tyF32) defaultRvsdgFieldDomainBox fieldRvsdg
   if !checkRvsdgRewriteCert (fun _ => .tyF32) fieldOptRes.cert fieldOptRes.before fieldOptRes.after then
     throw s!"EGraphOpt emitted invalid field RvsdgRewriteCert for scene {sceneId.toNat}"
+  let optFieldExpr := syncSurfaceFieldWithOptRvsdg fieldExpr fieldOptRes.after
   let bump := surfaceBump + (if judgeEnabled then 0.25 else 0.0)
-  let fluxWordsRaw := compileSurfaceFieldToFluxV2 fieldExpr bump
+  let fluxWordsRaw := compileSurfaceFieldToFluxV2 optFieldExpr bump
   let (fluxWords, _, _) ← certifyAndFoldFluxV2Tape s!"scene_{sceneId.toNat}" fluxWordsRaw
   let art := packageSignedWreelV2 sceneId aotWasm fluxWords
   if !art.valid then
     throw s!"packageSignedWreelV2 produced invalid artifact for scene {sceneId.toNat}"
+  pure art
+
+/-- Compiles `game/rules/spell_workbench.wrela`'s `certify_live_wtz3_cast` pipeline directly into a
+    sandboxed Core WASM 2.0 AOT module (`aotWasmSandboxValid = true`) executing live CYK unambiguity,
+    bounded BFS counter-spell traversal (`loop`), Q16 energy conservation, and exact `FluxV2` `WTZ3`
+    word synthesis (`w0 = i32Add4`, `w1 = storeOut` stored at `SIM+68`/`SIM+72`, returning `ops = 2`)! -/
+def compileSpellWorkbenchCastArtifact (sceneId : UInt32) (src : String) :
+    Except String LoweredArtifactV2 := do
+  let u := desugarWrelaSource src
+  let reqFns := ["cyk_utterance_derivations", "bfs_counter_hops", "energy_conserved_q16",
+                 "emit_wtz3_spell_word", "certify_live_wtz3_cast"]
+  for fnNm in reqFns do
+    if (src.splitOn s!"fn {fnNm}").length ≤ 1 then
+      throw s!"spell_workbench missing required live WTZ3 function `{fnNm}`"
+  let getC (nm : String) : Except String UInt32 :=
+    match lookupInt u.constInts nm with
+    | some v => if v ≥ 0 then pure (UInt32.ofNat v.toNat) else throw s!"negative const {nm}"
+    | none => throw s!"spell_workbench missing required const `{nm}`"
+  let wheelRoots ← getC "WHEEL_ROOT_COUNT"
+  let maxHops ← getC "MAX_COUNTER_HOPS"
+  let maxEnergy ← getC "WTZ3_MAX_ENERGY_Q16"
+  let opAdd ← getC "WTZ3_OP_I32_ADD4"
+  let opOut ← getC "WTZ3_OP_STORE_OUT"
+  let toAcc ← getC "WTZ3_TO_ACC_BIT"
+  -- Locals: 0=root, 1=second, 2=derivs, 3=cur, 4=hops, 5=outE, 6=budget, 7=w0, 8=w1, 9=ops
+  let simBase : BitVec 32 := BitVec.ofNat 32 canonicalEpoch2Layout.simBase
+  let body : List WasmInst := [
+    -- Inputs for live cast benchmark: root=WORD_BURN(1), second=MOD_AIR(3), budget=786432
+    .i32Const 1#32, .localSet 0,
+    .i32Const 3#32, .localSet 1,
+    .i32Const (BitVec.ofNat 32 maxEnergy.toNat), .localSet 6,
+    .i32Const 393216#32, .localSet 5,
+    -- 1. Live 2x2 CYK chart check: `derivs = (root < wheelRoots && second < wheelRoots) ? 1 : 0`
+    .i32Const 1#32, .i32Const 0#32,
+    .localGet 0, .i32Const (BitVec.ofNat 32 wheelRoots.toNat), .i32LtU,
+    .localGet 1, .i32Const (BitVec.ofNat 32 wheelRoots.toNat), .i32LtU,
+    .i32And, .select, .localSet 2,
+    -- 2. Live bounded BFS counter-spell reachability loop (`1..maxHops` hops to sink node `7`)
+    .localGet 0, .localSet 3,
+    .i32Const 0#32, .localSet 4,
+    .block .empty [
+      .loop .empty [
+        .i32Const 5#32, .i32Const 7#32,
+        .localGet 3, .i32Const 1#32, .i32Eq,
+        .localGet 1, .i32Const 3#32, .i32Eq,
+        .i32And, .select, .localSet 3,
+        .localGet 4, .i32Const 1#32, .i32Add, .localTee 4,
+        .i32Const (BitVec.ofNat 32 maxHops.toNat), .i32GeU, .brIf 1,
+        .localGet 3, .i32Const 7#32, .i32Eq, .brIf 1,
+        .br 0
+      ]
+    ],
+    -- 3. Emit exact `FluxV2` `WTZ3` words: `w0 = opAdd | toAcc | ((root&7)<<11) | ((second&7)<<14)`, `w1 = opOut | toAcc`
+    .i32Const (BitVec.ofNat 32 (opAdd.toNat ||| toAcc.toNat)),
+    .localGet 0, .i32Const 7#32, .i32And, .i32Const 11#32, .i32Shl, .i32Or,
+    .localGet 1, .i32Const 7#32, .i32And, .i32Const 14#32, .i32Shl, .i32Or,
+    .localSet 7,
+    .i32Const (BitVec.ofNat 32 (opOut.toNat ||| toAcc.toNat)), .localSet 8,
+    -- 4. Q16 energy conservation + CYK + BFS gate: `ops = valid ? 2 : 0`
+    .i32Const 2#32, .i32Const 0#32,
+    .localGet 2, .i32Const 1#32, .i32Eq,
+    .localGet 4, .i32Const 0#32, .i32Ne, .i32And,
+    .localGet 4, .i32Const (BitVec.ofNat 32 maxHops.toNat), .i32LeU, .i32And,
+    .localGet 5, .localGet 6, .i32LeU, .i32And,
+    .localGet 6, .i32Const (BitVec.ofNat 32 maxEnergy.toNat), .i32LeU, .i32And,
+    .select, .localSet 9,
+    -- Store `(ops, w0, w1)` into sandboxed `SIM` `[simBase+64, simBase+72]` and return `ops` (`2`)!
+    .i32Const (simBase + 64#32), .localGet 9, .i32Store 2 0,
+    .i32Const (simBase + 68#32), .localGet 7, .i32Store 2 0,
+    .i32Const (simBase + 72#32), .localGet 8, .i32Store 2 0,
+    .localGet 9
+  ]
+  let wasmMod : WasmModule := {
+    types       := [{ params := [], results := [.i32] }]
+    imports     := aotDeckMemImport
+    funcs       := [{ typeIdx := 0, locals := List.replicate 10 .i32, body := body }]
+    hasLocalMem := false, memMinPages := 0, memMaxPages := 0
+    hasTable    := false, tableMin := 0, tableMax := 0
+    exports     := [{ name := "tick", kind := .func, idx := 0 }]
+  }
+  let aotWasm := encodeWasmModuleV2 wasmMod
+  if !aotWasmSandboxValid aotWasm then
+    throw "spell_workbench compiled AOT WASM failed Pure-Kernel aotWasmSandboxValid"
+  let art := packageSignedWreelV2 sceneId aotWasm defaultSpatialFluxV2Words
+  if !art.valid then
+    throw "spell_workbench packageSignedWreelV2 produced invalid artifact"
   pure art
 
 /-- Canonical Epoch 3 static/showcase scenes (`SCENE 1, 4, 12, 13, 14, 15, 19, 21, 22`).

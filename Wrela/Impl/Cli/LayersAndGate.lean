@@ -638,6 +638,15 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
     return .error "FAIL mutant-kill E3-C3 witness_reject_brdf_energy_gain: bad eta^2-reciprocity SURVIVED OpticalCert!"
   if !Wrela.Impl.Verify.OpticalCert.certifyBsdfRuntime Wrela.Impl.Verify.OpticalCert.productionLightingBsdf then
     return .error "FAIL positive-control E3-C3: productionLightingBsdf rejected by OpticalCert!"
+  -- Anti-vacuity: OpticalCert.certifySubstanceSource MUST reject out-of-range albedo > 1.0 and roughness < 0.045!
+  let badAlbedoOk := match Wrela.Impl.Verify.OpticalCert.certifySubstanceSource "bad_albedo.wrela"
+    "pub fn bad(albedo: vec3 = vec3(1.5, 0.5, 0.5)) { Substance { roughness: 0.5, ior: 1.5 } }\n" with
+    | .ok _ => true | .error _ => false
+  let badRoughOk := match Wrela.Impl.Verify.OpticalCert.certifySubstanceSource "bad_rough.wrela"
+    "pub fn bad(albedo: vec3 = vec3(0.5, 0.5, 0.5)) { Substance { roughness: clamp(roughness, 0.01, 0.9), ior: 1.5 } }\n" with
+    | .ok _ => true | .error _ => false
+  if badAlbedoOk || badRoughOk then
+    return .error "FAIL mutant-kill E3-C3 OpticalCert: albedo>1.0 or roughness<0.045 SURVIVED certifySubstanceSource!"
   killed := killed + 1; posOk := posOk + 1
   -- #10 & #11: spatial 5 mm interpenetration and 15.6 mm floating gap rejected; baseline restingOn PASSES!
   let uBox3 : Wrela.Spec.Epoch3.VisualCert.Box3Micro := {
@@ -729,8 +738,10 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   let uncovRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "uncov.wrela" uncovSrc
   let missingFnRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "missing.wrela"
     "spec field bad_f over nonexistent_sdf { lipschitz <= 1000000; finite_radiance; }\n"
-  if uncovRes.failures.isEmpty || !uncovRes.machines.isEmpty || missingFnRes.failures.isEmpty then
-    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_uncovered_transition: uncovered branch or missing target fn SURVIVED!"
+  let badNavRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "bad_nav.wrela"
+    "pub field fn scene_sdf(p: vec3) -> f32 {\n  let ground = flagstone_paving_plane(p, 2.0)\n  let lp = ashlar_plinth(p, -1.2, 0.75, 0.0, 0.4, 0.75, 0.4)\n  let rp = ashlar_plinth(p, 1.2, 0.75, 0.0, 0.4, 0.75, 0.4)\n  return min(min(lp, rp), ground)\n}\nspec field bad_nav over scene_sdf { lipschitz <= 1000000; finite_radiance; navigable(clearance_mm: 5000); }\n"
+  if uncovRes.failures.isEmpty || !uncovRes.machines.isEmpty || missingFnRes.failures.isEmpty || badNavRes.failures.isEmpty then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_uncovered_transition: uncovered branch, missing target fn, or impossible clearance SURVIVED!"
   killed := killed + 1
   -- Mutant #16 (`witness_reject_spec_violated_forbid`): reachable forbid state rejected!
   let forbSrc :=
@@ -878,11 +889,15 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   posOk := posOk + 1
   let badRegGpus := posGpus.map (fun g => if g.gpuId == "nvidia_rtx4060" then { g with candidateUs := 530 } else g)
   let badFakeGpus := posGpus.map (fun g => if g.gpuId == "nvidia_t4" then { g with gpuId := "fake_gpu" } else g)
+  -- Anti-vacuity: verifyTapeEquivalence27 MUST reject a miscompiling peephole that alters distance!
+  let miscompCand := Wrela.Impl.Ir.Rvsdg.defaultSpatialFluxV2Words.dropLast ++
+    [Wrela.Impl.Frontend.LowerV2.mkConst4 0 0x0400#13, Wrela.Impl.Frontend.LowerV2.mkStoreOut 0]
   if c5Impl.certifyAutoTune { posAuto with afterNode := .simple (.litF12 1#13) [] } ||
      c5Impl.certifyAutoTune { posAuto with gpuCosts := badRegGpus } ||
      c5Impl.certifyAutoTune { posAuto with gpuCosts := badFakeGpus } ||
-     c5Impl.certifyAutoTune { posAuto with simTimeMs := 10 } then
-    return .error "FAIL mutant-kill E3-C5 witness_reject_autotune_unverified_rewrite: unverified autotune SURVIVED!"
+     c5Impl.certifyAutoTune { posAuto with simTimeMs := 10 } ||
+     Wrela.Impl.Opt.AutoTune.verifyTapeEquivalence27 Wrela.Impl.Ir.Rvsdg.defaultSpatialFluxV2Words miscompCand then
+    return .error "FAIL mutant-kill E3-C5 witness_reject_autotune_unverified_rewrite: unverified/miscompiling autotune SURVIVED!"
   killed := killed + 1
   pure (.ok (killed, posOk))
 

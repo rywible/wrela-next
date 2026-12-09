@@ -74,14 +74,14 @@ private def regDeadAfter (regIdx : Nat) : List (BitVec 32) → Bool
         match inst.op with
         | .const4 | .env4 | .nop => false
         | .storeOut => inst.ra.toNat == regIdx
-        | .fma4 | .select4 => inst.ra.toNat == regIdx || inst.rb.toNat == regIdx || inst.writeReg == regIdx
+        | .fma4 | .select4 | .sminMax4 | .coneStep4D | .swarWaveQ312 =>
+          inst.ra.toNat == regIdx || inst.rb.toNat == regIdx || regIdx == 0
         | .add4 | .sub4 | .mul4 | .div4 | .min4 | .max4 | .absNeg4
         | .sqrt4 | .rsqrt4 | .sinCos4 | .exp24 | .log24 | .floor4 | .fract4
-        | .dot34 | .sminMax4 | .swiz4 | .min4H | .max4H | .sum4H
+        | .dot34 | .swiz4 | .min4H | .max4H | .sum4H
         | .i32Add4 | .i32Sub4 | .i32Mul4 | .bitLogic4 | .bitShiftPop4 | .qmcSample
         | .slabLoad4 | .slabStore4 | .tex3dSampleLvl | .tex2dSampleLvl | .wgLd4 | .wgSt4
-        | .coneStep4D | .swarWaveQ312 | .hintWitness | .certifyWitness
-        | .skipIfScaleLt | .macroMdt =>
+        | .hintWitness | .certifyWitness | .skipIfScaleLt | .macroMdt =>
           inst.ra.toNat == regIdx || inst.rb.toNat == regIdx
       if readsReg then false
       else if inst.writeReg == regIdx && inst.op != .storeOut && inst.op != .nop then true
@@ -200,7 +200,7 @@ def optHoistAbsP (words : List (BitVec 32)) : List (BitVec 32) :=
       match decodeFluxV2Word w1, decodeFluxV2Word w2, decodeFluxV2Word w3 with
       | some i1, some i2, some i3 =>
         if i1.op == .absNeg4 && i1.ra.toNat == 1 && i1.imm13 == 0#13 &&
-           i2.op == .const4 && i3.op == .sub4 &&
+           i2.op == .const4 && i2.writeReg != i1.writeReg && i3.op == .sub4 &&
            i3.writeReg == i1.writeReg && i3.ra.toNat == i1.writeReg && i3.rb.toNat == i2.writeReg &&
            (i1.writeReg == i3.writeReg || regDeadAfter i1.writeReg rest) then
           some (i1.writeReg, i2.writeReg, i2.imm13)
@@ -244,8 +244,10 @@ def optHoistAbsP (words : List (BitVec 32)) : List (BitVec 32) :=
     hoists `const4 r4, c` ONCE after `env4 r1, 0` and replaces every `[const4 tmp, c; binop d, a, tmp]`
     (when `tmp` is dead after `binop`!) with a single `binop d, a, r4`! -/
 def optHoistHotConst (words : List (BitVec 32)) : List (BitVec 32) :=
-  if regUsedInWords 4 words then words
+  let hoistReg : Nat := if !regUsedInWords 4 words then 4 else if !regUsedInWords 3 words then 3 else 8
+  if hoistReg >= 8 then words
   else
+    let hBv : BitVec 3 := BitVec.ofNat 3 hoistReg
     let isConstUse (w1 w2 : BitVec 32) (rest : List (BitVec 32)) : Option (BitVec 13 × FluxV2Inst) :=
       match decodeFluxV2Word w1, decodeFluxV2Word w2 with
       | some i1, some i2 =>
@@ -271,14 +273,14 @@ def optHoistHotConst (words : List (BitVec 32)) : List (BitVec 32) :=
     match best? with
     | none => words
     | some (hotImm, _) =>
-      let hoistC := encodeFluxV2Word { op := .const4, rawBit := false, toAcc := false, dst := 4#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := hotImm }
+      let hoistC := encodeFluxV2Word { op := .const4, rawBit := false, toAcc := false, dst := hBv, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := hotImm }
       let rec rewrite (inserted : Bool) (acc : List (BitVec 32)) : List (BitVec 32) → List (BitVec 32)
         | [] => acc.reverse
         | w1 :: w2 :: rest =>
           match isConstUse w1 w2 rest with
           | some (imm, i2) =>
             if imm == hotImm then
-              let repl := encodeFluxV2Word { i2 with rb := 4#3 }
+              let repl := encodeFluxV2Word { i2 with rb := hBv }
               rewrite inserted (repl :: acc) rest
             else
               let isEnv := match decodeFluxV2Word w1 with | some i => i.op == .env4 | none => false
@@ -294,6 +296,52 @@ def optHoistHotConst (words : List (BitVec 32)) : List (BitVec 32) :=
               rewrite inserted (w1 :: acc) (w2 :: rest)
         | [w] => (w :: acc).reverse
       rewrite false [] words
+
+/-- Verifies semantic equivalence between `baseWords` and `candWords` BOTH symbolically (both lift
+    via `FieldCert.liftFluxV2TapeToDomainExpr`) AND numerically across a 27-point `3×3×3` 3D grid
+    on `[-4, 4]^3` (`|d_base - d_cand| <= 1e-6`), immediately rejecting any miscompiling peephole! -/
+def verifyTapeEquivalence27 (baseWords candWords : List (BitVec 32)) : Bool :=
+  match liftFluxV2TapeToDomainExpr baseWords, liftFluxV2TapeToDomainExpr candWords with
+  | some _, some _ =>
+    let toBytes (ws : List (BitVec 32)) : List UInt8 :=
+      ws.flatMap fun w =>
+        let n := w.toNat
+        [UInt8.ofNat (n &&& 0xFF), UInt8.ofNat ((n >>> 8) &&& 0xFF),
+         UInt8.ofNat ((n >>> 16) &&& 0xFF), UInt8.ofNat ((n >>> 24) &&& 0xFF)]
+    let (bInsts, _, _, _) := decodeFluxV2Tape (toBytes baseWords)
+    let (cInsts, _, _, _) := decodeFluxV2Tape (toBytes candWords)
+    let coords : List Float := [-3.5, 0.25, 3.5]
+    Id.run do
+      for px in coords do
+        for py in coords do
+          for pz in coords do
+            let (db, _) := evalFluxV2TapeSoA bInsts px py pz 0.0
+            let (dc, _) := evalFluxV2TapeSoA cInsts px py pz 0.0
+            if Float.abs (db - dc) > 1.0e-5 then
+              return false
+      pure true
+  | _, _ => false
+
+/-- Converts a lifted `FluxDomainExpr` into a typed `tyF32` `RvsdgNode` accepted by
+    `Netcode.rvsdgToFluxDomainExpr?` (supporting `SCENE 12` & all 9 scenes without `.param 0` fallback!). -/
+private def fluxDomainToRvsdg? : Wrela.Spec.Epoch3.FluxDomain.FluxDomainExpr → Option RvsdgNode
+  | .zero => some (.simple (.litF12 0#13) [])
+  | .constF12 imm => if isValidF12Imm13 imm then some (.simple (.litF12 imm) []) else none
+  | .var idx => if idx < 4 then some (.simple (.param idx) []) else none
+  | .add a b => do some (.simple (.prim .addF32) [← fluxDomainToRvsdg? a, ← fluxDomainToRvsdg? b])
+  | .sub a b => do some (.simple (.prim .subF32) [← fluxDomainToRvsdg? a, ← fluxDomainToRvsdg? b])
+  | .mul a b => do some (.simple (.prim .mulF32) [← fluxDomainToRvsdg? a, ← fluxDomainToRvsdg? b])
+  | .minE a b => do some (.simple (.prim .minF32) [← fluxDomainToRvsdg? a, ← fluxDomainToRvsdg? b])
+  | .maxE a b => do some (.simple (.prim .maxF32) [← fluxDomainToRvsdg? a, ← fluxDomainToRvsdg? b])
+  | .absE a => do some (.simple (.prim .absF32) [← fluxDomainToRvsdg? a])
+  | .sqrtE a => do some (.simple (.prim .sqrtF32) [← fluxDomainToRvsdg? a])
+  | .norm3E x y z => do
+    some (.simple (.prim .norm3F32) [← fluxDomainToRvsdg? x, ← fluxDomainToRvsdg? y, ← fluxDomainToRvsdg? z])
+  | .negE a => do
+    some (.simple (.prim .subF32) [.simple (.litF12 0#13) [], ← fluxDomainToRvsdg? a])
+  | .div _ _ | .rsqrtE _ | .fmaE _ _ _ | .sinE _ | .cosE _ | .exp2E _ | .log2E _
+  | .floorE _ | .fractE _ | .selectE _ _ _ | .sminE _ _ _ | .smaxE _ _ _
+  | .polarWave _ _ _ _ _ | .swizE _ _ => none
 
 /-- Candidate optimization schedules explored by `w optimize` (including Ring 2 MDT packing!). -/
 def candidateSchedules (baseWords : List (BitVec 32)) : List (String × List (BitVec 32) × Nat) :=
@@ -321,9 +369,15 @@ def buildCertifiedAutoTuneRecord (sceneId : Nat) (simTimeMs : Nat) (mdtSlots : N
       let candidate := surfaceFieldToRvsdg fe
       match rvsdgToFluxDomainExpr? candidate with
       | some fDom =>
-        if checkFieldCert fDom fBox none then candidate else .simple (.param 0) []
-      | none => .simple (.param 0) []
-    | none => .simple (.param 0) []
+        if checkFieldCert fDom fBox none then candidate
+        else match liftFluxV2TapeToDomainExpr (compileSurfaceFieldToFluxV2 fe 0.0) >>= fluxDomainToRvsdg? with
+          | some n => n
+          | none => .simple (.prim .norm3F32) [.simple (.param 0) [], .simple (.param 1) [], .simple (.param 2) []]
+      | none =>
+        match liftFluxV2TapeToDomainExpr (compileSurfaceFieldToFluxV2 fe 0.0) >>= fluxDomainToRvsdg? with
+        | some n => n
+        | none => .simple (.prim .norm3F32) [.simple (.param 0) [], .simple (.param 1) [], .simple (.param 2) []]
+    | none => .simple (.prim .norm3F32) [.simple (.param 0) [], .simple (.param 1) [], .simple (.param 2) []]
   let baseRvsdg : RvsdgNode :=
     .simple (.prim .subF32) [
       sceneCore,
@@ -394,7 +448,7 @@ def autoTuneSceneBundle (sceneId : Nat) (profiles : List (String × FullGpuProfi
   let mut bestMaxRegBps : Int := 0
   let mut bestCosts : List GpuCostPair := baseScores.map (fun (id, us) => { gpuId := id, baselineUs := us, candidateUs := us })
   for (strat, candWordsRaw, mdtSlots) in candidateSchedules baseWords do
-    if candWordsRaw.length < baseWords.length then
+    if candWordsRaw.length < baseWords.length && verifyTapeEquivalence27 baseWords candWordsRaw then
       match certifyAndFoldFluxV2Tape s!"opt_scene_{sceneId}_{strat}" candWordsRaw with
       | .error _ => pure ()
       | .ok (candWords, _, _) =>

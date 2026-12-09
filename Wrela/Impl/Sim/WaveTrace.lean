@@ -234,10 +234,11 @@ private def evalFluxV2Loop (insts : Array DecodedFluxInst) (px py pz pt : Float)
         let rw := 1.0 / Float.sqrt (max (regs.get! (aBase + 3)) 1.0e-12)
         evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .fma4 =>
-        let rx := regs.get! aBase * regs.get! bBase + regs.get! dBase
-        let ry := regs.get! (aBase + 1) * regs.get! (bBase + 1) + regs.get! (dBase + 1)
-        let rz := regs.get! (aBase + 2) * regs.get! (bBase + 2) + regs.get! (dBase + 2)
-        let rw := regs.get! (aBase + 3) * regs.get! (bBase + 3) + regs.get! (dBase + 3)
+        -- Exact match with `EmitFluxVm.lean:157`: `fma(va, vb, r0)` with `bcastB`!
+        let rx := regs.get! aBase * loadB regs bBase bc 0 + regs.get! 0
+        let ry := regs.get! (aBase + 1) * loadB regs bBase bc 1 + regs.get! 1
+        let rz := regs.get! (aBase + 2) * loadB regs bBase bc 2 + regs.get! 2
+        let rw := regs.get! (aBase + 3) * loadB regs bBase bc 3 + regs.get! 3
         evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .sinCos4 =>
         let ax := regs.get! aBase; let ay := regs.get! (aBase + 1)
@@ -269,28 +270,27 @@ private def evalFluxV2Loop (insts : Array DecodedFluxInst) (px py pz pt : Float)
           (setVec4 regs dBase (ax - Float.floor ax) (ay - Float.floor ay) (az - Float.floor az) (aw - Float.floor aw))
           outX outY
       | .select4 =>
-        let cx := regs.get! dBase
-        let regs' :=
-          if cx >= 0.0 then
-            setVec4 regs dBase (regs.get! aBase) (regs.get! (aBase + 1)) (regs.get! (aBase + 2)) (regs.get! (aBase + 3))
-          else
-            setVec4 regs dBase (regs.get! bBase) (regs.get! (bBase + 1)) (regs.get! (bBase + 2)) (regs.get! (bBase + 3))
-        evalFluxV2Loop insts px py pz pt nextIdx regs' outX outY
+        -- Exact match with `EmitFluxVm.lean:175` & `FieldCert.lean:130`: lane-wise `r0 >= 0.0` + `bcastB`!
+        let rx := if regs.get! 0 >= 0.0 then regs.get! aBase else loadB regs bBase bc 0
+        let ry := if regs.get! 1 >= 0.0 then regs.get! (aBase + 1) else loadB regs bBase bc 1
+        let rz := if regs.get! 2 >= 0.0 then regs.get! (aBase + 2) else loadB regs bBase bc 2
+        let rw := if regs.get! 3 >= 0.0 then regs.get! (aBase + 3) else loadB regs bBase bc 3
+        evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .dot34 =>
-        let d := regs.get! aBase * regs.get! bBase +
-                 regs.get! (aBase + 1) * regs.get! (bBase + 1) +
-                 regs.get! (aBase + 2) * regs.get! (bBase + 2)
+        let d := regs.get! aBase * loadB regs bBase bc 0 +
+                 regs.get! (aBase + 1) * loadB regs bBase bc 1 +
+                 regs.get! (aBase + 2) * loadB regs bBase bc 2
         evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase d d d d) outX outY
       | .sminMax4 =>
-        let k := max (Float.abs ins.immF32) 0.02
+        let k := max (Float.abs (decodeF12Float (ins.imm13 >>> 1))) 0.02
         let isMax := (ins.imm13 &&& 1) != 0
         let evalS (u v : Float) : Float :=
           let h := max (k - Float.abs (u - v)) 0.0 / k
           if isMax then max u v + h * h * k * 0.25 else min u v - h * h * k * 0.25
-        let rx := evalS (regs.get! aBase) (regs.get! bBase)
-        let ry := evalS (regs.get! (aBase + 1)) (regs.get! (bBase + 1))
-        let rz := evalS (regs.get! (aBase + 2)) (regs.get! (bBase + 2))
-        let rw := evalS (regs.get! (aBase + 3)) (regs.get! (bBase + 3))
+        let rx := evalS (regs.get! aBase) (loadB regs bBase bc 0)
+        let ry := evalS (regs.get! (aBase + 1)) (loadB regs bBase bc 1)
+        let rz := evalS (regs.get! (aBase + 2)) (loadB regs bBase bc 2)
+        let rw := evalS (regs.get! (aBase + 3)) (loadB regs bBase bc 3)
         evalFluxV2Loop insts px py pz pt nextIdx (setVec4 regs dBase rx ry rz rw) outX outY
       | .swiz4 =>
         let ax := regs.get! aBase; let ay := regs.get! (aBase + 1)
@@ -704,7 +704,7 @@ def allBasisTapes : List (String × WreelV2Bundle) := [
     mkFluxInst .sqrt4 3 3 0 0#13, mkFluxInst .min4 0 2 3 0#13,
     mkFluxInst .dot34 5 1 1 0#13, mkFluxInst .sqrt4 5 5 0 0#13,
     mkConst4 6 0x03C0#13, mkFluxInst .sub4 5 5 6 0#13,
-    mkFluxInst .sminMax4 0 0 5 0x0340#13,
+    mkFluxInst .sminMax4 0 0 5 0#13,
     mkFluxInst .swiz4 4 1 0 0x055#13, mkConst4 5 0x0400#13, mkFluxInst .add4 4 4 5 0#13,
     mkFluxInst .min4 0 0 4 0#13, mkStoreOut 0]
 ]
