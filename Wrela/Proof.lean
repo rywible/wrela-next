@@ -38,3 +38,4 @@ import Wrela.Proof.Epoch3.RvsdgCompiler
 import Wrela.Proof.Epoch3.GpuSim
 import Wrela.Proof.Epoch3.VisualCert
 import Wrela.Proof.Epoch3.SpecDsl
+import Wrela.Proof.Epoch3.Netcode

@@ -103,7 +103,7 @@ private def jsonExtractString (raw key : String) : String :=
     else ""
   | _ => ""
 
-private def jsonExtractFloat (raw key : String) (fallback : Float := 0.0) : Float :=
+def jsonExtractFloat (raw key : String) (fallback : Float := 0.0) : Float :=
   let needle := "\"" ++ key ++ "\":"
   match raw.splitOn needle with
   | _ :: rest :: _ =>

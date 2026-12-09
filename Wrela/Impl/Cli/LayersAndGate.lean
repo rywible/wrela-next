@@ -35,11 +35,14 @@ import Wrela.Impl.Sim.ArchModel
 import Wrela.Impl.Verify
 import Wrela.Spec.Epoch3.VisualCert
 import Wrela.Spec.Epoch3.SpecDsl
+import Wrela.Spec.Epoch3.Netcode
 import Wrela.Impl.Sim.WaveTrace
 import Wrela.Impl.Solver.SimplexLra
 import Wrela.Impl.Solver.PdrIc3
 import Wrela.Impl.Frontend.SpecLower
 import Wrela.Impl.Frontend.SpecAudit
+import Wrela.Impl.Opt.Netcode
+import Wrela.Impl.Opt.AutoTune
 
 namespace Wrela.Impl.Cli.LayersAndGate
 
@@ -743,6 +746,87 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   let staleAudit := Wrela.Impl.Frontend.SpecAudit.auditModuleSources [("pos.wrela", posSpecSrc)] [lockEntry]
   if staleAudit.proofLockOk then
     return .error "FAIL mutant-kill E3-C4 witness_reject_spec_stale_bound_proof: stale proof-lock SURVIVED auditModuleSources!"
+  killed := killed + 1
+  -- ==========================================================================
+  -- Epoch 3 Track C5 (`Netcode` / `WTZ3` Spell Policy / `AutoTune`):
+  -- Positive Controls + ALL `3` Section 6.2 Negative Mutants (`#20..#22`)!
+  -- ==========================================================================
+  let c5Impl := Wrela.Impl.Opt.Netcode.runtimeNetcodeImpl
+  -- Positive control: valid `SCRATCH` netcode layout, full-module Tier A `tick_sim`,
+  -- out-of-order 2-peer speculative rollback convergence (with dup idempotence!),
+  -- real CYK/BFS/WTZ3 spell policy, and 9-GPU certified AutoTune candidate!
+  let p0t0 : Wrela.Spec.Epoch3.Netcode.PeerInput := { tick := 0, peerId := 0, actionWord := 0x11#32, authTag := 1#64 }
+  let p1t0 : Wrela.Spec.Epoch3.Netcode.PeerInput := { tick := 0, peerId := 1, actionWord := 0x22#32, authTag := 2#64 }
+  let p0t1 : Wrela.Spec.Epoch3.Netcode.PeerInput := { tick := 1, peerId := 0, actionWord := 0x33#32, authTag := 3#64 }
+  let p1t1 : Wrela.Spec.Epoch3.Netcode.PeerInput := { tick := 1, peerId := 1, actionWord := 0x44#32, authTag := 4#64 }
+  let sA : List (Option Wrela.Spec.Epoch3.Netcode.PeerInput) := [some p0t0, some p1t0, none, some p0t1, some p1t1, none]
+  let sB : List (Option Wrela.Spec.Epoch3.Netcode.PeerInput) := [some p1t0, some p1t0, none, some p1t1, none, some p0t0, some p0t1]
+  if !c5Impl.validateMemoryConfig c5Impl.prodMemConfig ||
+     !c5Impl.validateTickWasm c5Impl.prodTickWasm ||
+     !c5Impl.checkConvergence 2 2 [1#32, 2#32, 3#32, 4#32] sA sB then
+    return .error "FAIL positive-control E3-C5 Netcode rollback convergence rejected!"
+  posOk := posOk + 1
+  -- Mutant #20 (`witness_reject_netcode_rollback_desync`): equivocation, `authTag=0`, future ring overflow,
+  -- `0x244000` WTZ3 scratch collision, non-Tier-A WASM, and 17-tick `D_max=16` freeze!
+  let p0t0Bad : Wrela.Spec.Epoch3.Netcode.PeerInput := { tick := 0, peerId := 0, actionWord := 0x99#32, authTag := 1#64 }
+  let pUnauth : Wrela.Spec.Epoch3.Netcode.PeerInput := { tick := 0, peerId := 0, actionWord := 0x11#32, authTag := 0#64 }
+  let pFut    : Wrela.Spec.Epoch3.Netcode.PeerInput := { tick := 64, peerId := 0, actionWord := 0x11#32, authTag := 1#64 }
+  let badWasm : WasmModule := { c5Impl.prodTickWasm with
+    funcs := [{ typeIdx := 0, locals := [], body := [.f32Const 0#32, .f32Const 0#32, .f32Div, .drop, .localGet 0, .ret] }] }
+  let initPeer := Wrela.Spec.Epoch3.Netcode.initRollbackPeer 2 [1#32, 2#32]
+  if c5Impl.checkConvergence 2 1 [1#32, 2#32] [some p0t0, some p1t0, none] [some p0t0Bad, some p1t0, none] ||
+     (c5Impl.deliver initPeer pUnauth).isSome ||
+     (c5Impl.deliver initPeer pFut).isSome ||
+     c5Impl.validateMemoryConfig { c5Impl.prodMemConfig with inputRingBase := 0x244000 } ||
+     c5Impl.validateTickWasm badWasm ||
+     (Wrela.Spec.Epoch3.Netcode.runPeerSchedule 2 17 [1#32] (List.replicate 17 none)).isSome then
+    return .error "FAIL mutant-kill E3-C5 witness_reject_netcode_rollback_desync: rollback exploit SURVIVED!"
+  killed := killed + 1
+  -- Positive + Mutant #21 (`witness_reject_spell_policy_violation`): real CYK/BFS/energy/WTZ3/0-keys/0-compiles!
+  let wtzWord := encodeFluxV2Word { op := .i32Add4, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 1#3, bcastB := .xyzw, imm13 := 0#13 }
+  let wtzOut  := encodeFluxV2Word { op := .storeOut, rawBit := false, toAcc := true, dst := 0#3, ra := 0#3, rb := 0#3, bcastB := .xyzw, imm13 := 0#13 }
+  let posSpell : Wrela.Spec.Epoch3.Netcode.Wtz3SpellSubmission := {
+    ccgLex := Wrela.Spec.GameInvariants.canonicalCcgLex
+    ccgRules := Wrela.Spec.GameInvariants.canonicalCcgRules
+    utteranceTokens := [1, 3]
+    inputEnergyQ16 := 12 * 65536, outputEnergyQ16 := 12 * 65536
+    counterGraph := Wrela.Spec.GameInvariants.canonicalCounterGraph, strikeId := 10
+    wtz3Cert := defaultLowerRawCert, wtz3Words := [wtzWord, wtzOut]
+    clientSigningKeysCount := 0, runtimeCompilesCount := 0, castTimeUs := 120
+  }
+  if !c5Impl.certifySpell posSpell then
+    return .error "FAIL positive-control E3-C5 valid WTZ3 spell submission rejected!"
+  posOk := posOk + 1
+  if c5Impl.certifySpell { posSpell with outputEnergyQ16 := 13 * 65536 } ||
+     c5Impl.certifySpell { posSpell with clientSigningKeysCount := 1 } ||
+     c5Impl.certifySpell { posSpell with runtimeCompilesCount := 1 } ||
+     c5Impl.certifySpell { posSpell with castTimeUs := 500 } ||
+     c5Impl.certifySpell { posSpell with wtz3Words := List.replicate 261 wtzWord } then
+    return .error "FAIL mutant-kill E3-C5 witness_reject_spell_policy_violation: bad WTZ3 spell SURVIVED!"
+  killed := killed + 1
+  -- Positive + Mutant #22 (`witness_reject_autotune_unverified_rewrite`): unverified rewrite, >5% GPU reg, fake GPU!
+  let posGpus : List Wrela.Spec.Epoch3.Netcode.GpuCostPair := [
+    { gpuId := "amd_rdna2_handheld", baselineUs := 4200, candidateUs := 3950 },
+    { gpuId := "intel_arc_b580",     baselineUs := 1200, candidateUs := 1180 },
+    { gpuId := "intel_iris_xe",      baselineUs := 3100, candidateUs := 3050 },
+    { gpuId := "m4_air",             baselineUs := 900,  candidateUs := 810  },
+    { gpuId := "m4_pro",             baselineUs := 540,  candidateUs := 520  },
+    { gpuId := "nvidia_a100",        baselineUs := 240,  candidateUs := 245  },
+    { gpuId := "nvidia_l4",          baselineUs := 620,  candidateUs := 610  },
+    { gpuId := "nvidia_rtx4060",     baselineUs := 500,  candidateUs := 510  },
+    { gpuId := "nvidia_t4",          baselineUs := 1150, candidateUs := 1140 }
+  ]
+  let posAuto := Wrela.Impl.Opt.AutoTune.buildCertifiedAutoTuneRecord 12 5 0 posGpus
+  if !c5Impl.certifyAutoTune posAuto then
+    return .error "FAIL positive-control E3-C5 valid AutoTuneCandidate rejected!"
+  posOk := posOk + 1
+  let badRegGpus := posGpus.map (fun g => if g.gpuId == "nvidia_rtx4060" then { g with candidateUs := 530 } else g)
+  let badFakeGpus := posGpus.map (fun g => if g.gpuId == "nvidia_t4" then { g with gpuId := "fake_gpu" } else g)
+  if c5Impl.certifyAutoTune { posAuto with afterNode := .simple (.litF12 1#13) [] } ||
+     c5Impl.certifyAutoTune { posAuto with gpuCosts := badRegGpus } ||
+     c5Impl.certifyAutoTune { posAuto with gpuCosts := badFakeGpus } ||
+     c5Impl.certifyAutoTune { posAuto with simTimeMs := 10 } then
+    return .error "FAIL mutant-kill E3-C5 witness_reject_autotune_unverified_rewrite: unverified autotune SURVIVED!"
   killed := killed + 1
   pure (.ok (killed, posOk))
 

@@ -22,6 +22,7 @@ import Wrela.Impl.Ir.Compiler
 import Wrela.Impl.Ir.FluxBounds
 import Wrela.Impl.Frontend.Desugar
 import Wrela.Impl.Frontend.SpecAudit
+import Wrela.Impl.Opt
 import Wrela.Impl.Verify
 import Wrela.Impl.Sim.CpuRefImage
 import Wrela.Spec.Epoch2.CryptoWreel
@@ -42,6 +43,8 @@ open Wrela.Impl.JsEmit.EmitJs
 open Wrela.Impl.Codec.Png
 open Wrela.Impl.Frontend.Desugar
 open Wrela.Impl.Frontend.SpecAudit
+open Wrela.Impl.Opt.Netcode
+open Wrela.Impl.Opt.AutoTune
 open Wrela.Impl.Verify.FieldCert
 open Wrela.Impl.Verify.OpticalCert
 open Wrela.Impl.Verify.SpatialCert
@@ -345,6 +348,7 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
     "import Theory.Visual.FieldAdSound\n" ++
     "import Theory.Visual.BrdfSound\n" ++
     "import Theory.Visual.SpatialOctreeSound\n" ++
+    "import Theory.Netcode.RollbackConverge\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF32_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_isPositiveNormalF16_sound\n" ++
     "#print axioms ProofMath.FluxBoundsSound.spec_r16QuantMarginMicro_sound\n" ++
@@ -380,7 +384,11 @@ def cmdProveMath (uncached : Bool := false) : IO UInt32 := do
     "#print axioms Theory.Visual.BrdfSound.checkBsdfCert_energy_sound\n" ++
     "#print axioms Theory.Visual.SpatialOctreeSound.octree_leaf_separation_sound\n" ++
     "#print axioms Theory.Visual.SpatialOctreeSound.octant_split_covers_box\n" ++
-    "#print axioms Theory.Visual.SpatialOctreeSound.lipschitz_corridor_segment_sound\n"
+    "#print axioms Theory.Visual.SpatialOctreeSound.lipschitz_corridor_segment_sound\n" ++
+    "#print axioms Theory.Netcode.RollbackConverge.confirmed_horizon_abstract_convergence\n" ++
+    "#print axioms Theory.Netcode.RollbackConverge.spec_lookupPeerAction_perm\n" ++
+    "#print axioms Theory.Netcode.RollbackConverge.spec_replayTicks_perm_converges\n" ++
+    "#print axioms Theory.Netcode.RollbackConverge.spec_confirmed_horizon_rewind_exact\n"
   IO.FS.writeFile ".wrela-cache/check_proofmath_axioms.lean" axScript
   let axRes ← IO.Process.output {
     cmd := "lake", args := #["env", "lean", "../.wrela-cache/check_proofmath_axioms.lean"], cwd := some "proofs"
@@ -872,6 +880,58 @@ def dispatchPgoTune (rest : List String) : IO UInt32 := do
   let pos := rest.filterMap String.toNat?
   cmdPgoTune (pos.headD 21) ((pos.drop 1).headD 0)
 
+def cmdOptimize (scenes : List Nat) (verifyDawn : Bool) : IO UInt32 := do
+  let targetScenes := if scenes.isEmpty then [1, 4, 12, 13, 14, 15, 19, 21, 22] else scenes
+  let namedProfs ← match ← loadAllGpuProfiles with
+    | .error e => IO.eprintln s!"FAIL optimize: {e}"; return 1
+    | .ok ps => pure ps
+  let profiles := namedProfs.map (fun g => (g.name, g.profile))
+  let calib ← loadCalibParams
+  let kStats := Wrela.Impl.Sim.WaveTrace.extractKernelStatsFromWgsl
+  let mut improvedCount : Nat := 0
+  let mut dawnImprovedCount : Nat := 0
+  for sid in targetScenes do
+    let srcPath := match sceneSourcePathFor? (UInt32.ofNat sid) with
+      | some p => p
+      | none => s!"game/scenes/scene_{sid}.wrela"
+    let baseArt ← match ← compileWrelaFileToArtifact (UInt32.ofNat sid) 0 false srcPath 0.0 with
+      | .error e => IO.eprintln s!"FAIL optimize scene {sid}: {e}"; return 1
+      | .ok a => pure a
+    let out ← autoTuneSceneBundle sid profiles calib kStats baseArt.bundle
+    if out.improved then
+      improvedCount := improvedCount + 1
+    let mut dawnNote := ""
+    if verifyDawn && out.improved then
+      -- Measure live Dawn GPU timestamp BEFORE (baseline) vs AFTER (optimized) on the exact same machine!
+      let wreelPath := s!"web/scene{sid}.wreel"
+      let origBytes ← IO.FS.readBinFile wreelPath
+      let baseLive ← runChromiumSession sid 0 false true 15000
+      IO.FS.writeBinFile wreelPath (ByteArray.mk (serializeWreelV2 out.optBundle).toArray)
+      let optLive ← runChromiumSession sid 0 false true 15000
+      IO.FS.writeBinFile wreelPath origBytes
+      match baseLive, optLive with
+      | .ok (bRep, _, _), .ok (oRep, _, _) =>
+        let bMs := jsonExtractFloat bRep "gpuTimestampMs" (-1.0)
+        let oMs := jsonExtractFloat oRep "gpuTimestampMs" (-1.0)
+        if bMs > 0.0 && oMs > 0.0 && oMs < bMs then
+          dawnImprovedCount := dawnImprovedCount + 1
+        dawnNote := s!" dawn_live={bMs}ms->{oMs}ms"
+      | _, _ => dawnNote := " dawn_live=ERR"
+    IO.println s!"optimize scene={sid} strat={out.strategyName} ops={out.baseOps}->{out.optOps} sim_cpu={out.simTimeMs}ms m4_air={out.m4BaseUs}us->{out.m4OptUs}us rdna2={out.rdnaBaseUs}us->{out.rdnaOptUs}us max_reg_bps={out.maxRegressBps}{dawnNote}"
+  if improvedCount < 3 && scenes.isEmpty then
+    IO.eprintln s!"FAIL optimize: only {improvedCount} scenes improved (expected >= 3)"
+    return 1
+  if verifyDawn && dawnImprovedCount < 3 && scenes.isEmpty then
+    IO.eprintln s!"FAIL optimize --verify-dawn: only {dawnImprovedCount} scenes improved on live Dawn (expected >= 3)"
+    return 1
+  IO.println s!"PASS optimize: {improvedCount}/{targetScenes.length} scenes improved (<=5% max reg across 9/9 GPUs, checkAutoTuneCandidate+FieldCert OK)"
+  pure 0
+
+def dispatchOptimize (rest : List String) : IO UInt32 := do
+  let verifyDawn := rest.contains "--verify-dawn"
+  let scenes := rest.filterMap String.toNat?
+  cmdOptimize scenes verifyDawn
+
 def cmdProveSpecAudit : IO UInt32 := do
   let rep ← runRepoSpecAudit
   if !rep.errors.isEmpty || !rep.floorsOk || !rep.proofLockOk then
@@ -925,6 +985,7 @@ def main (args : List String) : IO UInt32 :=
   | ["prove", "--math"] => Wrela.Impl.Cli.Main.cmdProveMath
   | ["prove", "--spec-audit"] => Wrela.Impl.Cli.Main.cmdProveSpecAudit
   | ["prove", "--show-boundaries"] => Wrela.Impl.Cli.Main.cmdProveBoundaries
+  | "optimize" :: rest => Wrela.Impl.Cli.Main.dispatchOptimize rest
   | "test" :: pkgs => Wrela.Impl.Cli.LayersAndGate.cmdTest pkgs
   | ["layers"] => Wrela.Impl.Cli.LayersAndGate.cmdLayers
   | ["soak"] => Wrela.Impl.Cli.LayersAndGate.cmdSoak
