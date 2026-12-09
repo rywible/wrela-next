@@ -5,6 +5,8 @@ import Wrela.Impl.Frontend.CoreParser
 import Wrela.Impl.Frontend.CoreVerify
 import Wrela.Impl.Frontend.Sema
 import Wrela.Impl.Frontend.VcGen
+import Wrela.Impl.Frontend.SpecLower
+import Wrela.Impl.Frontend.SpecAudit
 import Wrela.Impl.Frontend.GameVerify
 import Wrela.Impl.Frontend.LowerV2
 import Wrela.Impl.Frontend.EndToEndV2

@@ -1661,9 +1661,26 @@ def parseWrelaModule (layerPath : String) (src : String) (transitiveContractHash
           go fuel afterBody imports constMap (fnMeta :: fns) tChks' tests' replays'
             (proveCnt + if fnMeta.fn.hasProve then 1 else 0) sh' (sdfs.reverse ++ rawSdfs) (ferrs.reverse ++ errs) false false
         | _ => go fuel rest imports constMap fns testChks tests replays proveCnt sigHash rawSdfs errs pendingTest pendingReplay
+      | .ident s =>
+        if s == "spec" then
+          let rec takeSpecHeader (r : List Token) (hdr : List Token) : List Token × Option (List Token × List Token) :=
+            match r with
+            | [] => (hdr.reverse, none)
+            | { kind := .sym "{", .. } :: tl =>
+              let (blk, after) := takeBraceBlock tl
+              (hdr.reverse, some (blk, after))
+            | tk :: tl => takeSpecHeader tl (tk :: hdr)
+          match takeSpecHeader rest [] with
+          | (hdr, some (blk, after)) =>
+            let sh' := hashTokens (hashTokens (fnv64Str sigHash "spec:") hdr) blk
+            go fuel after imports constMap fns testChks tests replays (proveCnt + 1) sh' rawSdfs errs false false
+          | (_, none) =>
+            go fuel rest imports constMap fns testChks tests replays proveCnt sigHash rawSdfs errs pendingTest pendingReplay
+        else
+          go fuel rest imports constMap fns testChks tests replays proveCnt sigHash rawSdfs errs pendingTest pendingReplay
       | .kwPub | .kwStruct | .kwEnum | .kwLet | .kwVar | .kwIf | .kwElse | .kwFor
       | .kwWhile | .kwReturn | .kwYield | .kwRequires | .kwEnsures | .kwDecreases
-      | .kwModifies | .kwInvariant | .kwTrue | .kwFalse | .ident _ | .intLit _ _
+      | .kwModifies | .kwInvariant | .kwTrue | .kwFalse | .intLit _ _
       | .floatLit _ _ | .strLit _ | .sym _ =>
         go fuel rest imports constMap fns testChks tests replays proveCnt sigHash rawSdfs errs pendingTest pendingReplay
   go (toks.length + 1) toks [] [] [] [] [] [] 0 0x9E3779B97F4A7C15 [] [] false false

@@ -34,7 +34,12 @@ import Wrela.Impl.Frontend.Desugar
 import Wrela.Impl.Sim.ArchModel
 import Wrela.Impl.Verify
 import Wrela.Spec.Epoch3.VisualCert
+import Wrela.Spec.Epoch3.SpecDsl
 import Wrela.Impl.Sim.WaveTrace
+import Wrela.Impl.Solver.SimplexLra
+import Wrela.Impl.Solver.PdrIc3
+import Wrela.Impl.Frontend.SpecLower
+import Wrela.Impl.Frontend.SpecAudit
 
 namespace Wrela.Impl.Cli.LayersAndGate
 
@@ -229,7 +234,19 @@ def cmdLayers : IO UInt32 := do
     if (proofRoot.splitOn s!"import Wrela.Proof.{pm}").length <= 1 then
       IO.eprintln s!"FAIL layers (Rule 9): Wrela/Proof/{pm}.lean is not imported by Wrela/Proof.lean"
       return 1
-  IO.println s!"PASS layers (Rules 1-12): {checkedFiles} Lean+Wrela files checked, 0 layer/SDF/size/wiring violations"
+  -- Track C4 anti-vacuity gate: zero string-scraping & zero hardcoded fallbacks in `GameVerify.lean`!
+  let gvSrc ← IO.FS.readFile "Wrela/Impl/Frontend/GameVerify.lean"
+  for forbidden in ["extractConstNat?", "extractShellUiNodes", "canonicalCcgLex", "canonicalCounterGraph", "canonicalUiGraph", ".splitOn"] do
+    if (gvSrc.splitOn forbidden).length > 1 then
+      IO.eprintln s!"FAIL layers (Track C4): Wrela/Impl/Frontend/GameVerify.lean contains forbidden string-scraper/fallback `{forbidden}`"
+      return 1
+  -- Track C4 positive verification floors across native `.wrela` `spec` blocks
+  let specRep ← Wrela.Impl.Frontend.SpecAudit.runRepoSpecAudit
+  if !specRep.errors.isEmpty || !specRep.floorsOk || !specRep.proofLockOk then
+    for e in specRep.errors do
+      IO.eprintln s!"FAIL layers (Track C4 spec-audit): {e}"
+    return 1
+  IO.println s!"PASS layers (Rules 1-12): {checkedFiles} Lean+Wrela files checked, {specRep.evaluatedSpecs} native specs ({specRep.evaluatedWitnesses} witnesses), 0 layer/SDF/size/wiring violations"
   pure 0
 
 /-- Epoch 2 End-to-End Positive Controls and ALL 13/13 Section 7.2 Mandatory Negative Mutants
@@ -628,6 +645,104 @@ private def runEpoch2MutantGate (wrelaBin : String) (mutDir : System.FilePath) :
   let deckSrc ← IO.FS.readFile "Wrela/Impl/Deck/EmitAotWasm.lean"
   if (jsEmitSrc.splitOn "CpuRefImage").length > 1 || (deckSrc.splitOn "CpuRefImage").length > 1 then
     return .error "FAIL mutant-kill E3-C3 witness_reject_cpu_ref_web_leak: CpuRefImage imported in Deck/JsEmit!"
+  killed := killed + 1
+  -- ==========================================================================
+  -- Epoch 3 Track C4 (`SpecDsl` / `LratCgCert` / `SpecLower` / `SpecAudit`):
+  -- Positive Controls + ALL `6` Section 6.2 Negative Mutants (`#14..#19`)!
+  -- ==========================================================================
+  let c4Impl := Wrela.Impl.Solver.PdrIc3.runtimeSpecDslImpl
+  -- Positive control: valid native `.wrela` `spec law` & `spec machine` pass end-to-end `SpecLower` + `SpecAudit`!
+  let posSpecSrc :=
+    "pub const LIM: i64 = 10\n" ++
+    "spec law pos_law { forall x: i64 requires 0 <= x, x <= LIM => x <= 10 }\n" ++
+    "spec machine pos_mach over step {\n" ++
+    "  vars s: i64;\n" ++
+    "  init s == 0;\n" ++
+    "  transition 0 { guard s == 0; next s = 1; }\n" ++
+    "  transition 1 { guard s == 1; next s = 0; }\n" ++
+    "  always 0 <= s, s <= 1;\n" ++
+    "  no_softlock { target s <= 0; bound 2; rank s; }\n" ++
+    "  policy 1 when s >= 1;\n" ++
+    "  witness cyc within 2 { init s = 0; steps [0, 1]; goal s == 0; }\n" ++
+    "  forbid bad within 2 { s >= 2; }\n" ++
+    "}\n"
+  let posAudit := Wrela.Impl.Frontend.SpecAudit.auditModuleSources [("pos.wrela", posSpecSrc)]
+  if !posAudit.errors.isEmpty || !posAudit.floorsOk || posAudit.specLawCount != 1 || posAudit.specMachineCount != 1 then
+    return .error s!"FAIL positive-control E3-C4 SpecLower/SpecAudit rejected valid native spec: {posAudit.errors}"
+  posOk := posOk + 2
+  -- Mutant #14 (`witness_reject_spec_vacuous_precond`): unsatisfiable `requires` rejected!
+  let vacSrc := "spec law vac { forall x: i32 requires x <= 0, x >= 1 => x >= 10 }\n"
+  let vacRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "vac.wrela" vacSrc
+  if vacRes.failures.isEmpty || !vacRes.laws.isEmpty then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_vacuous_precond: vacuous spec law SURVIVED!"
+  killed := killed + 1
+  -- Mutant #15 (`witness_reject_spec_uncovered_transition`): uncovered transition branch rejected!
+  let uncovSrc :=
+    "spec machine uncov over step {\n" ++
+    "  vars s: i64;\n" ++
+    "  init s == 0;\n" ++
+    "  transition 0 { guard s == 0; next s = 1; }\n" ++
+    "  transition 1 { guard s == 1; next s = 0; }\n" ++
+    "  always 0 <= s, s <= 1;\n" ++
+    "  witness only0 within 1 { init s = 0; steps [0]; goal s == 1; }\n" ++
+    "}\n"
+  let uncovRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "uncov.wrela" uncovSrc
+  if uncovRes.failures.isEmpty || !uncovRes.machines.isEmpty then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_uncovered_transition: uncovered branch SURVIVED!"
+  killed := killed + 1
+  -- Mutant #16 (`witness_reject_spec_violated_forbid`): reachable forbid state rejected!
+  let forbSrc :=
+    "spec machine bad_forb over step {\n" ++
+    "  vars s: i64;\n" ++
+    "  init s == 0;\n" ++
+    "  transition 0 { guard s == 0; next s = 2; }\n" ++
+    "  always 0 <= s, s <= 2;\n" ++
+    "  witness reach2 within 1 { init s = 0; steps [0]; goal s == 2; }\n" ++
+    "  forbid boom within 2 { s >= 2; }\n" ++
+    "}\n"
+  let forbRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "forb.wrela" forbSrc
+  if forbRes.failures.isEmpty || !forbRes.machines.isEmpty then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_violated_forbid: reachable forbid state SURVIVED!"
+  killed := killed + 1
+  -- Mutant #17 (`witness_reject_spec_bad_lia_cut`): forged Chvatal-Gomory rounding cut rejected!
+  let badCgHyps : List Wrela.Spec.Epoch3.SpecDsl.LinConstraint := [
+    { expr := { terms := [(1, 2)], constTerm := 0 }, rhs := 1 },
+    { expr := { terms := [(1, -1)], constTerm := 0 }, rhs := -1 }
+  ]
+  let badCgCert : Wrela.Spec.Epoch3.SpecDsl.LiaCutCert :=
+    .cgCut [1, 0] 3 (.farkasLeaf [1, 0, 1]) -- 3 does NOT divide 2!
+  if c4Impl.verifyLiaCut badCgHyps badCgCert then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_bad_lia_cut: forged CG divisor SURVIVED!"
+  killed := killed + 1
+  -- Mutant #18 (`witness_reject_spec_bad_ic3_or_rank`): non-decreasing rank in `no_softlock` rejected!
+  let badRankSrc :=
+    "spec machine bad_rank over step {\n" ++
+    "  vars s: i64;\n" ++
+    "  init s == 0;\n" ++
+    "  transition 0 { guard s == 0; next s = 1; }\n" ++
+    "  transition 1 { guard s == 1; next s = 1; }\n" ++
+    "  always 0 <= s, s <= 1;\n" ++
+    "  no_softlock { target s <= 0; bound 2; rank s; }\n" ++
+    "  policy 1 when s >= 1;\n" ++
+    "  witness w0 within 2 { init s = 0; steps [0, 1]; goal s == 1; }\n" ++
+    "}\n"
+  let badRankRes := Wrela.Impl.Frontend.SpecLower.verifyModuleSpecs "badrank.wrela" badRankSrc
+  if badRankRes.failures.isEmpty || !badRankRes.machines.isEmpty then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_bad_ic3_or_rank: non-decreasing rank SURVIVED!"
+  killed := killed + 1
+  -- Mutant #19 (`witness_reject_spec_stale_bound_proof`): stale `vc_sha256` rejected by `checkProofLockBinding`!
+  let shaA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let shaB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let shaStale := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let lockEntry : Wrela.Spec.Epoch3.SpecDsl.ProofLockEntry := {
+    specName := "pos_law", vcSha256 := shaStale, theoremName := "Wrela.Proof.Epoch3.SpecDsl.verified_spec_dsl_runtime",
+    proofFilePath := "Wrela/Proof/Epoch3/SpecDsl.lean", proofFileSha256 := shaB
+  }
+  if c4Impl.verifyProofLock "pos_law" shaA shaB [lockEntry] then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_stale_bound_proof: stale vcSha256 SURVIVED!"
+  let staleAudit := Wrela.Impl.Frontend.SpecAudit.auditModuleSources [("pos.wrela", posSpecSrc)] [lockEntry]
+  if staleAudit.proofLockOk then
+    return .error "FAIL mutant-kill E3-C4 witness_reject_spec_stale_bound_proof: stale proof-lock SURVIVED auditModuleSources!"
   killed := killed + 1
   pure (.ok (killed, posOk))
 

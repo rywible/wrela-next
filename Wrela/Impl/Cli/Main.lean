@@ -21,6 +21,7 @@ import Wrela.Impl.Crypto.Sha256
 import Wrela.Impl.Ir.Compiler
 import Wrela.Impl.Ir.FluxBounds
 import Wrela.Impl.Frontend.Desugar
+import Wrela.Impl.Frontend.SpecAudit
 import Wrela.Impl.Verify
 import Wrela.Impl.Sim.CpuRefImage
 import Wrela.Spec.Epoch2.CryptoWreel
@@ -40,6 +41,7 @@ open Wrela.Impl.Wgsl.EmitFluxVm
 open Wrela.Impl.JsEmit.EmitJs
 open Wrela.Impl.Codec.Png
 open Wrela.Impl.Frontend.Desugar
+open Wrela.Impl.Frontend.SpecAudit
 open Wrela.Impl.Verify.FieldCert
 open Wrela.Impl.Verify.OpticalCert
 open Wrela.Impl.Verify.SpatialCert
@@ -870,6 +872,25 @@ def dispatchPgoTune (rest : List String) : IO UInt32 := do
   let pos := rest.filterMap String.toNat?
   cmdPgoTune (pos.headD 21) ((pos.drop 1).headD 0)
 
+def cmdProveSpecAudit : IO UInt32 := do
+  let rep ← runRepoSpecAudit
+  if !rep.errors.isEmpty || !rep.floorsOk || !rep.proofLockOk then
+    for e in rep.errors do
+      IO.eprintln s!"FAIL prove --spec-audit: {e}"
+    return 1
+  IO.println s!"PASS prove --spec-audit: {rep.modulesScanned} modules, {rep.evaluatedSpecs} specs ({rep.specLawCount} laws, {rep.specMachineCount} machines/{rep.evaluatedWitnesses} witnesses, {rep.fieldSpecCount} field, {rep.grammarSpecCount} grammar, {rep.budgetSpecCount} budget), floors=OK, proof-lock=OK"
+  pure 0
+
+def cmdProveBoundaries : IO UInt32 := do
+  let rep ← runRepoSpecAudit
+  if !rep.errors.isEmpty then
+    for e in rep.errors do
+      IO.eprintln s!"FAIL prove --show-boundaries: {e}"
+    return 1
+  let body := formatBoundaryTraces rep 4
+  IO.println s!"PASS prove --show-boundaries: {rep.specMachineCount} machines, {rep.evaluatedWitnesses} witnesses\n{body}"
+  pure 0
+
 end Wrela.Impl.Cli.Main
 
 def main (args : List String) : IO UInt32 :=
@@ -902,6 +923,8 @@ def main (args : List String) : IO UInt32 :=
   | "golden" :: "--ratify" :: rest => Wrela.Impl.Cli.Main.dispatchGoldenRatify rest
   | "pgo" :: "--tune" :: rest => Wrela.Impl.Cli.Main.dispatchPgoTune rest
   | ["prove", "--math"] => Wrela.Impl.Cli.Main.cmdProveMath
+  | ["prove", "--spec-audit"] => Wrela.Impl.Cli.Main.cmdProveSpecAudit
+  | ["prove", "--show-boundaries"] => Wrela.Impl.Cli.Main.cmdProveBoundaries
   | "test" :: pkgs => Wrela.Impl.Cli.LayersAndGate.cmdTest pkgs
   | ["layers"] => Wrela.Impl.Cli.LayersAndGate.cmdLayers
   | ["soak"] => Wrela.Impl.Cli.LayersAndGate.cmdSoak

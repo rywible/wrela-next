@@ -343,11 +343,17 @@ def cmdProve (args : List String) : IO UInt32 := do
     -- Always emit `--export-lean` BEFORE failing on `.failedAbstract` so unbounded obligations are exported!
     if let some ep := exportPath then
       let exportedLean := exportLeanObligationsBatch (units.map (fun u => u.mod))
+      let specRep ← Wrela.Impl.Frontend.SpecAudit.runRepoSpecAudit
+      let hashLines := specRep.results.flatMap fun r =>
+        r.vcHashes.map fun (sn, h) => s!"-- wrela-vc-sha256 {r.modulePath}::{sn} = {h}"
+      let fullOut :=
+        if hashLines.isEmpty then exportedLean
+        else String.intercalate "\n" hashLines ++ "\n\n" ++ exportedLean
       let fp : System.FilePath := ⟨ep⟩
       if let some parent := fp.parent then
         IO.FS.createDirAll parent
-      IO.FS.writeFile fp exportedLean
-      IO.println s!"PASS wrela prove --export-lean: wrote {exportedLean.length} chars to {ep}"
+      IO.FS.writeFile fp fullOut
+      IO.println s!"PASS wrela prove --export-lean: wrote {fullOut.length} chars ({hashLines.length} spec VC hashes) to {ep}"
     match checkAllUnitVcs units with
     | .error vcMsg =>
       IO.eprintln s!"FAIL wrela prove: {vcMsg}"
